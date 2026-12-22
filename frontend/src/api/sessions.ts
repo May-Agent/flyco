@@ -44,6 +44,13 @@ export interface NewSessionInput {
    * opens on the harness's own default.
    */
   model?: ModelChoice;
+  /**
+   * The model subscription the session runs on — its id only. Omitted,
+   * the session runs natively on the linked harness account; a gateway
+   * agent (Pi, May) has no native account, so omitting it there is a
+   * request the control plane refuses.
+   */
+  modelAccountId?: string;
   /** Whole-dollar budget limit, as the budget chip sets it. */
   budgetLimitDollars: number;
   /**
@@ -84,6 +91,12 @@ export function requestNewSession(input: NewSessionInput): Promise<SessionDetail
     ),
     harness: input.harness,
     ...(input.model === undefined ? {} : { model: input.model }),
+    // Sent only for a bound session — a null here is read as "native",
+    // and the input already knows: the key is absent unless the composer
+    // bound the session to an account.
+    ...(input.modelAccountId === undefined
+      ? {}
+      : { model_account_id: input.modelAccountId }),
     budget_limit: dollarsToUsdMicros(input.budgetLimitDollars),
     ...(input.machine === undefined
       ? { spot: input.spot ?? true }

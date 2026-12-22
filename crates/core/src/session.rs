@@ -578,6 +578,16 @@ pub struct CreateSession {
     /// the CLI happens to default to on the day its machine boots.
     #[serde(default)]
     pub model: Option<ModelChoice>,
+    /// The linked model account the session's inference bills to.
+    ///
+    /// Named beside `harness` because the two are independent choices: a
+    /// gateway-capable harness (`claude_code`, `codex`, `pi`, `may`) may
+    /// pair with a linked `ChatGPT` or Grok subscription instead of a
+    /// native harness credential. `None` opens on the harness account as
+    /// always, and `pi`/`may` — which have no native credential — refuse
+    /// every create that leaves it empty.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_account_id: Option<crate::id::ModelAccountId>,
     /// The approval policy the session's agent runs under.
     ///
     /// Omitted, the session opens on
@@ -665,6 +675,15 @@ pub struct SessionSummary {
     /// creation, so the header can state the model on every row rather than
     /// leaving one blank for the sessions nobody chose one for.
     pub model: ModelChoice,
+    /// The model account the session's inference bills to, when it uses
+    /// one.
+    ///
+    /// `None` for a session on a native harness credential. A row that
+    /// names one keeps it through archive and resume — unlinking while the
+    /// session lives is refused, so a selection here is the account the
+    /// session actually runs on, not a stale hint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_account_id: Option<crate::id::ModelAccountId>,
     /// The permission mode the session's agent runs under.
     ///
     /// Always concrete for the same reason `model` is: a session opened
@@ -1081,6 +1100,7 @@ mod tests {
             paused_reason: None,
             created_at_unix: 0,
             last_active_unix: 0,
+            model_account_id: None,
             model: ModelChoice {
                 model: "default".to_owned(),
                 effort: None,

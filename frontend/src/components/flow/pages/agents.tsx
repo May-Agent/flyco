@@ -9,16 +9,17 @@
  * with at least one agent linked the primary is `Next`. However many
  * agents there are, stage B stays one page.
  */
+import { A } from "@solidjs/router";
 import { createSignal } from "solid-js";
 import Logomark, { HARNESS_MARK } from "../../Logomark";
-import type { HarnessKind } from "../../../api/client";
+import type { NativeHarness } from "../../../lib/flow";
 import { HARNESS_LABEL } from "../../../lib/harnesses";
 import type { PageComponent, Primary } from "../page";
 import { ChoiceCards, type Choice } from "./shared";
 import styles from "./pages.module.css";
 
 /** What an unlinked agent would run on, under its name. */
-const RUNS_ON: Record<HarnessKind, string> = {
+const RUNS_ON: Record<NativeHarness, string> = {
   claude_code: "Not linked · a Claude subscription or an Anthropic API key",
   codex: "Not linked · a ChatGPT subscription or an OpenAI API key",
   devin: "Not linked · your Devin account or a token",
@@ -26,14 +27,20 @@ const RUNS_ON: Record<HarnessKind, string> = {
 };
 
 export const Agents: PageComponent<{ id: "agents" }> = (props) => {
-  const [chosen, setChosen] = createSignal<HarnessKind | null>(
+  const [chosen, setChosen] = createSignal<NativeHarness | null>(
     props.state().answers.linking,
   );
-  const account = (agent: HarnessKind) => props.state().answers.agents[agent];
+  const account = (agent: NativeHarness) => props.state().answers.agents[agent];
+  /**
+   * A session needs one credential for its agent: a linked native
+   * account, or a model subscription — the gateway agents run on the
+   * subscription, so linking one satisfies the stage too.
+   */
   const anyLinked = () =>
-    props.state().agents.some((agent) => account(agent) !== undefined);
+    props.state().agents.some((agent) => account(agent) !== undefined) ||
+    Object.keys(props.state().answers.models).length > 0;
 
-  const choices = (): Choice<HarnessKind>[] =>
+  const choices = (): Choice<NativeHarness>[] =>
     props.state().agents.map((agent) => {
       const linked = account(agent);
       return {
@@ -76,6 +83,15 @@ export const Agents: PageComponent<{ id: "agents" }> = (props) => {
           value={chosen()}
           onChange={setChosen}
         />
+        <A
+          href={
+            props.state().stages.includes("meet")
+              ? "/connect/models?return=/welcome"
+              : "/connect/models"
+          }
+        >
+          Link a model account
+        </A>
       </>
     ),
     primary,

@@ -28,6 +28,16 @@ const ACCOUNT: ModelAccountView = {
   label: "me@lexo.cool",
   linked_at_unix: 1_787_000_000,
   expires_at_unix: 1_787_003_600,
+  harnesses: ["claude_code", "codex", "pi", "may"],
+  models: [
+    {
+      id: "gpt-5.3-codex",
+      label: "GPT-5.3 Codex",
+      description: "",
+      is_default: true,
+      efforts: [],
+    },
+  ],
 };
 
 function startBody() {

@@ -1785,6 +1785,12 @@ export interface paths {
          *     catalog *before* anything is written, so a machine the account cannot
          *     deploy is refused here rather than accepted and then failed minutes later
          *     by a queue consumer the caller is no longer watching.
+         *
+         *     Costs: a create on a linked model account adds one `model_accounts`
+         *     read (the provider lookup) over a native create; the row itself is
+         *     written through a guarded batch — the account is re-checked inside the
+         *     `INSERT` so an unlink mid-request leaves neither a session nor an
+         *     orphan budget.
          */
         post: operations["flyco_api::app::create_session"];
         delete?: never;
@@ -1826,6 +1832,9 @@ export interface paths {
          *     harness mid-conversation. The permission mode is recorded and announced
          *     on the same path: Claude applies it to the live query and Codex applies
          *     it from the next turn.
+         *
+         *     Costs: when a model or mode is named, one session read ahead of any
+         *     write runs both validations — a refused selection changes nothing.
          */
         patch: operations["flyco_api::app::update_session"];
         trace?: never;
@@ -2795,6 +2804,11 @@ export interface paths {
          *     The machine row keeps its identity, which is what lets the provider
          *     recognise the machine it already made: what a resume rebuilds is the
          *     session's own machine, not another one beside it.
+         *
+         *     Costs: resuming a session bound to a model account adds one
+         *     `model_accounts` ownership read; the transition itself is a guarded
+         *     `UPDATE`, so a session whose account was unlinked fails without
+         *     queueing a machine.
          */
         post: operations["flyco_api::app::resume_session"];
         delete?: never;
@@ -4077,6 +4091,7 @@ export interface components {
             harness: components["schemas"]["HarnessKind"];
             machine?: null | components["schemas"]["MachineChoice"];
             model?: null | components["schemas"]["ModelChoice"];
+            model_account_id?: null | components["schemas"]["Uuid"];
             permission_mode?: null | components["schemas"]["PermissionMode"];
             /**
              * @description What the agent should do first.
@@ -4800,6 +4815,18 @@ export interface components {
             vcpu_seconds_per_month: number;
         };
         /**
+         * @description A harness a session can pair with a linked model account.
+         *
+         *     Four of the six harnesses let a session route its model traffic through
+         *     a session-local gateway — one URL, one bearer, issued per session —
+         *     rather than a harness-native credential. Devin and
+         *     Antigravity have no such surface: they authenticate inside their own
+         *     CLI, so they are refused at [`Self::for_harness`] rather than spelled
+         *     and dropped later.
+         * @enum {string}
+         */
+        GatewayHarness: "claude_code" | "codex" | "pi" | "may";
+        /**
          * @description What `POST /v1/auth/github/exchange` answers with on success.
          *
          *     The plaintext session token is returned once over JSON to the browser tab
@@ -5096,6 +5123,10 @@ export interface components {
             devin: components["schemas"]["Availability"];
             /** @description The capability. */
             feature: components["schemas"]["Feature"];
+            /** @description Status on May. */
+            may: components["schemas"]["Availability"];
+            /** @description Status on Pi. */
+            pi: components["schemas"]["Availability"];
         };
         /**
          * @description The coding harness driving a session. Flyco supports exactly these
@@ -5108,7 +5139,7 @@ export interface components {
          *     and Devin and Antigravity as ACP subprocesses.
          * @enum {string}
          */
-        HarnessKind: "claude_code" | "codex" | "devin" | "antigravity";
+        HarnessKind: "claude_code" | "codex" | "devin" | "antigravity" | "pi" | "may";
         /**
          * @description One thing a session's daemon saw happen to the harness account driving
          *     it, as `POST /v1/sessions/{id}/harness-observations` records it.
@@ -5968,6 +5999,15 @@ export interface components {
              *     rotated grant is persisted.
              */
             expires_at_unix: number;
+            /**
+             * @description The harnesses this account can drive through a session gateway.
+             *
+             *     Server-authoritative for the same reason `models` is: which
+             *     harness may pair with the account is a control-plane decision, and
+             *     sending it down is what keeps a client from offering a pairing the
+             *     API would refuse.
+             */
+            harnesses: components["schemas"]["GatewayHarness"][];
             /** @description Identifier. */
             id: components["schemas"]["Uuid"];
             /**
@@ -5980,6 +6020,14 @@ export interface components {
              * @description When it was linked, seconds since the Unix epoch.
              */
             linked_at_unix: number;
+            /**
+             * @description The models a session on this account may run.
+             *
+             *     Server-authoritative: the provider's own catalog, not something a
+             *     client lists — the picker chooses among what the account actually
+             *     offers.
+             */
+            models: components["schemas"]["ModelOption"][];
             /** @description Which vendor this subscription belongs to. */
             provider: components["schemas"]["ModelProvider"];
         };
@@ -6976,6 +7024,7 @@ export interface components {
              *     leaving one blank for the sessions nobody chose one for.
              */
             model: components["schemas"]["ModelChoice"];
+            model_account_id?: null | components["schemas"]["Uuid"];
             paused_reason?: null | components["schemas"]["PausedReason"];
             /**
              * @description The permission mode the session's agent runs under.
@@ -9013,6 +9062,10 @@ export interface operations {
                         devin: components["schemas"]["Availability"];
                         /** @description The capability. */
                         feature: components["schemas"]["Feature"];
+                        /** @description Status on May. */
+                        may: components["schemas"]["Availability"];
+                        /** @description Status on Pi. */
+                        pi: components["schemas"]["Availability"];
                     }[];
                 };
             };
@@ -10119,6 +10172,15 @@ export interface operations {
                          *     rotated grant is persisted.
                          */
                         expires_at_unix: number;
+                        /**
+                         * @description The harnesses this account can drive through a session gateway.
+                         *
+                         *     Server-authoritative for the same reason `models` is: which
+                         *     harness may pair with the account is a control-plane decision, and
+                         *     sending it down is what keeps a client from offering a pairing the
+                         *     API would refuse.
+                         */
+                        harnesses: components["schemas"]["GatewayHarness"][];
                         /** @description Identifier. */
                         id: components["schemas"]["Uuid"];
                         /**
@@ -10131,6 +10193,14 @@ export interface operations {
                          * @description When it was linked, seconds since the Unix epoch.
                          */
                         linked_at_unix: number;
+                        /**
+                         * @description The models a session on this account may run.
+                         *
+                         *     Server-authoritative: the provider's own catalog, not something a
+                         *     client lists — the picker chooses among what the account actually
+                         *     offers.
+                         */
+                        models: components["schemas"]["ModelOption"][];
                         /** @description Which vendor this subscription belongs to. */
                         provider: components["schemas"]["ModelProvider"];
                     }[];
@@ -10180,6 +10250,15 @@ export interface operations {
                          *     rotated grant is persisted.
                          */
                         expires_at_unix: number;
+                        /**
+                         * @description The harnesses this account can drive through a session gateway.
+                         *
+                         *     Server-authoritative for the same reason `models` is: which
+                         *     harness may pair with the account is a control-plane decision, and
+                         *     sending it down is what keeps a client from offering a pairing the
+                         *     API would refuse.
+                         */
+                        harnesses: components["schemas"]["GatewayHarness"][];
                         /** @description Identifier. */
                         id: components["schemas"]["Uuid"];
                         /**
@@ -10192,6 +10271,14 @@ export interface operations {
                          * @description When it was linked, seconds since the Unix epoch.
                          */
                         linked_at_unix: number;
+                        /**
+                         * @description The models a session on this account may run.
+                         *
+                         *     Server-authoritative: the provider's own catalog, not something a
+                         *     client lists — the picker chooses among what the account actually
+                         *     offers.
+                         */
+                        models: components["schemas"]["ModelOption"][];
                         /** @description Which vendor this subscription belongs to. */
                         provider: components["schemas"]["ModelProvider"];
                     };
@@ -11319,6 +11406,7 @@ export interface operations {
                          *     leaving one blank for the sessions nobody chose one for.
                          */
                         model: components["schemas"]["ModelChoice"];
+                        model_account_id?: null | components["schemas"]["Uuid"];
                         paused_reason?: null | components["schemas"]["PausedReason"];
                         /**
                          * @description The permission mode the session's agent runs under.
@@ -11371,6 +11459,7 @@ export interface operations {
                     harness: components["schemas"]["HarnessKind"];
                     machine?: null | components["schemas"]["MachineChoice"];
                     model?: null | components["schemas"]["ModelChoice"];
+                    model_account_id?: null | components["schemas"]["Uuid"];
                     permission_mode?: null | components["schemas"]["PermissionMode"];
                     /**
                      * @description What the agent should do first.

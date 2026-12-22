@@ -71,6 +71,7 @@ async fn open(client: &TestClient<Router>, caller: &Caller) -> SessionDetail {
             spot: true,
             model: None,
             permission_mode: None,
+            model_account_id: None,
         })
         .send()
         .await;
@@ -540,6 +541,7 @@ async fn an_ordinary_session_answers_no_handoff(ctx: TestContext, kv: Kv, db: Db
             spot: true,
             model: None,
             permission_mode: None,
+            model_account_id: None,
         })
         .send()
         .await;
@@ -580,6 +582,7 @@ async fn cross_harness_handoff_is_refused(ctx: TestContext, kv: Kv, db: Db, queu
             spot: true,
             model: None,
             permission_mode: None,
+            model_account_id: None,
         })
         .send()
         .await;
@@ -610,6 +613,7 @@ async fn local_resume_allows_empty_prompt(ctx: TestContext, kv: Kv, db: Db, queu
             spot: true,
             model: None,
             permission_mode: None,
+            model_account_id: None,
         })
         .send()
         .await;

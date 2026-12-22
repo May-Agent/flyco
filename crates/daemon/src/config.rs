@@ -8,8 +8,8 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use flyco_core::{
-    BranchName, DAEMON_TOKEN_PREFIX, DriverKind, MachineOrigin, McpServerMount, PermissionMode,
-    RepoSlug, SessionId, SessionMachine,
+    BranchName, DAEMON_TOKEN_PREFIX, DriverKind, GatewayHarness, MachineOrigin, McpServerMount,
+    ModelProvider, PermissionMode, RepoSlug, SessionId, SessionMachine,
 };
 use serde::Deserialize;
 use url::Url;
@@ -27,13 +27,17 @@ pub enum ConfigError {
         source: std::io::Error,
     },
     /// The file is not valid TOML, or names something flycod does not know.
+    ///
+    /// The source is a position-only `io::Error`: toml's own rendering
+    /// quotes the offending line, and a config file's lines carry
+    /// credentials — the parse failure never echoes them.
     #[error("the flycod config at {path} is invalid")]
     Parse {
         /// The path that was parsed.
         path: PathBuf,
         /// The underlying cause.
         #[source]
-        source: toml::de::Error,
+        source: std::io::Error,
     },
     /// `[control_plane].daemon_token` is not a daemon token.
     #[error(
@@ -71,7 +75,7 @@ pub struct Isolation {
 /// an isolated config tree with no credentials has no way to authenticate.
 /// Making [`Isolation`] a field of the credential-bearing variants means
 /// neither mistake is expressible.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ClaudeAuth {
     /// Use the host user's existing Claude login.
@@ -97,6 +101,47 @@ pub enum ClaudeAuth {
         /// The config tree it applies to.
         isolation: Isolation,
     },
+    /// The session's model gateway — a loopback endpoint and the local key
+    /// it challenges for, never a vendor credential.
+    ///
+    /// Runtime-only: the gateway launcher swaps the provisioned
+    /// [`Inherit`](Self::Inherit) for this once the listener exists, so the
+    /// auth value a config file may name stays the original three.
+    #[serde(skip)]
+    Gateway {
+        /// `ANTHROPIC_BASE_URL` — the gateway's `http://127.0.0.1` origin.
+        origin: String,
+        /// `ANTHROPIC_API_KEY` — the gateway's local bearer.
+        key: String,
+        /// The config tree it applies to.
+        isolation: Isolation,
+    },
+}
+
+impl core::fmt::Debug for ClaudeAuth {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        // Every credential field stays out of the trace a `?config` would
+        // print — a Debug that named the secret would put it in the log
+        // line the launch writes.
+        match self {
+            Self::Inherit => f.write_str("ClaudeAuth::Inherit"),
+            Self::OauthToken { isolation, .. } => f
+                .debug_struct("ClaudeAuth::OauthToken")
+                .field("isolation", isolation)
+                .finish_non_exhaustive(),
+            Self::ApiKey { isolation, .. } => f
+                .debug_struct("ClaudeAuth::ApiKey")
+                .field("isolation", isolation)
+                .finish_non_exhaustive(),
+            Self::Gateway {
+                origin, isolation, ..
+            } => f
+                .debug_struct("ClaudeAuth::Gateway")
+                .field("origin", origin)
+                .field("isolation", isolation)
+                .finish_non_exhaustive(),
+        }
+    }
 }
 
 impl ClaudeAuth {
@@ -105,8 +150,66 @@ impl ClaudeAuth {
     pub const fn isolation(&self) -> Option<&Isolation> {
         match self {
             Self::Inherit => None,
-            Self::OauthToken { isolation, .. } | Self::ApiKey { isolation, .. } => Some(isolation),
+            Self::OauthToken { isolation, .. }
+            | Self::ApiKey { isolation, .. }
+            | Self::Gateway { isolation, .. } => Some(isolation),
         }
+    }
+
+    /// The environment the credential resolves through — shared by the
+    /// in-process host's spawn config and the TUI bridge so a supervised
+    /// launch and a `flyco claude` attach authenticate identically.
+    ///
+    /// `model` names the gateway's model for its alias variables; it is
+    /// set centrally on every request, so the aliases exist only to keep
+    /// the CLI's own model resolution from drifting off it.
+    #[must_use]
+    pub fn env(&self, model: Option<&str>) -> BTreeMap<String, String> {
+        let mut env = BTreeMap::new();
+        match self {
+            Self::Inherit => {}
+            Self::OauthToken { isolation, .. } | Self::ApiKey { isolation, .. } => {
+                env.insert(
+                    "CLAUDE_CONFIG_DIR".to_owned(),
+                    isolation.config_dir.to_string_lossy().into_owned(),
+                );
+                env.insert(
+                    "CLAUDE_CODE_PROJECT_DIR_NAME".to_owned(),
+                    isolation.project_dir_name.clone(),
+                );
+                if let Self::ApiKey { key, .. } = self {
+                    env.insert("ANTHROPIC_API_KEY".to_owned(), key.clone());
+                }
+            }
+            Self::Gateway {
+                origin,
+                key,
+                isolation,
+            } => {
+                env.insert("ANTHROPIC_BASE_URL".to_owned(), origin.clone());
+                env.insert("ANTHROPIC_API_KEY".to_owned(), key.clone());
+                if let Some(model) = model {
+                    for name in [
+                        "ANTHROPIC_MODEL",
+                        "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+                        "ANTHROPIC_DEFAULT_SONNET_MODEL",
+                        "ANTHROPIC_DEFAULT_OPUS_MODEL",
+                        "CLAUDE_CODE_SUBAGENT_MODEL",
+                    ] {
+                        env.insert(name.to_owned(), model.to_owned());
+                    }
+                }
+                env.insert(
+                    "CLAUDE_CONFIG_DIR".to_owned(),
+                    isolation.config_dir.to_string_lossy().into_owned(),
+                );
+                env.insert(
+                    "CLAUDE_CODE_PROJECT_DIR_NAME".to_owned(),
+                    isolation.project_dir_name.clone(),
+                );
+            }
+        }
+        env
     }
 }
 
@@ -239,7 +342,7 @@ pub struct AcpTui {
 /// maps onto the agent's config options. Provisioned Codex and Devin
 /// sessions are both rendered into this one table; a hand-written config
 /// pointing `program` at any other ACP agent drives it identically.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AcpConfig {
     /// What to call the agent in logs and diagnostics (`"codex"`,
@@ -317,6 +420,36 @@ pub struct AcpConfig {
     pub tui: Option<AcpTui>,
 }
 
+impl core::fmt::Debug for AcpConfig {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        // `env` values are the table credentials live in — a Debug that
+        // printed them would put the session's local key (and any user's
+        // own secrets) in the trace a `?config` writes. Names alone are
+        // enough to tell what was configured.
+        f.debug_struct("AcpConfig")
+            .field("agent", &self.agent)
+            .field("in_process", &self.in_process)
+            .field("program", &self.program)
+            .field("args", &self.args)
+            .field("auth_method", &self.auth_method.is_some())
+            .field("mcp_via_files", &self.mcp_via_files)
+            .field("env", &self.env.keys().collect::<Vec<_>>())
+            .field(
+                "files",
+                &self.files.iter().map(|file| &file.path).collect::<Vec<_>>(),
+            )
+            .field("model", &self.model)
+            .field("effort", &self.effort)
+            .field("model_option", &self.model_option)
+            .field("effort_option", &self.effort_option)
+            .field("permission_mode", &self.permission_mode)
+            .field("modes", &self.modes)
+            .field("methods", &self.methods)
+            .field("tui", &self.tui.is_some())
+            .finish()
+    }
+}
+
 /// One agent extension method and the params to send it.
 ///
 /// Params are a template rather than a literal because the one value every
@@ -368,6 +501,96 @@ fn default_model_option() -> String {
 
 fn default_shell() -> PathBuf {
     PathBuf::from("fish")
+}
+
+/// Settings specific to the May harness.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MayConfig {
+    /// The model the session's agent loop runs.
+    #[serde(default)]
+    pub model: Option<String>,
+    /// The effort it runs at, where one was chosen.
+    #[serde(default)]
+    pub effort: Option<String>,
+    /// The permission mode the loop runs under.
+    pub permission_mode: PermissionMode,
+    /// The gateway binding the launcher filled in — the endpoint and local
+    /// key May's own daemon is configured against, plus the agent-owned
+    /// home it runs under.
+    ///
+    /// Runtime-only: never parsed from a config file, and its `Debug`
+    /// never prints the key.
+    #[serde(skip)]
+    pub gateway: Option<MayGateway>,
+    /// The `may` binary — the installer's path; a test substitutes a
+    /// stub.
+    ///
+    /// Test-only: absent from the production struct, so a config file
+    /// can never name a substitute.
+    #[cfg(test)]
+    #[serde(skip)]
+    pub program: Option<std::path::PathBuf>,
+    /// The socket the client dials — the default is
+    /// `home/.may/daemon.sock`.
+    ///
+    /// Test-only: a test's sandbox temp root is too deep for a socket
+    /// inside it, so the mock binds a short path beside TMPDIR and names
+    /// it here.
+    #[cfg(test)]
+    #[serde(skip)]
+    pub socket: Option<std::path::PathBuf>,
+}
+
+/// The gateway wiring a May session's own daemon is configured against.
+///
+/// Filled by [`crate::gateway::start_for`]; a config file cannot name it.
+#[derive(Clone)]
+pub struct MayGateway {
+    /// The gateway's `http://127.0.0.1` origin — `api.x.ai`'s `/v1` is
+    /// appended by the May config render, which speaks Responses.
+    pub origin: String,
+    /// The gateway's local bearer — May's `api_key`, never a vendor
+    /// credential.
+    pub key: String,
+    /// The agent-owned `HOME` the `may` child runs under.
+    pub home: PathBuf,
+}
+
+impl core::fmt::Debug for MayGateway {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("MayGateway")
+            .field("origin", &self.origin)
+            .field("home", &self.home)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The `[gateway]` table: the model account's subscription this session
+/// bills to, and which harness the gateway drives.
+///
+/// The selection the bootstrap rendered, stated rather than derived, so
+/// the daemon reads one fact from one place.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GatewayConfig {
+    /// The vendor the account belongs to.
+    pub provider: ModelProvider,
+    /// The harness the gateway is bound to.
+    ///
+    /// Absent on an operator's generic external `[acp]` configuration —
+    /// the launcher validates it only as "an external agent, no native
+    /// login" and wires the standard vendor env pairs.
+    #[serde(default)]
+    pub harness: Option<GatewayHarness>,
+    /// The vendor base the listener forwards to.
+    ///
+    /// Test-only: never parsed from a config file and absent from the
+    /// production struct — the vendor's upstream is fixed in the binary,
+    /// and a test sets this to point the listener at its loopback fake.
+    #[cfg(test)]
+    #[serde(skip)]
+    pub upstream: Option<String>,
 }
 
 /// The interactive web terminal flycod attaches to a session.
@@ -764,6 +987,14 @@ pub struct DaemonConfig {
     /// [`DriverKind::Acp`].
     #[serde(default)]
     pub acp: Option<AcpConfig>,
+    /// May settings. Required when [`harness`](Self::harness) is
+    /// [`DriverKind::May`].
+    #[serde(default)]
+    pub may: Option<MayConfig>,
+    /// The session's model gateway — present only when the session runs
+    /// on a linked model account rather than a native credential.
+    #[serde(default)]
+    pub gateway: Option<GatewayConfig>,
     /// The interactive web terminal. Omitted uses `fish` in the session
     /// workdir.
     #[serde(default)]
@@ -799,9 +1030,18 @@ impl DaemonConfig {
             path: path.to_owned(),
             source,
         })?;
-        let config: Self = toml::from_str(&text).map_err(|source| ConfigError::Parse {
-            path: path.to_owned(),
-            source,
+        let config: Self = toml::from_str(&text).map_err(|error| {
+            let line = error.span().map_or(0, |span| {
+                text[..span.start.min(text.len())]
+                    .bytes()
+                    .filter(|byte| *byte == b'\n')
+                    .count()
+                    + 1
+            });
+            ConfigError::Parse {
+                path: path.to_owned(),
+                source: std::io::Error::other(format!("TOML parse error near line {line}")),
+            }
         })?;
         if let Some(control_plane) = &config.control_plane {
             control_plane.validate()?;
@@ -835,6 +1075,19 @@ impl DaemonConfig {
         self.acp
             .as_ref()
             .expect("a loaded ACP config has an [acp] table")
+    }
+
+    /// Returns the May settings, which a `may` session always has.
+    ///
+    /// # Panics
+    ///
+    /// Panics if [`load`](Self::load) admitted a May session without a
+    /// `[may]` table — that combination is unrepresentable after load.
+    #[must_use]
+    pub const fn may(&self) -> &MayConfig {
+        self.may
+            .as_ref()
+            .expect("a loaded May config has a [may] table")
     }
 
     /// Checks `[[repos]]` and `[github]` agree, and that every `dir` names
@@ -888,6 +1141,43 @@ impl DaemonConfig {
                         "an acp session requires an [acp] table",
                     ));
                 }
+            }
+            DriverKind::May => {
+                match self.may.as_ref() {
+                    // May only ever runs supervised through its own
+                    // daemon's API — there is no native credential for a
+                    // [may] table without the gateway selection to hold.
+                    None => {
+                        return Err(ConfigError::WrongHarness(
+                            "a may session requires a [may] table",
+                        ));
+                    }
+                    Some(may) if may.gateway.is_none() => {
+                        return Err(ConfigError::WrongHarness(
+                            "a may session requires [may.gateway]: May has no native                              credential to configure",
+                        ));
+                    }
+                    Some(_) => {}
+                }
+            }
+        }
+        // A `[gateway]` selection names the harness it is bound to; the
+        // driver table for another harness beside it can only mean the
+        // config was hand-assembled, and which of them is right is not a
+        // guess flycod makes.
+        if let Some(gateway) = &self.gateway
+            && let Some(harness) = gateway.harness
+        {
+            let consistent = matches!(
+                (self.harness, harness),
+                (DriverKind::ClaudeCode, GatewayHarness::ClaudeCode)
+                    | (DriverKind::Acp, GatewayHarness::Codex | GatewayHarness::Pi)
+                    | (DriverKind::May, GatewayHarness::May)
+            );
+            if !consistent {
+                return Err(ConfigError::WrongHarness(
+                    "the [gateway] harness does not match the configured driver",
+                ));
             }
         }
         Ok(())

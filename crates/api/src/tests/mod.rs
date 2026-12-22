@@ -12,6 +12,7 @@ mod codespaces;
 mod codex_oauth;
 mod contract;
 mod devin_oauth;
+mod gateway_sessions;
 mod github_oauth;
 mod handoffs;
 mod harness_accounts;

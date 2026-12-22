@@ -89,7 +89,7 @@ export default function Home() {
 
           <Show when={!readiness.loading() && !readiness.ready()}>
             <div class={styles.readiness}>
-              <Show when={readiness.harness().length === 0}>
+              <Show when={!readiness.hasAgent()}>
                 <A href="/connect/harness" class={styles.readinessCard}>
                   <Sparkles size={17} aria-hidden="true" />
                   <span class={styles.readinessTitle}>Connect an agent</span>

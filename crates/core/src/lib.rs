@@ -61,9 +61,10 @@ pub use handoff::{
 pub use harness::{
     Availability, ClaudeOauthStart, CodexOauthPending, CodexOauthStart, CompleteClaudeOauth,
     CompleteDevinOauth, ContextCost, ContextUsage, ContextWindow, DevinOauthStart, DriverKind,
-    Feature, HarnessAccountView, HarnessCredentialInput, HarnessEvent, HarnessFeature, HarnessKind,
-    LinkHarnessAccount, ModelChoice, ModelChoiceError, ModelOption, PermissionMode, PlanUsage,
-    ReportModels, UsageLimitHit, UsageReport, availability, builtin_models, matrix,
+    Feature, GatewayHarness, HarnessAccountView, HarnessCredentialInput, HarnessEvent,
+    HarnessFeature, HarnessKind, LinkHarnessAccount, ModelChoice, ModelChoiceError, ModelOption,
+    PermissionMode, PlanUsage, ReportModels, UsageLimitHit, UsageReport, availability,
+    builtin_models, matrix,
 };
 pub use host::{
     ENROLLMENT_TOKEN_TTL_SECONDS, EnrollHost, EnrolledHost, Enrollment, EnrollmentToken,
@@ -91,8 +92,8 @@ pub use mcp_catalog::{
 };
 pub use memory::{CreateMemoryNode, MemoryNode, UpdateMemoryNode};
 pub use model_accounts::{
-    ModelAccess, ModelAccessRequest, ModelAccountView, ModelOauthPending, ModelOauthStart,
-    ModelProvider,
+    ModelAccess, ModelAccessRequest, ModelAccountView, ModelGateway, ModelOauthPending,
+    ModelOauthStart, ModelProvider,
 };
 pub use money::Usd;
 pub use problem::{Problem, ProblemExtensions};

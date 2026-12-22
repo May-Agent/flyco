@@ -26,11 +26,11 @@ import {
   startFlow,
   type FlowStart,
   type FlowAnswers,
+  type NativeHarness,
   type Page,
 } from "../../lib/flow";
 import type {
   HarnessAccountView,
-  HarnessKind,
   ModelAccountView,
   ModelProvider,
 } from "../../api/client";
@@ -79,7 +79,7 @@ export default function Flow(props: FlowProps) {
     setState(recordAnswers(state(), answers));
   }
 
-  function linked(agent: HarnessKind, account: HarnessAccountView): void {
+  function linked(agent: NativeHarness, account: HarnessAccountView): void {
     const next = finishLink(state(), agent, account);
     if (isFinished(next)) {
       props.onDone();

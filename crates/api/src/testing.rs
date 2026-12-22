@@ -37,7 +37,7 @@ use crate::xai::{self, XaiError, XaiOauth};
 
 /// The schema every database-backed test starts from, in the order
 /// `wrangler d1 migrations apply` would run it.
-pub const MIGRATIONS: [&str; 43] = [
+pub const MIGRATIONS: [&str; 44] = [
     include_str!("../../../migrations/0001_init.sql"),
     include_str!("../../../migrations/0002_sessions.sql"),
     include_str!("../../../migrations/0003_daemon.sql"),
@@ -81,6 +81,7 @@ pub const MIGRATIONS: [&str; 43] = [
     include_str!("../../../migrations/0042_provider_account_quotas.sql"),
     include_str!("../../../migrations/0043_model_accounts.sql"),
     include_str!("../../../migrations/0044_session_model_access.sql"),
+    include_str!("../../../migrations/0045_gateway_harnesses.sql"),
 ];
 
 /// Client id the test configuration presents to GitHub.
@@ -1994,7 +1995,7 @@ pub async fn migrate(db: &Db) {
 }
 
 /// Splits a migration file into executable statements, dropping `--` comments.
-fn statements(sql: &str) -> Vec<String> {
+pub fn statements(sql: &str) -> Vec<String> {
     let without_comments = sql
         .lines()
         .map(|line| line.split_once("--").map_or(line, |(code, _)| code))
@@ -2041,6 +2042,7 @@ pub async fn seed_session(db: &Db, user: &CurrentUser) -> flyco_core::SessionId 
                 flyco_core::HarnessKind::ClaudeCode,
             )),
             permission_mode: None,
+            model_account_id: None,
         },
     )
     .await
@@ -2280,8 +2282,53 @@ pub async fn seed_harness_account(db: &Db, user: UserId, harness: HarnessKind) -
                 key: HARNESS_TOKEN.to_owned(),
             }
         }
+        // Gateway-only harnesses carry no native credential — the table's
+        // own `CHECK` would refuse the row this function was about to
+        // write, so the panic says the same thing first.
+        HarnessKind::Pi | HarnessKind::May => {
+            panic!("a gateway harness has no native credential to seed")
+        }
     };
     seed_credential(db, user, harness, &credential).await
+}
+
+/// Links a model account of `provider` directly, sealed the way the
+/// OAuth approval stores it — without performing the sign-in the
+/// account tests exercise.
+pub async fn seed_model_account(
+    db: &Db,
+    user: UserId,
+    provider: flyco_core::ModelProvider,
+) -> flyco_core::ModelAccountId {
+    let expiry = crate::clock::now_unix() + 3600;
+    let credential = match provider {
+        flyco_core::ModelProvider::OpenAi => {
+            crate::model_accounts::StoredModelCredential::OpenAiOauth {
+                id_token: CODEX_ID_TOKEN.to_owned(),
+                access_token: CODEX_ACCESS_TOKEN.to_owned(),
+                refresh_token: CODEX_REFRESH_TOKEN.to_owned(),
+                account_id: CODEX_ACCOUNT_ID.to_owned(),
+                expires_at_unix: expiry,
+            }
+        }
+        flyco_core::ModelProvider::Xai => crate::model_accounts::StoredModelCredential::XaiOauth {
+            id_token: Some(XAI_ID_TOKEN.to_owned()),
+            access_token: XAI_ACCESS_TOKEN.to_owned(),
+            refresh_token: XAI_REFRESH_TOKEN.to_owned(),
+            expires_at_unix: expiry,
+        },
+    };
+    crate::model_accounts::store(
+        db,
+        &test_config(),
+        user,
+        "test account",
+        provider,
+        &credential,
+    )
+    .await
+    .expect("link the model account")
+    .id
 }
 
 /// Links a Claude account whose token Anthropic will not read the plan

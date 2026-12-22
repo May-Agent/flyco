@@ -246,7 +246,7 @@ fn open(core: &Core, signature: &str) -> Result<ReasoningState, Failure> {
         .map_err(|_| bad("a thinking block's `signature` is not readable"))?;
     if envelope.tag != SIGNATURE_TAG
         || envelope.provider != core.provider.as_str()
-        || envelope.model != core.model
+        || envelope.model != core.model.model
         || !matches!(envelope.kind.as_str(), "reasoning" | "compaction")
     {
         return Err(bad(
@@ -629,7 +629,7 @@ fn to_wire(
     let mut fields = std::collections::BTreeMap::new();
     fields.insert(
         "model".to_owned(),
-        raw_member(&serde_json::json!(core.model)),
+        raw_member(&serde_json::json!(core.model.model)),
     );
     fields.insert("input".to_owned(), raw_member(&to_input_items(core, llm)?));
     fields.insert("store".to_owned(), raw_member(&serde_json::json!(false)));
@@ -694,6 +694,11 @@ fn to_wire(
             "reasoning".to_owned(),
             raw_member(&serde_json::json!({ "summary": "auto" })),
         );
+    }
+    // The session's chosen effort rides every request centrally — the
+    // harness's own level knob was cleared at launch.
+    if let Some(effort) = core.model.effort.as_deref() {
+        super::set_reasoning_effort(&mut fields, effort)?;
     }
     if core.provider == ModelProvider::Xai {
         if let Some(max_tokens) = request.max_tokens {
@@ -844,7 +849,7 @@ impl Translator {
     fn new(core: &Core) -> Self {
         Self {
             provider: core.provider,
-            model: core.model.clone(),
+            model: core.model.model.clone(),
             id: format!("msg_{}", uuid::Uuid::new_v4().simple()),
             started: false,
             failed: false,
@@ -1426,7 +1431,7 @@ fn anthropic_usage(raw: &Value) -> Value {
 fn request(core: &Core, body: &Bytes) -> Result<(MessagesRequest, LLMRequest, String), Failure> {
     let request: MessagesRequest = serde_json::from_slice(body)
         .map_err(|_| bad("the request body is not a `POST /v1/messages` request"))?;
-    if request.model != core.model {
+    if request.model != core.model.model {
         return Err(bad("the gateway serves only the session's model"));
     }
     if request.messages.is_empty() {
@@ -1544,7 +1549,7 @@ pub async fn count_tokens(core: &Core, body: Bytes) -> Result<Response<Body>, Fa
 
     match core.provider {
         ModelProvider::OpenAi => {
-            let Some(vocabulary) = aither_core::tokenizer::Vocabulary::for_model(&core.model)
+            let Some(vocabulary) = aither_core::tokenizer::Vocabulary::for_model(&core.model.model)
             else {
                 return Err(Failure::new(
                     StatusCode::INTERNAL_SERVER_ERROR,
@@ -1584,7 +1589,7 @@ pub async fn count_tokens(core: &Core, body: Bytes) -> Result<Response<Body>, Fa
                 text.push('\n');
             }
             let body = serde_json::to_vec(&serde_json::json!({
-                "model": core.model,
+                "model": core.model.model,
                 "text": text,
             }))
             .expect("a tokenize request serializes");

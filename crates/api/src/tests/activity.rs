@@ -54,6 +54,7 @@ async fn running(client: &TestClient<Router>, kv: &Kv, db: &Db) -> Running {
             spot: true,
             model: None,
             permission_mode: None,
+            model_account_id: None,
         })
         .send()
         .await;

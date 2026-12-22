@@ -400,6 +400,10 @@ pub struct SessionSpec {
     /// rather than provisioning a second machine.
     #[arg(long, value_name = "KEY")]
     pub idempotency_key: Option<String>,
+    /// The linked model account the session's inference bills to —
+    /// required for `pi` and `may`, optional for `claude` and `codex`.
+    #[arg(long)]
+    pub model_account_id: Option<flyco_core::ModelAccountId>,
 }
 
 impl SessionSpec {
@@ -520,6 +524,7 @@ impl SessionSpec {
                 effort: self.effort.clone(),
             }),
             permission_mode: self.permission_mode,
+            model_account_id: self.model_account_id,
             source: None,
         })
     }
@@ -541,8 +546,10 @@ fn parse_harness(text: &str) -> Result<flyco_core::HarnessKind, String> {
         "codex" => Ok(flyco_core::HarnessKind::Codex),
         "devin" => Ok(flyco_core::HarnessKind::Devin),
         "antigravity" | "agy" => Ok(flyco_core::HarnessKind::Antigravity),
+        "pi" => Ok(flyco_core::HarnessKind::Pi),
+        "may" => Ok(flyco_core::HarnessKind::May),
         other => Err(format!(
-            "`{other}` is not a harness — `claude`, `codex`, `devin` or `antigravity`"
+            "`{other}` is not a harness — `claude`, `codex`, `devin`, `antigravity`, `pi` or `may`"
         )),
     }
 }

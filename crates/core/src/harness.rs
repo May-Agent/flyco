@@ -26,6 +26,73 @@ pub enum HarnessKind {
     Devin,
     /// Google's Antigravity CLI, driven over ACP through `agy acp`.
     Antigravity,
+    /// Pi, driven over ACP through `pi-acp` on the session's model gateway.
+    Pi,
+    /// May, supervised through its own daemon's Unix API on the session's
+    /// model gateway.
+    May,
+}
+
+impl HarnessKind {
+    /// The harnesses a native credential exists for — the complement of
+    /// [`GatewayHarness::ALL`], which pairs a session with a linked model
+    /// account instead.
+    pub const NATIVE: [Self; 4] = [
+        Self::ClaudeCode,
+        Self::Codex,
+        Self::Devin,
+        Self::Antigravity,
+    ];
+}
+
+/// A harness a session can pair with a linked model account.
+///
+/// Four of the six harnesses let a session route its model traffic through
+/// a session-local gateway — one URL, one bearer, issued per session —
+/// rather than a harness-native credential. Devin and
+/// Antigravity have no such surface: they authenticate inside their own
+/// CLI, so they are refused at [`Self::for_harness`] rather than spelled
+/// and dropped later.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum GatewayHarness {
+    /// Claude Code on the session's gateway.
+    ClaudeCode,
+    /// Codex on the session's gateway.
+    Codex,
+    /// Pi on the session's gateway.
+    Pi,
+    /// May on the session's gateway.
+    May,
+}
+
+impl GatewayHarness {
+    /// Every gateway-capable harness, in picker order.
+    pub const ALL: [Self; 4] = [Self::ClaudeCode, Self::Codex, Self::Pi, Self::May];
+
+    /// The session harness this gateway pairing drives.
+    #[must_use]
+    pub const fn harness(self) -> HarnessKind {
+        match self {
+            Self::ClaudeCode => HarnessKind::ClaudeCode,
+            Self::Codex => HarnessKind::Codex,
+            Self::Pi => HarnessKind::Pi,
+            Self::May => HarnessKind::May,
+        }
+    }
+
+    /// The gateway pairing `harness` supports, or `None` for a harness
+    /// with no session-gateway surface.
+    #[must_use]
+    pub const fn for_harness(harness: HarnessKind) -> Option<Self> {
+        match harness {
+            HarnessKind::ClaudeCode => Some(Self::ClaudeCode),
+            HarnessKind::Codex => Some(Self::Codex),
+            HarnessKind::Pi => Some(Self::Pi),
+            HarnessKind::May => Some(Self::May),
+            HarnessKind::Devin | HarnessKind::Antigravity => None,
+        }
+    }
 }
 
 /// The daemon machinery a session's harness runs on.
@@ -47,6 +114,9 @@ pub enum DriverKind {
     /// The generic ACP driver: in-process `codex-acp` or any external agent
     /// speaking the Agent Client Protocol over stdio.
     Acp,
+    /// The May driver: a local `may` daemon supervised over its Unix
+    /// socket, configured by the `[may]` table.
+    May,
 }
 
 /// The permission mode a session runs under.
@@ -247,12 +317,27 @@ pub struct HarnessFeature {
     pub devin: Availability,
     /// Status on Antigravity.
     pub antigravity: Availability,
+    /// Status on Pi.
+    pub pi: Availability,
+    /// Status on May.
+    pub may: Availability,
 }
 
 /// The verified availability of `feature` on `harness`.
 #[must_use]
 pub const fn availability(harness: HarnessKind, feature: Feature) -> Availability {
     match (harness, feature) {
+        // Pi and May take approvals through the session's own agent —
+        // `PermissionMode::Default` is the only mode they spell — so an
+        // auto-approving mode is not a feature they have.
+        (
+            HarnessKind::Pi | HarnessKind::May,
+            Feature::AutoMode | Feature::Advisor | Feature::Monitor,
+        )
+        | (
+            HarnessKind::Codex | HarnessKind::Devin | HarnessKind::Antigravity,
+            Feature::Advisor | Feature::Monitor,
+        ) => Availability::NotApplicable,
         (
             HarnessKind::ClaudeCode | HarnessKind::Codex,
             Feature::UsageDisplay
@@ -261,9 +346,9 @@ pub const fn availability(harness: HarnessKind, feature: Feature) -> Availabilit
             | Feature::Compact
             | Feature::AutoContinueAtUsageLimit,
         )
-        | (_, Feature::AutoMode | Feature::BackgroundTasks) => Availability::Supported,
+        | (_, Feature::BackgroundTasks | Feature::AutoMode) => Availability::Supported,
         (
-            HarnessKind::Devin | HarnessKind::Antigravity,
+            HarnessKind::Devin | HarnessKind::Antigravity | HarnessKind::Pi | HarnessKind::May,
             Feature::UsageDisplay
             | Feature::ContextWindowDisplay
             | Feature::GoalMode
@@ -273,10 +358,6 @@ pub const fn availability(harness: HarnessKind, feature: Feature) -> Availabilit
         | (_, Feature::DynamicWorkflows | Feature::Settings)
         | (HarnessKind::ClaudeCode, Feature::Advisor | Feature::Monitor) => Availability::Planned,
         (_, Feature::SideChat) => Availability::HarnessLimitation,
-        (
-            HarnessKind::Codex | HarnessKind::Devin | HarnessKind::Antigravity,
-            Feature::Advisor | Feature::Monitor,
-        ) => Availability::NotApplicable,
         (_, Feature::RemoteControl | Feature::Resume) => Availability::Disabled,
         // Computer control joins the takeover set: one implementation
         // serves every harness, because the session's own flyco MCP
@@ -299,6 +380,8 @@ pub fn matrix() -> Vec<HarnessFeature> {
             codex: availability(HarnessKind::Codex, feature),
             devin: availability(HarnessKind::Devin, feature),
             antigravity: availability(HarnessKind::Antigravity, feature),
+            pi: availability(HarnessKind::Pi, feature),
+            may: availability(HarnessKind::May, feature),
         })
         .collect()
 }
@@ -557,6 +640,10 @@ pub fn builtin_models(harness: HarnessKind) -> Vec<ModelOption> {
         HarnessKind::Codex => include_str!("../models/codex.json"),
         HarnessKind::Devin => include_str!("../models/devin.json"),
         HarnessKind::Antigravity => include_str!("../models/antigravity.json"),
+        // Pi and May have no native account or native model list — their
+        // sessions name a linked model account's catalog instead — so
+        // there is nothing built in to return.
+        HarnessKind::Pi | HarnessKind::May => return Vec::new(),
     };
     serde_json::from_str(document).expect("a built-in model list parses")
 }
@@ -1051,6 +1138,8 @@ mod tests {
                 row.antigravity,
                 availability(HarnessKind::Antigravity, feature)
             );
+            assert_eq!(row.pi, availability(HarnessKind::Pi, feature));
+            assert_eq!(row.may, availability(HarnessKind::May, feature));
         }
     }
 
@@ -1108,6 +1197,21 @@ mod tests {
             availability(HarnessKind::ClaudeCode, Feature::SideChat),
             Availability::HarnessLimitation
         );
+        // The gateway harnesses promise only what flyco owns itself.
+        for gateway_harness in [HarnessKind::Pi, HarnessKind::May] {
+            assert_eq!(
+                availability(gateway_harness, Feature::AutoMode),
+                Availability::NotApplicable
+            );
+            assert_eq!(
+                availability(gateway_harness, Feature::Compact),
+                Availability::Planned
+            );
+            assert_eq!(
+                availability(gateway_harness, Feature::Mcp),
+                Availability::Takeover
+            );
+        }
     }
 
     #[test]
@@ -1127,6 +1231,15 @@ mod tests {
                 assert_ne!(model.label, "");
                 assert_ne!(model.description, "");
             }
+        }
+        // Pi and May have no native list — their models come from the
+        // linked account's provider catalog.
+        for harness in [HarnessKind::Pi, HarnessKind::May] {
+            assert_eq!(
+                builtin_models(harness),
+                Vec::<ModelOption>::new(),
+                "{harness:?}"
+            );
         }
     }
 

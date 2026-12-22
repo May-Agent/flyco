@@ -39,6 +39,7 @@
 //! exhausts its own request, not the machine.
 
 mod access;
+mod launch;
 mod messages;
 mod responses;
 mod stream;
@@ -48,7 +49,7 @@ use std::io;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 
-use flyco_core::{ModelProvider, SessionId};
+use flyco_core::{ModelChoice, ModelProvider, SessionId};
 use futures_util::TryStreamExt;
 use http_body_util::{BodyExt, Full, Limited, StreamBody};
 use hyper::body::{Bytes, Frame, Incoming};
@@ -74,6 +75,8 @@ const MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
 /// answers or a `StreamBody` for SSE, unified so `serve` stays a plain
 /// `service_fn`.
 type Body = http_body_util::combinators::UnsyncBoxBody<Bytes, io::Error>;
+
+pub use launch::start_for;
 
 /// A running session-local model gateway.
 ///
@@ -102,6 +105,12 @@ pub enum GatewayError {
     /// The bound listener did not report its own address.
     #[error("the model gateway could not learn its address: {0}")]
     Address(#[source] io::Error),
+    /// The `[gateway]` selection disagrees with the driver's own tables —
+    /// a provisioning bug, or a hand-written config that names a gateway
+    /// without the settings the selection needs. Never a reason to reach
+    /// for a native login.
+    #[error("{0}")]
+    Config(String),
 }
 
 impl Gateway {
@@ -109,7 +118,9 @@ impl Gateway {
     ///
     /// `api` is the daemon's control-plane client, already scoped to this
     /// session; `model` is the model the session selected — the only model
-    /// this gateway will ever answer for.
+    /// this gateway will ever answer for — and the effort the selection
+    /// named, applied centrally on every request rather than left to the
+    /// harness's own levels.
     ///
     /// # Errors
     ///
@@ -118,7 +129,7 @@ impl Gateway {
         api: HttpControlApi,
         session: SessionId,
         provider: ModelProvider,
-        model: String,
+        model: ModelChoice,
     ) -> Result<Self, GatewayError> {
         let upstream = match provider {
             ModelProvider::OpenAi => UPSTREAM_CHATGPT.to_owned(),
@@ -131,11 +142,11 @@ impl Gateway {
     /// upstream base URL overridable — only ever to a loopback fake, and
     /// only from tests.
     #[cfg(test)]
-    async fn with_upstream(
+    pub(crate) async fn with_upstream(
         api: HttpControlApi,
         session: SessionId,
         provider: ModelProvider,
-        model: String,
+        model: ModelChoice,
         upstream: String,
     ) -> Result<Self, GatewayError> {
         Self::listen(api, session, provider, model, upstream).await
@@ -145,7 +156,7 @@ impl Gateway {
         api: HttpControlApi,
         session: SessionId,
         provider: ModelProvider,
-        model: String,
+        model: ModelChoice,
         upstream: String,
     ) -> Result<Self, GatewayError> {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
@@ -153,7 +164,7 @@ impl Gateway {
             .map_err(GatewayError::Bind)?;
         let address = listener.local_addr().map_err(GatewayError::Address)?;
         let key = uuid::Uuid::new_v4().to_string();
-        let access = access::Access::new(api, provider, model.clone());
+        let access = access::Access::new(api, provider, model.model.clone());
         let core = Arc::new(Core {
             access,
             session,
@@ -193,7 +204,7 @@ struct Core {
     access: access::Access,
     session: SessionId,
     provider: ModelProvider,
-    model: String,
+    model: ModelChoice,
     upstream: String,
     key: String,
 }
@@ -457,7 +468,7 @@ fn models(core: &Core) -> Response<Body> {
     json(
         serde_json::json!({
             "object": "list",
-            "data": [{ "id": core.model, "object": "model" }],
+            "data": [{ "id": core.model.model, "object": "model" }],
         })
         .to_string()
         .into_bytes(),
@@ -478,6 +489,37 @@ fn sse(
         hyper::header::HeaderValue::from_static("no-store"),
     );
     response
+}
+
+/// Sets `reasoning.effort` on an outgoing request, keeping every other
+/// member — `summary` included — exactly as it arrived.
+///
+/// The effort is the session's selection applied centrally: the harness's
+/// own effort levels are cleared at launch, so this is the one place a
+/// request learns it.
+pub(crate) fn set_reasoning_effort(
+    fields: &mut BTreeMap<String, Box<RawValue>>,
+    effort: &str,
+) -> Result<(), Failure> {
+    let mut reasoning: BTreeMap<String, Box<RawValue>> = match fields.get("reasoning") {
+        None => BTreeMap::new(),
+        Some(raw) => serde_json::from_str(raw.get()).map_err(|_| {
+            Failure::new(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "`reasoning` is not a JSON object".to_owned(),
+            )
+        })?,
+    };
+    reasoning.insert("effort".to_owned(), raw_member(&effort));
+    fields.insert(
+        "reasoning".to_owned(),
+        RawValue::from_string(
+            serde_json::to_string(&reasoning).expect("a map of raw JSON values serializes"),
+        )
+        .expect("serialized JSON is raw JSON"),
+    );
+    Ok(())
 }
 
 /// Parses only the top level of a request body — opaque members stay raw

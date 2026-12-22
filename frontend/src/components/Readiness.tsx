@@ -25,8 +25,10 @@ import ProblemNotice from "./ProblemNotice";
 import { createQuery } from "../lib/query";
 import {
   listHarnessAccounts,
+  listModelAccounts,
   listProviders,
   type HarnessAccountView,
+  type ModelAccountView,
   type ProviderAccountView,
 } from "../api/client";
 
@@ -35,6 +37,13 @@ export interface Readiness {
   harness: () => HarnessAccountView[];
   /** Linked compute accounts; empty until one is linked. */
   compute: () => ProviderAccountView[];
+  /** Linked model subscriptions; empty until one is linked. */
+  models: () => ModelAccountView[];
+  /**
+   * Whether at least one agent can run: a linked harness account, or a
+   * model account that names harnesses and models.
+   */
+  hasAgent: () => boolean;
   /** Whether a session can be created at all. */
   ready: () => boolean;
   /** Whether either list is still being loaded for the first time. */
@@ -66,17 +75,32 @@ export function ReadinessProvider(props: ReadinessProviderProps) {
   const when = () => (props.enabled() ? true : undefined);
   const [harness, harnessActions] = createQuery(when, listHarnessAccounts);
   const [compute, computeActions] = createQuery(when, listProviders);
+  const [models, modelActions] = createQuery(when, listModelAccounts);
+
+  // An agent can run on either credential kind: a linked harness account,
+  // or a model account that has something to drive it with.
+  const hasAgent = createMemo(
+    () =>
+      (harness() ?? []).length > 0 ||
+      (models() ?? []).some(
+        (account) => account.harnesses.length > 0 && account.models.length > 0,
+      ),
+  );
 
   const value: Readiness = {
     harness: () => harness() ?? [],
     compute: () => compute() ?? [],
-    ready: createMemo(
-      () => (harness() ?? []).length > 0 && (compute() ?? []).length > 0,
-    ),
-    loading: () => harness.loading || compute.loading,
-    error: () => harness.error ?? compute.error,
+    models: () => models() ?? [],
+    hasAgent,
+    ready: createMemo(() => hasAgent() && (compute() ?? []).length > 0),
+    loading: () => harness.loading || compute.loading || models.loading,
+    error: () => harness.error ?? compute.error ?? models.error,
     refresh: async () => {
-      await Promise.all([harnessActions.refetch(), computeActions.refetch()]);
+      await Promise.all([
+        harnessActions.refetch(),
+        computeActions.refetch(),
+        modelActions.refetch(),
+      ]);
     },
   };
 

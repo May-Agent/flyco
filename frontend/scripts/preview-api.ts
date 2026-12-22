@@ -14,6 +14,8 @@
  * is how a page's new request is noticed.
  */
 import type { components } from "../src/api/schema.d.ts";
+import codexCatalog from "../../crates/core/models/codex.json" with { type: "json" };
+import xaiCatalog from "../../crates/core/models/xai.json" with { type: "json" };
 
 type S = components["schemas"];
 
@@ -52,6 +54,11 @@ const CLAUDE_MODELS: S["ModelOption"][] = [
   { id: "haiku", label: "Haiku", description: "Haiku 4.5 · Fastest for quick answers", is_default: false, efforts: [], default_effort: null },
 ];
 
+// The catalogs the control plane ships, read from the same JSON the
+// server embeds — a fixture cannot drift ahead of what users can pick.
+const OPENAI_MODELS = codexCatalog as S["ModelOption"][];
+const XAI_MODELS = xaiCatalog as S["ModelOption"][];
+
 const MODEL_ACCOUNTS: S["ModelAccountView"][] = [
   {
     id: "7a11ce00-1111-4222-8333-444455556666",
@@ -59,6 +66,17 @@ const MODEL_ACCOUNTS: S["ModelAccountView"][] = [
     label: "me@lexo.cool",
     linked_at_unix: NOW - 4 * DAY,
     expires_at_unix: NOW + 3 * DAY,
+    harnesses: ["claude_code", "codex", "pi", "may"],
+    models: OPENAI_MODELS,
+  },
+  {
+    id: "7a11ce00-2222-4222-8333-444455556666",
+    provider: "xai",
+    label: "@lexo",
+    linked_at_unix: NOW - 2 * DAY,
+    expires_at_unix: NOW + 2 * DAY,
+    harnesses: ["claude_code", "codex", "pi", "may"],
+    models: XAI_MODELS,
   },
 ];
 

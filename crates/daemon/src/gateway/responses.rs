@@ -30,7 +30,7 @@ pub async fn create(core: &Core, body: Bytes) -> Result<Response<Body>, Failure>
     let mut fields = top_level(&body)?;
     let model = field_str(&fields, "model")?;
     match model.as_deref() {
-        Some(model) if model == core.model => {}
+        Some(model) if model == core.model.model.as_str() => {}
         Some(model) => {
             return Err(Failure::new(
                 StatusCode::BAD_REQUEST,
@@ -71,6 +71,12 @@ pub async fn create(core: &Core, body: Bytes) -> Result<Response<Body>, Failure>
     let encrypted = "reasoning.encrypted_content".to_owned();
     if !include.contains(&encrypted) {
         include.push(encrypted);
+    }
+
+    // The session's chosen effort rides every request centrally — the
+    // harness's own level knob was cleared at launch.
+    if let Some(effort) = core.model.effort.as_deref() {
+        super::set_reasoning_effort(&mut fields, effort)?;
     }
 
     // The request is rebuilt top-level — item bytes stay `RawValue`s.
@@ -212,7 +218,7 @@ pub async fn compact(core: &Core, body: Bytes) -> Result<Response<Body>, Failure
     let fields = top_level(&body)?;
     let model = field_str(&fields, "model")?;
     match model.as_deref() {
-        Some(model) if model == core.model => {}
+        Some(model) if model == core.model.model.as_str() => {}
         Some(model) => {
             return Err(Failure::new(
                 StatusCode::BAD_REQUEST,

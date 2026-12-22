@@ -123,6 +123,16 @@ pub fn targets(config: &DaemonConfig, agent: Option<&AgentUser>) -> Vec<Target> 
             dir: home.join(".claude").join("skills"),
             reconcile: false,
         }),
+        // May's own tree — `~/.may/skills` under the home its daemon runs
+        // with, the same path the supervisor writes skills into.
+        DriverKind::May => config
+            .may
+            .as_ref()
+            .and_then(|may| may.gateway.as_ref())
+            .map(|gateway| Target {
+                dir: gateway.home.join(".may").join("skills"),
+                reconcile: false,
+            }),
     };
     dirs.extend(claude);
 
@@ -150,6 +160,29 @@ pub fn targets(config: &DaemonConfig, agent: Option<&AgentUser>) -> Vec<Target> 
         }),
     };
     dirs.extend(codex);
+
+    // Pi's — its isolated agent directory when the session is on the
+    // gateway, falling back to the harness's ordinary tree otherwise.
+    let pi = match config.harness {
+        DriverKind::Acp if config.acp().agent == "pi" => {
+            config.acp().env.get("PI_CODING_AGENT_DIR").map_or_else(
+                || {
+                    home.as_ref().map(|home| Target {
+                        dir: home.join(".pi").join("agent").join("skills"),
+                        reconcile: false,
+                    })
+                },
+                |dir| {
+                    Some(Target {
+                        dir: PathBuf::from(dir).join("skills"),
+                        reconcile: true,
+                    })
+                },
+            )
+        }
+        _ => None,
+    };
+    dirs.extend(pi);
 
     // Antigravity's global skills directory (`<gemini-dir>/config/skills`).
     let antigravity = match config.harness {

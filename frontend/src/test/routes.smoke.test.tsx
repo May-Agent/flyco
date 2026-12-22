@@ -619,6 +619,108 @@ describe("route smoke tests", () => {
     );
   });
 
+  it("offers a model-only user compute, not a native sign-in", async () => {
+    // One linked Grok subscription, nothing else: the home page's
+    // readiness cards must ask for compute — the account already counts
+    // as an agent credential, so there is no Connect-an-agent card.
+    route(
+      (path, method) => method === "GET" && path === "/v1/model-accounts",
+      () =>
+        json([
+          {
+            id: "acct-grok",
+            provider: "xai",
+            label: "@lexo",
+            linked_at_unix: 1_787_000_000,
+            expires_at_unix: 1_787_003_600,
+            harnesses: ["claude_code", "pi", "may"],
+            models: [
+              {
+                id: "grok-4.7",
+                label: "Grok 4.7",
+                description: "Grok 4.7",
+                is_default: true,
+                efforts: [],
+                default_effort: null,
+              },
+            ],
+          },
+        ]),
+    );
+
+    const { findByRole, queryByRole } = renderAt("/");
+
+    expect(await findByRole("link", { name: "Add compute" })).toBeInTheDocument();
+    // The account's harnesses are offered in the composer — the chip is
+    // the popover trigger, not the "Connect an agent" link.
+    expect(await findByRole("button", { name: "Claude Code" })).toBeInTheDocument();
+    expect(queryByRole("link", { name: "Connect an agent" })).toBeNull();
+  });
+
+  it("renders a bound session's model and account as a readout, not a control", async () => {
+    // A Pi session bound to a Grok subscription: the gateway owns model
+    // and mode for the session's life, so neither is an editable chip —
+    // and there is no native plan quota to ring.
+    route(
+      (path, method) => method === "GET" && path === "/v1/model-accounts",
+      () =>
+        json([
+          {
+            id: "acct-grok",
+            provider: "xai",
+            label: "@lexo",
+            linked_at_unix: 1_787_000_000,
+            expires_at_unix: 1_787_003_600,
+            harnesses: ["claude_code", "pi", "may"],
+            models: [
+              {
+                id: "grok-4.7",
+                label: "Grok 4.7",
+                description: "Grok 4.7",
+                is_default: true,
+                efforts: [],
+                default_effort: null,
+              },
+            ],
+          },
+        ]),
+    );
+    route(
+      (path, method) => method === "GET" && path === "/v1/sessions/bound-pi",
+      () =>
+        json({
+          id: "bound-pi",
+          title: "Bound Pi session",
+          repos: [
+            {
+              slug: "octocat/hello-world",
+              branch: "main",
+              dir: "hello-world",
+              added_by: "user",
+            },
+          ],
+          harness: "pi",
+          model: { model: "grok-4.7" },
+          model_account_id: "acct-grok",
+          permission_mode: "default",
+          state: "active",
+          machine_origin: "auto",
+          created_at_unix: 0,
+          last_active_unix: 0,
+          budget: { limit: 10_000_000, spent: 0, remaining: 10_000_000, stage: "ok" },
+        }),
+    );
+
+    const { findByText, queryByTitle } = renderAt("/sessions/bound-pi");
+
+    expect(await findByText("grok-4.7")).toBeInTheDocument();
+    expect(await findByText("@lexo")).toBeInTheDocument();
+    // Neither the mode nor the model is a control on a bound session:
+    // the gateway account owns both for the session's life.
+    expect(queryByTitle("Permission mode")).toBeNull();
+    expect(queryByTitle("Model")).toBeNull();
+  });
+
   it("renders /sessions/:id as a header, a transcript and a composer", async () => {
     const { findByRole, findByText, getByLabelText } = renderAt("/sessions/abc-123");
 
