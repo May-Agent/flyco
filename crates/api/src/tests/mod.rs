@@ -21,6 +21,7 @@ mod mcp;
 mod mcp_catalog;
 mod memory;
 mod metering;
+mod model_accounts;
 mod provider_oauth;
 mod providers;
 mod provisioning;

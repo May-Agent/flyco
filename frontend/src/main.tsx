@@ -10,11 +10,12 @@ import AuthComplete from "./routes/AuthComplete";
 import CliAuthorize from "./routes/CliAuthorize";
 import Home from "./routes/Home";
 import Welcome from "./routes/Welcome";
-import { ConnectCompute, ConnectHarness } from "./routes/connect/Connect";
+import { ConnectCompute, ConnectHarness, ConnectModels } from "./routes/connect/Connect";
 import ConnectReturn from "./routes/connect/Return";
 import SessionDetail from "./routes/SessionDetail";
 import SettingsLayout from "./routes/settings/SettingsLayout";
 import AgentsSection from "./routes/settings/AgentsSection";
+import ModelsSection from "./routes/settings/ModelsSection";
 import ComputeSection from "./routes/settings/ComputeSection";
 import ToolsSection from "./routes/settings/ToolsSection";
 import McpCatalog from "./routes/settings/McpCatalog";
@@ -46,6 +47,7 @@ render(
       <Route path="/welcome" component={Welcome} />
       <Route path="/connect/harness" component={ConnectHarness} />
       <Route path="/connect/compute" component={ConnectCompute} />
+      <Route path="/connect/models" component={ConnectModels} />
       <Route path="/connect/return" component={ConnectReturn} />
       <Route path="/sessions/:id" component={SessionDetail} />
       <Route path="/settings" component={SettingsLayout}>
@@ -54,6 +56,7 @@ render(
           component={() => <Navigate href="/settings/agents" />}
         />
         <Route path="/agents" component={AgentsSection} />
+        <Route path="/models" component={ModelsSection} />
         <Route path="/compute" component={ComputeSection} />
         <Route path="/tools" component={ToolsSection} />
         <Route path="/tools/mcp-catalog" component={McpCatalog} />

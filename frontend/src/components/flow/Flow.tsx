@@ -19,6 +19,7 @@ import {
   back as backFlow,
   currentPage,
   finishLink,
+  finishModelLink,
   isFinished,
   progress,
   record as recordAnswers,
@@ -27,7 +28,12 @@ import {
   type FlowAnswers,
   type Page,
 } from "../../lib/flow";
-import type { HarnessAccountView, HarnessKind } from "../../api/client";
+import type {
+  HarnessAccountView,
+  HarnessKind,
+  ModelAccountView,
+  ModelProvider,
+} from "../../api/client";
 import { cx } from "../../lib/cx";
 import { PAGES } from "./pages";
 import type { PageComponent, PageView } from "./page";
@@ -49,6 +55,7 @@ export default function Flow(props: FlowProps) {
     startFlow({
       stages: props.stages,
       agents: props.agents,
+      models: props.models,
       answers: props.answers,
       position: props.position,
     }),
@@ -81,6 +88,15 @@ export default function Flow(props: FlowProps) {
     }
   }
 
+  function linkedModel(provider: ModelProvider, account: ModelAccountView): void {
+    const next = finishModelLink(state(), provider, account);
+    if (isFinished(next)) {
+      props.onDone();
+    } else {
+      setState(next);
+    }
+  }
+
   function back(): void {
     setFailure(null);
     if (state().position === 0) {
@@ -99,7 +115,7 @@ export default function Flow(props: FlowProps) {
       () => `${state().position}:${page().id}`,
       () => {
         setFailure(null);
-        return untrack(() => mount(page(), { state, advance, record, linked }));
+        return untrack(() => mount(page(), { state, advance, record, linked, linkedModel }));
       },
     ),
   );

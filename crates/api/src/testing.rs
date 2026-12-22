@@ -33,10 +33,11 @@ use crate::openai::{
 use crate::room::{HEADER_INTERNAL, HEADER_SESSION, INTERNAL};
 use crate::rooms::{HostRooms, NativeHostRooms, NativeRooms, NativeUserStreams, Rooms};
 use crate::vendors::Vendors;
+use crate::xai::{self, XaiError, XaiOauth};
 
 /// The schema every database-backed test starts from, in the order
 /// `wrangler d1 migrations apply` would run it.
-pub const MIGRATIONS: [&str; 41] = [
+pub const MIGRATIONS: [&str; 42] = [
     include_str!("../../../migrations/0001_init.sql"),
     include_str!("../../../migrations/0002_sessions.sql"),
     include_str!("../../../migrations/0003_daemon.sql"),
@@ -78,6 +79,7 @@ pub const MIGRATIONS: [&str; 41] = [
     include_str!("../../../migrations/0040_antigravity_harness.sql"),
     include_str!("../../../migrations/0041_storage_quota.sql"),
     include_str!("../../../migrations/0042_provider_account_quotas.sql"),
+    include_str!("../../../migrations/0043_model_accounts.sql"),
 ];
 
 /// Client id the test configuration presents to GitHub.
@@ -1132,8 +1134,13 @@ pub enum CodexBehaviour {
     Approved,
     /// Nobody has approved the code yet.
     Pending,
+    /// `OpenAI` asks the client to wait longer (`slow_down`), each answer
+    /// adding to the interval.
+    SlowDown,
     /// `OpenAI` will not start a device sign-in for this account.
     DeviceAuthDisabled,
+    /// The device authorization expired before it was approved.
+    Expired,
     /// `OpenAI` refuses whatever it is handed.
     Refused,
 }
@@ -1175,6 +1182,14 @@ impl TestCodex {
         }
     }
 
+    /// A client whose device authorization expired before it was approved.
+    #[must_use]
+    pub const fn expired() -> Self {
+        Self {
+            behaviour: CodexBehaviour::Expired,
+        }
+    }
+
     /// A client that refuses every grant.
     #[must_use]
     pub const fn refused() -> Self {
@@ -1188,6 +1203,14 @@ impl TestCodex {
         OpenAiError::Rejected {
             code: "invalid_grant".to_owned(),
             description: "The authorization code is invalid or has expired.".to_owned(),
+        }
+    }
+
+    /// `OpenAI`'s own answer to a device authorization that ran out.
+    fn expiry() -> OpenAiError {
+        OpenAiError::Rejected {
+            code: "expired_token".to_owned(),
+            description: "The device authorization expired.".to_owned(),
         }
     }
 }
@@ -1218,6 +1241,11 @@ impl CodexOauth for TestCodex {
         assert_eq!(user_code, CODEX_USER_CODE);
         ready(match self.behaviour {
             CodexBehaviour::Pending => Ok(DevicePoll::Pending),
+            CodexBehaviour::SlowDown => Err(OpenAiError::Rejected {
+                code: "slow_down".to_owned(),
+                description: "Wait longer".to_owned(),
+            }),
+            CodexBehaviour::Expired => Err(Self::expiry()),
             CodexBehaviour::Refused => Err(Self::refusal()),
             CodexBehaviour::DeviceAuthDisabled => Err(OpenAiError::DeviceAuthDisabled),
             CodexBehaviour::Approved => Ok(DevicePoll::Approved(
@@ -1272,6 +1300,196 @@ impl CodexOauth for TestCodex {
                     Err(Self::refusal())
                 }
             }
+        })
+    }
+}
+
+// ── Grok model-account sign-ins ──
+
+/// The device code [`TestXai`] expects to be polled.
+pub const XAI_DEVICE_CODE: &str = "dc_flyco-test-device";
+
+/// The user code [`TestXai`] hands out.
+pub const XAI_USER_CODE: &str = "XAI-8QK2";
+
+/// How often xAI asks the browser to poll.
+pub const XAI_POLL_INTERVAL_SECONDS: u64 = 5;
+
+/// The id token an approved xAI device authorization yields.
+pub const XAI_ID_TOKEN: &str = include_str!("../fixtures/xai/id_token.jwt");
+
+/// The access token an approved xAI device authorization yields; its `exp` is
+/// [`XAI_TOKEN_EXPIRY`].
+pub const XAI_ACCESS_TOKEN: &str = include_str!("../fixtures/xai/access_token.jwt");
+
+/// The access token an xAI refresh yields, so a rotation is visible.
+pub const XAI_RENEWED_ACCESS_TOKEN: &str = include_str!("../fixtures/xai/renewed_access_token.jwt");
+
+/// The refresh token an approved xAI device authorization yields.
+pub const XAI_REFRESH_TOKEN: &str = "xrt_flyco-test-issued";
+
+/// The refresh token an xAI refresh yields; grants rotate both halves.
+pub const XAI_RENEWED_REFRESH_TOKEN: &str = "xrt_flyco-test-renewed";
+
+/// `exp` of [`XAI_ACCESS_TOKEN`].
+pub const XAI_TOKEN_EXPIRY: u64 = 1_893_456_000;
+
+/// `exp` of [`XAI_RENEWED_ACCESS_TOKEN`].
+pub const XAI_RENEWED_TOKEN_EXPIRY: u64 = 1_893_459_600;
+
+/// The address [`XAI_ID_TOKEN`] names, which becomes the account's label.
+pub const XAI_ACCOUNT_EMAIL: &str = "me@lexo.cool";
+
+/// What [`TestXai`] does when a device authorization is polled.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum XaiBehaviour {
+    /// The user has already approved the code.
+    #[default]
+    Approved,
+    /// Nobody has approved the code yet.
+    Pending,
+    /// xAI has asked the client to slow down.
+    SlowDown,
+    /// The device authorization expired before it was approved.
+    Expired,
+    /// The user declined the device authorization.
+    Denied,
+    /// xAI refuses whatever it is handed.
+    Refused,
+}
+
+/// A [`XaiOauth`] that answers without a network.
+///
+/// It asserts the public client id and device code rather than recording
+/// them, for the same reason [`TestCodex`] does: what goes on the wire is
+/// pinned against recorded exchanges in [`crate::xai`]. What varies here is
+/// only which of xAI's answers a test wants.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct TestXai {
+    /// Which answer this client gives.
+    pub behaviour: XaiBehaviour,
+}
+
+impl TestXai {
+    /// A client whose device authorization is already approved.
+    #[must_use]
+    pub const fn approved() -> Self {
+        Self {
+            behaviour: XaiBehaviour::Approved,
+        }
+    }
+
+    /// A client whose device authorization is still outstanding.
+    #[must_use]
+    pub const fn pending() -> Self {
+        Self {
+            behaviour: XaiBehaviour::Pending,
+        }
+    }
+
+    /// A client whose device authorization is backing off.
+    #[must_use]
+    pub const fn slow_down() -> Self {
+        Self {
+            behaviour: XaiBehaviour::SlowDown,
+        }
+    }
+
+    /// A client whose device authorization expired before it was approved.
+    #[must_use]
+    pub const fn expired() -> Self {
+        Self {
+            behaviour: XaiBehaviour::Expired,
+        }
+    }
+
+    /// A client whose device authorization the user declined.
+    #[must_use]
+    pub const fn denied() -> Self {
+        Self {
+            behaviour: XaiBehaviour::Denied,
+        }
+    }
+
+    /// A client that refuses every grant.
+    #[must_use]
+    pub const fn refused() -> Self {
+        Self {
+            behaviour: XaiBehaviour::Refused,
+        }
+    }
+
+    /// xAI's own answer to a grant it will not take.
+    fn refusal() -> XaiError {
+        XaiError::Rejected {
+            code: "invalid_grant".to_owned(),
+            description: "The refresh token is invalid or has expired.".to_owned(),
+        }
+    }
+}
+
+impl XaiOauth for TestXai {
+    fn request_device_code(
+        &self,
+        client_id: &str,
+    ) -> impl Future<Output = Result<xai::DeviceAuthorization, XaiError>> + Send {
+        assert_eq!(client_id, xai::CLIENT_ID);
+        ready(match self.behaviour {
+            XaiBehaviour::Refused => Err(Self::refusal()),
+            _ => Ok(xai::DeviceAuthorization {
+                device_code: XAI_DEVICE_CODE.to_owned(),
+                user_code: XAI_USER_CODE.to_owned(),
+                verification_uri: "https://accounts.x.ai/oauth2/device".to_owned(),
+                verification_uri_complete: Some(format!(
+                    "https://accounts.x.ai/oauth2/device?user_code={XAI_USER_CODE}"
+                )),
+                expires_in: Some(900),
+                interval: Some(XAI_POLL_INTERVAL_SECONDS),
+            }),
+        })
+    }
+
+    fn poll_device_code(
+        &self,
+        client_id: &str,
+        device_code: &str,
+        interval_seconds: u64,
+    ) -> impl Future<Output = Result<xai::DevicePoll, XaiError>> + Send {
+        assert_eq!(client_id, xai::CLIENT_ID);
+        assert_eq!(device_code, XAI_DEVICE_CODE);
+        ready(match self.behaviour {
+            XaiBehaviour::Pending => Ok(xai::DevicePoll::Pending { interval_seconds }),
+            XaiBehaviour::SlowDown => Ok(xai::DevicePoll::Pending {
+                interval_seconds: interval_seconds
+                    .saturating_add(crate::vendors::SLOW_DOWN_INCREMENT_SECONDS),
+            }),
+            XaiBehaviour::Expired => Err(XaiError::Expired),
+            XaiBehaviour::Denied => Err(XaiError::Denied),
+            XaiBehaviour::Refused => Err(Self::refusal()),
+            XaiBehaviour::Approved => Ok(xai::DevicePoll::Approved(xai::TokenSet {
+                access_token: Some(XAI_ACCESS_TOKEN.to_owned()),
+                refresh_token: Some(XAI_REFRESH_TOKEN.to_owned()),
+                id_token: Some(XAI_ID_TOKEN.to_owned()),
+                expires_in: Some(3_600),
+            })),
+        })
+    }
+
+    fn refresh(
+        &self,
+        client_id: &str,
+        refresh_token: &str,
+    ) -> impl Future<Output = Result<xai::TokenSet, XaiError>> + Send {
+        assert_eq!(client_id, xai::CLIENT_ID);
+        ready(match self.behaviour {
+            XaiBehaviour::Refused => Err(Self::refusal()),
+            _ if refresh_token == XAI_REFRESH_TOKEN => Ok(xai::TokenSet {
+                access_token: Some(XAI_RENEWED_ACCESS_TOKEN.to_owned()),
+                refresh_token: Some(XAI_RENEWED_REFRESH_TOKEN.to_owned()),
+                id_token: None,
+                expires_in: Some(3_600),
+            }),
+            _ => Err(Self::refusal()),
         })
     }
 }
@@ -1653,6 +1871,7 @@ pub fn test_vendors() -> Vendors {
     Vendors::new(
         ClaudeClient::Fake(TestClaude),
         CodexClient::Fake(TestCodex::approved()),
+        crate::xai::XaiClient::Fake(TestXai::approved()),
         MicrosoftClient::Fake(TestMicrosoft::succeeding()),
         GoogleClient::Fake(TestGoogle::succeeding()),
         DevinClient::Fake(TestDevin),

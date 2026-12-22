@@ -110,6 +110,7 @@ pub const BODILESS: &[&str] = &[
     "flyco_api::marketplaces::delete_marketplace",
     "flyco_api::mcp::delete_mcp_server",
     "flyco_api::memory::delete_memory_node",
+    "flyco_api::model_accounts::unlink_model_account",
     "flyco_api::oauth::callback",
     "flyco_api::provider_accounts::unlink_provider",
     "flyco_api::provider_oauth::azure_callback",
@@ -192,6 +193,9 @@ fn register_schemas(spec: &mut OpenApi) {
     register::<flyco_core::MachineView>(components);
     register::<flyco_core::McpServerView>(components);
     register::<flyco_core::MemoryNode>(components);
+    register::<flyco_core::ModelAccountView>(components);
+    register::<flyco_core::ModelOauthPending>(components);
+    register::<flyco_core::ModelOauthStart>(components);
     register::<flyco_core::Problem>(components);
     register::<flyco_core::ProviderAccountView>(components);
     register::<flyco_core::ProviderBonusHint>(components);

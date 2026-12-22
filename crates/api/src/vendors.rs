@@ -18,14 +18,20 @@ use crate::devin::DevinClient;
 use crate::google::GoogleClient;
 use crate::microsoft::MicrosoftClient;
 use crate::openai::CodexClient;
+use crate::xai::XaiClient;
 
-/// The five vendors flyco redeems grants at.
+/// How much RFC 8628 §3.5 adds to the interval after `slow_down`.
+pub const SLOW_DOWN_INCREMENT_SECONDS: u64 = 5;
+
+/// The vendors flyco redeems grants at.
 #[derive(Debug, Clone, Default)]
 pub struct Vendors {
     /// `console.anthropic.com`, for Claude Code.
     pub claude: ClaudeClient,
-    /// `auth.openai.com`, for Codex.
+    /// `auth.openai.com`, for Codex and unified `ChatGPT` model accounts.
     pub codex: CodexClient,
+    /// `auth.x.ai`, for unified Grok model accounts.
+    pub xai: XaiClient,
     /// `login.microsoftonline.com`, for an Azure subscription.
     pub microsoft: MicrosoftClient,
     /// `accounts.google.com`, for a GCP project.
@@ -40,6 +46,7 @@ impl Vendors {
     pub const fn new(
         claude: ClaudeClient,
         codex: CodexClient,
+        xai: XaiClient,
         microsoft: MicrosoftClient,
         google: GoogleClient,
         devin: DevinClient,
@@ -47,6 +54,7 @@ impl Vendors {
         Self {
             claude,
             codex,
+            xai,
             microsoft,
             google,
             devin,

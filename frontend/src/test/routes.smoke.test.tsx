@@ -12,11 +12,12 @@ import AuthComplete from "../routes/AuthComplete";
 import CliAuthorize from "../routes/CliAuthorize";
 import Home from "../routes/Home";
 import Welcome from "../routes/Welcome";
-import { ConnectCompute, ConnectHarness } from "../routes/connect/Connect";
+import { ConnectCompute, ConnectHarness, ConnectModels } from "../routes/connect/Connect";
 import ConnectReturn from "../routes/connect/Return";
 import SessionDetail from "../routes/SessionDetail";
 import SettingsLayout from "../routes/settings/SettingsLayout";
 import AgentsSection from "../routes/settings/AgentsSection";
+import ModelsSection from "../routes/settings/ModelsSection";
 import ApiKeysSection from "../routes/settings/ApiKeysSection";
 import PreferencesSection from "../routes/settings/PreferencesSection";
 import ComputeSection from "../routes/settings/ComputeSection";
@@ -65,6 +66,7 @@ function renderAt(url: string, signedIn = true, seenWelcome = true) {
       <Route path="/welcome" component={Welcome} />
       <Route path="/connect/harness" component={ConnectHarness} />
       <Route path="/connect/compute" component={ConnectCompute} />
+      <Route path="/connect/models" component={ConnectModels} />
       <Route path="/connect/return" component={ConnectReturn} />
       <Route path="/sessions/:id" component={SessionDetail} />
       <Route path="/settings" component={SettingsLayout}>
@@ -73,6 +75,7 @@ function renderAt(url: string, signedIn = true, seenWelcome = true) {
           component={() => <Navigate href="/settings/agents" />}
         />
         <Route path="/agents" component={AgentsSection} />
+        <Route path="/models" component={ModelsSection} />
         <Route path="/compute" component={ComputeSection} />
         <Route path="/tools" component={ToolsSection} />
         <Route path="/tools/mcp-catalog" component={McpCatalog} />
@@ -456,6 +459,26 @@ describe("route smoke tests", () => {
     const { findByRole } = renderAt("/connect/harness?agent=codex");
     expect(
       await findByRole("heading", { level: 1, name: "Link Codex" }),
+    ).toBeInTheDocument();
+  });
+
+  it("renders /connect/models as the model stage on its own", async () => {
+    const { findByRole, getByRole } = renderAt("/connect/models");
+    expect(
+      await findByRole("heading", {
+        level: 1,
+        name: "Link the models you use",
+      }),
+    ).toBeInTheDocument();
+    expect(getByRole("radio", { name: /^ChatGPT/ })).toBeInTheDocument();
+    expect(getByRole("radio", { name: /^Grok/ })).toBeInTheDocument();
+    expect(getByRole("button", { name: "Back" })).toBeInTheDocument();
+  });
+
+  it("walks only the named vendor's page on /connect/models?provider=", async () => {
+    const { findByRole } = renderAt("/connect/models?provider=openai");
+    expect(
+      await findByRole("heading", { level: 1, name: "Link ChatGPT" }),
     ).toBeInTheDocument();
   });
 

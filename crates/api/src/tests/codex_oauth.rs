@@ -31,11 +31,12 @@ use crate::testing::{
     CODEX_ACCESS_TOKEN, CODEX_ACCOUNT_EMAIL, CODEX_ACCOUNT_ID, CODEX_ID_TOKEN,
     CODEX_POLL_INTERVAL_SECONDS, CODEX_REFRESH_TOKEN, CODEX_RENEWED_ACCESS_TOKEN,
     CODEX_RENEWED_REFRESH_TOKEN, CODEX_RENEWED_TOKEN_EXPIRY, CODEX_TOKEN_EXPIRY, CODEX_USER_CODE,
-    TestClaude, TestCodex, TestDevin, TestGithub, TestGoogle, TestMicrosoft, migrate,
+    TestClaude, TestCodex, TestDevin, TestGithub, TestGoogle, TestMicrosoft, TestXai, migrate,
     migrated_router, seed_codex_oauth_account, seed_other_user, seed_user, test_config,
     test_router_with, test_vendors,
 };
 use crate::vendors::Vendors;
+use crate::xai::XaiClient;
 
 const START: &str = "/v1/harness-accounts/codex/oauth/start";
 
@@ -60,6 +61,7 @@ async fn signed_in_with(
         Vendors::new(
             ClaudeClient::Fake(TestClaude),
             CodexClient::Fake(codex),
+            XaiClient::Fake(TestXai::approved()),
             MicrosoftClient::Fake(TestMicrosoft::succeeding()),
             GoogleClient::Fake(TestGoogle::succeeding()),
             DevinClient::Fake(TestDevin),

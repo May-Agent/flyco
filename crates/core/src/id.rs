@@ -159,6 +159,9 @@ pub struct ProviderAccountEntity(());
 /// Marker for linked harness account identifiers.
 #[derive(Debug)]
 pub struct HarnessAccountEntity(());
+/// Marker for unified model account identifiers.
+#[derive(Debug)]
+pub struct ModelAccountEntity(());
 /// Marker for registered MCP server identifiers.
 #[derive(Debug)]
 pub struct McpServerEntity(());
@@ -174,6 +177,9 @@ pub struct ClaudeOauthAttemptEntity(());
 /// Marker for in-flight Codex device-code sign-in identifiers.
 #[derive(Debug)]
 pub struct CodexOauthAttemptEntity(());
+/// Marker for in-flight unified model account device-code sign-in identifiers.
+#[derive(Debug)]
+pub struct ModelOauthAttemptEntity(());
 /// Marker for in-flight Devin OAuth sign-in identifiers.
 #[derive(Debug)]
 pub struct DevinOauthAttemptEntity(());
@@ -222,6 +228,8 @@ pub type BudgetSignalId = Id<BudgetSignalEntity>;
 pub type ProviderAccountId = Id<ProviderAccountEntity>;
 /// Identifies a linked Claude or Codex account.
 pub type HarnessAccountId = Id<HarnessAccountEntity>;
+/// Identifies a linked `ChatGPT` or Grok model account.
+pub type ModelAccountId = Id<ModelAccountEntity>;
 /// Identifies a registered MCP server.
 pub type McpServerId = Id<McpServerEntity>;
 /// Identifies one browser's web push subscription.
@@ -232,6 +240,8 @@ pub type HarnessObservationId = Id<HarnessObservationEntity>;
 pub type ClaudeOauthAttemptId = Id<ClaudeOauthAttemptEntity>;
 /// Identifies one browser's in-flight Codex device-code sign-in.
 pub type CodexOauthAttemptId = Id<CodexOauthAttemptEntity>;
+/// Identifies one browser's in-flight `ChatGPT` or Grok device-code sign-in.
+pub type ModelOauthAttemptId = Id<ModelOauthAttemptEntity>;
 /// Identifies one browser's in-flight Devin OAuth sign-in.
 pub type DevinOauthAttemptId = Id<DevinOauthAttemptEntity>;
 /// Identifies one browser's in-flight Microsoft or Google sign-in, from the

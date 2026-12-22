@@ -24,6 +24,7 @@ pub mod machine;
 pub mod mcp;
 pub mod mcp_catalog;
 pub mod memory;
+pub mod model_accounts;
 pub mod money;
 pub mod problem;
 pub mod providers;
@@ -73,8 +74,8 @@ pub use id::{
     ApiKeyId, ApprovalId, BudgetId, BudgetSignalId, ClaudeOauthAttemptId, CliSessionId,
     CodexOauthAttemptId, DevinOauthAttemptId, EnrollmentTokenId, HarnessAccountId,
     HarnessObservationId, HostId, Id, MachineId, MarketplaceId, McpServerId, MemoryNodeId,
-    ProviderAccountId, ProviderOauthAttemptId, PushSubscriptionId, SessionId, ShellRunId, SkillId,
-    SpendEventId, UserId, WorkdirRequestId,
+    ModelAccountId, ModelOauthAttemptId, ProviderAccountId, ProviderOauthAttemptId,
+    PushSubscriptionId, SessionId, ShellRunId, SkillId, SpendEventId, UserId, WorkdirRequestId,
 };
 pub use machine::{
     AUTO_MIN_MEMORY_MIB, AUTO_MIN_VCPUS, AgentMachineView, BillingMinimum, CloudProviderKind,
@@ -89,6 +90,7 @@ pub use mcp_catalog::{
     McpCatalogPage,
 };
 pub use memory::{CreateMemoryNode, MemoryNode, UpdateMemoryNode};
+pub use model_accounts::{ModelAccountView, ModelOauthPending, ModelOauthStart, ModelProvider};
 pub use money::Usd;
 pub use problem::{Problem, ProblemExtensions};
 pub use providers::{

@@ -5,8 +5,8 @@
  * the Vite dev server at it, so every page renders with a realistic account
  * — sessions in every state, a transcript with tools and an approval, linked
  * agents with usage, linked compute — without one request reaching the
- * deployed control plane. Sign-in is `/auth/complete#token=preview` on the
- * dev server; any bearer is accepted.
+ * deployed control plane. Sign in at the dev server's /login; any bearer
+ * is accepted.
  *
  * Every fixture is typed against the generated OpenAPI schema, so a field
  * the API renames fails `bun run typecheck` here rather than rendering a
@@ -50,6 +50,16 @@ const CLAUDE_MODELS: S["ModelOption"][] = [
   { id: "fable", label: "Fable", description: "Fable 5 · Most capable for your hardest and longest-running tasks", is_default: false, efforts: ["low", "medium", "high", "xhigh"], default_effort: "high" },
   { id: "opus", label: "Opus", description: "Opus 5 · Best for everyday, complex tasks", is_default: false, efforts: ["low", "medium", "high"], default_effort: "medium" },
   { id: "haiku", label: "Haiku", description: "Haiku 4.5 · Fastest for quick answers", is_default: false, efforts: [], default_effort: null },
+];
+
+const MODEL_ACCOUNTS: S["ModelAccountView"][] = [
+  {
+    id: "7a11ce00-1111-4222-8333-444455556666",
+    provider: "openai",
+    label: "me@lexo.cool",
+    linked_at_unix: NOW - 4 * DAY,
+    expires_at_unix: NOW + 3 * DAY,
+  },
 ];
 
 const HARNESS_ACCOUNTS: S["HarnessAccountView"][] = [
@@ -639,7 +649,7 @@ function eventStream(): Response {
   return new Response(stream, { headers: { "content-type": "text/event-stream", "cache-control": "no-cache" } });
 }
 
-function route(method: string, path: string, url: URL, body: string): Response {
+function route(method: string, path: string, url: URL, body: string, origin: string | null): Response {
   const seg = path.split("/").filter((part) => part.length > 0);
   const sessionId = seg[0] === "v1" && seg[1] === "sessions" ? seg[2] : undefined;
 
@@ -649,6 +659,10 @@ function route(method: string, path: string, url: URL, body: string): Response {
     if (path === "/v1/sessions") return json(SESSIONS.map(summary));
     if (path === "/v1/events") return eventStream();
     if (path === "/v1/harness-accounts") return json(HARNESS_ACCOUNTS);
+    if (path === "/v1/model-accounts") return json(MODEL_ACCOUNTS);
+    if (seg[1] === "model-accounts" && seg[2] === "oauth" && seg.length === 4) {
+      return json({ state: "pending", interval_seconds: 5 } satisfies S["ModelOauthPending"]);
+    }
     if (path === "/v1/harness-features") return json(FEATURES);
     if (path === "/v1/providers") return json(PROVIDERS);
     if (path === "/v1/hosts") return json(HOSTS);
@@ -737,12 +751,36 @@ function route(method: string, path: string, url: URL, body: string): Response {
     return problem(404, "not-found", `preview: no fixture for GET ${path}`);
   }
 
+  if (method === "POST" && path === "/v1/auth/github/start") {
+    // There is no GitHub behind the preview. The authorize URL still carries
+    // `state` in its query because that is where the client reads it, while
+    // its fragment is already the SPA callback GitHub would eventually send.
+    const state = "preview-state";
+    const base = origin ?? "http://localhost:5173";
+    return json({ authorize_url: `${base}/auth/complete?state=${state}#code=preview&state=${state}` });
+  }
+  if (method === "POST" && path === "/v1/auth/github/exchange") {
+    return json({ token: "fs_preview" });
+  }
   if (method === "POST" && path === "/v1/sessions") {
     const input = JSON.parse(body || "{}") as { prompt?: string };
     const created = session("1a2b3c4d-00ff-4000-8000-0000000000ff", (input.prompt ?? "New session").slice(0, 60), { slug: "lexoliu/flyco", branch: "dev" }, "provisioning", "working", 0);
     SESSIONS.unshift(created);
     EVENTS[created.id] = stored([{ at: NOW, event: { type: "user_message", origin: "user", text: input.prompt ?? "" } }]);
     return json(created, 201);
+  }
+  if (method === "POST" && /^\/v1\/model-accounts\/(openai|xai)\/oauth\/start$/.test(path)) {
+    const provider = path.split("/")[3] as S["ModelProvider"];
+    const xai = provider === "xai";
+    const start: S["ModelOauthStart"] = {
+      attempt_id: "d3179e00-1111-4222-8333-444455556666",
+      user_code: xai ? "XAI-8QK2" : "FLYC-8QK2",
+      verification_url: xai ? "https://accounts.x.ai/oauth2/device" : "https://auth.openai.com/codex/device",
+      verification_url_complete: xai ? "https://accounts.x.ai/oauth2/device?user_code=XAI-8QK2" : null,
+      interval_seconds: 5,
+      expires_at_unix: Math.floor(Date.now() / 1000) + 15 * MINUTE,
+    };
+    return json(start);
   }
   if (method === "POST" && path === "/v1/hosts/enrollment-tokens") {
     const token: S["EnrollmentToken"] = {
@@ -828,8 +866,8 @@ Bun.serve({
     }
     const url = new URL(request.url);
     const body = request.method === "GET" ? "" : await request.text();
-    return cors(request, route(request.method, url.pathname, url, body));
+    return cors(request, route(request.method, url.pathname, url, body, request.headers.get("origin")));
   },
 });
 
-console.log(`preview control plane on http://localhost:${PORT} — sign in at the dev server's /auth/complete#token=preview`);
+console.log(`preview control plane on http://localhost:${PORT} — sign in at the dev server's /login`);

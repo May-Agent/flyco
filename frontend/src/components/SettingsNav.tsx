@@ -7,6 +7,7 @@ import { A } from "@solidjs/router";
 import {
   Blocks,
   Bot,
+  Brain,
   CircleUser,
   FileText,
   KeyRound,
@@ -18,6 +19,7 @@ import styles from "./SettingsNav.module.css";
 
 export type SettingsSectionId =
   | "agents"
+  | "models"
   | "compute"
   | "tools"
   | "instructions"
@@ -34,6 +36,7 @@ export interface SettingsSection {
 
 export const SETTINGS_SECTIONS: readonly SettingsSection[] = [
   { id: "agents", href: "/settings/agents", label: "Agents", icon: Bot },
+  { id: "models", href: "/settings/models", label: "Models", icon: Brain },
   { id: "compute", href: "/settings/compute", label: "Compute", icon: Server },
   { id: "tools", href: "/settings/tools", label: "Tools", icon: Blocks },
   { id: "instructions", href: "/settings/instructions", label: "Instructions", icon: FileText },
