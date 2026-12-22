@@ -193,6 +193,8 @@ fn register_schemas(spec: &mut OpenApi) {
     register::<flyco_core::MachineView>(components);
     register::<flyco_core::McpServerView>(components);
     register::<flyco_core::MemoryNode>(components);
+    register::<flyco_core::ModelAccess>(components);
+    register::<flyco_core::ModelAccessRequest>(components);
     register::<flyco_core::ModelAccountView>(components);
     register::<flyco_core::ModelOauthPending>(components);
     register::<flyco_core::ModelOauthStart>(components);

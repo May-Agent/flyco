@@ -37,9 +37,9 @@ use flyco_core::wire::{
 };
 use flyco_core::{
     AgentMachineView, ApprovalId, ApprovalView, BudgetView, HandoffView, HarnessObservation,
-    HarnessSessionView, MachineCatalogEntry, ModelOption, Problem, ProvisioningStage,
-    ReportProvisioningStage, ReportSpotNotice, ReportStartupFailure, ReportStopping, ResizeMachine,
-    SessionId, SkillId, SkillMount, StopReason, UsageWindow,
+    HarnessSessionView, MachineCatalogEntry, ModelAccess, ModelAccessRequest, ModelOption, Problem,
+    ProvisioningStage, ReportProvisioningStage, ReportSpotNotice, ReportStartupFailure,
+    ReportStopping, ResizeMachine, SessionId, SkillId, SkillMount, StopReason, UsageWindow,
 };
 use url::Url;
 use zenwave::{Client as _, ResponseExt as _};
@@ -579,6 +579,45 @@ impl HttpControlApi {
             |dir| format!("workdir-patch?repo={dir}"),
         );
         self.url(&suffix)
+    }
+
+    /// Asks the control plane for the model grant this session's inference
+    /// runs under — the daemon-scoped `POST /v1/sessions/{id}/model-access`.
+    ///
+    /// `rejected_version` inside `input` is the only thing the request says:
+    /// the version a vendor just refused with a `401`, which forces the
+    /// control plane to rotate the grant — while a stale rejection reads
+    /// the credential somebody else's rotation already stored.
+    ///
+    /// No redirects: the bearer that authorizes this call must never be
+    /// carried to an address the control plane did not name. No response
+    /// body is echoed into an error: the body is where the grant lives.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlApiError`] if the control plane could not be
+    /// reached, refused the ask — `model-refresh-busy` carries the wait a
+    /// concurrent renewal named, `request-budget-exhausted` the daily one —
+    /// or answered a body that is not a [`ModelAccess`].
+    pub(crate) async fn model_access(
+        &self,
+        input: &ModelAccessRequest,
+    ) -> Result<ModelAccess, ControlApiError> {
+        let url = self.url("model-access")?;
+        let mut client = zenwave::client().disable_redirect();
+        let response = client
+            .post(&url)
+            .map_err(transport)?
+            .bearer_auth(self.token.clone())
+            .json_body(input)
+            .map_err(transport)?
+            .await
+            .map_err(transport)?;
+        let response = response
+            .error_for_status()
+            .await
+            .map_err(|error| refused("POST", &url, error))?;
+        response.into_json::<ModelAccess>().await.map_err(transport)
     }
 }
 

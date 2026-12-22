@@ -298,6 +298,26 @@ pub enum ApiError {
         sessions: u32,
     },
 
+    /// Unlinking would leave live sessions with no credential to renew.
+    ///
+    /// A session keeps its `model_account_id` through archiving so a later
+    /// resume reports the missing account — but a session still running on
+    /// it would silently stall the next time its grant expired, so the
+    /// refusal happens here instead, like
+    /// [`HarnessAccountInUse`](Self::HarnessAccountInUse).
+    #[error(
+        "{sessions} session(s) still run on this account; archive them before unlinking",
+        status = StatusCode::CONFLICT
+    )]
+    ModelAccountInUse {
+        /// How many non-archived sessions run on this model account.
+        ///
+        /// Repeated as the `active_sessions` extension member of the problem
+        /// document, so the confirmation a browser puts up states the count
+        /// without reading it back out of this sentence.
+        sessions: u32,
+    },
+
     /// The Claude sign-in attempt this code names is unknown, already
     /// redeemed, past its ten-minute lifetime, or another user's.
     ///
@@ -407,6 +427,25 @@ pub enum ApiError {
         /// The vendor's own reason, when it stated one.
         reason: String,
     },
+
+    /// Another renewal of this model grant already holds it.
+    ///
+    /// The refresh token is single-use, so only one issuer redeems it at a
+    /// time; a second caller arrives while the first's vendor exchange is
+    /// still in flight. `Retry-After` names the wait — by then the winner's
+    /// credential is stored and answers the retry.
+    #[error(
+        "a renewal of this model grant is already in flight; retry in a moment",
+        status = StatusCode::SERVICE_UNAVAILABLE
+    )]
+    ModelRefreshBusy,
+
+    /// The model vendor did not finish a grant renewal in time.
+    #[error(
+        "the model vendor did not answer a grant renewal in time",
+        status = StatusCode::GATEWAY_TIMEOUT
+    )]
+    ModelRefreshTimeout,
 
     /// The Devin sign-in attempt this code names is unknown, already
     /// redeemed, past its ten-minute lifetime, or another user's.
@@ -1825,6 +1864,9 @@ impl ApiError {
             Self::ModelOauthAttemptExpired => "model-oauth-attempt-expired",
             Self::ModelOauthDeviceAuthDisabled { .. } => "model-oauth-device-auth-disabled",
             Self::ModelOauthRejected { .. } => "model-oauth-rejected",
+            Self::ModelAccountInUse { .. } => "model-account-in-use",
+            Self::ModelRefreshBusy => "model-refresh-busy",
+            Self::ModelRefreshTimeout => "model-refresh-timeout",
             Self::Xai(_) => "xai-unavailable",
             Self::DevinOauthAttemptExpired => "devin-oauth-attempt-expired",
             Self::DevinOauthRejected { .. } => "devin-oauth-rejected",
@@ -2017,7 +2059,7 @@ impl ApiError {
     /// instead of the words around it. Every other failure states its whole
     /// self in `detail` and carries none.
     ///
-    /// All three "something is still running there" refusals carry it, and
+    /// Every "something is still running there" refusal carries it, and
     /// they carry it for one reason: each is answered by the same dialog,
     /// which has to say how much work ending would cost. A refusal that
     /// counted only in prose would make that dialog parse English.
@@ -2025,7 +2067,8 @@ impl ApiError {
         match *self {
             Self::HostHasActiveSessions { sessions }
             | Self::ProviderInUse { sessions }
-            | Self::HarnessAccountInUse { sessions } => ProblemExtensions {
+            | Self::HarnessAccountInUse { sessions }
+            | Self::ModelAccountInUse { sessions } => ProblemExtensions {
                 active_sessions: Some(sessions),
             },
             _ => ProblemExtensions::default(),
@@ -2044,6 +2087,7 @@ impl ApiError {
         match self {
             Self::RateLimited { retry_after, .. }
             | Self::RequestBudgetExhausted { retry_after, .. } => Some(*retry_after),
+            Self::ModelRefreshBusy => Some(2),
             Self::RowBudgetExceeded => Some(crate::request_budget::until_midnight(
                 crate::clock::now_unix(),
             )),
@@ -2113,11 +2157,12 @@ mod tests {
 
     #[test]
     fn every_in_use_refusal_states_its_count_as_a_typed_member() {
-        // One dialog answers all three, so all three have to hand it the
+        // One dialog answers all of them, so each has to hand it the
         // number rather than a sentence about the number.
         for error in [
             ApiError::ProviderInUse { sessions: 2 },
             ApiError::HarnessAccountInUse { sessions: 2 },
+            ApiError::ModelAccountInUse { sessions: 2 },
         ] {
             let problem = error.problem();
 

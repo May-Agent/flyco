@@ -8,8 +8,9 @@
 //! compare-and-swap write, matching [`crate::harness_accounts`].
 
 use flyco_core::{
-    CurrentUser, ModelAccountId, ModelAccountView, ModelOauthAttemptId, ModelOauthPending,
-    ModelOauthStart, ModelProvider, UserId,
+    CurrentUser, ModelAccess, ModelAccessRequest, ModelAccountId, ModelAccountView,
+    ModelOauthAttemptId, ModelOauthPending, ModelOauthStart, ModelProvider, SessionId,
+    SessionState, UserId,
 };
 use serde::{Deserialize, Serialize};
 use skyzen::routing::{CreateRouteNode, Params, Route, RouteNode, Routes as _};
@@ -25,7 +26,7 @@ use crate::expiring;
 use crate::extract::{path_id, path_segment};
 use crate::openai::{self, CodexOauth as _, DevicePoll as OpenAiPoll, OpenAiError, TokenRequest};
 use crate::problem::Outcome;
-use crate::respond::{Created, NoContent};
+use crate::respond::{Created, NoContent, NoStore};
 use crate::vendors::Vendors;
 use crate::xai::{self, XaiOauth as _};
 
@@ -232,6 +233,26 @@ impl StoredModelCredential {
         }
     }
 
+    /// The bearer token inference runs under, until it expires — the only
+    /// piece of the grant that ever leaves the control plane.
+    #[must_use]
+    pub fn access_token(&self) -> &str {
+        match self {
+            Self::OpenAiOauth { access_token, .. } | Self::XaiOauth { access_token, .. } => {
+                access_token
+            }
+        }
+    }
+
+    /// The workspace the grant belongs to: `chatgpt_account_id` for
+    /// `OpenAI`, `None` for xAI, which exposes none.
+    fn account_id(&self) -> Option<&str> {
+        match self {
+            Self::OpenAiOauth { account_id, .. } => Some(account_id),
+            Self::XaiOauth { .. } => None,
+        }
+    }
+
     /// Whether this credential belongs to `provider`.
     const fn suits(&self, provider: ModelProvider) -> bool {
         matches!(
@@ -311,9 +332,98 @@ fn expiring_soon(credential: &StoredModelCredential) -> bool {
         <= now_unix().saturating_add(crate::harness_accounts::REFRESH_WINDOW_SECONDS)
 }
 
-/// Redeems the refresh token of whichever grant this is, fencing the D1 write
-/// on `prev_sealed` so concurrent single-use refresh rotations never overwrite
-/// each other.
+/// How long one renewal holds the grant's refresh lease, seconds.
+///
+/// The lease outlives [`REFRESH_TIMEOUT_SECONDS`] so a claim is never
+/// stale while its issuer could still be writing, and it lapses on its own
+/// when the issuer does not come back — a Worker interrupted mid-exchange
+/// releases it simply by never returning.
+const REFRESH_LEASE_SECONDS: u64 = 60;
+
+/// How long a vendor may take to answer a refresh before the renewal is
+/// abandoned. Long before the lease would lapse, so the claim is always
+/// released by its issuer rather than inherited by a wait.
+const REFRESH_TIMEOUT_SECONDS: u64 = 30;
+
+/// Redeems the refresh token of whichever grant this is.
+///
+/// Storage-free on purpose: claiming the row and writing the rotation back
+/// are [`renewed`]'s, which is the only caller.
+async fn rotate(
+    config: &ApiConfig,
+    vendors: &Vendors,
+    credential: &StoredModelCredential,
+) -> Result<StoredModelCredential, ApiError> {
+    match credential {
+        StoredModelCredential::OpenAiOauth { refresh_token, .. } => {
+            let previous = credential
+                .openai_grant()
+                .ok_or(ApiError::CorruptRecord("a ChatGPT grant lost its tokens"))?;
+            let tokens = vendors
+                .codex
+                .exchange(TokenRequest::RefreshToken {
+                    refresh_token,
+                    client_id: config.codex_oauth_client_id(),
+                })
+                .await
+                .map_err(openai_model_error)?;
+            // `rotated` keeps the old bearer when the answer omits one —
+            // a renewal must mint a live one, or the dying token would be
+            // quietly retained.
+            if tokens.access_token.as_deref().is_none_or(str::is_empty) {
+                return Err(openai_model_error(OpenAiError::Malformed(
+                    "the refresh response carries no access_token",
+                )));
+            }
+            // An omitted refresh token keeps the current one; an empty one
+            // would unlink the account it just renewed.
+            if tokens.refresh_token.as_deref().is_some_and(str::is_empty) {
+                return Err(openai_model_error(OpenAiError::Malformed(
+                    "the refresh response carries an empty refresh_token",
+                )));
+            }
+            let rotated = tokens.rotated(&previous);
+            let renewed = StoredModelCredential::from_openai_grant(&rotated)?;
+            if renewed.expires_at_unix() <= now_unix() {
+                return Err(openai_model_error(OpenAiError::Malformed(
+                    "the refresh response's access token is already expired",
+                )));
+            }
+            tracing::info!("refreshed a unified ChatGPT grant before using it");
+            Ok(renewed)
+        }
+        StoredModelCredential::XaiOauth { refresh_token, .. } => {
+            let previous = credential
+                .xai_grant()
+                .ok_or(ApiError::CorruptRecord("a Grok grant lost its tokens"))?;
+            let rotated = vendors
+                .xai
+                .refresh(xai::CLIENT_ID, refresh_token)
+                .await
+                .map_err(ApiError::from)?
+                .rotated(&previous, now_unix())
+                .map_err(ApiError::from)?;
+            let renewed = StoredModelCredential::from_xai_grant(&rotated);
+            if renewed.expires_at_unix() <= now_unix() {
+                return Err(ApiError::from(xai::XaiError::Malformed(
+                    "the refresh response's access token is already expired",
+                )));
+            }
+            tracing::info!("refreshed a unified Grok grant before using it");
+            Ok(renewed)
+        }
+    }
+}
+
+/// Redeems the refresh token of whichever grant this is, claiming the row
+/// for the duration of the vendor exchange and fencing the write-back on
+/// the same sealed credential and lease.
+///
+/// One issuer renews a grant at a time because its refresh token is
+/// single-use: a race would burn the token for the loser. The lease column
+/// is the claim — a deadline rather than a lock, so an issuer that dies
+/// mid-exchange releases it by never coming back — and every competing
+/// caller either reads back the winner or asks again in a moment.
 async fn renewed(
     db: &Db,
     config: &ApiConfig,
@@ -323,63 +433,76 @@ async fn renewed(
     prev_sealed: &str,
     credential: &StoredModelCredential,
 ) -> Result<StoredModelCredential, ApiError> {
-    let renewed = match credential {
-        StoredModelCredential::OpenAiOauth { refresh_token, .. } => {
-            let previous = credential
-                .openai_grant()
-                .ok_or(ApiError::CorruptRecord("a ChatGPT grant lost its tokens"))?;
-            let rotated = match vendors
-                .codex
-                .exchange(TokenRequest::RefreshToken {
-                    refresh_token,
-                    client_id: config.codex_oauth_client_id(),
-                })
-                .await
-            {
-                Ok(tokens) => tokens.rotated(&previous),
-                Err(error @ OpenAiError::Rejected { .. }) => {
-                    if let Some((current_sealed, current)) =
-                        stored_row(db, config, user, provider).await?
-                        && current_sealed != prev_sealed
-                    {
-                        return Ok(current);
-                    }
-                    return Err(openai_model_error(error));
-                }
-                Err(error) => return Err(openai_model_error(error)),
-            };
-            tracing::info!("refreshed a unified ChatGPT grant before using it");
-            StoredModelCredential::from_openai_grant(&rotated)?
+    let now = now_unix();
+    let until = now.saturating_add(REFRESH_LEASE_SECONDS);
+    let claimed = sql!(
+        db,
+        "UPDATE model_accounts SET refresh_until_unix = {until} \
+         WHERE user_id = {user} AND provider = {provider} \
+         AND credential_enc = {prev_sealed} AND refresh_until_unix <= {now}"
+    )
+    .execute()
+    .await?
+    .rows_written;
+    if claimed == 0 {
+        // Either the grant moved under us — a winner already wrote — or
+        // another renewal is holding the lease right now.
+        let Some((current_sealed, current)) = stored_row(db, config, user, provider).await? else {
+            return Err(ApiError::ModelAccountNotFound);
+        };
+        if current_sealed != prev_sealed {
+            return Ok(current);
         }
-        StoredModelCredential::XaiOauth { refresh_token, .. } => {
-            let previous = credential
-                .xai_grant()
-                .ok_or(ApiError::CorruptRecord("a Grok grant lost its tokens"))?;
-            let rotated = match vendors.xai.refresh(xai::CLIENT_ID, refresh_token).await {
-                Ok(tokens) => tokens.rotated(&previous, now_unix())?,
-                Err(error @ xai::XaiError::Rejected { .. }) => {
-                    if let Some((current_sealed, current)) =
-                        stored_row(db, config, user, provider).await?
-                        && current_sealed != prev_sealed
-                    {
-                        return Ok(current);
-                    }
-                    return Err(ApiError::from(error));
-                }
-                Err(error) => return Err(ApiError::from(error)),
-            };
-            tracing::info!("refreshed a unified Grok grant before using it");
-            StoredModelCredential::from_xai_grant(&rotated)
+        return Err(ApiError::ModelRefreshBusy);
+    }
+
+    // The vendor exchange is bounded to less than the lease, so a hung
+    // vendor costs the caller a 504 rather than holding the grant hostage.
+    let rotation = rotate(config, vendors, credential);
+    futures_util::pin_mut!(rotation);
+    let timeout =
+        futures_timer::Delay::new(core::time::Duration::from_secs(REFRESH_TIMEOUT_SECONDS));
+    futures_util::pin_mut!(timeout);
+    let rotated = match futures_util::future::select(rotation, timeout).await {
+        futures_util::future::Either::Left((rotated, _)) => rotated,
+        futures_util::future::Either::Right(((), _)) => Err(ApiError::ModelRefreshTimeout),
+    };
+
+    let rotated = match rotated {
+        Ok(rotated) => rotated,
+        Err(error) => {
+            // Hand the lease back so whoever asks next takes over
+            // immediately rather than waiting it out. A miss means the row
+            // moved while the exchange ran — its writer won, so the row it
+            // left is the answer.
+            let released = sql!(
+                db,
+                "UPDATE model_accounts SET refresh_until_unix = 0 \
+                 WHERE user_id = {user} AND provider = {provider} \
+                 AND credential_enc = {prev_sealed} AND refresh_until_unix = {until}"
+            )
+            .execute()
+            .await?
+            .rows_written;
+            if released == 0 {
+                return match stored_row(db, config, user, provider).await? {
+                    Some((_, current)) => Ok(current),
+                    None => Err(ApiError::ModelAccountNotFound),
+                };
+            }
+            return Err(error);
         }
     };
 
-    let sealed = seal(config, &renewed)?;
-    let expires_at_unix = renewed.expires_at_unix();
+    let sealed = seal(config, &rotated)?;
+    let expires_at_unix = rotated.expires_at_unix();
     let written = sql!(
         db,
         "UPDATE model_accounts \
-         SET credential_enc = {sealed}, expires_at_unix = {expires_at_unix} \
-         WHERE user_id = {user} AND provider = {provider} AND credential_enc = {prev_sealed}"
+         SET credential_enc = {sealed}, expires_at_unix = {expires_at_unix}, \
+         refresh_until_unix = 0 \
+         WHERE user_id = {user} AND provider = {provider} \
+         AND credential_enc = {prev_sealed} AND refresh_until_unix = {until}"
     )
     .execute()
     .await?
@@ -391,7 +514,7 @@ async fn renewed(
         return Err(ApiError::ModelAccountNotFound);
     }
 
-    Ok(renewed)
+    Ok(rotated)
 }
 
 /// The stored credential for one user's provider, renewed when its access
@@ -414,10 +537,36 @@ pub async fn credential(
     user: UserId,
     provider: ModelProvider,
 ) -> Result<Option<StoredModelCredential>, ApiError> {
+    credential_for(db, config, vendors, user, provider, None).await
+}
+
+/// [`credential`] plus a forced rotation on a vendor's `401`.
+///
+/// `rejected_version` is the [`crate::crypto::token_hash`] of the access
+/// token the vendor refused. Only a rejection that still names the stored
+/// credential forces the refresh — one naming a credential already rotated
+/// by somebody else reads the winner back without contacting the vendor at
+/// all.
+///
+/// # Errors
+///
+/// Returns [`ApiError`] when the database read, authenticated decryption,
+/// tagged credential decoding, vendor renewal, lease claim, or
+/// compare-and-swap write fails.
+pub async fn credential_for(
+    db: &Db,
+    config: &ApiConfig,
+    vendors: &Vendors,
+    user: UserId,
+    provider: ModelProvider,
+    rejected_version: Option<&str>,
+) -> Result<Option<StoredModelCredential>, ApiError> {
     let Some((prev_sealed, credential)) = stored_row(db, config, user, provider).await? else {
         return Ok(None);
     };
-    if !expiring_soon(&credential) {
+    let refused = rejected_version
+        .is_some_and(|version| version == crate::crypto::token_hash(credential.access_token()));
+    if !expiring_soon(&credential) && !refused {
         return Ok(Some(credential));
     }
     renewed(
@@ -458,7 +607,7 @@ async fn store(
          ON CONFLICT (user_id, provider) DO UPDATE SET \
          label = excluded.label, credential_enc = excluded.credential_enc, \
          linked_at_unix = excluded.linked_at_unix, \
-         expires_at_unix = excluded.expires_at_unix \
+         expires_at_unix = excluded.expires_at_unix, refresh_until_unix = 0 \
          RETURNING id"
     )
     .fetch_scalar()
@@ -500,8 +649,10 @@ async fn list(db: &Db, user: UserId) -> Result<Vec<ModelAccountView>, ApiError> 
 
 /// Unlinks one model account owned by the caller.
 ///
-/// Cost per call: one D1 delete, and no KV, Durable Object, R2, or vendor
-/// subrequest. There is no per-request write beyond the delete itself.
+/// Cost per call: one D1 delete guarded by a `NOT EXISTS` probe, plus one
+/// D1 count only when the guard refused — and no KV, Durable Object, R2,
+/// or vendor subrequest. There is no per-request write beyond the delete
+/// itself.
 #[skyzen::openapi]
 async fn unlink_model_account(
     State(user): State<CurrentUser>,
@@ -513,15 +664,32 @@ async fn unlink_model_account(
 
 async fn unlink(db: &Db, user: UserId, params: &Params) -> Result<NoContent, ApiError> {
     let id: ModelAccountId = path_id(params, "id")?;
+    let archived = SessionState::Archived;
+    // The delete itself carries the guard, so unlinking while a session
+    // still runs on the account can never win a race against a session
+    // that bound it in between the check and the delete.
     let deleted = sql!(
         db,
-        "DELETE FROM model_accounts WHERE id = {id} AND user_id = {user}"
+        "DELETE FROM model_accounts WHERE id = {id} AND user_id = {user} \
+         AND NOT EXISTS (SELECT 1 FROM sessions \
+         WHERE model_account_id = {id} AND user_id = {user} AND state != {archived})"
     )
     .execute()
     .await?
     .rows_written;
     if deleted == 0 {
-        return Err(ApiError::ModelAccountNotFound);
+        let live: u32 = sql!(
+            db,
+            "SELECT COUNT(*) FROM sessions s \
+             JOIN model_accounts a ON a.id = s.model_account_id AND a.user_id = s.user_id \
+             WHERE a.id = {id} AND a.user_id = {user} AND s.state != {archived}"
+        )
+        .fetch_scalar()
+        .await?;
+        if live == 0 {
+            return Err(ApiError::ModelAccountNotFound);
+        }
+        return Err(ApiError::ModelAccountInUse { sessions: live });
     }
 
     tracing::info!(account = %id, "unlinked a model account");
@@ -942,6 +1110,98 @@ async fn poll_xai(
     )
     .await?;
     Ok(ModelOauthProgress::Linked(view))
+}
+
+/// What a session's model selection joins to: who owns the account, which
+/// vendor it is, and the model the session runs on.
+#[derive(Debug, skyzen::FromRow)]
+struct SessionModel {
+    user_id: UserId,
+    provider: ModelProvider,
+    model: String,
+}
+
+/// Answers a session daemon's ask for the credential its inference runs
+/// under.
+///
+/// Centralized renewal is what makes this one endpoint enough: the
+/// single-use refresh token never leaves the control plane — the daemon
+/// holds only the access token, and names the one a vendor refused so a
+/// retry after somebody else's rotation costs no vendor call at all. The
+/// bearer leaves here marked `no-store`, and the request carries no user,
+/// provider, or account: the session row states all three.
+///
+/// Cost per call: two D1 reads — the selection join plus the sealed row.
+/// A grant inside the renewal window adds a lease-claim write, at most one
+/// vendor subrequest, and a compare-and-swap write or a lease-release
+/// write; contention or a lost compare-and-swap costs one extra read. No
+/// KV, Durable Object, or R2 operation on any path.
+#[skyzen::openapi]
+pub(crate) async fn model_access(
+    State(session): State<crate::middleware::DaemonSession>,
+    State(config): State<ApiConfig>,
+    State(vendors): State<Vendors>,
+    db: Db,
+    Json(input): Json<ModelAccessRequest>,
+) -> Outcome<NoStore<Json<ModelAccess>>> {
+    model_access_for(&db, &config, &vendors, session.0, &input)
+        .await
+        .into()
+}
+
+async fn model_access_for(
+    db: &Db,
+    config: &ApiConfig,
+    vendors: &Vendors,
+    session: SessionId,
+    input: &ModelAccessRequest,
+) -> Result<NoStore<Json<ModelAccess>>, ApiError> {
+    let active = SessionState::Active;
+    let provisioning = SessionState::Provisioning;
+    // The join is the whole scope check: a session sees only the account
+    // bound to it, owned by the user who owns the session.
+    let bound: Option<SessionModel> = sql!(
+        db,
+        "SELECT s.user_id, a.provider, s.model FROM sessions s \
+         JOIN model_accounts a ON a.id = s.model_account_id AND a.user_id = s.user_id \
+         WHERE s.id = {session} AND s.state IN ({active}, {provisioning}) \
+         AND s.model IS NOT NULL"
+    )
+    .fetch_optional()
+    .await?;
+    let Some(bound) = bound else {
+        return Err(ApiError::ModelAccountNotFound);
+    };
+
+    let credential = credential_for(
+        db,
+        config,
+        vendors,
+        bound.user_id,
+        bound.provider,
+        input.rejected_version.as_deref(),
+    )
+    .await?
+    .ok_or(ApiError::ModelAccountNotFound)?;
+
+    // A bearer must never be handed out dead. The renewal path already
+    // refuses a vendor-minted token that is expired, so this guard is for
+    // a row that arrived expired some other way.
+    if credential.expires_at_unix() <= now_unix() {
+        return Err(ApiError::CorruptRecord(
+            "a model account's stored access token is already expired",
+        ));
+    }
+
+    let access_token = credential.access_token().to_owned();
+    Ok(NoStore(Json(ModelAccess {
+        provider: bound.provider,
+        model: bound.model,
+        expires_at_unix: credential.expires_at_unix(),
+        account_id: credential.account_id().map(str::to_owned),
+        version: crate::crypto::token_hash(&access_token),
+        access_token,
+    })))
 }
 
 /// Authenticated unified model-account routes.

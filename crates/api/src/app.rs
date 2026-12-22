@@ -3821,6 +3821,7 @@ fn daemon_routes() -> Vec<RouteNode> {
         "/v1/sessions/{id}/harness-session"
             .at(get_harness_session)
             .put(put_harness_session),
+        "/v1/sessions/{id}/model-access".post(model_accounts::model_access),
         "/v1/sessions/{id}/models".put(report_models),
         "/v1/sessions/{id}/usage-limit".post(report_usage_limit),
         "/v1/sessions/{id}/harness-observations".post(record_harness_observation),

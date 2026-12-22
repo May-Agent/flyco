@@ -121,6 +121,56 @@ pub struct ModelAccountView {
     pub expires_at_unix: u64,
 }
 
+/// Body of `POST /v1/sessions/{id}/model-access` — a session daemon asking
+/// for the credential its inference runs under.
+///
+/// The request carries no user, provider, or account: the session row
+/// states all three, and a daemon naming its own scope could only lie.
+/// `rejected_version` is the only thing it may say.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ModelAccessRequest {
+    /// The [`ModelAccess::version`] the vendor last refused with a `401`.
+    ///
+    /// Only a version matching the current access token forces renewal. A
+    /// late rejection of a superseded token reads the winner.
+    pub rejected_version: Option<String>,
+}
+
+/// The credential a session's daemon may infer under, answered by
+/// `POST /v1/sessions/{id}/model-access`.
+///
+/// The only piece of the sealed grant that ever leaves the control plane
+/// is the access token — the single-use refresh token and the id token
+/// stay sealed. The response is marked `Cache-Control: no-store` so no
+/// intermediary keeps a copy.
+#[derive(Clone, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct ModelAccess {
+    /// Which vendor's subscription inference bills to.
+    pub provider: ModelProvider,
+    /// The model the session runs on, as stored on its row.
+    pub model: String,
+    /// The bearer token inference runs under, until `expires_at_unix`.
+    pub access_token: String,
+    /// The `ChatGPT` workspace the grant belongs to. `None` for xAI, which
+    /// exposes none.
+    pub account_id: Option<String>,
+    /// When the access token stops working, seconds since the Unix epoch.
+    pub expires_at_unix: u64,
+    /// `SHA-256` of `access_token`, hex-encoded. A credential a vendor
+    /// refuses names itself by this in the next request's
+    /// `rejected_version`.
+    pub version: String,
+}
+
+impl core::fmt::Debug for ModelAccess {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ModelAccess")
+            .field("provider", &self.provider)
+            .finish_non_exhaustive()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::ModelProvider;

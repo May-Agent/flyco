@@ -62,6 +62,7 @@ pub mod codespace;
 pub mod config;
 pub mod control;
 pub mod desktop;
+pub mod gateway;
 pub mod git;
 pub mod handoff;
 pub mod harness;

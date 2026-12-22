@@ -37,7 +37,7 @@ use crate::xai::{self, XaiError, XaiOauth};
 
 /// The schema every database-backed test starts from, in the order
 /// `wrangler d1 migrations apply` would run it.
-pub const MIGRATIONS: [&str; 42] = [
+pub const MIGRATIONS: [&str; 43] = [
     include_str!("../../../migrations/0001_init.sql"),
     include_str!("../../../migrations/0002_sessions.sql"),
     include_str!("../../../migrations/0003_daemon.sql"),
@@ -80,6 +80,7 @@ pub const MIGRATIONS: [&str; 42] = [
     include_str!("../../../migrations/0041_storage_quota.sql"),
     include_str!("../../../migrations/0042_provider_account_quotas.sql"),
     include_str!("../../../migrations/0043_model_accounts.sql"),
+    include_str!("../../../migrations/0044_session_model_access.sql"),
 ];
 
 /// Client id the test configuration presents to GitHub.
@@ -1118,7 +1119,7 @@ pub const CODEX_RENEWED_REFRESH_TOKEN: &str = "rt_flyco-test-renewed";
 pub const CODEX_TOKEN_EXPIRY: u64 = 1_787_003_600;
 
 /// `exp` of [`CODEX_RENEWED_ACCESS_TOKEN`].
-pub const CODEX_RENEWED_TOKEN_EXPIRY: u64 = 1_787_007_200;
+pub const CODEX_RENEWED_TOKEN_EXPIRY: u64 = 1_893_459_600;
 
 /// `chatgpt_account_id` of [`CODEX_ID_TOKEN`].
 pub const CODEX_ACCOUNT_ID: &str = "acc_01JD5XKQZ8";
