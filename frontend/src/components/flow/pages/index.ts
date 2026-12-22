@@ -19,10 +19,14 @@ import { DevinPaste, DevinSignIn } from "./devin";
 import { GcpCommands, GcpKeyFile } from "./gcp";
 import { HostEnroll } from "./host";
 import { Meet } from "./meet";
+import { Models } from "./models";
+import { ModelSignInPage } from "./modelSignIn";
 
 export const PAGES: PageRegistry = {
   meet: Meet,
   agents: Agents,
+  models: Models,
+  "model-sign-in": ModelSignInPage,
   "claude-sign-in": ClaudeSignIn,
   "claude-paste": ClaudePaste,
   "codex-sign-in": CodexSignIn,

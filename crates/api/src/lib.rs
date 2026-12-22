@@ -47,6 +47,7 @@ pub mod memory;
 pub mod metering;
 pub mod microsoft;
 pub mod middleware;
+pub mod model_accounts;
 pub mod oauth;
 pub mod observations;
 pub mod openai;
@@ -82,6 +83,7 @@ pub mod users;
 pub mod vendors;
 pub mod webhooks;
 pub mod workdirs;
+pub mod xai;
 
 #[cfg(test)]
 mod testing;

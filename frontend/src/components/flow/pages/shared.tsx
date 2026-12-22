@@ -16,6 +16,8 @@ export interface Choice<K extends string> {
   readonly title: string;
   /** One line under the title; a linked card says so here. */
   readonly line: string;
+  /** A second fact under the line, in its own place rather than joined to it. */
+  readonly meta?: string | undefined;
   readonly linked: boolean;
   /** A logomark beside the title; a plain answer such as Yes / No has none. */
   readonly mark?: JSX.Element | undefined;
@@ -58,6 +60,9 @@ export function ChoiceCards<K extends string>(props: ChoiceCardsProps<K>) {
                   >
                     {choice.line}
                   </span>
+                  <Show when={choice.meta}>
+                    {(meta) => <span class={styles.choiceMeta}>{meta()}</span>}
+                  </Show>
                 </span>
                 <Show when={chosen()}>
                   <Check

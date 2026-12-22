@@ -20,13 +20,15 @@ import type {
   DevinOauthStart,
   HarnessAccountView,
   HarnessKind,
+  ModelAccountView,
+  ModelProvider,
   ProviderBonusHint,
   ProviderOauthChoice,
 } from "../api/client";
 import type { AzureServicePrincipal } from "./azureCredentials";
 
-/** The three stages of the first run; a settings-launched flow covers one. */
-export type Stage = "meet" | "agent" | "compute";
+/** The stages a connection flow can walk; a settings-launched flow covers one. */
+export type Stage = "meet" | "agent" | "model" | "compute";
 
 /** How an agent is being linked, until it is. */
 export type AgentRoute =
@@ -65,6 +67,14 @@ export type LinkedAgents = Readonly<
   Partial<Record<HarnessKind, HarnessAccountView>>
 >;
 
+/**
+ * The model subscriptions linked, by vendor: before the flow opened, or
+ * during it.
+ */
+export type LinkedModels = Readonly<
+  Partial<Record<ModelProvider, ModelAccountView>>
+>;
+
 /** Every answer the flow collects, in the order the pages ask for them. */
 export interface FlowAnswers {
   /**
@@ -76,6 +86,13 @@ export interface FlowAnswers {
   readonly agents: LinkedAgents;
   /** The agent chosen on the list, whose sign-in pages follow it. */
   readonly linking: HarnessKind | null;
+  /**
+   * What is linked. A model subscription is harness-independent, so it is
+   * keyed by vendor rather than agent.
+   */
+  readonly models: LinkedModels;
+  /** The model vendor chosen on the list, whose sign-in page follows it. */
+  readonly linkingModel: ModelProvider | null;
   /** How each agent is being linked, until it is. */
   readonly routes: Readonly<Record<HarnessKind, AgentRoute>>;
   /**
@@ -118,6 +135,8 @@ export interface FlowAnswers {
 export const NO_ANSWERS: FlowAnswers = {
   agents: {},
   linking: null,
+  models: {},
+  linkingModel: null,
   routes: {
     claude_code: "sign-in",
     codex: "sign-in",
@@ -147,6 +166,15 @@ export function linkedAgents(
   );
 }
 
+/** The model subscriptions a model flow can link, keyed by vendor. */
+export function linkedModels(
+  accounts: readonly ModelAccountView[],
+): LinkedModels {
+  return Object.fromEntries(
+    accounts.map((account) => [account.provider, account]),
+  );
+}
+
 /** The agents flyco runs, in the order the agent stage links them. */
 export const EVERY_AGENT: readonly HarnessKind[] = [
   "claude_code",
@@ -154,6 +182,9 @@ export const EVERY_AGENT: readonly HarnessKind[] = [
   "devin",
   "antigravity",
 ];
+
+/** The model vendors flyco links, in the order the model stage offers them. */
+export const EVERY_MODEL_PROVIDER: readonly ModelProvider[] = ["openai", "xai"];
 
 /** Which stages this flow walks, where it is, and what it has been told. */
 export interface FlowState {
@@ -163,6 +194,8 @@ export interface FlowState {
    * the one a settings card named when opened from there.
    */
   readonly agents: readonly HarnessKind[];
+  /** Which model vendors the model stage links, in order. */
+  readonly models: readonly ModelProvider[];
   /** Index into `pagesFor(state)`. */
   readonly position: number;
   readonly answers: FlowAnswers;
@@ -175,6 +208,8 @@ export type CloudKind = Exclude<CloudProviderKind, "host">;
 export type Page =
   | { readonly id: "meet" }
   | { readonly id: "agents" }
+  | { readonly id: "models" }
+  | { readonly id: "model-sign-in"; readonly provider: ModelProvider }
   | { readonly id: "claude-sign-in" }
   | { readonly id: "claude-paste" }
   | { readonly id: "codex-sign-in" }
@@ -215,6 +250,9 @@ export function stageOf(page: Page): Stage {
     case "devin-paste":
     case "api-key":
       return "agent";
+    case "models":
+    case "model-sign-in":
+      return "model";
     case "compute-choice":
     case "new-to-provider":
     case "student":
@@ -280,6 +318,27 @@ function agentStagePages(state: FlowState): Page[] {
   return [
     { id: "agents" },
     ...(linking === null ? [] : agentPages(state.answers, linking)),
+  ];
+}
+
+/**
+ * The model stage's pages.
+ *
+ * One page lists both vendors with their status; the sign-in page of the
+ * one chosen there follows it until that subscription is linked, when
+ * `finishModelLink` returns to the list. A flow opened for one vendor by
+ * name — a settings row's `Connect` — has nothing to list and walks that
+ * vendor's sign-in page alone.
+ */
+function modelStagePages(state: FlowState): Page[] {
+  const only = state.models.length === 1 ? state.models[0] : undefined;
+  if (only !== undefined) {
+    return [{ id: "model-sign-in", provider: only }];
+  }
+  const linking = state.answers.linkingModel;
+  return [
+    { id: "models" },
+    ...(linking === null ? [] : [{ id: "model-sign-in", provider: linking } as Page]),
   ];
 }
 
@@ -367,6 +426,8 @@ function stagePages(stage: Stage, state: FlowState): Page[] {
       return [{ id: "meet" }];
     case "agent":
       return agentStagePages(state);
+    case "model":
+      return modelStagePages(state);
     case "compute":
       return computePages(state.answers);
   }
@@ -398,6 +459,8 @@ export interface FlowStart {
   readonly stages: readonly Stage[];
   /** Which agents the agent stage links; every one unless a caller names one. */
   readonly agents?: readonly HarnessKind[] | undefined;
+  /** Which model vendors the model stage links; every one unless a caller names one. */
+  readonly models?: readonly ModelProvider[] | undefined;
   /** Answers known before the first page: above all, what is linked already. */
   readonly answers?: Partial<FlowAnswers> | undefined;
   /** Where to start, when the answers above make the first pages moot. */
@@ -413,9 +476,14 @@ export function startFlow(start: FlowStart): FlowState {
   if (start.stages.includes("agent") && agents.length === 0) {
     throw new Error("an agent stage needs at least one agent to link");
   }
+  const models = start.models ?? EVERY_MODEL_PROVIDER;
+  if (start.stages.includes("model") && models.length === 0) {
+    throw new Error("a model stage needs at least one vendor to link");
+  }
   const state: FlowState = {
     stages: start.stages,
     agents,
+    models,
     position: start.position ?? 0,
     answers: { ...NO_ANSWERS, ...start.answers },
   };
@@ -508,6 +576,32 @@ export function finishLink(
     answers: { ...state.answers, ...answers },
   };
   const list = pagesFor(next).findIndex((page) => page.id === "agents");
+  return list === -1
+    ? settle(state, answers, true)
+    : { ...next, position: list };
+}
+
+/**
+ * A model subscription got linked: its sign-in is over and its page goes.
+ *
+ * The flow returns to the list the vendor was chosen on, which now reads
+ * `Linked` beside it. A flow with no list — one opened for this vendor by
+ * name — has nothing to return to and moves on, which finishes it.
+ */
+export function finishModelLink(
+  state: FlowState,
+  provider: ModelProvider,
+  account: ModelAccountView,
+): FlowState {
+  const answers: Partial<FlowAnswers> = {
+    models: { ...state.answers.models, [provider]: account },
+    linkingModel: null,
+  };
+  const next: FlowState = {
+    ...state,
+    answers: { ...state.answers, ...answers },
+  };
+  const list = pagesFor(next).findIndex((page) => page.id === "models");
   return list === -1
     ? settle(state, answers, true)
     : { ...next, position: list };

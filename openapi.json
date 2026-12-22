@@ -3808,6 +3808,251 @@
         }
       }
     },
+    "/v1/model-accounts": {
+      "get": {
+        "summary": "Lists the caller's linked model accounts.",
+        "description": "Lists the caller's linked model accounts.\n\nCost per call: one D1 query reading up to one row per supported\nprovider, and no KV, Durable Object, R2, write, or vendor subrequest.\nCredentials are neither unsealed nor refreshed for a list response.",
+        "operationId": "flyco_api::model_accounts::list_model_accounts",
+        "responses": {
+          "200": {
+            "description": "Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "description": "A `ChatGPT` or Grok subscription the user has linked, as\n`GET /v1/model-accounts` lists it.\n\nNo representation of an account carries its credential; the sealed grant\nleaves the control plane only when it is provisioned for inference.",
+                    "required": [
+                      "id",
+                      "provider",
+                      "label",
+                      "linked_at_unix",
+                      "expires_at_unix"
+                    ],
+                    "properties": {
+                      "expires_at_unix": {
+                        "type": "integer",
+                        "format": "int64",
+                        "description": "When the current access token expires. The account itself does not\nend here: its refresh token is redeemed at the point of use and the\nrotated grant is persisted.",
+                        "minimum": 0
+                      },
+                      "id": {
+                        "$ref": "#/components/schemas/Uuid",
+                        "description": "Identifier."
+                      },
+                      "label": {
+                        "type": "string",
+                        "description": "Account name as the vendor reports it, or flyco's stable fallback\nwhen the vendor exposes none."
+                      },
+                      "linked_at_unix": {
+                        "type": "integer",
+                        "format": "int64",
+                        "description": "When it was linked, seconds since the Unix epoch.",
+                        "minimum": 0
+                      },
+                      "provider": {
+                        "$ref": "#/components/schemas/ModelProvider",
+                        "description": "Which vendor this subscription belongs to."
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/model-accounts/oauth/{attempt_id}": {
+      "get": {
+        "summary": "Polls one model-account sign-in once.",
+        "description": "Polls one model-account sign-in once.\n\nCost per call: one KV read while pending, plus one KV write only when\na vendor's `slow_down` changes the interval; on the first approved or terminally\nrefused poll, one KV delete, plus one D1 write replacing the\nprovider row on approval; no Durable Object or R2 operation; one vendor\nsubrequest while pending and for xAI on approval, two for `OpenAI` on\napproval (poll plus authorization-code redemption). An ordinary pending\nresponse writes nothing; a `slow_down` is the only pending answer that does.",
+        "operationId": "flyco_api::model_accounts::poll_model_oauth",
+        "parameters": [
+          {
+            "name": "attempt_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Nobody has approved the code yet; ask again after `interval_seconds`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "oneOf": [
+                    {
+                      "type": "object",
+                      "description": "Nobody has approved the code yet. Poll again after\n`interval_seconds`; RFC 8628's `slow_down` has already been folded\ninto it by the control plane.",
+                      "required": [
+                        "interval_seconds",
+                        "state"
+                      ],
+                      "properties": {
+                        "interval_seconds": {
+                          "type": "integer",
+                          "format": "int64",
+                          "description": "Seconds to wait before polling again.",
+                          "minimum": 0
+                        },
+                        "state": {
+                          "type": "string",
+                          "enum": [
+                            "pending"
+                          ]
+                        }
+                      }
+                    }
+                  ],
+                  "description": "Body of a model-account OAuth poll that found the sign-in still waiting.\n\nAn approved sign-in answers `201` with the linked [`ModelAccountView`]\ninstead, so the two outcomes are told apart by the status code and never\nby a nullable field."
+                }
+              }
+            }
+          },
+          "201": {
+            "description": "The resource that was created.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "A `ChatGPT` or Grok subscription the user has linked, as\n`GET /v1/model-accounts` lists it.\n\nNo representation of an account carries its credential; the sealed grant\nleaves the control plane only when it is provisioned for inference.",
+                  "required": [
+                    "id",
+                    "provider",
+                    "label",
+                    "linked_at_unix",
+                    "expires_at_unix"
+                  ],
+                  "properties": {
+                    "expires_at_unix": {
+                      "type": "integer",
+                      "format": "int64",
+                      "description": "When the current access token expires. The account itself does not\nend here: its refresh token is redeemed at the point of use and the\nrotated grant is persisted.",
+                      "minimum": 0
+                    },
+                    "id": {
+                      "$ref": "#/components/schemas/Uuid",
+                      "description": "Identifier."
+                    },
+                    "label": {
+                      "type": "string",
+                      "description": "Account name as the vendor reports it, or flyco's stable fallback\nwhen the vendor exposes none."
+                    },
+                    "linked_at_unix": {
+                      "type": "integer",
+                      "format": "int64",
+                      "description": "When it was linked, seconds since the Unix epoch.",
+                      "minimum": 0
+                    },
+                    "provider": {
+                      "$ref": "#/components/schemas/ModelProvider",
+                      "description": "Which vendor this subscription belongs to."
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/model-accounts/{id}": {
+      "delete": {
+        "summary": "Unlinks one model account owned by the caller.",
+        "description": "Unlinks one model account owned by the caller.\n\nCost per call: one D1 delete, and no KV, Durable Object, R2, or vendor\nsubrequest. There is no per-request write beyond the delete itself.",
+        "operationId": "flyco_api::model_accounts::unlink_model_account",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Done. There is nothing to return."
+          }
+        }
+      }
+    },
+    "/v1/model-accounts/{provider}/oauth/start": {
+      "post": {
+        "summary": "Begins a model-account device sign-in.",
+        "description": "Begins a model-account device sign-in.\n\nCost per call: one KV write with the vendor-stated expiry, no D1, Durable\nObject, or R2 operation, and one vendor subrequest. The secret half of\nthe device authorization stays in KV and never reaches the browser.",
+        "operationId": "flyco_api::model_accounts::start_model_oauth",
+        "parameters": [
+          {
+            "name": "provider",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "Response of `POST /v1/model-accounts/{provider}/oauth/start`.\n\nThe half of the device authorization that redeems the grant — `OpenAI`'s\n`device_auth_id` or xAI's `device_code` — never reaches the browser. It\nremains in the control plane's key-value store beside the user who\nstarted the attempt, and the opaque attempt id is all the browser holds.",
+                  "required": [
+                    "attempt_id",
+                    "user_code",
+                    "verification_url",
+                    "interval_seconds",
+                    "expires_at_unix"
+                  ],
+                  "properties": {
+                    "attempt_id": {
+                      "$ref": "#/components/schemas/Uuid",
+                      "description": "Names the device authorization this sign-in is polled against."
+                    },
+                    "expires_at_unix": {
+                      "type": "integer",
+                      "format": "int64",
+                      "description": "When the device authorization stops being approvable, seconds since\nthe Unix epoch.",
+                      "minimum": 0
+                    },
+                    "interval_seconds": {
+                      "type": "integer",
+                      "format": "int64",
+                      "description": "How long to wait between polls, as the vendor states it and never\nbelow flyco's two-second browser-polling floor.",
+                      "minimum": 0
+                    },
+                    "user_code": {
+                      "type": "string",
+                      "description": "The one-time code the user types at\n[`verification_url`](Self::verification_url)."
+                    },
+                    "verification_url": {
+                      "type": "string",
+                      "description": "Where the user approves the code."
+                    },
+                    "verification_url_complete": {
+                      "type": [
+                        "string",
+                        "null"
+                      ],
+                      "description": "The approval URL with the code already filled in, where the vendor\nprovides one."
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/providers": {
       "get": {
         "summary": "Lists the caller's linked cloud-provider accounts.",
@@ -14338,6 +14583,43 @@
           }
         }
       },
+      "ModelAccountView": {
+        "type": "object",
+        "description": "A `ChatGPT` or Grok subscription the user has linked, as\n`GET /v1/model-accounts` lists it.\n\nNo representation of an account carries its credential; the sealed grant\nleaves the control plane only when it is provisioned for inference.",
+        "required": [
+          "id",
+          "provider",
+          "label",
+          "linked_at_unix",
+          "expires_at_unix"
+        ],
+        "properties": {
+          "expires_at_unix": {
+            "type": "integer",
+            "format": "int64",
+            "description": "When the current access token expires. The account itself does not\nend here: its refresh token is redeemed at the point of use and the\nrotated grant is persisted.",
+            "minimum": 0
+          },
+          "id": {
+            "$ref": "#/components/schemas/Uuid",
+            "description": "Identifier."
+          },
+          "label": {
+            "type": "string",
+            "description": "Account name as the vendor reports it, or flyco's stable fallback\nwhen the vendor exposes none."
+          },
+          "linked_at_unix": {
+            "type": "integer",
+            "format": "int64",
+            "description": "When it was linked, seconds since the Unix epoch.",
+            "minimum": 0
+          },
+          "provider": {
+            "$ref": "#/components/schemas/ModelProvider",
+            "description": "Which vendor this subscription belongs to."
+          }
+        }
+      },
       "ModelChoice": {
         "type": "object",
         "description": "What a session runs on: a model and, optionally, an effort.\n\nOne value rather than two fields wherever a session's model is written,\nread or changed, because the pair is only ever meaningful together: an\neffort names a level of a *model*, and a request that changed one\nwithout the other would be asking for a combination nobody chose.",
@@ -14355,6 +14637,77 @@
           "model": {
             "type": "string",
             "description": "The model's [`id`](ModelOption::id)."
+          }
+        }
+      },
+      "ModelOauthPending": {
+        "oneOf": [
+          {
+            "type": "object",
+            "description": "Nobody has approved the code yet. Poll again after\n`interval_seconds`; RFC 8628's `slow_down` has already been folded\ninto it by the control plane.",
+            "required": [
+              "interval_seconds",
+              "state"
+            ],
+            "properties": {
+              "interval_seconds": {
+                "type": "integer",
+                "format": "int64",
+                "description": "Seconds to wait before polling again.",
+                "minimum": 0
+              },
+              "state": {
+                "type": "string",
+                "enum": [
+                  "pending"
+                ]
+              }
+            }
+          }
+        ],
+        "description": "Body of a model-account OAuth poll that found the sign-in still waiting.\n\nAn approved sign-in answers `201` with the linked [`ModelAccountView`]\ninstead, so the two outcomes are told apart by the status code and never\nby a nullable field."
+      },
+      "ModelOauthStart": {
+        "type": "object",
+        "description": "Response of `POST /v1/model-accounts/{provider}/oauth/start`.\n\nThe half of the device authorization that redeems the grant — `OpenAI`'s\n`device_auth_id` or xAI's `device_code` — never reaches the browser. It\nremains in the control plane's key-value store beside the user who\nstarted the attempt, and the opaque attempt id is all the browser holds.",
+        "required": [
+          "attempt_id",
+          "user_code",
+          "verification_url",
+          "interval_seconds",
+          "expires_at_unix"
+        ],
+        "properties": {
+          "attempt_id": {
+            "$ref": "#/components/schemas/Uuid",
+            "description": "Names the device authorization this sign-in is polled against."
+          },
+          "expires_at_unix": {
+            "type": "integer",
+            "format": "int64",
+            "description": "When the device authorization stops being approvable, seconds since\nthe Unix epoch.",
+            "minimum": 0
+          },
+          "interval_seconds": {
+            "type": "integer",
+            "format": "int64",
+            "description": "How long to wait between polls, as the vendor states it and never\nbelow flyco's two-second browser-polling floor.",
+            "minimum": 0
+          },
+          "user_code": {
+            "type": "string",
+            "description": "The one-time code the user types at\n[`verification_url`](Self::verification_url)."
+          },
+          "verification_url": {
+            "type": "string",
+            "description": "Where the user approves the code."
+          },
+          "verification_url_complete": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The approval URL with the code already filled in, where the vendor\nprovides one."
           }
         }
       },
@@ -14400,6 +14753,14 @@
             "description": "What the picker shows, which is the harness's `displayName`."
           }
         }
+      },
+      "ModelProvider": {
+        "type": "string",
+        "description": "The vendor a unified model account belongs to.",
+        "enum": [
+          "openai",
+          "xai"
+        ]
       },
       "OsFamily": {
         "type": "string",

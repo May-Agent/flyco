@@ -7,7 +7,7 @@ import { expect, vi } from "vitest";
 import { fireEvent, render } from "@solidjs/testing-library";
 import Flow from "./Flow";
 import { ReadinessProvider } from "../Readiness";
-import type { HarnessKind } from "../../api/client";
+import type { HarnessKind, ModelProvider } from "../../api/client";
 import type { FlowAnswers, Stage } from "../../lib/flow";
 import styles from "./Flow.module.css";
 
@@ -15,6 +15,7 @@ export function renderFlow(
   stages: readonly Stage[],
   options: {
     agents?: readonly HarnessKind[];
+    models?: readonly ModelProvider[];
     answers?: Partial<FlowAnswers>;
     position?: number;
     onLeave?: () => void;
@@ -26,6 +27,7 @@ export function renderFlow(
       <Flow
         stages={stages}
         agents={options.agents}
+        models={options.models}
         answers={options.answers}
         position={options.position}
         onDone={onDone}

@@ -29,10 +29,11 @@ use crate::session;
 use crate::testing::{
     CLIENT_ID, CLOUD_CODE, CODESPACES_ENV_REPO, GITHUB_ACCESS_TOKEN, GITHUB_ID, GITHUB_LOGIN,
     TestClaude, TestCodespaces, TestCodex, TestDevin, TestGithub, TestGoogle, TestMicrosoft,
-    migrate, seed_codespaces_account, seed_other_user, seed_session, seed_user, test_config,
-    test_rooms, test_router_full,
+    TestXai, migrate, seed_codespaces_account, seed_other_user, seed_session, seed_user,
+    test_config, test_rooms, test_router_full,
 };
 use crate::vendors::Vendors;
+use crate::xai::XaiClient;
 use crate::{machines, sessions};
 
 const START: &str = "/v1/providers/codespaces/oauth/start";
@@ -65,6 +66,7 @@ async fn signed_in_with(
         Vendors::new(
             ClaudeClient::Fake(TestClaude),
             CodexClient::Fake(TestCodex::approved()),
+            XaiClient::Fake(TestXai::approved()),
             MicrosoftClient::Fake(TestMicrosoft::succeeding()),
             GoogleClient::Fake(TestGoogle::succeeding()),
             DevinClient::Fake(TestDevin),

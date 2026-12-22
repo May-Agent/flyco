@@ -1114,6 +1114,105 @@ export interface paths {
         patch: operations["flyco_api::memory::update_memory_node"];
         trace?: never;
     };
+    "/v1/model-accounts": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Lists the caller's linked model accounts.
+         * @description Lists the caller's linked model accounts.
+         *
+         *     Cost per call: one D1 query reading up to one row per supported
+         *     provider, and no KV, Durable Object, R2, write, or vendor subrequest.
+         *     Credentials are neither unsealed nor refreshed for a list response.
+         */
+        get: operations["flyco_api::model_accounts::list_model_accounts"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/model-accounts/oauth/{attempt_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Polls one model-account sign-in once.
+         * @description Polls one model-account sign-in once.
+         *
+         *     Cost per call: one KV read while pending, plus one KV write only when
+         *     a vendor's `slow_down` changes the interval; on the first approved or terminally
+         *     refused poll, one KV delete, plus one D1 write replacing the
+         *     provider row on approval; no Durable Object or R2 operation; one vendor
+         *     subrequest while pending and for xAI on approval, two for `OpenAI` on
+         *     approval (poll plus authorization-code redemption). An ordinary pending
+         *     response writes nothing; a `slow_down` is the only pending answer that does.
+         */
+        get: operations["flyco_api::model_accounts::poll_model_oauth"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/model-accounts/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /**
+         * Unlinks one model account owned by the caller.
+         * @description Unlinks one model account owned by the caller.
+         *
+         *     Cost per call: one D1 delete, and no KV, Durable Object, R2, or vendor
+         *     subrequest. There is no per-request write beyond the delete itself.
+         */
+        delete: operations["flyco_api::model_accounts::unlink_model_account"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/model-accounts/{provider}/oauth/start": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Begins a model-account device sign-in.
+         * @description Begins a model-account device sign-in.
+         *
+         *     Cost per call: one KV write with the vendor-stated expiry, no D1, Durable
+         *     Object, or R2 operation, and one vendor subrequest. The secret half of
+         *     the device authorization stays in KV and never reaches the browser.
+         */
+        post: operations["flyco_api::model_accounts::start_model_oauth"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/providers": {
         parameters: {
             query?: never;
@@ -5769,6 +5868,36 @@ export interface components {
             updated_at_unix: number;
         };
         /**
+         * @description A `ChatGPT` or Grok subscription the user has linked, as
+         *     `GET /v1/model-accounts` lists it.
+         *
+         *     No representation of an account carries its credential; the sealed grant
+         *     leaves the control plane only when it is provisioned for inference.
+         */
+        ModelAccountView: {
+            /**
+             * Format: int64
+             * @description When the current access token expires. The account itself does not
+             *     end here: its refresh token is redeemed at the point of use and the
+             *     rotated grant is persisted.
+             */
+            expires_at_unix: number;
+            /** @description Identifier. */
+            id: components["schemas"]["Uuid"];
+            /**
+             * @description Account name as the vendor reports it, or flyco's stable fallback
+             *     when the vendor exposes none.
+             */
+            label: string;
+            /**
+             * Format: int64
+             * @description When it was linked, seconds since the Unix epoch.
+             */
+            linked_at_unix: number;
+            /** @description Which vendor this subscription belongs to. */
+            provider: components["schemas"]["ModelProvider"];
+        };
+        /**
          * @description What a session runs on: a model and, optionally, an effort.
          *
          *     One value rather than two fields wherever a session's model is written,
@@ -5781,6 +5910,58 @@ export interface components {
             effort?: string | null;
             /** @description The model's [`id`](ModelOption::id). */
             model: string;
+        };
+        /**
+         * @description Body of a model-account OAuth poll that found the sign-in still waiting.
+         *
+         *     An approved sign-in answers `201` with the linked [`ModelAccountView`]
+         *     instead, so the two outcomes are told apart by the status code and never
+         *     by a nullable field.
+         */
+        ModelOauthPending: {
+            /**
+             * Format: int64
+             * @description Seconds to wait before polling again.
+             */
+            interval_seconds: number;
+            /** @enum {string} */
+            state: "pending";
+        };
+        /**
+         * @description Response of `POST /v1/model-accounts/{provider}/oauth/start`.
+         *
+         *     The half of the device authorization that redeems the grant — `OpenAI`'s
+         *     `device_auth_id` or xAI's `device_code` — never reaches the browser. It
+         *     remains in the control plane's key-value store beside the user who
+         *     started the attempt, and the opaque attempt id is all the browser holds.
+         */
+        ModelOauthStart: {
+            /** @description Names the device authorization this sign-in is polled against. */
+            attempt_id: components["schemas"]["Uuid"];
+            /**
+             * Format: int64
+             * @description When the device authorization stops being approvable, seconds since
+             *     the Unix epoch.
+             */
+            expires_at_unix: number;
+            /**
+             * Format: int64
+             * @description How long to wait between polls, as the vendor states it and never
+             *     below flyco's two-second browser-polling floor.
+             */
+            interval_seconds: number;
+            /**
+             * @description The one-time code the user types at
+             *     [`verification_url`](Self::verification_url).
+             */
+            user_code: string;
+            /** @description Where the user approves the code. */
+            verification_url: string;
+            /**
+             * @description The approval URL with the code already filled in, where the vendor
+             *     provides one.
+             */
+            verification_url_complete?: string | null;
         };
         /**
          * @description One model a harness can run a session on, as the harness itself lists it.
@@ -5830,6 +6011,11 @@ export interface components {
             /** @description What the picker shows, which is the harness's `displayName`. */
             label: string;
         };
+        /**
+         * @description The vendor a unified model account belongs to.
+         * @enum {string}
+         */
+        ModelProvider: "openai" | "xai";
         /**
          * @description Operating system family of a machine type.
          * @enum {string}
@@ -9819,6 +10005,178 @@ export interface operations {
                          * @description Last update as a unix timestamp in seconds.
                          */
                         updated_at_unix: number;
+                    };
+                };
+            };
+        };
+    };
+    "flyco_api::model_accounts::list_model_accounts": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        /**
+                         * Format: int64
+                         * @description When the current access token expires. The account itself does not
+                         *     end here: its refresh token is redeemed at the point of use and the
+                         *     rotated grant is persisted.
+                         */
+                        expires_at_unix: number;
+                        /** @description Identifier. */
+                        id: components["schemas"]["Uuid"];
+                        /**
+                         * @description Account name as the vendor reports it, or flyco's stable fallback
+                         *     when the vendor exposes none.
+                         */
+                        label: string;
+                        /**
+                         * Format: int64
+                         * @description When it was linked, seconds since the Unix epoch.
+                         */
+                        linked_at_unix: number;
+                        /** @description Which vendor this subscription belongs to. */
+                        provider: components["schemas"]["ModelProvider"];
+                    }[];
+                };
+            };
+        };
+    };
+    "flyco_api::model_accounts::poll_model_oauth": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                attempt_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Nobody has approved the code yet; ask again after `interval_seconds`. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        /**
+                         * Format: int64
+                         * @description Seconds to wait before polling again.
+                         */
+                        interval_seconds: number;
+                        /** @enum {string} */
+                        state: "pending";
+                    };
+                };
+            };
+            /** @description The resource that was created. */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        /**
+                         * Format: int64
+                         * @description When the current access token expires. The account itself does not
+                         *     end here: its refresh token is redeemed at the point of use and the
+                         *     rotated grant is persisted.
+                         */
+                        expires_at_unix: number;
+                        /** @description Identifier. */
+                        id: components["schemas"]["Uuid"];
+                        /**
+                         * @description Account name as the vendor reports it, or flyco's stable fallback
+                         *     when the vendor exposes none.
+                         */
+                        label: string;
+                        /**
+                         * Format: int64
+                         * @description When it was linked, seconds since the Unix epoch.
+                         */
+                        linked_at_unix: number;
+                        /** @description Which vendor this subscription belongs to. */
+                        provider: components["schemas"]["ModelProvider"];
+                    };
+                };
+            };
+        };
+    };
+    "flyco_api::model_accounts::unlink_model_account": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Done. There is nothing to return. */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    "flyco_api::model_accounts::start_model_oauth": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                provider: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        /** @description Names the device authorization this sign-in is polled against. */
+                        attempt_id: components["schemas"]["Uuid"];
+                        /**
+                         * Format: int64
+                         * @description When the device authorization stops being approvable, seconds since
+                         *     the Unix epoch.
+                         */
+                        expires_at_unix: number;
+                        /**
+                         * Format: int64
+                         * @description How long to wait between polls, as the vendor states it and never
+                         *     below flyco's two-second browser-polling floor.
+                         */
+                        interval_seconds: number;
+                        /**
+                         * @description The one-time code the user types at
+                         *     [`verification_url`](Self::verification_url).
+                         */
+                        user_code: string;
+                        /** @description Where the user approves the code. */
+                        verification_url: string;
+                        /**
+                         * @description The approval URL with the code already filled in, where the vendor
+                         *     provides one.
+                         */
+                        verification_url_complete?: string | null;
                     };
                 };
             };

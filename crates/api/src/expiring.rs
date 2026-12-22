@@ -29,13 +29,17 @@ use crate::clock::now_unix;
 /// minute.
 const STORE_TTL_FLOOR: Duration = Duration::from_secs(60);
 
-/// A stored value together with the moment it stops counting.
-#[derive(Debug, Serialize, serde::Deserialize)]
-struct Expiring<T> {
+/// A live entry and the deadline flyco stated for it.
+///
+/// Most callers need only the value, but a poll that rewrites part of one —
+/// an OAuth device flow folding `slow_down` into its interval — needs the
+/// deadline as well, since its lifetime must not become sliding.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
+pub struct Entry<T> {
     /// Seconds since the Unix epoch after which the entry is a miss.
-    expires_at_unix: u64,
+    pub expires_at_unix: u64,
     /// The payload.
-    value: T,
+    pub value: T,
 }
 
 /// How long the store is asked to keep an entry whose logical life is
@@ -54,12 +58,56 @@ pub async fn put<T>(kv: &Kv, key: &str, value: &T, ttl_seconds: u64) -> Result<(
 where
     T: Serialize + Sync,
 {
-    let bytes = serde_json::to_vec(&Expiring {
+    let bytes = serde_json::to_vec(&Entry {
         expires_at_unix: now_unix().saturating_add(ttl_seconds),
         value,
     })?;
 
     kv.put_with_ttl(key, &bytes, store_ttl(ttl_seconds)).await
+}
+
+/// Stores `value` under `key`, expiring at `expires_at_unix` exactly.
+///
+/// This is the write a poll makes after reading an entry it must not
+/// prolong: a TTL counted from the rewrite would make the lifetime slide a
+/// little on every poll. The store still receives at least
+/// [`STORE_TTL_FLOOR`]; the read-side deadline remains the exact one.
+///
+/// # Errors
+///
+/// Returns [`KvError`] if the value cannot be serialized or the store
+/// rejects the write.
+pub async fn put_at<T>(kv: &Kv, key: &str, value: &T, expires_at_unix: u64) -> Result<(), KvError>
+where
+    T: Serialize + Sync,
+{
+    let bytes = serde_json::to_vec(&Entry {
+        expires_at_unix,
+        value,
+    })?;
+
+    let ttl_seconds = expires_at_unix.saturating_sub(now_unix());
+    kv.put_with_ttl(key, &bytes, store_ttl(ttl_seconds)).await
+}
+
+/// Reads `key` with its deadline, treating an expired entry as absent.
+///
+/// # Errors
+///
+/// Returns [`KvError`] if the store fails or the stored bytes do not
+/// deserialize.
+pub async fn get_entry<T>(kv: &Kv, key: &str) -> Result<Option<Entry<T>>, KvError>
+where
+    T: DeserializeOwned,
+{
+    let Some(entry) = kv.get_json::<Entry<T>>(key).await? else {
+        return Ok(None);
+    };
+
+    if entry.expires_at_unix <= now_unix() {
+        return Ok(None);
+    }
+    Ok(Some(entry))
 }
 
 /// Reads `key`, treating an expired entry as absent.
@@ -72,14 +120,7 @@ pub async fn get<T>(kv: &Kv, key: &str) -> Result<Option<T>, KvError>
 where
     T: DeserializeOwned,
 {
-    let Some(entry) = kv.get_json::<Expiring<T>>(key).await? else {
-        return Ok(None);
-    };
-
-    if entry.expires_at_unix <= now_unix() {
-        return Ok(None);
-    }
-    Ok(Some(entry.value))
+    Ok(get_entry::<T>(kv, key).await?.map(|entry| entry.value))
 }
 
 /// Reads `key` and deletes it, whether or not it had expired.
@@ -110,7 +151,7 @@ mod tests {
     use skyzen_services::kv::{KeyValueStore, KvError, KvListOptions, KvListResult};
     use skyzen_test::mock::InMemoryKv;
 
-    use super::{STORE_TTL_FLOOR, get, put, store_ttl, take};
+    use super::{STORE_TTL_FLOOR, get, get_entry, put, put_at, store_ttl, take};
 
     /// An [`InMemoryKv`] that reports the expiry every write asked for.
     ///
@@ -199,6 +240,43 @@ mod tests {
         let kv = store();
         put(&kv, "k", &"v".to_owned(), 0).await.expect("put");
         assert!(get::<String>(&kv, "k").await.expect("get").is_none());
+    }
+
+    #[skyzen::test]
+    async fn a_live_entry_reads_back_with_the_deadline_it_was_given() {
+        let kv = store();
+        let before = crate::clock::now_unix();
+        put(&kv, "k", &"v".to_owned(), 600).await.expect("put");
+
+        let entry = get_entry::<String>(&kv, "k")
+            .await
+            .expect("get")
+            .expect("a live entry");
+        assert_eq!(entry.value, "v");
+        assert!(
+            entry.expires_at_unix >= before + 600
+                && entry.expires_at_unix <= crate::clock::now_unix() + 600,
+            "the deadline is the one the write stated"
+        );
+    }
+
+    #[skyzen::test]
+    async fn a_rewrite_at_a_deadline_keeps_that_exact_deadline() {
+        let (kv, recorded) = RecordingKv::recording_store();
+        let deadline = crate::clock::now_unix() + 30;
+        put_at(&kv, "k", &"v".to_owned(), deadline)
+            .await
+            .expect("put at a deadline");
+
+        let entry = get_entry::<String>(&kv, "k")
+            .await
+            .expect("get")
+            .expect("a live entry");
+        assert_eq!(entry.expires_at_unix, deadline);
+        assert_eq!(
+            recorded.try_recv().expect("one write"),
+            Some(STORE_TTL_FLOOR)
+        );
     }
 
     #[skyzen::test]

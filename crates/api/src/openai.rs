@@ -78,6 +78,13 @@ pub const DEVICE_AUTH_SETTINGS_URL: &str = "https://chatgpt.com/#settings/Securi
 /// instead: a missing or zero interval becomes this.
 pub const DEFAULT_POLL_INTERVAL_SECONDS: u64 = 5;
 
+/// The shortest interval flyco will report, whatever `OpenAI` states.
+///
+/// The browser polls the control plane, whose every request is quota; a
+/// vendor answer under flyco's own two-second floor is therefore raised to
+/// it. Polling less often than the vendor asks is always permitted.
+pub const MIN_POLL_INTERVAL_SECONDS: u64 = 2;
+
 /// One device authorization, as `OpenAI` creates it.
 #[derive(Clone, Deserialize)]
 pub struct DeviceAuth {
@@ -105,13 +112,17 @@ impl DeviceAuth {
     #[must_use]
     pub fn interval_seconds(&self) -> u64 {
         match self.interval {
-            Some(Interval::Seconds(seconds)) if seconds > 0 => seconds,
+            Some(Interval::Seconds(seconds)) if seconds > 0 => {
+                seconds.max(MIN_POLL_INTERVAL_SECONDS)
+            }
             Some(Interval::Text(ref text)) => text
                 .trim()
                 .parse::<u64>()
                 .ok()
                 .filter(|seconds| *seconds > 0)
-                .unwrap_or(DEFAULT_POLL_INTERVAL_SECONDS),
+                .map_or(DEFAULT_POLL_INTERVAL_SECONDS, |seconds| {
+                    seconds.max(MIN_POLL_INTERVAL_SECONDS)
+                }),
             _ => DEFAULT_POLL_INTERVAL_SECONDS,
         }
     }
@@ -378,10 +389,20 @@ fn claims<T: serde::de::DeserializeOwned>(jwt: &str) -> Result<T, OpenAiError> {
     crate::jwt::claims(jwt).map_err(|error| OpenAiError::Malformed(error.detail()))
 }
 
+/// The `error` code an OAuth error document carries. `OpenAI` sends it
+/// flat (`"authorization_pending"`) or nested (`{"code": "…"}`) depending
+/// on the endpoint.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+enum ErrorCode {
+    Flat(String),
+    Nested { code: String },
+}
+
 /// The OAuth error document a refusal carries.
 #[derive(Debug, Clone, Deserialize)]
 struct OauthError {
-    error: String,
+    error: ErrorCode,
     error_description: Option<String>,
 }
 
@@ -520,7 +541,9 @@ fn refusal(response: &HttpResponse) -> OpenAiError {
             description: failure
                 .error_description
                 .unwrap_or_else(|| "no description".to_owned()),
-            code: failure.error,
+            code: match failure.error {
+                ErrorCode::Flat(code) | ErrorCode::Nested { code } => code,
+            },
         },
     )
 }
@@ -577,7 +600,17 @@ pub async fn poll_device_code_over<T: HttpTransport>(
     if matches!(response.status, 403 | 404) {
         return Ok(DevicePoll::Pending);
     }
-    Err(refusal(&response))
+    match refusal(&response) {
+        OpenAiError::Rejected { code, .. }
+            if matches!(
+                code.as_str(),
+                "authorization_pending" | "deviceauth_authorization_pending"
+            ) =>
+        {
+            Ok(DevicePoll::Pending)
+        }
+        error => Err(error),
+    }
 }
 
 /// Performs one token exchange over any transport.
@@ -726,8 +759,8 @@ mod tests {
     use flyco_provider::testing::RecordedTransport;
 
     use super::{
-        DEFAULT_POLL_INTERVAL_SECONDS, DevicePoll, Grant, OpenAiError, REDIRECT_URI, TokenRequest,
-        exchange_over, poll_device_code_over, request_user_code_over,
+        DEFAULT_POLL_INTERVAL_SECONDS, DevicePoll, Grant, MIN_POLL_INTERVAL_SECONDS, OpenAiError,
+        REDIRECT_URI, TokenRequest, exchange_over, poll_device_code_over, request_user_code_over,
     };
 
     /// A device authorization as `OpenAI` creates one.
@@ -797,9 +830,14 @@ mod tests {
         let transport = RecordedTransport::new(vec![
             HttpResponse::new(403, PENDING_BODY),
             HttpResponse::new(404, PENDING_BODY),
+            HttpResponse::new(400, PENDING_BODY),
+            HttpResponse::new(
+                400,
+                r#"{"error":{"code":"deviceauth_authorization_pending"}}"#,
+            ),
         ]);
 
-        for _ in 0..2 {
+        for _ in 0..4 {
             let poll = poll_device_code_over(&transport, "devauth", "FLYC-8QK2")
                 .await
                 .expect("a poll of an outstanding authorization");
@@ -999,6 +1037,20 @@ mod tests {
             .await
             .expect("create a device authorization");
         assert_eq!(device.interval_seconds(), DEFAULT_POLL_INTERVAL_SECONDS);
+    }
+
+    #[skyzen::test]
+    async fn a_vendor_interval_under_the_browser_floor_is_raised() {
+        for body in [
+            "{\"device_auth_id\":\"d\",\"user_code\":\"C\",\"interval\":1}",
+            "{\"device_auth_id\":\"d\",\"user_code\":\"C\",\"interval\":\"1\"}",
+        ] {
+            let transport = RecordedTransport::new(vec![HttpResponse::new(200, body)]);
+            let device = request_user_code_over(&transport, "app_client")
+                .await
+                .expect("create a device authorization");
+            assert_eq!(device.interval_seconds(), MIN_POLL_INTERVAL_SECONDS);
+        }
     }
 
     #[test]

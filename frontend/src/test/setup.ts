@@ -219,6 +219,9 @@ function mockFetch(input: string | URL | Request, init?: RequestInit): Promise<R
       }),
     );
   }
+  if (method === "GET" && path === "/v1/model-accounts") {
+    return Promise.resolve(jsonResponse([]));
+  }
   if (method === "GET" && path === "/v1/providers") {
     return Promise.resolve(jsonResponse([]));
   }

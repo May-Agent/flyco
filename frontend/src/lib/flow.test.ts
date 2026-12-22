@@ -3,12 +3,13 @@
  * list, the shortcuts, the conditional pages, and `Back` keeping answers.
  */
 import { describe, expect, it } from "vitest";
-import type { HarnessAccountView, ProviderBonusHint } from "../api/client";
+import type { HarnessAccountView, ModelAccountView, ProviderBonusHint } from "../api/client";
 import {
   advance,
   back,
   currentPage,
   finishLink,
+  finishModelLink,
   isFinished,
   linkedAgents,
   pagesFor,
@@ -37,6 +38,14 @@ const CODEX: HarnessAccountView = {
   expires_at_unix: null,
   models: [],
   usage: { state: "unmetered" as const },
+};
+
+const CHATGPT: ModelAccountView = {
+  id: "model-1",
+  provider: "openai",
+  label: "me@lexo.cool",
+  linked_at_unix: 1_787_000_000,
+  expires_at_unix: 1_787_003_600,
 };
 
 const AZURE_STUDENTS: ProviderBonusHint = {
@@ -89,6 +98,39 @@ describe("pagesFor", () => {
   it("refuses an agent stage with no agent to link", () => {
     expect(() => startFlow({ stages: ["agent"], agents: [] })).toThrow(
       /at least one agent/,
+    );
+  });
+
+  it("keeps the model stage one list page until one vendor is being linked", () => {
+    const list = startFlow({ stages: ["model"] });
+    expect(ids(list)).toEqual(["models"]);
+
+    const signIn = advance(list, { linkingModel: "xai" });
+    expect(ids(signIn)).toEqual(["models", "model-sign-in"]);
+    expect(currentPage(signIn)).toEqual({ id: "model-sign-in", provider: "xai" });
+    expect(currentPage(back(signIn)).id).toBe("models");
+  });
+
+  it("returns to the models list when a vendor links, and finishes a one-vendor flow", () => {
+    const signIn = advance(startFlow({ stages: ["model"] }), {
+      linkingModel: "openai",
+    });
+    const linked = finishModelLink(signIn, "openai", CHATGPT);
+    expect(ids(linked)).toEqual(["models"]);
+    expect(currentPage(linked).id).toBe("models");
+    expect(linked.answers.models.openai).toEqual(CHATGPT);
+
+    const single = finishModelLink(
+      startFlow({ stages: ["model"], models: ["openai"] }),
+      "openai",
+      CHATGPT,
+    );
+    expect(isFinished(single)).toBe(true);
+  });
+
+  it("refuses a model stage with no vendor to link", () => {
+    expect(() => startFlow({ stages: ["model"], models: [] })).toThrow(
+      /at least one vendor/,
     );
   });
 

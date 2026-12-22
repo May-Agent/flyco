@@ -9,7 +9,12 @@
  * path: there is nowhere in a `PageView` to put a second one.
  */
 import type { JSX } from "solid-js";
-import type { HarnessAccountView, HarnessKind } from "../../api/client";
+import type {
+  HarnessAccountView,
+  HarnessKind,
+  ModelAccountView,
+  ModelProvider,
+} from "../../api/client";
 import type { FlowAnswers, FlowState, Page } from "../../lib/flow";
 
 /** The footer button, as the page describes it on every render. */
@@ -46,6 +51,11 @@ export interface PageProps<P extends Page> {
    * opened for this one agent.
    */
   readonly linked: (agent: HarnessKind, account: HarnessAccountView) => void;
+  /**
+   * A model subscription got linked: returns to the models list, or finishes
+   * a flow opened for this one vendor.
+   */
+  readonly linkedModel: (provider: ModelProvider, account: ModelAccountView) => void;
 }
 
 export interface PageView {

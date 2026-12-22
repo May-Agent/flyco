@@ -1,0 +1,12 @@
+<!--
+  xAI logomark.
+
+  Taken from the public-domain simple-geometric-shapes rendering of the xAI
+  mark at commons.wikimedia.org/wiki/File:XAI-Logo.svg, converted from its
+  polygons to paths and recoloured to `currentColor`: this system has no
+  accent colour and a logomark inherits the ink of the row it sits in.
+  simple-icons does not yet ship this mark, which is why it is a checked-in
+  asset rather than a package import. The logo itself remains the trademark
+  of its owner and is used here to identify their service.
+-->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 466.04 516.93" fill="currentColor" role="img"><path d="M0.12 182.71 L234.14 516.92 L338.15 516.92 L104.13 182.71 Z"/><path d="M0 516.92 L104.08 516.92 L156.08 442.67 L104.04 368.34 Z"/><path d="M466.04 0 L361.96 0 L182.1 256.86 L234.15 331.18 Z"/><path d="M380.78 516.92 L466.04 516.92 L466.04 37.16 L380.78 158.92 Z"/></svg>

@@ -32,9 +32,10 @@ use crate::testing::{
     AZURE_APP_CLIENT_SECRET, AZURE_CLIENT_ID, AZURE_SUBSCRIPTION_ID, AZURE_SUBSCRIPTION_NAME,
     CLOUD_CODE, GCP_ACCOUNT, GCP_PROJECT_ID, GCP_PROJECT_NAME, GCP_SERVICE_ACCOUNT_JSON,
     GOOGLE_CLIENT_ID, REDIRECT_URI, TestClaude, TestCodex, TestDevin, TestGithub, TestGoogle,
-    TestMicrosoft, migrate, seed_other_user, seed_user, test_router_with,
+    TestMicrosoft, TestXai, migrate, seed_other_user, seed_user, test_router_with,
 };
 use crate::vendors::Vendors;
+use crate::xai::XaiClient;
 
 const AZURE_START: &str = "/v1/providers/azure/oauth/start";
 const GCP_START: &str = "/v1/providers/gcp/oauth/start";
@@ -76,6 +77,7 @@ async fn signed_in_with(
         Vendors::new(
             ClaudeClient::Fake(TestClaude),
             CodexClient::Fake(TestCodex::approved()),
+            XaiClient::Fake(TestXai::approved()),
             MicrosoftClient::Fake(microsoft),
             GoogleClient::Fake(google),
             DevinClient::Fake(TestDevin),

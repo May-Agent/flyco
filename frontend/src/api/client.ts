@@ -88,6 +88,9 @@ export type OsFamily = Schemas["OsFamily"];
 export type Runtime = Schemas["Runtime"];
 export type FreeGrant = Schemas["FreeGrant"];
 export type HarnessAccountView = Schemas["HarnessAccountView"];
+export type ModelProvider = Schemas["ModelProvider"];
+export type ModelAccountView = Schemas["ModelAccountView"];
+export type ModelOauthStart = Schemas["ModelOauthStart"];
 export type HarnessCredentialInput = Schemas["HarnessCredentialInput"];
 export type ClaudeOauthStart = Schemas["ClaudeOauthStart"];
 export type CodexOauthStart = Schemas["CodexOauthStart"];
@@ -1003,6 +1006,64 @@ export async function pollCodexOauth(
     return { state: "linked", account };
   }
   return { state: "pending" };
+}
+
+
+// --- /v1/model-accounts ----------------------------------------------------
+
+/** Lists the caller's unified ChatGPT and Grok accounts. */
+export function listModelAccounts(): Promise<
+  JsonResponse<"flyco_api::model_accounts::list_model_accounts", 200>
+> {
+  return requestJson("GET", "/v1/model-accounts");
+}
+
+/** Unlinks one unified model account. */
+export function unlinkModelAccount(id: ModelAccountView["id"]): Promise<void> {
+  return requestVoid("DELETE", apiPath`/v1/model-accounts/${id}`);
+}
+
+/**
+ * Begins a unified model-account sign-in.
+ *
+ * What comes back is what the vendor's device flow prints — a one-time
+ * code, the page to type it on, and how often to ask whether it has been
+ * approved. The half that redeems the grant stays in the control plane.
+ */
+export function startModelOauth(
+  provider: ModelProvider,
+): Promise<JsonResponse<"flyco_api::model_accounts::start_model_oauth", 200>> {
+  return requestJson("POST", apiPath`/v1/model-accounts/${provider}/oauth/start`);
+}
+
+/** How far one poll of a model-account sign-in got. */
+export type ModelOauthProgress =
+  | { state: "pending"; intervalSeconds: number }
+  | { state: "linked"; account: ModelAccountView };
+
+/**
+ * Asks once whether the user has approved the code yet.
+ *
+ * The two outcomes are told apart by the status code — `200` is still
+ * waiting, `201` created the account — so this reads the status rather than
+ * guessing from the shape of the body.
+ */
+export async function pollModelOauth(
+  attemptId: ModelOauthStart["attempt_id"],
+): Promise<ModelOauthProgress> {
+  const response = await send("GET", apiPath`/v1/model-accounts/oauth/${attemptId}`);
+  if (response.status === 201) {
+    const account = (await response.json()) as JsonResponse<
+      "flyco_api::model_accounts::poll_model_oauth",
+      201
+    >;
+    return { state: "linked", account };
+  }
+  const pending = (await response.json()) as JsonResponse<
+    "flyco_api::model_accounts::poll_model_oauth",
+    200
+  >;
+  return { state: "pending", intervalSeconds: pending.interval_seconds };
 }
 
 /**

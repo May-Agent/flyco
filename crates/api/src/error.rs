@@ -19,6 +19,7 @@ use crate::google::GoogleError;
 use crate::microsoft::MicrosoftError;
 use crate::openai::{DEVICE_AUTH_SETTINGS_URL, OpenAiError};
 use crate::problem::{self, Challenge};
+use crate::xai::XaiError;
 
 /// Detail returned for any failure that is flyco's fault rather than the
 /// caller's.
@@ -268,6 +269,14 @@ pub enum ApiError {
     #[error("harness account not found", status = StatusCode::NOT_FOUND)]
     HarnessAccountNotFound,
 
+    /// The unified model account does not exist, or belongs to somebody else.
+    #[error("model account not found", status = StatusCode::NOT_FOUND)]
+    ModelAccountNotFound,
+
+    /// The path named a model vendor flyco does not support.
+    #[error("model provider not found", status = StatusCode::NOT_FOUND)]
+    ModelProviderNotFound,
+
     /// Unlinking would leave running sessions with no credential to renew.
     ///
     /// The account is what a session's daemon refreshes its token against,
@@ -355,6 +364,47 @@ pub enum ApiError {
     #[error("OpenAI refused this Codex sign-in: {reason}", status = StatusCode::UNPROCESSABLE_ENTITY)]
     CodexOauthRejected {
         /// `OpenAI`'s own error code and description.
+        reason: String,
+    },
+
+    /// The model-account sign-in this poll names is unknown, already
+    /// completed, past the device authorization's lifetime, or another user's.
+    ///
+    /// One variant for all four, for the same reason
+    /// [`CodexOauthAttemptExpired`](Self::CodexOauthAttemptExpired) is one:
+    /// the attempt id is the only thing that names an attempt, and telling a
+    /// caller which of the four theirs is would be a free oracle over
+    /// somebody else's sign-in.
+    #[error(
+        "this model account sign-in has expired or was already completed; start it again",
+        status = StatusCode::BAD_REQUEST
+    )]
+    ModelOauthAttemptExpired,
+
+    /// `OpenAI` will not start a device sign-in for this `ChatGPT` account.
+    ///
+    /// Separate from [`CodexDeviceAuthDisabled`](Self::CodexDeviceAuthDisabled)
+    /// because the account being linked here is harness-independent; the fix
+    /// and status are the same.
+    #[error(
+        "OpenAI will not start a device sign-in for this ChatGPT account. Turn on device code \
+         authorization in your ChatGPT security settings at {settings_url} — on a workspace \
+         account a workspace admin does it — and try again.",
+        status = StatusCode::CONFLICT
+    )]
+    ModelOauthDeviceAuthDisabled {
+        /// Where the switch is, so the problem document carries the fix
+        /// rather than describing it.
+        settings_url: &'static str,
+    },
+
+    /// The model vendor refused the grant, and said why when it would.
+    #[error(
+        "the model vendor refused the grant: {reason}",
+        status = StatusCode::UNPROCESSABLE_ENTITY
+    )]
+    ModelOauthRejected {
+        /// The vendor's own reason, when it stated one.
         reason: String,
     },
 
@@ -1501,6 +1551,13 @@ pub enum ApiError {
     #[error("OpenAI call failed: {0}", status = StatusCode::BAD_GATEWAY)]
     OpenAi(OpenAiError),
 
+    /// xAI could not answer, or answered with something flyco cannot use.
+    /// Refusals the user can act on are
+    /// [`ModelOauthRejected`](Self::ModelOauthRejected) instead; this variant
+    /// is the outage side of the same split [`OpenAi`](Self::OpenAi) is.
+    #[error("xAI call failed: {0}", status = StatusCode::BAD_GATEWAY)]
+    Xai(XaiError),
+
     /// Microsoft could not be reached, or answered with something flyco
     /// cannot interpret.
     ///
@@ -1632,6 +1689,25 @@ impl From<OpenAiError> for ApiError {
     }
 }
 
+/// Sorts an xAI failure into what the user can fix and what they can only
+/// wait out, the same split [`From<OpenAiError>`](ApiError::from) makes.
+impl From<XaiError> for ApiError {
+    fn from(error: XaiError) -> Self {
+        match error {
+            XaiError::Denied => Self::ModelOauthRejected {
+                reason: "the sign-in was declined".to_owned(),
+            },
+            XaiError::Expired => Self::ModelOauthRejected {
+                reason: "the device authorization expired".to_owned(),
+            },
+            rejected @ XaiError::Rejected { .. } => Self::ModelOauthRejected {
+                reason: rejected.to_string(),
+            },
+            unavailable => Self::Xai(unavailable),
+        }
+    }
+}
+
 /// Sorts a Microsoft failure into what the caller can act on and what they
 /// can only wait out.
 ///
@@ -1735,6 +1811,8 @@ impl ApiError {
             Self::InvalidProviderAccountUpdate(_) => "invalid-provider-account-update",
             Self::InvalidHarnessCredential(_) => "invalid-harness-credential",
             Self::HarnessAccountNotFound => "harness-account-not-found",
+            Self::ModelAccountNotFound => "model-account-not-found",
+            Self::ModelProviderNotFound => "model-provider-not-found",
             Self::HarnessAccountInUse { .. } => "harness-account-in-use",
             Self::ClaudeOauthAttemptExpired => "claude-oauth-attempt-expired",
             Self::ClaudeOauthStateMismatch => "claude-oauth-state-mismatch",
@@ -1744,6 +1822,10 @@ impl ApiError {
             Self::CodexDeviceAuthDisabled { .. } => "codex-device-auth-disabled",
             Self::CodexOauthRejected { .. } => "codex-oauth-rejected",
             Self::OpenAi(_) => "openai-unavailable",
+            Self::ModelOauthAttemptExpired => "model-oauth-attempt-expired",
+            Self::ModelOauthDeviceAuthDisabled { .. } => "model-oauth-device-auth-disabled",
+            Self::ModelOauthRejected { .. } => "model-oauth-rejected",
+            Self::Xai(_) => "xai-unavailable",
             Self::DevinOauthAttemptExpired => "devin-oauth-attempt-expired",
             Self::DevinOauthRejected { .. } => "devin-oauth-rejected",
             Self::ProviderOauthAttemptExpired => "provider-oauth-attempt-expired",

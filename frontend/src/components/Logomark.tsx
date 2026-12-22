@@ -21,6 +21,7 @@ import awsAsset from "../assets/logos/aws.svg?raw";
 import azureAsset from "../assets/logos/azure.svg?raw";
 import devinAsset from "../assets/logos/devin.svg?raw";
 import openaiAsset from "../assets/logos/openai.svg?raw";
+import xaiAsset from "../assets/logos/xai.svg?raw";
 import styles from "./Logomark.module.css";
 
 /** One vendor mark: what it is, the box it is drawn in, and its geometry. */
@@ -72,6 +73,7 @@ export const FLYCO_MARK: Mark = {
 export const GITHUB_MARK: Mark = iconMark(siGithub);
 export const ANTHROPIC_MARK: Mark = iconMark(siAnthropic);
 export const OPENAI_MARK: Mark = assetMark("OpenAI", openaiAsset);
+export const XAI_MARK: Mark = assetMark("xAI", xaiAsset);
 export const DEVIN_MARK: Mark = assetMark("Devin", devinAsset);
 export const ANTIGRAVITY_MARK: Mark = {
   ...iconMark(siGooglegemini),
