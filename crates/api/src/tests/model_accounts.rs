@@ -9,7 +9,10 @@
 //! sees it, and refresh-on-use rotates it behind the same compare-and-swap
 //! rule harness credentials use.
 
-use flyco_core::{ModelAccountView, ModelOauthPending, ModelOauthStart, ModelProvider, Problem};
+use flyco_core::{
+    ModelAccess, ModelAccessRequest, ModelAccountView, ModelOauthPending, ModelOauthStart,
+    ModelProvider, Problem, SessionState,
+};
 use skyzen::routing::Router;
 use skyzen::sql;
 use skyzen_services::{Db, Kv, Queue};
@@ -800,4 +803,295 @@ async fn a_refused_grok_renewal_is_a_model_account_refusal(_ctx: TestContext, db
         error,
         ApiError::ModelOauthRejected { ref reason } if reason.contains("invalid_grant")
     ));
+}
+
+/// An expiry that puts a seeded grant safely outside the renewal window,
+/// so a read never contacts the vendor.
+fn fresh_expiry() -> u64 {
+    now_unix() + crate::harness_accounts::REFRESH_WINDOW_SECONDS + 3600
+}
+
+/// A session bound to the user's linked account for `provider`, plus the
+/// `fd_` token that speaks for it — the two facts the endpoint scopes by.
+async fn bound_daemon(
+    db: &Db,
+    user: &flyco_core::CurrentUser,
+    provider: ModelProvider,
+) -> (flyco_core::SessionId, String) {
+    let session = crate::testing::seed_session(db, user).await;
+    let daemon = crate::daemon_tokens::issue(db, user.id, session)
+        .await
+        .expect("pair a daemon")
+        .token;
+    let user_id = user.id;
+    let model = match provider {
+        ModelProvider::OpenAi => "gpt-5.2",
+        ModelProvider::Xai => "grok-4",
+    };
+    sql!(
+        db,
+        "UPDATE sessions SET \
+         model_account_id = (SELECT id FROM model_accounts \
+             WHERE user_id = {user_id} AND provider = {provider}), \
+         model = {model} WHERE id = {session}"
+    )
+    .execute()
+    .await
+    .expect("bind the model account");
+    (session, daemon)
+}
+
+/// The daemon endpoint, as the model-access tests all call it.
+async fn ask_model_access(
+    client: &TestClient<Router>,
+    session: flyco_core::SessionId,
+    daemon: &str,
+    rejected_version: Option<String>,
+) -> skyzen_test::TestResponse {
+    client
+        .post(&format!("/v1/sessions/{session}/model-access"))
+        .bearer(daemon)
+        .json(&ModelAccessRequest { rejected_version })
+        .send()
+        .await
+}
+
+#[skyzen::test]
+async fn a_sessions_daemon_gets_the_credential_and_nothing_else(ctx: TestContext, kv: Kv, db: Db) {
+    let (client, user, _token) =
+        signed_in_with(&ctx, &kv, &db, TestCodex::approved(), TestXai::approved()).await;
+    let expiry = fresh_expiry();
+    seed_openai_account(&db, user.id, expiry).await;
+    seed_xai_account(&db, user.id, expiry).await;
+
+    for (provider, model, access_token, account_id) in [
+        (
+            ModelProvider::OpenAi,
+            "gpt-5.2",
+            CODEX_ACCESS_TOKEN,
+            Some(CODEX_ACCOUNT_ID),
+        ),
+        (ModelProvider::Xai, "grok-4", XAI_ACCESS_TOKEN, None),
+    ] {
+        let (session, daemon) = bound_daemon(&db, &user, provider).await;
+        let response = ask_model_access(&client, session, &daemon, None).await;
+        response.assert_status(200);
+        response.assert_header("cache-control", "no-store");
+        // The sealed halves and the storage detail never leave the row.
+        let body = response.body_text();
+        assert!(!body.contains("id_token"), "{body}");
+        assert!(!body.contains("refresh_token"), "{body}");
+        assert!(!body.contains("credential_enc"), "{body}");
+
+        let access: ModelAccess = response.json();
+        assert_eq!(access.provider, provider);
+        assert_eq!(access.model, model);
+        assert_eq!(access.access_token, access_token);
+        assert_eq!(access.account_id.as_deref(), account_id);
+        assert_eq!(access.expires_at_unix, expiry);
+        assert_eq!(access.version, crate::crypto::token_hash(access_token));
+
+        // A debug-formatted access is a log line: it carries no token at all.
+        let debug = format!("{access:?}");
+        assert!(!debug.contains(access_token), "{debug}");
+        assert!(!debug.contains("access_token"), "{debug}");
+    }
+}
+
+#[skyzen::test]
+async fn model_access_answers_only_the_sessions_own_daemon(ctx: TestContext, kv: Kv, db: Db) {
+    let (client, user, token) =
+        signed_in_with(&ctx, &kv, &db, TestCodex::approved(), TestXai::approved()).await;
+    seed_xai_account(&db, user.id, fresh_expiry()).await;
+    let (session, _daemon) = bound_daemon(&db, &user, ModelProvider::Xai).await;
+
+    // A user session token is not an `fd_` credential.
+    ask_model_access(&client, session, &token, None)
+        .await
+        .assert_status(401);
+
+    // A daemon token minted for another session does not match this one.
+    let other = crate::testing::seed_session(&db, &user).await;
+    let foreign = crate::daemon_tokens::issue(&db, user.id, other)
+        .await
+        .expect("pair a daemon")
+        .token;
+    ask_model_access(&client, session, &foreign, None)
+        .await
+        .assert_status(401);
+}
+
+#[skyzen::test]
+async fn model_access_answers_only_a_bound_live_session(ctx: TestContext, kv: Kv, db: Db) {
+    let (client, user, _token) =
+        signed_in_with(&ctx, &kv, &db, TestCodex::approved(), TestXai::approved()).await;
+    seed_xai_account(&db, user.id, fresh_expiry()).await;
+
+    // A session that never selected a model account.
+    let unbound = crate::testing::seed_session(&db, &user).await;
+    let daemon = crate::daemon_tokens::issue(&db, user.id, unbound)
+        .await
+        .expect("pair a daemon")
+        .token;
+    ask_model_access(&client, unbound, &daemon, None)
+        .await
+        .assert_status(404);
+
+    // A session bound to an account of another user's: nothing writes this
+    // binding, and the join is what refuses it.
+    let other = seed_other_user(&db).await;
+    seed_xai_account(&db, other.id, fresh_expiry()).await;
+    let crossed = crate::testing::seed_session(&db, &user).await;
+    let provider = ModelProvider::Xai;
+    sql!(
+        db,
+        "UPDATE sessions SET \
+         model_account_id = (SELECT id FROM model_accounts \
+             WHERE user_id = {other.id} AND provider = {provider}), \
+         model = 'grok-4' WHERE id = {crossed}"
+    )
+    .execute()
+    .await
+    .expect("bind somebody else's account");
+    let daemon = crate::daemon_tokens::issue(&db, user.id, crossed)
+        .await
+        .expect("pair a daemon")
+        .token;
+    ask_model_access(&client, crossed, &daemon, None)
+        .await
+        .assert_status(404);
+
+    // An archived session keeps its selection on the row, but the endpoint
+    // answers only live ones.
+    let (session, daemon) = bound_daemon(&db, &user, ModelProvider::Xai).await;
+    let archived = SessionState::Archived;
+    sql!(
+        db,
+        "UPDATE sessions SET state = {archived} WHERE id = {session}"
+    )
+    .execute()
+    .await
+    .expect("archive the session");
+    ask_model_access(&client, session, &daemon, None)
+        .await
+        .assert_status(404);
+}
+
+#[skyzen::test]
+async fn unlinking_an_account_a_session_runs_on_is_refused(ctx: TestContext, kv: Kv, db: Db) {
+    let (client, user, token) =
+        signed_in_with(&ctx, &kv, &db, TestCodex::approved(), TestXai::approved()).await;
+    seed_xai_account(&db, user.id, fresh_expiry()).await;
+    let (session, _daemon) = bound_daemon(&db, &user, ModelProvider::Xai).await;
+    let accounts: Vec<ModelAccountView> = client
+        .get("/v1/model-accounts")
+        .bearer(&token)
+        .send()
+        .await
+        .json();
+
+    let refused = client
+        .delete(&format!("/v1/model-accounts/{}", accounts[0].id))
+        .bearer(&token)
+        .send()
+        .await;
+    refused.assert_status(409);
+    let problem = refused.json::<Problem>();
+    assert_eq!(
+        problem.kind,
+        "https://flyco.dev/problems/model-account-in-use"
+    );
+    assert_eq!(problem.extensions.active_sessions, Some(1));
+
+    // The selection survives archiving, so the unlink only succeeds once
+    // nothing live can still run on the grant.
+    let archived = SessionState::Archived;
+    sql!(
+        db,
+        "UPDATE sessions SET state = {archived} WHERE id = {session}"
+    )
+    .execute()
+    .await
+    .expect("archive the session");
+    client
+        .delete(&format!("/v1/model-accounts/{}", accounts[0].id))
+        .bearer(&token)
+        .send()
+        .await
+        .assert_status(204);
+}
+
+#[skyzen::test]
+async fn a_rejected_version_rotates_the_grant_once(ctx: TestContext, kv: Kv, db: Db) {
+    let (client, user, _token) =
+        signed_in_with(&ctx, &kv, &db, TestCodex::approved(), TestXai::approved()).await;
+    seed_openai_account(&db, user.id, fresh_expiry()).await;
+    let (session, daemon) = bound_daemon(&db, &user, ModelProvider::OpenAi).await;
+
+    // The vendor's 401 names the credential it refused; the daemon reports
+    // that version and gets the rotation.
+    let rejected = crate::crypto::token_hash(CODEX_ACCESS_TOKEN);
+    let rotated: ModelAccess = ask_model_access(&client, session, &daemon, Some(rejected.clone()))
+        .await
+        .json();
+    assert_eq!(rotated.access_token, CODEX_RENEWED_ACCESS_TOKEN);
+    assert_eq!(
+        rotated.expires_at_unix,
+        crate::testing::CODEX_RENEWED_TOKEN_EXPIRY
+    );
+
+    // The same rejection arriving late names a credential already rotated
+    // by somebody else — the stored winner answers it, so the refresh
+    // token is redeemed once. A second redemption would have made the
+    // fixture vendor refuse, because the stored refresh token is the
+    // renewed one.
+    let again: ModelAccess = ask_model_access(&client, session, &daemon, Some(rejected))
+        .await
+        .json();
+    assert_eq!(again.access_token, CODEX_RENEWED_ACCESS_TOKEN);
+    assert_eq!(again.version, rotated.version);
+}
+
+#[skyzen::test]
+async fn a_held_refresh_lease_is_busy_until_it_lapses(ctx: TestContext, kv: Kv, db: Db) {
+    let (client, user, _token) =
+        signed_in_with(&ctx, &kv, &db, TestCodex::approved(), TestXai::approved()).await;
+    seed_openai_account(&db, user.id, now_unix() + 60).await;
+    let (session, daemon) = bound_daemon(&db, &user, ModelProvider::OpenAi).await;
+
+    // Somebody else's renewal is in flight: the daemon waits out the lease
+    // and asks again, never racing the single-use refresh token.
+    let user_id = user.id;
+    let held_until = now_unix() + 120;
+    sql!(
+        db,
+        "UPDATE model_accounts SET refresh_until_unix = {held_until} \
+         WHERE user_id = {user_id}"
+    )
+    .execute()
+    .await
+    .expect("hold the lease");
+    let busy = ask_model_access(&client, session, &daemon, None).await;
+    busy.assert_status(503);
+    busy.assert_header("retry-after", "2");
+    assert_eq!(
+        busy.json::<Problem>().kind,
+        "https://flyco.dev/problems/model-refresh-busy"
+    );
+
+    // A claim whose holder never came back lapses on its own; the next
+    // caller takes over and rotates.
+    let lapsed = now_unix() - 120;
+    sql!(
+        db,
+        "UPDATE model_accounts SET refresh_until_unix = {lapsed} \
+         WHERE user_id = {user_id}"
+    )
+    .execute()
+    .await
+    .expect("let the lease lapse");
+    let access: ModelAccess = ask_model_access(&client, session, &daemon, None)
+        .await
+        .json();
+    assert_eq!(access.access_token, CODEX_RENEWED_ACCESS_TOKEN);
 }

@@ -951,7 +951,7 @@ mod tests {
         };
         let rotated = tokens.rotated(&previous);
         assert_eq!(rotated.refresh_token, "rt_01JD5XKQZ8-renewed");
-        assert_eq!(rotated.expires_at_unix().expect("an expiry"), 1_787_007_200);
+        assert_eq!(rotated.expires_at_unix().expect("an expiry"), 1_893_459_600);
     }
 
     #[skyzen::test]

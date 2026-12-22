@@ -1180,8 +1180,10 @@ export interface paths {
          * Unlinks one model account owned by the caller.
          * @description Unlinks one model account owned by the caller.
          *
-         *     Cost per call: one D1 delete, and no KV, Durable Object, R2, or vendor
-         *     subrequest. There is no per-request write beyond the delete itself.
+         *     Cost per call: one D1 delete guarded by a `NOT EXISTS` probe, plus one
+         *     D1 count only when the guard refused — and no KV, Durable Object, R2,
+         *     or vendor subrequest. There is no per-request write beyond the delete
+         *     itself.
          */
         delete: operations["flyco_api::model_accounts::unlink_model_account"];
         options?: never;
@@ -2561,6 +2563,40 @@ export interface paths {
          *     arrives on the relay, not in this response.
          */
         post: operations["flyco_api::app::send_message"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/sessions/{id}/model-access": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Answers a session daemon's ask for the credential its inference runs under.
+         * @description Answers a session daemon's ask for the credential its inference runs
+         *     under.
+         *
+         *     Centralized renewal is what makes this one endpoint enough: the
+         *     single-use refresh token never leaves the control plane — the daemon
+         *     holds only the access token, and names the one a vendor refused so a
+         *     retry after somebody else's rotation costs no vendor call at all. The
+         *     bearer leaves here marked `no-store`, and the request carries no user,
+         *     provider, or account: the session row states all three.
+         *
+         *     Cost per call: two D1 reads — the selection join plus the sealed row.
+         *     A grant inside the renewal window adds a lease-claim write, at most one
+         *     vendor subrequest, and a compare-and-swap write or a lease-release
+         *     write; contention or a lost compare-and-swap costs one extra read. No
+         *     KV, Durable Object, or R2 operation on any path.
+         */
+        post: operations["flyco_api::model_accounts::model_access"];
         delete?: never;
         options?: never;
         head?: never;
@@ -5866,6 +5902,56 @@ export interface components {
              * @description Last update as a unix timestamp in seconds.
              */
             updated_at_unix: number;
+        };
+        /**
+         * @description The credential a session's daemon may infer under, answered by
+         *     `POST /v1/sessions/{id}/model-access`.
+         *
+         *     The only piece of the sealed grant that ever leaves the control plane
+         *     is the access token — the single-use refresh token and the id token
+         *     stay sealed. The response is marked `Cache-Control: no-store` so no
+         *     intermediary keeps a copy.
+         */
+        ModelAccess: {
+            /** @description The bearer token inference runs under, until `expires_at_unix`. */
+            access_token: string;
+            /**
+             * @description The `ChatGPT` workspace the grant belongs to. `None` for xAI, which
+             *     exposes none.
+             */
+            account_id?: string | null;
+            /**
+             * Format: int64
+             * @description When the access token stops working, seconds since the Unix epoch.
+             */
+            expires_at_unix: number;
+            /** @description The model the session runs on, as stored on its row. */
+            model: string;
+            /** @description Which vendor's subscription inference bills to. */
+            provider: components["schemas"]["ModelProvider"];
+            /**
+             * @description `SHA-256` of `access_token`, hex-encoded. A credential a vendor
+             *     refuses names itself by this in the next request's
+             *     `rejected_version`.
+             */
+            version: string;
+        };
+        /**
+         * @description Body of `POST /v1/sessions/{id}/model-access` — a session daemon asking
+         *     for the credential its inference runs under.
+         *
+         *     The request carries no user, provider, or account: the session row
+         *     states all three, and a daemon naming its own scope could only lie.
+         *     `rejected_version` is the only thing it may say.
+         */
+        ModelAccessRequest: {
+            /**
+             * @description The [`ModelAccess::version`] the vendor last refused with a `401`.
+             *
+             *     Only a version matching the current access token forces renewal. A
+             *     late rejection of a superseded token reads the winner.
+             */
+            rejected_version?: string | null;
         };
         /**
          * @description A `ChatGPT` or Grok subscription the user has linked, as
@@ -12569,6 +12655,64 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+        };
+    };
+    "flyco_api::model_accounts::model_access": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        /** @description Extractor arguments */
+        requestBody: {
+            content: {
+                "application/json": {
+                    /**
+                     * @description The [`ModelAccess::version`] the vendor last refused with a `401`.
+                     *
+                     *     Only a version matching the current access token forces renewal. A
+                     *     late rejection of a superseded token reads the winner.
+                     */
+                    rejected_version?: string | null;
+                };
+            };
+        };
+        responses: {
+            /** @description Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        /** @description The bearer token inference runs under, until `expires_at_unix`. */
+                        access_token: string;
+                        /**
+                         * @description The `ChatGPT` workspace the grant belongs to. `None` for xAI, which
+                         *     exposes none.
+                         */
+                        account_id?: string | null;
+                        /**
+                         * Format: int64
+                         * @description When the access token stops working, seconds since the Unix epoch.
+                         */
+                        expires_at_unix: number;
+                        /** @description The model the session runs on, as stored on its row. */
+                        model: string;
+                        /** @description Which vendor's subscription inference bills to. */
+                        provider: components["schemas"]["ModelProvider"];
+                        /**
+                         * @description `SHA-256` of `access_token`, hex-encoded. A credential a vendor
+                         *     refuses names itself by this in the next request's
+                         *     `rejected_version`.
+                         */
+                        version: string;
+                    };
+                };
             };
         };
     };

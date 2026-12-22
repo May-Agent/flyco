@@ -25,13 +25,20 @@ flyco-provider.workspace = true
 # `claude-acp` and `codex-acp`; Devin and custom agents run as ACP child
 # processes over `aither-acp`.
 aither-acp.workspace = true
+# The session-local model gateway: aither-core is the canonical
+# conversation/tools/tokenizer/reasoning state inside it.
+aither-core.workspace = true
 claude-acp.workspace = true
 claude-acp-sdk.workspace = true
 codex-acp.workspace = true
 codex-sdk.workspace = true
 futures-lite.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+http-body-util.workspace = true
+mime.workspace = true
 serde.workspace = true
-serde_json.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
 thiserror.workspace = true
 tracing.workspace = true
 uuid.workspace = true

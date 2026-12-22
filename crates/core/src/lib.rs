@@ -90,7 +90,10 @@ pub use mcp_catalog::{
     McpCatalogPage,
 };
 pub use memory::{CreateMemoryNode, MemoryNode, UpdateMemoryNode};
-pub use model_accounts::{ModelAccountView, ModelOauthPending, ModelOauthStart, ModelProvider};
+pub use model_accounts::{
+    ModelAccess, ModelAccessRequest, ModelAccountView, ModelOauthPending, ModelOauthStart,
+    ModelProvider,
+};
 pub use money::Usd;
 pub use problem::{Problem, ProblemExtensions};
 pub use providers::{

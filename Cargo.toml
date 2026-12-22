@@ -101,6 +101,18 @@ zip = { version = "9.8", default-features = false }
 # `ClientBuilder::in_process_server`; Devin and custom agents run as ACP
 # child processes.
 aither-acp = { git = "https://github.com/May-Agent/aither.git", branch = "main", default-features = false, features = ["process"] }
+# The daemon's model gateway canonicalizes every conversation through
+# `aither-core` — messages, tool definitions, reasoning state and the
+# embedded token vocabularies — rather than its own types.
+aither-core = { git = "https://github.com/May-Agent/aither.git", branch = "main", default-features = false, features = ["std", "serde", "vocab-o200k", "vocab-cl100k"] }
+# The session-local model gateway: an http1 listener only — no client, no
+# http2, nothing else in the crate pulls it.
+hyper = { version = "1", default-features = false, features = ["http1", "server"] }
+hyper-util = { version = "0.1", default-features = false, features = ["tokio"] }
+http-body-util = { version = "0.1", default-features = false }
+# The gateway's image attachments carry a typed media type; `mime` is
+# already in the lockfile through aither-core.
+mime = { version = "0.3", default-features = false }
 claude-acp = { git = "https://github.com/May-Agent/claude-acp.git", branch = "main", default-features = false }
 claude-acp-sdk = { git = "https://github.com/May-Agent/claude-acp.git", branch = "main", default-features = false }
 codex-acp = { git = "https://github.com/May-Agent/codex-acp.git", branch = "main", default-features = false }

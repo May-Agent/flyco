@@ -6,7 +6,7 @@
 //! means them: the status is derived from the return type rather than
 //! declared beside it in a table that could disagree.
 
-use skyzen::header::{HeaderValue, LOCATION};
+use skyzen::header::{CACHE_CONTROL, HeaderValue, LOCATION};
 use skyzen::{Body, Request, Responder, Response, StatusCode};
 use url::Url;
 
@@ -33,6 +33,40 @@ impl<T: Responder> Responder for Created<T> {
             StatusCode::CREATED,
             "The resource that was created.",
         ))
+    }
+
+    #[cfg(feature = "openapi")]
+    fn register_openapi_schemas(
+        defs: &mut std::collections::BTreeMap<String, skyzen::openapi::SchemaRef>,
+    ) {
+        T::register_openapi_schemas(defs);
+    }
+}
+
+/// Renders `T`, then marks the answer `Cache-Control: no-store`.
+///
+/// The wrapped responder writes everything else — status, body, headers —
+/// so a `Json` payload keeps its `200` and its content type; the wrapper
+/// only adds the header that keeps a bearer token out of every cache and
+/// store between the control plane and the session's daemon. Its schema is
+/// the inner responder's, verbatim.
+#[derive(Debug, Clone, Copy)]
+pub struct NoStore<T>(pub T);
+
+impl<T: Responder> Responder for NoStore<T> {
+    type Error = T::Error;
+
+    fn respond_to(self, request: &Request, response: &mut Response) -> Result<(), Self::Error> {
+        self.0.respond_to(request, response)?;
+        response
+            .headers_mut()
+            .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        Ok(())
+    }
+
+    #[cfg(feature = "openapi")]
+    fn openapi() -> Option<Vec<skyzen::openapi::ResponseSchema>> {
+        T::openapi()
     }
 
     #[cfg(feature = "openapi")]

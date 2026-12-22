@@ -3964,7 +3964,7 @@
     "/v1/model-accounts/{id}": {
       "delete": {
         "summary": "Unlinks one model account owned by the caller.",
-        "description": "Unlinks one model account owned by the caller.\n\nCost per call: one D1 delete, and no KV, Durable Object, R2, or vendor\nsubrequest. There is no per-request write beyond the delete itself.",
+        "description": "Unlinks one model account owned by the caller.\n\nCost per call: one D1 delete guarded by a `NOT EXISTS` probe, plus one\nD1 count only when the guard refused — and no KV, Durable Object, R2,\nor vendor subrequest. There is no per-request write beyond the delete\nitself.",
         "operationId": "flyco_api::model_accounts::unlink_model_account",
         "parameters": [
           {
@@ -8348,6 +8348,96 @@
         "responses": {
           "202": {
             "description": "Recorded. The outcome arrives on the session relay, not in this response."
+          }
+        }
+      }
+    },
+    "/v1/sessions/{id}/model-access": {
+      "post": {
+        "summary": "Answers a session daemon's ask for the credential its inference runs under.",
+        "description": "Answers a session daemon's ask for the credential its inference runs\nunder.\n\nCentralized renewal is what makes this one endpoint enough: the\nsingle-use refresh token never leaves the control plane — the daemon\nholds only the access token, and names the one a vendor refused so a\nretry after somebody else's rotation costs no vendor call at all. The\nbearer leaves here marked `no-store`, and the request carries no user,\nprovider, or account: the session row states all three.\n\nCost per call: two D1 reads — the selection join plus the sealed row.\nA grant inside the renewal window adds a lease-claim write, at most one\nvendor subrequest, and a compare-and-swap write or a lease-release\nwrite; contention or a lost compare-and-swap costs one extra read. No\nKV, Durable Object, or R2 operation on any path.",
+        "operationId": "flyco_api::model_accounts::model_access",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "description": "Extractor arguments",
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "description": "Body of `POST /v1/sessions/{id}/model-access` — a session daemon asking\nfor the credential its inference runs under.\n\nThe request carries no user, provider, or account: the session row\nstates all three, and a daemon naming its own scope could only lie.\n`rejected_version` is the only thing it may say.",
+                "properties": {
+                  "rejected_version": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "description": "The [`ModelAccess::version`] the vendor last refused with a `401`.\n\nOnly a version matching the current access token forces renewal. A\nlate rejection of a superseded token reads the winner."
+                  }
+                },
+                "additionalProperties": false
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "The credential a session's daemon may infer under, answered by\n`POST /v1/sessions/{id}/model-access`.\n\nThe only piece of the sealed grant that ever leaves the control plane\nis the access token — the single-use refresh token and the id token\nstay sealed. The response is marked `Cache-Control: no-store` so no\nintermediary keeps a copy.",
+                  "required": [
+                    "provider",
+                    "model",
+                    "access_token",
+                    "expires_at_unix",
+                    "version"
+                  ],
+                  "properties": {
+                    "access_token": {
+                      "type": "string",
+                      "description": "The bearer token inference runs under, until `expires_at_unix`."
+                    },
+                    "account_id": {
+                      "type": [
+                        "string",
+                        "null"
+                      ],
+                      "description": "The `ChatGPT` workspace the grant belongs to. `None` for xAI, which\nexposes none."
+                    },
+                    "expires_at_unix": {
+                      "type": "integer",
+                      "format": "int64",
+                      "description": "When the access token stops working, seconds since the Unix epoch.",
+                      "minimum": 0
+                    },
+                    "model": {
+                      "type": "string",
+                      "description": "The model the session runs on, as stored on its row."
+                    },
+                    "provider": {
+                      "$ref": "#/components/schemas/ModelProvider",
+                      "description": "Which vendor's subscription inference bills to."
+                    },
+                    "version": {
+                      "type": "string",
+                      "description": "`SHA-256` of `access_token`, hex-encoded. A credential a vendor\nrefuses names itself by this in the next request's\n`rejected_version`."
+                    }
+                  }
+                }
+              }
+            }
           }
         }
       }
@@ -14582,6 +14672,62 @@
             "minimum": 0
           }
         }
+      },
+      "ModelAccess": {
+        "type": "object",
+        "description": "The credential a session's daemon may infer under, answered by\n`POST /v1/sessions/{id}/model-access`.\n\nThe only piece of the sealed grant that ever leaves the control plane\nis the access token — the single-use refresh token and the id token\nstay sealed. The response is marked `Cache-Control: no-store` so no\nintermediary keeps a copy.",
+        "required": [
+          "provider",
+          "model",
+          "access_token",
+          "expires_at_unix",
+          "version"
+        ],
+        "properties": {
+          "access_token": {
+            "type": "string",
+            "description": "The bearer token inference runs under, until `expires_at_unix`."
+          },
+          "account_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The `ChatGPT` workspace the grant belongs to. `None` for xAI, which\nexposes none."
+          },
+          "expires_at_unix": {
+            "type": "integer",
+            "format": "int64",
+            "description": "When the access token stops working, seconds since the Unix epoch.",
+            "minimum": 0
+          },
+          "model": {
+            "type": "string",
+            "description": "The model the session runs on, as stored on its row."
+          },
+          "provider": {
+            "$ref": "#/components/schemas/ModelProvider",
+            "description": "Which vendor's subscription inference bills to."
+          },
+          "version": {
+            "type": "string",
+            "description": "`SHA-256` of `access_token`, hex-encoded. A credential a vendor\nrefuses names itself by this in the next request's\n`rejected_version`."
+          }
+        }
+      },
+      "ModelAccessRequest": {
+        "type": "object",
+        "description": "Body of `POST /v1/sessions/{id}/model-access` — a session daemon asking\nfor the credential its inference runs under.\n\nThe request carries no user, provider, or account: the session row\nstates all three, and a daemon naming its own scope could only lie.\n`rejected_version` is the only thing it may say.",
+        "properties": {
+          "rejected_version": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The [`ModelAccess::version`] the vendor last refused with a `401`.\n\nOnly a version matching the current access token forces renewal. A\nlate rejection of a superseded token reads the winner."
+          }
+        },
+        "additionalProperties": false
       },
       "ModelAccountView": {
         "type": "object",
