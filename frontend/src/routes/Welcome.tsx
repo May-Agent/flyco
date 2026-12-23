@@ -9,7 +9,7 @@
 import { useNavigate } from "@solidjs/router";
 import Flow from "../components/flow/Flow";
 import { ReadinessGate, useReadiness } from "../components/Readiness";
-import { linkedAgents } from "../lib/flow";
+import { linkedAgents, linkedModels } from "../lib/flow";
 import { dismissWelcome } from "../lib/localPreferences";
 
 export default function Welcome() {
@@ -28,7 +28,10 @@ export default function Welcome() {
     <ReadinessGate>
       <Flow
         stages={["meet", "agent", "compute"]}
-        answers={{ agents: linkedAgents(readiness.harness()) }}
+        answers={{
+          agents: linkedAgents(readiness.harness()),
+          models: linkedModels(readiness.models()),
+        }}
         onDone={finish}
       />
     </ReadinessGate>

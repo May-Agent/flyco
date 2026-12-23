@@ -9,7 +9,7 @@
 
 use flyco_core::{
     BudgetConfig, BudgetId, BudgetSignal, BudgetSignalId, BudgetStage, BudgetState, BudgetView,
-    SessionId, SpendEvent, SpendEventId, SpendKind, Usd,
+    SessionId, SpendEvent, SpendEventId, SpendKind, Usd, UserId,
 };
 use skyzen::sql;
 use skyzen_services::{BatchStatement, Db};
@@ -72,29 +72,35 @@ impl From<SpendRow> for SpendEvent {
     }
 }
 
-/// Creates the budget a session accounts against.
+/// The opening budget row for a session, as one statement of the create's
+/// batch.
 ///
-/// # Errors
-///
-/// Returns [`ApiError`] if the insert fails.
-pub async fn create(
-    db: &Db,
+/// The `WHERE` carries the model-account guard: an unlink landing between
+/// the create's validation and the batch means zero rows here, which the
+/// session statement's own `WHERE EXISTS` turns into zero rows there too —
+/// no orphan budget and no session.
+#[must_use]
+pub(crate) fn opening_statement(
+    id: BudgetId,
     session: SessionId,
     config: BudgetConfig,
-) -> Result<BudgetId, ApiError> {
-    let id = BudgetId::generate();
-    let state = BudgetState::new(config);
-
-    sql!(
-        db,
+    user: UserId,
+    account: Option<flyco_core::ModelAccountId>,
+) -> BatchStatement {
+    BatchStatement::new(
         "INSERT INTO budgets \
          (id, session_id, limit_micros, spent_micros, stage, folded_events) \
-         VALUES ({id}, {session}, {config.limit()}, 0, {state.stage()}, 0)"
+         SELECT ?, ?, ?, 0, ?, 0 \
+         WHERE ? IS NULL OR EXISTS \
+               (SELECT 1 FROM model_accounts WHERE id = ? AND user_id = ?)",
     )
-    .execute()
-    .await?;
-
-    Ok(id)
+    .bind(id)
+    .bind(session)
+    .bind(config.limit())
+    .bind(BudgetState::new(config).stage())
+    .bind(account)
+    .bind(account)
+    .bind(user)
 }
 
 /// The cached totals for `budget`, replaying the ledger only if it moved.

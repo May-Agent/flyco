@@ -15,8 +15,8 @@ import { useReadiness } from "../../Readiness";
 import {
   linkHarnessAccount,
   type HarnessCredentialInput,
-  type HarnessKind,
 } from "../../../api/client";
+import type { NativeHarness } from "../../../lib/flow";
 import {
   CLAUDE_SECRET_FORMS,
   parseClaudeSecret,
@@ -58,7 +58,7 @@ interface KeyVendor {
 const KEY_LEDE =
   "Billed per token by the vendor rather than by your subscription. Flyco encrypts the key before storing it.";
 
-const VENDORS: Record<HarnessKind, KeyVendor> = {
+const VENDORS: Record<NativeHarness, KeyVendor> = {
   claude_code: {
     title: "Paste your API key",
     lede: KEY_LEDE,
@@ -132,7 +132,7 @@ const VENDORS: Record<HarnessKind, KeyVendor> = {
   },
 };
 
-export const ApiKey: PageComponent<{ id: "api-key"; agent: HarnessKind }> = (
+export const ApiKey: PageComponent<{ id: "api-key"; agent: NativeHarness }> = (
   props,
 ) => {
   const readiness = useReadiness();

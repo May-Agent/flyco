@@ -1,7 +1,17 @@
 import { render, waitFor, within } from "@solidjs/testing-library";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { ModelAccountView, ModelOauthStart } from "../../api/client";
+import { ReadinessProvider } from "../../components/Readiness";
 import ModelsSection from "./ModelsSection";
+
+/** The section under the readiness context it reads the accounts from. */
+function mount() {
+  return render(() => (
+    <ReadinessProvider enabled={() => true}>
+      <ModelsSection />
+    </ReadinessProvider>
+  ));
+}
 
 const { api } = vi.hoisted(() => ({
   api: {
@@ -29,6 +39,16 @@ const CHATGPT: ModelAccountView = {
   label: "me@lexo.cool",
   linked_at_unix: 1_787_000_000,
   expires_at_unix: 1_787_003_600,
+  harnesses: ["claude_code", "codex", "pi", "may"],
+  models: [
+    {
+      id: "gpt-5.3-codex",
+      label: "GPT-5.3 Codex",
+      description: "",
+      is_default: true,
+      efforts: [],
+    },
+  ],
 };
 
 const START: ModelOauthStart = {
@@ -49,19 +69,30 @@ beforeEach(() => {
 
 describe("ModelsSection", () => {
   it("lists ChatGPT and Grok as independent providers", async () => {
-    const { findAllByRole, findByRole, getByText } = render(() => <ModelsSection />);
+    const { findAllByRole, findByRole, findByText } = mount();
 
     expect(await findByRole("heading", { level: 2, name: "Models" })).toBeInTheDocument();
-    expect(getByText("ChatGPT")).toBeInTheDocument();
-    expect(getByText("Grok")).toBeInTheDocument();
+    expect(await findByText("ChatGPT")).toBeInTheDocument();
+    expect(await findByText("Grok")).toBeInTheDocument();
     const connect = await findAllByRole("button", { name: "Connect" });
     expect(connect).toHaveLength(2);
     expect(connect[0]).toBeInTheDocument();
   });
 
+  it("shows nothing but the heading while the accounts read is in flight", async () => {
+    api.listModelAccounts.mockReturnValueOnce(new Promise(() => undefined));
+    const { findByRole, queryAllByRole, queryByText } = mount();
+
+    await findByRole("heading", { level: 2, name: "Models" });
+    // Neither a Connect action nor a Not-linked row: the read has not
+    // answered yet, so the section must not pre-commit to either.
+    expect(queryAllByRole("button", { name: "Connect" })).toHaveLength(0);
+    expect(queryByText("Not linked")).toBeNull();
+  });
+
   it("shows retry and no connect controls when the accounts read fails", async () => {
     api.listModelAccounts.mockRejectedValueOnce(new Error("Accounts unavailable"));
-    const { findByRole, queryAllByRole } = render(() => <ModelsSection />);
+    const { findByRole, queryAllByRole } = mount();
 
     expect(await findByRole("button", { name: "Retry" })).toBeInTheDocument();
     expect(queryAllByRole("button", { name: "Connect" })).toHaveLength(0);
@@ -69,7 +100,7 @@ describe("ModelsSection", () => {
 
   it("shows the linked subscription without exposing it as a harness account", async () => {
     api.listModelAccounts.mockResolvedValue([CHATGPT]);
-    const { findByText, getByRole, getByText } = render(() => <ModelsSection />);
+    const { findByText, getByRole, getByText } = mount();
 
     expect(await findByText("me@lexo.cool")).toBeInTheDocument();
     expect(getByText("Linked")).toBeInTheDocument();
@@ -79,9 +110,7 @@ describe("ModelsSection", () => {
 
   it("starts the device sign-in in place and shows the code it is given", async () => {
     api.startModelOauth.mockResolvedValue(START);
-    const { findAllByRole, findByRole, findByText, getAllByRole, getByRole } = render(() => (
-      <ModelsSection />
-    ));
+    const { findAllByRole, findByRole, findByText, getAllByRole, getByRole } = mount();
 
     await findByRole("heading", { level: 2, name: "Models" });
     const connect = await findAllByRole("button", { name: "Connect" });
@@ -99,7 +128,7 @@ describe("ModelsSection", () => {
 
   it("asks before unlinking and then removes the credential", async () => {
     api.listModelAccounts.mockResolvedValue([CHATGPT]);
-    const { findByRole, getByRole } = render(() => <ModelsSection />);
+    const { findByRole, getByRole } = mount();
 
     (await findByRole("button", { name: "Unlink" })).click();
     const dialog = getByRole("alertdialog", { name: "Unlink me@lexo.cool?" });

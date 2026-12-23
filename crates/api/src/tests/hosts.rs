@@ -460,6 +460,7 @@ async fn open(client: &TestClient<Router>, caller: &Caller) -> SessionDetail {
             spot: true,
             model: None,
             permission_mode: None,
+            model_account_id: None,
         })
         .send()
         .await;

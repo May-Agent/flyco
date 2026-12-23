@@ -9,6 +9,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::harness::{GatewayHarness, ModelOption};
 use crate::id::{ModelAccountId, ModelOauthAttemptId};
 
 /// The vendor a unified model account belongs to.
@@ -53,6 +54,43 @@ impl ModelProvider {
             Self::Xai => "Grok",
         }
     }
+
+    /// The models a session on this subscription may run.
+    ///
+    /// `ChatGPT` runs through `OpenAI`'s Responses interface, which speaks
+    /// the same model vocabulary the Codex harness lists, so its catalog
+    /// is the Codex list verbatim. Grok's is the small xAI catalog —
+    /// provider facts, recorded as data rather than code for the same
+    /// reason the harness lists are.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a document does not parse, which is this crate's own data
+    /// being malformed rather than anything a caller did.
+    #[must_use]
+    pub fn models(self) -> Vec<ModelOption> {
+        let document = match self {
+            Self::OpenAi => include_str!("../models/codex.json"),
+            Self::Xai => include_str!("../models/xai.json"),
+        };
+        serde_json::from_str(document).expect("a provider model list parses")
+    }
+}
+
+/// The session harness a model account's gateway drives, paired with the
+/// subscription that funds it.
+///
+/// Both halves arrive together from the control plane: the harness says
+/// which agent machinery the daemon steers, and the provider says which
+/// credential the session's model-access endpoint issues. Neither means
+/// anything without the other — a `ChatGPT` grant on a harness that
+/// cannot reach it is a credential, not a selection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelGateway {
+    /// Which vendor's subscription inference bills to.
+    pub provider: ModelProvider,
+    /// Which harness the gateway session drives.
+    pub harness: GatewayHarness,
 }
 
 /// Response of `POST /v1/model-accounts/{provider}/oauth/start`.
@@ -119,6 +157,19 @@ pub struct ModelAccountView {
     /// end here: its refresh token is redeemed at the point of use and the
     /// rotated grant is persisted.
     pub expires_at_unix: u64,
+    /// The models a session on this account may run.
+    ///
+    /// Server-authoritative: the provider's own catalog, not something a
+    /// client lists — the picker chooses among what the account actually
+    /// offers.
+    pub models: Vec<ModelOption>,
+    /// The harnesses this account can drive through a session gateway.
+    ///
+    /// Server-authoritative for the same reason `models` is: which
+    /// harness may pair with the account is a control-plane decision, and
+    /// sending it down is what keeps a client from offering a pairing the
+    /// API would refuse.
+    pub harnesses: Vec<GatewayHarness>,
 }
 
 /// Body of `POST /v1/sessions/{id}/model-access` — a session daemon asking

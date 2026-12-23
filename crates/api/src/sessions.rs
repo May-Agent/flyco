@@ -8,13 +8,13 @@
 use flyco_core::{
     ARCHIVE_AFTER_IDLE_SECS, ARCHIVE_FINISHED_AFTER_IDLE_SECS, ApprovalState, BranchName,
     BudgetConfig, BudgetId, BudgetStage, ClientEvent, HarnessKind, HarnessSessionView,
-    InterruptedReason, KEEP_AWAKE_MAX_MINUTES, MAX_SESSION_TITLE_CHARS, MachineOrigin, ModelChoice,
-    PROVISION_DEADLINE_SECS, PausedReason, PermissionMode, RepoAddedBy, RepoSlug,
-    SUSPEND_AFTER_IDLE_SECS, SessionActivity, SessionDetail, SessionId, SessionRepo, SessionState,
-    SessionSummary, UsageLimitPause, Usd, UserId, builtin_models,
+    InterruptedReason, KEEP_AWAKE_MAX_MINUTES, MAX_SESSION_TITLE_CHARS, MachineOrigin,
+    ModelAccountId, ModelChoice, PROVISION_DEADLINE_SECS, PausedReason, PermissionMode,
+    RepoAddedBy, RepoSlug, SUSPEND_AFTER_IDLE_SECS, SessionActivity, SessionDetail, SessionId,
+    SessionRepo, SessionState, SessionSummary, UsageLimitPause, Usd, UserId, builtin_models,
 };
 use skyzen::sql;
-use skyzen_services::Db;
+use skyzen_services::{BatchStatement, Db};
 
 use crate::budgets;
 use crate::clock::now_unix;
@@ -108,6 +108,9 @@ struct SessionRow {
     ///
     /// `NULL` for the ordinary clock; see migration 0037.
     awake_until_unix: Option<u64>,
+    /// The model account the session's inference bills to, when it uses
+    /// one — `NULL` for a session on a native harness credential.
+    model_account_id: Option<ModelAccountId>,
 }
 
 /// The choice a stored row names, resolving a legacy `NULL` model.
@@ -117,10 +120,29 @@ struct SessionRow {
 /// harness, resolved here rather than backfilled once into the table, where
 /// it would have frozen one afternoon's answer into rows nobody chose it
 /// for.
-fn model_of(harness: HarnessKind, model: Option<String>, effort: Option<String>) -> ModelChoice {
+fn model_of(
+    harness: HarnessKind,
+    model: Option<String>,
+    effort: Option<String>,
+) -> Result<ModelChoice, ApiError> {
     model.map_or_else(
-        || ModelChoice::default_of(&builtin_models(harness)),
-        |model| ModelChoice { model, effort },
+        || {
+            builtin_models(harness)
+                .iter()
+                .find(|option| option.is_default)
+                .map(|default| ModelChoice {
+                    model: default.id.clone(),
+                    effort: None,
+                })
+                // A legacy `NULL` resolves to the harness's built-in
+                // default; a gateway harness has no built-in, so a `NULL`
+                // there is the one shape nothing can resolve — a corrupt
+                // row, not a panic.
+                .ok_or(ApiError::CorruptRecord(
+                    "a session on a gateway harness records no model",
+                ))
+        },
+        |model| Ok(ModelChoice { model, effort }),
     )
 }
 
@@ -165,7 +187,8 @@ impl SessionRow {
             paused_reason: self.paused_reason,
             created_at_unix: self.created_at_unix,
             last_active_unix: self.last_active_unix,
-            model: model_of(self.harness, self.model, self.effort),
+            model: model_of(self.harness, self.model, self.effort)?,
+            model_account_id: self.model_account_id,
             permission_mode: mode_of(self.permission_mode),
             computer_use: self.computer_use,
             // A hold that has run out is no hold at all, and a row that
@@ -265,7 +288,8 @@ pub async fn live_on_harness(db: &Db, user: UserId, harness: HarnessKind) -> Res
     Ok(sql!(
         db,
         "SELECT COUNT(*) AS live FROM sessions \
-         WHERE user_id = {user} AND harness = {harness} AND state != {archived}"
+         WHERE user_id = {user} AND harness = {harness} AND state != {archived} \
+         AND model_account_id IS NULL"
     )
     .fetch_scalar()
     .await?)
@@ -314,6 +338,14 @@ pub struct Opening<'a> {
     /// `NULL`, which [`mode_of`] reads as the product default, so an
     /// unopinionated create stores no opinion.
     pub permission_mode: Option<PermissionMode>,
+    /// The linked model account the session's inference bills to.
+    ///
+    /// `None` opens on a native harness credential. The account is
+    /// written with the row — a selection made at create is what the
+    /// session actually runs on, not a hint a later write could disagree
+    /// with — and the `INSERT … SELECT` below refuses the whole row when
+    /// the account was unlinked between check and write.
+    pub model_account_id: Option<ModelAccountId>,
 }
 
 /// Creates a session and the budget it accounts against.
@@ -340,7 +372,7 @@ pub async fn create(db: &Db, cap: u32, opening: Opening<'_>) -> Result<SessionDe
     }
 
     let id = SessionId::generate();
-    let budget_id = budgets::create(db, id, opening.budget).await?;
+    let budget_id = BudgetId::generate();
     let now = now_unix();
     let Opening {
         title,
@@ -349,26 +381,56 @@ pub async fn create(db: &Db, cap: u32, opening: Opening<'_>) -> Result<SessionDe
         machine_origin,
         model,
         permission_mode,
+        model_account_id,
         ..
     } = opening;
-    let effort = model.effort.as_deref();
+    let effort = model.effort.as_deref().map(str::to_owned);
     let model = model.model.as_str();
     // Every machine carries the display stack — the image ships it and a
     // screen is not a create-time choice. `UpdateSession::computer_use`
     // flips the row for a session that wants it gone.
     let computer_use = true;
 
-    sql!(
-        db,
-        "INSERT INTO sessions \
-         (id, user_id, title, harness, state, machine_origin, budget_id, \
-          created_at_unix, last_active_unix, model, effort, permission_mode, computer_use) \
-         VALUES ({id}, {user}, {title}, {harness}, \
-                 {SessionState::Provisioning}, {machine_origin}, {budget_id}, {now}, {now}, \
-                 {model}, {effort}, {permission_mode}, {computer_use})"
-    )
-    .execute()
-    .await?;
+    // One batch, two guarded writes: the budget's `WHERE` carries the
+    // model-account guard, the session's `WHERE` carries the budget's —
+    // so an unlink landing between validation and the batch writes zero
+    // rows of either and leaves no orphan budget behind.
+    let results = db
+        .execute_batch(vec![
+            budgets::opening_statement(budget_id, id, opening.budget, user, model_account_id),
+            BatchStatement::new(
+                "INSERT INTO sessions \
+                 (id, user_id, title, harness, state, machine_origin, budget_id, \
+                  created_at_unix, last_active_unix, model, effort, permission_mode, \
+                  computer_use, model_account_id) \
+                 SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ? \
+                 WHERE EXISTS (SELECT 1 FROM budgets WHERE id = ? AND session_id = ?) \
+                 RETURNING id",
+            )
+            .bind(id)
+            .bind(user)
+            .bind(title)
+            .bind(harness)
+            .bind(SessionState::Provisioning)
+            .bind(machine_origin)
+            .bind(budget_id)
+            .bind(now)
+            .bind(now)
+            .bind(model)
+            .bind(effort)
+            .bind(permission_mode)
+            .bind(computer_use)
+            .bind(model_account_id)
+            .bind(budget_id)
+            .bind(id),
+        ])
+        .await?;
+    // `RETURNING` rather than a written count — it is the row signal every
+    // backend reports for a batch statement, where a count is what a
+    // backend happens to expose.
+    if results.last().is_none_or(|result| result.rows.is_empty()) {
+        return Err(ApiError::ModelAccountNotFound);
+    }
 
     // Each repository gets its row through `attach` so the directory it is
     // checked out under is chosen against the same set the write sees —
@@ -654,7 +716,7 @@ pub async fn list(db: &Db, user: UserId) -> Result<Vec<SessionSummary>, ApiError
          s.paused_reason, s.usage_limit_window, s.usage_limit_resets_at_unix, \
          s.usage_limit_resume_at_unix, s.usage_limit_queued_message, \
          s.created_at_unix, s.last_active_unix, s.model, s.effort, s.permission_mode, \
-         s.computer_use, s.awake_until_unix \
+         s.computer_use, s.awake_until_unix, s.model_account_id \
          FROM sessions s WHERE s.user_id = ? \
          ORDER BY s.created_at_unix DESC, s.id DESC"
     );
@@ -800,7 +862,7 @@ async fn load(db: &Db, user: UserId, id: SessionId) -> Result<SessionRow, ApiErr
          s.paused_reason, s.usage_limit_window, s.usage_limit_resets_at_unix, \
          s.usage_limit_resume_at_unix, s.usage_limit_queued_message, \
          s.created_at_unix, s.last_active_unix, s.model, s.effort, s.permission_mode, \
-         s.computer_use, s.awake_until_unix \
+         s.computer_use, s.awake_until_unix, s.model_account_id \
          FROM sessions s WHERE s.id = ? AND s.user_id = ?"
     );
     db.query(&statement)
@@ -855,6 +917,9 @@ pub struct ProvisioningTarget {
     /// Whether the machine's `flycod` is configured to give the session a
     /// screen — the `[computer]` table's `enabled`.
     pub computer_use: bool,
+    /// The model account the session's inference bills to, when it uses
+    /// one — `NULL` for a session on a native harness credential.
+    pub model_account_id: Option<ModelAccountId>,
 }
 
 impl ProvisioningTarget {
@@ -863,8 +928,13 @@ impl ProvisioningTarget {
     /// A legacy row resolves to the harness's built-in default, which is
     /// the model it has been running all along — the configuration this
     /// feeds is the first place flyco has ever stated it.
-    #[must_use]
-    pub fn model_choice(&self) -> ModelChoice {
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ApiError::CorruptRecord`] when the row records no model
+    /// and the harness has no built-in default to resolve — a gateway
+    /// harness's session always names one.
+    pub fn model_choice(&self) -> Result<ModelChoice, ApiError> {
         model_of(self.harness, self.model.clone(), self.effort.clone())
     }
 
@@ -894,7 +964,7 @@ pub async fn provisioning_target(
     Ok(sql!(
         db,
         "SELECT user_id, harness, machine_origin, state, model, effort, \
-         permission_mode, computer_use FROM sessions WHERE id = {id}"
+         permission_mode, computer_use, model_account_id FROM sessions WHERE id = {id}"
     )
     .fetch_optional()
     .await?)
@@ -1256,7 +1326,11 @@ pub async fn resume(db: &Db, user: UserId, id: SessionId) -> Result<SessionDetai
             to: error.to,
         })?;
 
-    sql!(
+    // The `WHERE` carries the account guard: a session whose model
+    // account was unlinked while it sat archived does not transition or
+    // queue — the missing account is reported rather than resumed around,
+    // even when the same provider was relinked since.
+    let resumed = sql!(
         db,
         // The usage-limit wait goes with the rest: a session the user has
         // decided to put back on a machine themselves is not waiting for a
@@ -1267,10 +1341,18 @@ pub async fn resume(db: &Db, user: UserId, id: SessionId) -> Result<SessionDetai
          usage_limit_window = NULL, usage_limit_resets_at_unix = NULL, \
          usage_limit_resume_at_unix = NULL, usage_limit_queued_message = NULL, \
          last_active_unix = {now_unix()} \
-         WHERE id = {id} AND user_id = {user}"
+         WHERE id = {id} AND user_id = {user} \
+         AND (model_account_id IS NULL OR EXISTS \
+              (SELECT 1 FROM model_accounts \
+               WHERE id = sessions.model_account_id \
+               AND user_id = sessions.user_id))"
     )
     .execute()
-    .await?;
+    .await?
+    .rows_written;
+    if resumed == 0 {
+        return Err(ApiError::ModelAccountNotFound);
+    }
 
     find(db, user, id).await
 }
@@ -1387,7 +1469,7 @@ pub async fn harness_session(db: &Db, id: SessionId) -> Result<HarnessSessionVie
     .ok_or(ApiError::SessionNotFound)?;
     Ok(HarnessSessionView {
         harness_session_id: row.harness_session_id,
-        model: model_of(row.harness, row.model, row.effort),
+        model: model_of(row.harness, row.model, row.effort)?,
         permission_mode: mode_of(row.permission_mode),
     })
 }

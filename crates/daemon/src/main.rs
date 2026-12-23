@@ -149,6 +149,11 @@ enum Failure {
     /// `flycod mcp` could not bootstrap against `flycod run`'s broker socket.
     #[error("could not bootstrap `flycod mcp` over the daemon broker socket")]
     McpBootstrap(#[from] flyco_daemon::control::ControlApiError),
+    /// The model gateway could not start or was configured inconsistently.
+    #[error(transparent)]
+    Gateway(#[from] flyco_daemon::gateway::GatewayError),
+    #[error(transparent)]
+    May(#[from] flyco_daemon::harness::may::MayError),
     /// The MCP client never completed the handshake.
     ///
     /// Boxed because the SDK's initialization error carries the whole
@@ -251,103 +256,121 @@ async fn run(cli: Cli) -> Result<(), Failure> {
         Command::Run {
             config: path,
             agent_user,
-        } => {
-            let mut config = DaemonConfig::load(&path)?;
-            let agent = AgentUser::resolve(agent_user.as_deref())?;
-            // One daemon per session per machine — every spawn path
-            // included. `postStart` fires on each codespace start and a
-            // unit restarts on failure, and two daemons for one session
-            // ping-pong the room's attach epoch until the request budget
-            // is gone (issue #336). The losing process stands down
-            // cleanly rather than racing its own relay.
-            let Some(_daemon_lock) =
-                flyco_daemon::lock::acquire(&flyco_daemon::lock::session(&config))
-                    .map_err(Failure::Lock)?
-            else {
-                tracing::warn!(
-                    session = %config.session,
-                    "another flycod already holds this session's lock; standing down"
-                );
-                return Ok(());
-            };
-            tracing::info!(
+        } => run_session(&path, agent_user).await,
+    }
+}
+
+/// `flycod run` — one session's daemon from config to shutdown.
+async fn run_session(path: &std::path::Path, agent_user: Option<String>) -> Result<(), Failure> {
+    {
+        let mut config = DaemonConfig::load(path)?;
+        let agent = AgentUser::resolve(agent_user.as_deref())?;
+        // One daemon per session per machine — every spawn path
+        // included. `postStart` fires on each codespace start and a
+        // unit restarts on failure, and two daemons for one session
+        // ping-pong the room's attach epoch until the request budget
+        // is gone (issue #336). The losing process stands down
+        // cleanly rather than racing its own relay.
+        let Some(_daemon_lock) = flyco_daemon::lock::acquire(&flyco_daemon::lock::session(&config))
+            .map_err(Failure::Lock)?
+        else {
+            tracing::warn!(
                 session = %config.session,
-                harness = ?config.harness,
-                workdir = ?config.workdir,
-                agent_user = ?agent.as_ref().map(|user| &user.name),
-                "starting flycod"
+                "another flycod already holds this session's lock; standing down"
             );
-            // The checkout is what the harness is started *in*, so it lands
-            // before either driver runs rather than inside one of them: an
-            // agent that came up in an empty directory would spend its first
-            // turn discovering the repository is not there.
-            let api = config.control_plane.as_ref().map(|control_plane| {
-                HttpControlApi::new(
-                    control_plane.url.clone(),
-                    config.session,
-                    control_plane.daemon_token.clone(),
-                )
-            });
-            if let Some(api) = api.as_ref() {
-                Box::pin(conversation_to_continue(&mut config, api)).await;
-            }
+            return Ok(());
+        };
+        tracing::info!(
+            session = %config.session,
+            harness = ?config.harness,
+            workdir = ?config.workdir,
+            agent_user = ?agent.as_ref().map(|user| &user.name),
+            "starting flycod"
+        );
+        // The checkout is what the harness is started *in*, so it lands
+        // before either driver runs rather than inside one of them: an
+        // agent that came up in an empty directory would spend its first
+        // turn discovering the repository is not there.
+        let api = config.control_plane.as_ref().map(|control_plane| {
+            HttpControlApi::new(
+                control_plane.url.clone(),
+                config.session,
+                control_plane.daemon_token.clone(),
+            )
+        });
+        if let Some(api) = api.as_ref() {
+            Box::pin(conversation_to_continue(&mut config, api)).await;
+        }
+        // A `[gateway]` selection becomes the running listener here —
+        // before checkout, because Claude's transcript materialization
+        // reads the isolation the launch installs. Held to the end of
+        // the run: dropping it stops the listener on every return.
+        let _gateway = report_failure_to(
+            api.as_ref(),
+            flyco_daemon::gateway::start_for(&mut config, api.as_ref())
+                .await
+                .map_err(Failure::Gateway),
+        )
+        .await?;
+        report_failure_to(
+            api.as_ref(),
+            Box::pin(check_out(&config, api.as_ref(), agent.as_ref())).await,
+        )
+        .await?;
+        // The owner's skills land before the harness is built: a
+        // harness reads its global skills directory once, at launch,
+        // and a running one must never watch it change mid-turn. A
+        // developer machine has no control plane and installs nothing.
+        if let Some(api) = api.as_ref() {
             report_failure_to(
-                api.as_ref(),
-                Box::pin(check_out(&config, api.as_ref(), agent.as_ref())).await,
+                Some(api),
+                install_skills(&config, api, agent.as_ref()).await,
             )
             .await?;
-            // The owner's skills land before the harness is built: a
-            // harness reads its global skills directory once, at launch,
-            // and a running one must never watch it change mid-turn. A
-            // developer machine has no control plane and installs nothing.
-            if let Some(api) = api.as_ref() {
-                report_failure_to(
-                    Some(api),
-                    install_skills(&config, api, agent.as_ref()).await,
-                )
-                .await?;
-            }
-            // Start the local Unix-socket MCP broker before spawning any
-            // harness so `flycod mcp --socket <PATH>` (running under the
-            // unprivileged agent UID) never reads `/etc/flycod/config.toml`.
-            let broker_socket = mcp_socket_path(&config);
-            let desktop_socket = desktop_socket_path(&config);
-            let _mcp_broker: Option<McpBrokerHandle> = if let Some(api) = api.as_ref() {
-                let bootstrap = McpBootstrap {
-                    session: config.session,
-                    workdir: config.workdir.clone(),
-                    machine_origin: config.machine_origin,
-                    desktop_socket: desktop_socket.clone(),
-                };
-                Some(
-                    mcp_broker::spawn(
-                        broker_socket.clone(),
-                        bootstrap,
-                        api.clone(),
-                        agent.as_ref(),
-                    )
-                    .map_err(Failure::McpBroker)?,
-                )
-            } else {
-                None
-            };
-            // Every server this session may reach: flyco's own, launched as
-            // a second `flycod mcp --socket ...` against the broker above,
-            // and the ones the user registered. Built once here because both
-            // harnesses are given the identical set.
-            let mount = Mount::new(
-                FlycoServer::of_socket(&broker_socket)?,
-                core::mem::take(&mut config.mcp_servers),
-                config.computer.enabled,
-            );
-            let driven = match config.harness {
-                DriverKind::ClaudeCode => {
-                    Box::pin(drive_claude_code(config, mount, agent, desktop_socket)).await
-                }
-                DriverKind::Acp => Box::pin(drive_acp(config, mount, agent, desktop_socket)).await,
-            };
-            report_failure_to(api.as_ref(), driven).await
         }
+        // Start the local Unix-socket MCP broker before spawning any
+        // harness so `flycod mcp --socket <PATH>` (running under the
+        // unprivileged agent UID) never reads `/etc/flycod/config.toml`.
+        let broker_socket = mcp_socket_path(&config);
+        let desktop_socket = desktop_socket_path(&config);
+        let _mcp_broker: Option<McpBrokerHandle> = if let Some(api) = api.as_ref() {
+            let bootstrap = McpBootstrap {
+                session: config.session,
+                workdir: config.workdir.clone(),
+                machine_origin: config.machine_origin,
+                desktop_socket: desktop_socket.clone(),
+            };
+            Some(
+                mcp_broker::spawn(
+                    broker_socket.clone(),
+                    bootstrap,
+                    api.clone(),
+                    agent.as_ref(),
+                )
+                .map_err(Failure::McpBroker)?,
+            )
+        } else {
+            None
+        };
+        // Every server this session may reach: flyco's own, launched as
+        // a second `flycod mcp --socket ...` against the broker above,
+        // and the ones the user registered. Built once here because both
+        // harnesses are given the identical set.
+        let mount = Mount::new(
+            FlycoServer::of_socket(&broker_socket)?,
+            core::mem::take(&mut config.mcp_servers),
+            config.computer.enabled,
+        );
+        let driven = match config.harness {
+            DriverKind::ClaudeCode => {
+                Box::pin(drive_claude_code(config, mount, agent, desktop_socket)).await
+            }
+            DriverKind::Acp => Box::pin(drive_acp(config, mount, agent, desktop_socket)).await,
+            DriverKind::May => {
+                Box::pin(drive_may(config, mount, agent, api.clone(), desktop_socket)).await
+            }
+        };
+        report_failure_to(api.as_ref(), driven).await
     }
 }
 
@@ -481,6 +504,11 @@ async fn conversation_to_continue(config: &mut DaemonConfig, api: &HttpControlAp
         acp.model = Some(view.model.model.clone());
         acp.effort.clone_from(&view.model.effort);
         acp.permission_mode = view.permission_mode;
+    }
+    if let Some(may) = config.may.as_mut() {
+        may.model = Some(view.model.model.clone());
+        may.effort.clone_from(&view.model.effort);
+        may.permission_mode = view.permission_mode;
     }
 
     match view.harness_session_id {
@@ -740,6 +768,42 @@ async fn drive_acp(
             additional_directories,
         })
         .await?;
+    Box::pin(report(config, started, agent, desktop_socket)).await
+}
+
+/// Drives a May session: `flycod` supervises the session's own `may
+/// daemon` over its unix socket — the model gateway the launcher started
+/// is the only credential the loop ever sees.
+async fn drive_may(
+    mut config: DaemonConfig,
+    mount: Mount,
+    agent: Option<AgentUser>,
+    api: Option<HttpControlApi>,
+    desktop_socket: PathBuf,
+) -> Result<(), Failure> {
+    let additional_directories = config
+        .repos
+        .iter()
+        .map(|repo| repo.checkout_path(&config.workdir))
+        .collect();
+    let harness = flyco_daemon::harness::may::MayHarness::new(
+        config.may().clone(),
+        mount,
+        agent.clone(),
+        api,
+    );
+    let started = harness
+        .start(StartRequest {
+            workdir: config.workdir.clone(),
+            resume_session_id: config.resume_session_id.clone(),
+            additional_directories,
+        })
+        .await?;
+    // The id the daemon actually runs — a checkpoint restored under a
+    // new id on another host makes this differ from the recorded one,
+    // and the TUI's `may resume` and the control plane's record both
+    // need the live one.
+    config.resume_session_id = Some(started.session.daemon_session_id().to_owned());
     Box::pin(report(config, started, agent, desktop_socket)).await
 }
 

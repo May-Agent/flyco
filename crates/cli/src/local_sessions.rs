@@ -100,6 +100,8 @@ pub const fn harness_label(harness: HarnessKind) -> &'static str {
         HarnessKind::Codex => "codex",
         HarnessKind::Devin => "devin",
         HarnessKind::Antigravity => "agy",
+        HarnessKind::Pi => "pi",
+        HarnessKind::May => "may",
     }
 }
 
@@ -119,6 +121,9 @@ pub async fn discover(
         HarnessKind::Codex => discover_codex(worktree_filter).await?,
         HarnessKind::Devin => discover_devin(worktree_filter).await?,
         HarnessKind::Antigravity => discover_antigravity(worktree_filter).await?,
+        // Local transcript import is only built for the four native
+        // harnesses; Pi and May have none to discover.
+        HarnessKind::Pi | HarnessKind::May => Vec::new(),
     };
     found.sort_by_key(|session| std::cmp::Reverse(session.modified));
     Ok(found)
@@ -444,6 +449,12 @@ pub async fn snapshot_payload(session: &LocalSession) -> Outcome<PathBuf> {
         HarnessKind::Devin => {
             extract_devin_single_session(&session.source_path, &session.session_id, &dest).await?;
         }
+        HarnessKind::Pi | HarnessKind::May => {
+            return Err(Failure::usage(format!(
+                "a local transcript import is not supported for `{}`",
+                harness_label(session.harness)
+            )));
+        }
     }
     Ok(dest)
 }
@@ -680,7 +691,9 @@ async fn session_from_path(harness: HarnessKind, path: &Path) -> Outcome<Option<
                 modified: mtime(path).await,
             }))
         }
-        HarnessKind::Devin => Ok(None),
+        // Devin's single-file lookup lives in `discover_devin`; local
+        // transcript import is not built for Pi or May.
+        HarnessKind::Devin | HarnessKind::Pi | HarnessKind::May => Ok(None),
     }
 }
 

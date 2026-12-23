@@ -174,6 +174,24 @@ agy_dist_base=https://storage.googleapis.com/antigravity-public/antigravity-cli
 agy_sha256_x64=9bdab234d06bad1a61be2321072652eb06be78baff1acbfae47331da5a090abc
 agy_sha256_aarch64=7ddeec790084e550af18adb04a5b6c5fdf2db3e1026854f49901a04cb4265c7e
 
+may_version=0.1.1
+may_sha256_x86_64=0ca9daaede868938420661c18afbdafe7fd9eb6199a78160b456df5d1ece655c
+may_sha256_aarch64=e5fd44d83f3cc111b74a6455d9d166bd311854d65eb107694bdbb1849acde82d
+
+pi_version=1.10.0
+pi_sha256_x64=9d3ab63c88f9974b74526b206592f50b2ef6e5858a5016d174a0234b28a6bd82
+pi_sha256_arm64=8a481b3a167f8442813e2263b1f6025a99480ac39b1d02f841b4627a8b2aaaba
+
+pi_acp_version=0.0.36
+# The npm registry's `dist.integrity` entry — sha512, base64.
+pi_acp_sha512_base64='/v+bzVxkHApmPWMbd1lVlN2DlgoWZ1mB/nYp3KqSvEkTpT0hT3ydv5c/5zsi6pCc5pjXKGN/nav/8hks6k8Dqg=='
+
+# pi-acp needs a real Node >= 20; the `node`/`npx` aliases on this runtime
+# resolve to bun and stay resolving to bun — this one lives only for it.
+node_version=22.24.0
+node_sha256_x64=d97f6cf3dcda8aac8401ffc168b0e6b6debb387a10816752e40e4bc88de33fa2
+node_sha256_arm64=2c80687029b236cb3db838be270e061391b6cee0bf32ac9aa303a3f15c405152
+
 # Everything a session runs on, whether the machine is a VM or a container:
 # the packages, the runtime user, the directories the daemon writes, bun for
 # MCP server aliases (`bunx`/`npx`/`node`), native `claude`, `codex`, `devin`,
@@ -188,7 +206,7 @@ install_session_runtime() {
   # manager its tools open windows under, and the fonts are what X clients
   # draw text with. They ship in every image because the daemon runs
   # unprivileged and cannot install them per-session.
-  apt-get install --yes --no-install-recommends ca-certificates curl fish git unzip xvfb openbox xfonts-base
+  apt-get install --yes --no-install-recommends ca-certificates curl fish git unzip xz-utils python3 xvfb openbox xfonts-base
   rm -rf /var/lib/apt/lists/*
 
   create_runtime_user /usr/bin/fish
@@ -206,7 +224,7 @@ install_session_runtime() {
   install -d -o root -g root -m 1777 /tmp/.X11-unix
   install -d -o root -g "$runtime_group" -m 0750 /var/lib/flyco/run
   install -d -o "$runtime_user" -g "$runtime_group" -m 0755 /srv/flyco/work
-  install -d -o "$runtime_user" -g "$runtime_group" -m 0750 /var/lib/flyco/claude /var/lib/flyco/devin /var/lib/flyco/antigravity/antigravity-cli
+  install -d -o "$runtime_user" -g "$runtime_group" -m 0750 /var/lib/flyco/claude /var/lib/flyco/devin /var/lib/flyco/antigravity/antigravity-cli /var/lib/flyco/may-home /var/lib/flyco/pi-agent
 
   # Bun, kept for `bunx`/`npx`/`node` MCP server registrations.
   case "$artifact" in
@@ -297,6 +315,88 @@ EOF
   tar xzf "$scratch/agy.tar.gz" -C "$scratch/agy" antigravity
   install -m 0755 "$scratch/agy/antigravity" "$install_root/agy"
 
+  # May — the session-local daemon `flycod` supervises over its unix socket.
+  case "$artifact" in
+    flycod-linux-x86_64)
+      may_target=x86_64
+      expected_may_hash=$may_sha256_x86_64
+      ;;
+    flycod-linux-aarch64)
+      may_target=aarch64
+      expected_may_hash=$may_sha256_aarch64
+      ;;
+  esac
+  download "https://github.com/May-Agent/may/releases/download/v$may_version/may-agent-$may_target-unknown-linux-gnu.tar.xz" "$scratch/may.tar.xz"
+  printf '%s  %s\n' "$expected_may_hash" "$scratch/may.tar.xz" | sha256sum --check -
+  tar xJf "$scratch/may.tar.xz" -C "$scratch" "may-agent-$may_target-unknown-linux-gnu/may"
+  install -m 0755 "$scratch/may-agent-$may_target-unknown-linux-gnu/may" "$install_root/may"
+
+  # Pi — the whole release folder under /opt/flyco/pi, its binary linked
+  # onto the daemon's PATH.
+  case "$artifact" in
+    flycod-linux-x86_64)
+      pi_arch=x64
+      expected_pi_hash=$pi_sha256_x64
+      ;;
+    flycod-linux-aarch64)
+      pi_arch=arm64
+      expected_pi_hash=$pi_sha256_arm64
+      ;;
+  esac
+  download "https://github.com/earendil-works/pi/releases/download/v$pi_version/pi-linux-$pi_arch.tar.gz" "$scratch/pi.tar.gz"
+  printf '%s  %s\n' "$expected_pi_hash" "$scratch/pi.tar.gz" | sha256sum --check -
+  install -d -o root -g root -m 0755 /opt/flyco
+  tar xzf "$scratch/pi.tar.gz" -C /opt/flyco --no-same-owner
+  chmod -R a+rX /opt/flyco/pi
+  ln -sfn /opt/flyco/pi/pi "$install_root/pi"
+
+  # Node — pi-acp's runtime only. Installed under /opt/flyco/node so the
+  # `node`/`npx` aliases that resolve to bun stay resolving to bun.
+  case "$artifact" in
+    flycod-linux-x86_64)
+      node_arch=x64
+      expected_node_hash=$node_sha256_x64
+      ;;
+    flycod-linux-aarch64)
+      node_arch=arm64
+      expected_node_hash=$node_sha256_arm64
+      ;;
+  esac
+  # The pinned sha is checked against the release's own metadata — the
+  # pin must BE the line upstream published for this tarball.
+  download "https://nodejs.org/dist/v$node_version/node-v$node_version-linux-$node_arch.tar.xz" "$scratch/node.tar.xz"
+  download "https://nodejs.org/dist/v$node_version/SHASUMS256.txt" "$scratch/SHASUMS256.txt"
+  dist_node_hash=$(awk -v archive="node-v$node_version-linux-$node_arch.tar.xz" '$2 == archive { print $1 }' "$scratch/SHASUMS256.txt")
+  if [ "$dist_node_hash" != "$expected_node_hash" ]; then
+    echo "pinned node sha256 does not match the v$node_version dist metadata" >&2
+    exit 1
+  fi
+  printf '%s  %s\n' "$expected_node_hash" "$scratch/node.tar.xz" | sha256sum --check -
+  # --strip-components=1 keeps the install repeatable: a second run
+  # overwrites /opt/flyco/node in place rather than nesting or failing
+  # a rename onto an existing tree.
+  install -d -o root -g root -m 0755 /opt/flyco/node
+  tar xJf "$scratch/node.tar.xz" -C /opt/flyco/node --strip-components=1 --no-same-owner
+
+  # pi-acp — the npm tarball verified against the registry's published
+  # sha512 before it is untarred, dependencies installed production-style
+  # into its isolated package dir, launched through the pinned Node.
+  download "https://registry.npmjs.org/pi-acp/-/pi-acp-$pi_acp_version.tgz" "$scratch/pi-acp.tgz"
+  expected_pi_acp_hex=$(printf '%s' "$pi_acp_sha512_base64" | base64 -d | od -An -tx1 | tr -d ' \n')
+  actual_pi_acp_hex=$(sha512sum "$scratch/pi-acp.tgz" | awk '{ print $1 }')
+  if [ "$actual_pi_acp_hex" != "$expected_pi_acp_hex" ]; then
+    echo "pi-acp tarball sha512 mismatch" >&2
+    exit 1
+  fi
+  install -d -o root -g root -m 0755 /opt/flyco/pi-acp/package
+  tar xzf "$scratch/pi-acp.tgz" -C /opt/flyco/pi-acp/package --strip-components=1 --no-same-owner
+  # The dependency install runs the bun this script just downloaded and
+  # hash-checked in scratch — never the agent-owned copy in
+  # /home/flyco/.bun, which the session's own uid could have replaced.
+  (cd /opt/flyco/pi-acp/package && "$scratch/bun"/*/bun install --ignore-scripts --production)
+  printf '#!/bin/sh\nexec /opt/flyco/node/bin/node /opt/flyco/pi-acp/package/dist/index.js "$@"\n' >"$install_root/pi-acp"
+  chmod 0755 "$install_root/pi-acp"
+
   # `node` and `npx` are the commands MCP server registrations name, and
   # there is no Node on this runtime: bunx runs the same packages, so the
   # aliases keep those servers working.
@@ -313,6 +413,48 @@ verify_session_tools() {
   runuser -u "$runtime_user" -- env HOME=/home/flyco "$install_root/codex" --version
   runuser -u "$runtime_user" -- env HOME=/home/flyco "$install_root/devin" --version
   runuser -u "$runtime_user" -- env HOME=/home/flyco "$install_root/agy" --version
+  runuser -u "$runtime_user" -- env HOME=/home/flyco "$install_root/pi" --version
+  # May replaces the daemon it finds under HOME — even for --version —
+  # so the smoke runs against a throwaway home, never the real one.
+  runuser -u "$runtime_user" -- sh -c 'export HOME="$(mktemp -d)"; exec "$1" --version' -- "$install_root/may"
+  # `pi-acp` is a stdio ACP adapter — `--version` would hang waiting for a
+  # handshake, so the probe *is* the handshake: one `initialize` request,
+  # and the run is verified by the adapter's answer.
+  runuser -u "$runtime_user" -- env HOME=/home/flyco PI_ACP_PI_COMMAND="$install_root/pi" python3 - "$install_root/pi-acp" <<'PROBE'
+import json
+import select
+import subprocess
+import sys
+
+request = {
+    "jsonrpc": "2.0",
+    "id": 1,
+    "method": "initialize",
+    "params": {
+        "protocolVersion": 1,
+        "clientCapabilities": {},
+        "clientInfo": {"name": "flycod-installer", "version": "0"},
+    },
+}
+process = subprocess.Popen(
+    [sys.argv[1]], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL
+)
+try:
+    process.stdin.write(json.dumps(request).encode() + b"\n")
+    process.stdin.flush()
+    # The adapter answers on its own clock — the probe is bounded by a
+    # fifteen-second window on the live stream, and the child is reaped
+    # in `finally` whether it answered or not.
+    ready, _, _ = select.select([process.stdout], [], [], 15)
+    if not ready:
+        print("pi-acp never answered the initialize probe", file=sys.stderr)
+        sys.exit(1)
+    answer = json.loads(process.stdout.readline())
+    assert answer.get("id") == 1 and "result" in answer, answer
+finally:
+    process.kill()
+    process.wait()
+PROBE
 }
 
 verify_session_runtime() {

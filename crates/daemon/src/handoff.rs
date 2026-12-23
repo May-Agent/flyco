@@ -130,6 +130,12 @@ pub fn native_transcript_path(
                 );
             Ok(data_home.join("devin").join("cli").join("sessions.db"))
         }
+        // The control plane refuses local-transcript handoffs onto Pi and
+        // May before a machine is built — reaching this is a configuration
+        // error, not a path.
+        HarnessKind::Pi | HarnessKind::May => Err(WireError::Handoff(
+            "a local transcript import is not supported for this harness".to_owned(),
+        )),
     }
 }
 
@@ -275,6 +281,8 @@ mod tests {
                 },
             }),
             acp: None,
+            may: None,
+            gateway: None,
             resume_session_id: None,
             control_plane: None,
             github: None,

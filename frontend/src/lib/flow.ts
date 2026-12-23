@@ -85,7 +85,7 @@ export interface FlowAnswers {
    */
   readonly agents: LinkedAgents;
   /** The agent chosen on the list, whose sign-in pages follow it. */
-  readonly linking: HarnessKind | null;
+  readonly linking: NativeHarness | null;
   /**
    * What is linked. A model subscription is harness-independent, so it is
    * keyed by vendor rather than agent.
@@ -94,7 +94,7 @@ export interface FlowAnswers {
   /** The model vendor chosen on the list, whose sign-in page follows it. */
   readonly linkingModel: ModelProvider | null;
   /** How each agent is being linked, until it is. */
-  readonly routes: Readonly<Record<HarnessKind, AgentRoute>>;
+  readonly routes: Readonly<Record<NativeHarness, AgentRoute>>;
   /**
    * The Claude sign-in that was opened, which the paste page redeems
    * against; the paste page exists only while there is one.
@@ -175,13 +175,22 @@ export function linkedModels(
   );
 }
 
-/** The agents flyco runs, in the order the agent stage links them. */
-export const EVERY_AGENT: readonly HarnessKind[] = [
+/**
+ * The agents flyco links natively, in the order the agent stage links them.
+ *
+ * Pi and May are harnesses but never take a native credential — they run
+ * only through a model account — so they are deliberately not here, and
+ * every sign-in map narrows to this tuple.
+ */
+export const EVERY_AGENT = [
   "claude_code",
   "codex",
   "devin",
   "antigravity",
-];
+] as const satisfies readonly HarnessKind[];
+
+/** A harness that takes a native credential — exactly {@link EVERY_AGENT}. */
+export type NativeHarness = (typeof EVERY_AGENT)[number];
 
 /** The model vendors flyco links, in the order the model stage offers them. */
 export const EVERY_MODEL_PROVIDER: readonly ModelProvider[] = ["openai", "xai"];
@@ -193,7 +202,7 @@ export interface FlowState {
    * Which agents the agent stage links, in order: every one on `/welcome`,
    * the one a settings card named when opened from there.
    */
-  readonly agents: readonly HarnessKind[];
+  readonly agents: readonly NativeHarness[];
   /** Which model vendors the model stage links, in order. */
   readonly models: readonly ModelProvider[];
   /** Index into `pagesFor(state)`. */
@@ -215,7 +224,7 @@ export type Page =
   | { readonly id: "codex-sign-in" }
   | { readonly id: "devin-sign-in" }
   | { readonly id: "devin-paste" }
-  | { readonly id: "api-key"; readonly agent: HarnessKind }
+  | { readonly id: "api-key"; readonly agent: NativeHarness }
   | { readonly id: "compute-choice" }
   | { readonly id: "new-to-provider"; readonly provider: CloudKind }
   | { readonly id: "student"; readonly provider: CloudKind }
@@ -276,7 +285,7 @@ export function stageOf(page: Page): Stage {
  * whatever its route still needs — the paste page while a Claude or Devin
  * sign-in is open, the key page behind *Use an API key instead*.
  */
-function agentPages(answers: FlowAnswers, agent: HarnessKind): Page[] {
+function agentPages(answers: FlowAnswers, agent: NativeHarness): Page[] {
   if (agent === "antigravity") {
     return [{ id: "api-key", agent }];
   }
@@ -458,7 +467,7 @@ export function currentPage(state: FlowState): Page {
 export interface FlowStart {
   readonly stages: readonly Stage[];
   /** Which agents the agent stage links; every one unless a caller names one. */
-  readonly agents?: readonly HarnessKind[] | undefined;
+  readonly agents?: readonly NativeHarness[] | undefined;
   /** Which model vendors the model stage links; every one unless a caller names one. */
   readonly models?: readonly ModelProvider[] | undefined;
   /** Answers known before the first page: above all, what is linked already. */
@@ -558,7 +567,7 @@ export function record(
  */
 export function finishLink(
   state: FlowState,
-  agent: HarnessKind,
+  agent: NativeHarness,
   account: HarnessAccountView,
 ): FlowState {
   const answers: Partial<FlowAnswers> = {

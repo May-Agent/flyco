@@ -257,6 +257,30 @@
   user-select: none;
 }
 
+/* A bound session's model+account readout — the chip's look without the
+   control, since the account the session runs on cannot be changed. */
+
+.boundModel {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-1) var(--space-3);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-full);
+  font-size: var(--text-xs);
+  line-height: var(--line-tight);
+  color: var(--color-text);
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+
+.boundAccount {
+  color: var(--color-text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 18ch;
+}
+
 /* The `git status --short` a refused archive quoted back, inside the shared
    confirmation dialog. */
 

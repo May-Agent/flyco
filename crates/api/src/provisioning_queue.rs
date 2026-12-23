@@ -46,9 +46,10 @@ use core::time::Duration;
 
 use askama::Template;
 use flyco_core::{
-    ClientEvent, CloudProviderKind, ControlToDaemon, HarnessKind, InterruptedReason, MachineId,
-    MachineOrigin, ModelChoice, PermissionMode, ProviderAccountId, ProvisioningStage, RepoSlug,
-    Runtime, SessionId, SessionRepo, SessionState, UserId,
+    ClientEvent, CloudProviderKind, ControlToDaemon, GatewayHarness, HarnessKind,
+    InterruptedReason, MachineId, MachineOrigin, ModelChoice, ModelGateway, PermissionMode,
+    ProviderAccountId, ProvisioningStage, RepoSlug, Runtime, SessionId, SessionRepo, SessionState,
+    UserId,
 };
 use flyco_provider::{
     CheckoutSpec, Continuation, DaemonBootstrap, GitAccess, GitIdentity, ProviderError,
@@ -69,8 +70,8 @@ use crate::provisioning::Provisioner;
 use crate::rooms::Rooms;
 use crate::vendors::Vendors;
 use crate::{
-    budgets, catalog, daemon_tokens, harness_accounts, machines, mcp, provisioning, releases,
-    session_repos, sessions, users,
+    budgets, catalog, daemon_tokens, harness_accounts, machines, mcp, model_accounts, provisioning,
+    releases, session_repos, sessions, users,
 };
 
 /// How many times one machine is asked for before the session is failed.
@@ -924,6 +925,9 @@ struct Claim {
     /// Whether the session may have a screen, on the same terms — what the
     /// `[computer]` table in the machine's configuration states.
     computer_use: bool,
+    /// The model account the session's inference bills to — `None` means
+    /// the machine boots on a native harness credential.
+    model_account_id: Option<flyco_core::ModelAccountId>,
 }
 
 /// Decides whether this delivery still has work to do.
@@ -1006,7 +1010,7 @@ async fn claim(db: &Db, rooms: &Rooms, job: ProvisioningJob) -> Result<Option<Cl
         _ => {}
     }
 
-    let model = target.model_choice();
+    let model = target.model_choice()?;
     let permission_mode = target.permission_mode();
     // A session whose repository set reads back empty is corrupt — nothing
     // creates one without at least one row — and a machine built for it
@@ -1025,6 +1029,7 @@ async fn claim(db: &Db, rooms: &Rooms, job: ProvisioningJob) -> Result<Option<Cl
         model,
         permission_mode,
         computer_use: target.computer_use,
+        model_account_id: target.model_account_id,
     }))
 }
 
@@ -1787,12 +1792,26 @@ async fn bootstrap(
     let token = daemon_tokens::issue(db, claim.user, claim.session)
         .await
         .map_err(Provisioned::from)?;
-    // Refreshes a subscription grant that is near its end, either vendor's,
-    // so the machine this boots is handed a token good for longer than the
-    // provision.
-    let auth = harness_accounts::credential(db, config, clients.vendors, claim.user, claim.harness)
-        .await
-        .map_err(Provisioned::from)?;
+    // A bound model account boots on the session's own gateway — no
+    // vendor traffic or secret material moves here, only the selection
+    // the daemon renders. Anything else refreshes a subscription grant
+    // that is near its end, either vendor's, so the machine this boots is
+    // handed a token good for longer than the provision.
+    let auth = match claim.model_account_id {
+        Some(id) => flyco_provider::flycod::HarnessCredential::Gateway(ModelGateway {
+            provider: model_accounts::provider_for(db, claim.user, id)
+                .await
+                .map_err(Provisioned::from)?,
+            harness: GatewayHarness::for_harness(claim.harness).ok_or_else(|| {
+                Provisioned::Failed("unsupported model account harness".to_owned())
+            })?,
+        }),
+        None => {
+            harness_accounts::credential(db, config, clients.vendors, claim.user, claim.harness)
+                .await
+                .map_err(Provisioned::from)?
+        }
+    };
     let (github, repos) = checkouts(db, config, clients.github, claim).await?;
 
     Ok(DaemonBootstrap {

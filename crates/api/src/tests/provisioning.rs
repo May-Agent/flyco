@@ -15,10 +15,10 @@
 use core::future::Future;
 
 use flyco_core::{
-    CloudProviderKind, CreateSession, HarnessKind, MachineCapacity, MachineCatalogEntry,
-    MachineChoice, MachineId, MachinePricing, MachineState, OsFamily, Problem, ProviderAccountId,
-    ProviderCredentials, Runtime, SessionDetail, SessionId, SessionState, StoragePricing, Usd,
-    UserId,
+    CloudProviderKind, CreateSession, GatewayHarness, HarnessKind, MachineCapacity,
+    MachineCatalogEntry, MachineChoice, MachineId, MachinePricing, MachineState, ModelGateway,
+    ModelProvider, OsFamily, Problem, ProviderAccountId, ProviderCredentials, Runtime,
+    SessionDetail, SessionId, SessionState, StoragePricing, Usd, UserId,
 };
 use flyco_provider::host::container_name;
 use flyco_provider::{
@@ -41,8 +41,8 @@ use crate::rooms::Rooms;
 use crate::testing::{
     GITHUB_ACCESS_TOKEN, GITHUB_COMMIT_EMAIL, GITHUB_NAME, HARNESS_TOKEN, TEST_DEFAULT_BRANCH,
     TestGithub, machine_choice, migrated_router_on, release_bucket, seed_azure_account,
-    seed_harness_account, seed_provider_account, seed_user, test_config, test_host_rooms,
-    test_rooms, test_vendors,
+    seed_harness_account, seed_model_account, seed_provider_account, seed_user, test_config,
+    test_host_rooms, test_rooms, test_vendors,
 };
 use crate::vendors::Vendors;
 use crate::{machines, session, sessions};
@@ -307,6 +307,7 @@ async fn open(client: &TestClient<Router>, caller: &Caller) -> SessionDetail {
             spot: true,
             model: None,
             permission_mode: None,
+            model_account_id: None,
         })
         .send()
         .await;
@@ -516,6 +517,7 @@ async fn a_machine_the_account_cannot_deploy_is_refused_where_it_was_chosen(
             spot: true,
             model: None,
             permission_mode: None,
+            model_account_id: None,
         })
         .send()
         .await;
@@ -1578,6 +1580,7 @@ async fn a_session_carries_the_branch_it_was_opened_on(
             spot: true,
             model: None,
             permission_mode: None,
+            model_account_id: None,
         })
         .send()
         .await;
@@ -1633,6 +1636,7 @@ async fn a_branch_git_would_refuse_is_refused_where_it_was_typed(
             spot: true,
             model: None,
             permission_mode: None,
+            model_account_id: None,
         })
         .send()
         .await;
@@ -1683,6 +1687,7 @@ async fn a_token_without_the_repo_scope_cannot_open_a_session(
             spot: true,
             model: None,
             permission_mode: None,
+            model_account_id: None,
         })
         .send()
         .await;
@@ -1811,6 +1816,143 @@ async fn a_session_with_no_linked_harness_account_still_gets_a_machine(
             .expect("the driver was handed a bootstrap")
             .auth,
         HarnessCredential::ClaudeCode(ClaudeCredential::Inherit)
+    );
+}
+
+/// Opens a session whose inference bills the caller's `provider` account —
+/// `harness` plus a model-account selection, never a native credential.
+async fn open_gateway(
+    client: &TestClient<Router>,
+    caller: &Caller,
+    harness: HarnessKind,
+    account: flyco_core::ModelAccountId,
+    model: Option<flyco_core::ModelChoice>,
+) -> SessionDetail {
+    let response = client
+        .post("/v1/sessions")
+        .bearer(&caller.token)
+        .json(&CreateSession {
+            source: None,
+            prompt: PROMPT.to_owned(),
+            harness,
+            repos: vec![flyco_core::RepoSelection {
+                repo: REPO.to_owned(),
+                branch: None,
+            }],
+            budget_limit: Usd::from_dollars(10),
+            machine: Some(machine_choice(caller.account)),
+            spot: true,
+            model,
+            permission_mode: None,
+            model_account_id: Some(account),
+        })
+        .send()
+        .await;
+    response.assert_status(201);
+    response.json()
+}
+
+#[skyzen::test]
+async fn a_gateway_session_boots_without_a_native_credential(
+    ctx: TestContext,
+    kv: Kv,
+    db: Db,
+    queue: Queue,
+) {
+    let router = migrated_router_on(&db, queue.clone()).await;
+    let caller = sign_in(&kv, &db).await;
+    let client = ctx.client(router);
+    let account = seed_model_account(&db, caller.user, ModelProvider::OpenAi).await;
+
+    for (harness, gateway) in [
+        (HarnessKind::ClaudeCode, GatewayHarness::ClaudeCode),
+        (HarnessKind::Codex, GatewayHarness::Codex),
+        (HarnessKind::Pi, GatewayHarness::Pi),
+        (HarnessKind::May, GatewayHarness::May),
+    ] {
+        open_gateway(&client, &caller, harness, account, None).await;
+        let mut host = RecordedHost::healthy();
+        run_queue(&db, &kv, &queue, &mut host).await;
+        let bootstrap = host.bootstrap.expect("the driver was handed a bootstrap");
+        assert_eq!(
+            bootstrap.auth,
+            HarnessCredential::Gateway(ModelGateway {
+                provider: ModelProvider::OpenAi,
+                harness: gateway,
+            }),
+            "{harness:?} booted a native credential"
+        );
+        // The rendered configuration carries no secret at all — nothing
+        // the account stores ever crosses the provision.
+        let rendered = flyco_provider::flycod::render(&bootstrap).expect("render");
+        assert!(rendered.contains("[gateway]"), "{rendered}");
+        assert!(!rendered.contains(HARNESS_TOKEN), "{rendered}");
+    }
+}
+
+#[skyzen::test]
+async fn a_resumed_gateway_session_keeps_its_account_and_model(
+    ctx: TestContext,
+    kv: Kv,
+    db: Db,
+    queue: Queue,
+) {
+    let router = migrated_router_on(&db, queue.clone()).await;
+    let caller = sign_in(&kv, &db).await;
+    let client = ctx.client(router);
+    let account = seed_model_account(&db, caller.user, ModelProvider::Xai).await;
+
+    let session = open_gateway(
+        &client,
+        &caller,
+        HarnessKind::Codex,
+        account,
+        Some(flyco_core::ModelChoice {
+            model: "grok-build-latest".to_owned(),
+            effort: None,
+        }),
+    )
+    .await
+    .summary
+    .id;
+    let mut host = RecordedHost::healthy();
+    run_queue(&db, &kv, &queue, &mut host).await;
+    sessions::record_harness_session(&db, session, "harness-native-thread")
+        .await
+        .expect("record the identity the daemon announced");
+
+    // The machine the provider let go of — a resume re-provisions rather
+    // than starting anything named.
+    machine_lost(&db, session).await;
+    client
+        .post(&format!("/v1/sessions/{session}/resume"))
+        .bearer(&caller.token)
+        .send()
+        .await
+        .assert_status(200);
+
+    // A different host builds the next machine; the selection survives it.
+    let mut second = RecordedHost::healthy();
+    run_queue(&db, &kv, &queue, &mut second).await;
+    assert_eq!(second.provisions, 1, "the resume re-provisions");
+    assert!(
+        second.restarts.is_empty(),
+        "nothing of the lost machine is started"
+    );
+    let bootstrap = second
+        .bootstrap
+        .expect("the rebuilt machine was handed a bootstrap");
+    assert_eq!(
+        bootstrap.auth,
+        HarnessCredential::Gateway(ModelGateway {
+            provider: ModelProvider::Xai,
+            harness: GatewayHarness::Codex,
+        })
+    );
+    assert_eq!(bootstrap.model.model, "grok-build-latest");
+    assert_eq!(
+        bootstrap.resume_session_id.as_deref(),
+        Some("harness-native-thread")
     );
 }
 
@@ -1945,6 +2087,7 @@ async fn open_azure(
             spot: true,
             model: None,
             permission_mode: None,
+            model_account_id: None,
         })
         .send()
         .await;

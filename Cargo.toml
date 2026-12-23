@@ -105,9 +105,14 @@ aither-acp = { git = "https://github.com/May-Agent/aither.git", branch = "main",
 # `aither-core` — messages, tool definitions, reasoning state and the
 # embedded token vocabularies — rather than its own types.
 aither-core = { git = "https://github.com/May-Agent/aither.git", branch = "main", default-features = false, features = ["std", "serde", "vocab-o200k", "vocab-cl100k"] }
-# The session-local model gateway: an http1 listener only — no client, no
-# http2, nothing else in the crate pulls it.
-hyper = { version = "1", default-features = false, features = ["http1", "server"] }
+# `aither-models` — the model registry pi-acp's `models.json` entries
+# (`contextWindow`/`maxTokens`) are looked up from; same pin as
+# `aither-core`, no remote-refresh feature.
+aither-models = { git = "https://github.com/May-Agent/aither.git", branch = "main", default-features = false }
+# The session-local model gateway (http1 listener) and the May daemon's
+# unix-socket client (http1 client) — no http2, nothing else in the crate
+# pulls it.
+hyper = { version = "1", default-features = false, features = ["http1", "server", "client"] }
 hyper-util = { version = "0.1", default-features = false, features = ["tokio"] }
 http-body-util = { version = "0.1", default-features = false }
 # The gateway's image attachments carry a typed media type; `mime` is

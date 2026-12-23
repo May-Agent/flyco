@@ -79,6 +79,29 @@ export const ANTIGRAVITY_MARK: Mark = {
   ...iconMark(siGooglegemini),
   title: "Antigravity",
 };
+
+/**
+ * Pi's own pixel logo, one path. The letters read as stair-steps at a
+ * dozen pixels — more detail would smear; the pixel shape IS the mark.
+ */
+const PI_MARK: Mark = {
+  title: "Pi",
+  viewBox: "0 0 4 4",
+  paths: ["M0 0H3V2H2V1H1V2H2V3H1V4H0ZM3 2H4V4H3Z"],
+};
+
+/**
+ * May's cat-ear silhouette — the daemon's own mark is a cat, and at chip
+ * size the ears are what survives of it. One stylized path drawn for
+ * flyco: the crown's two points are the ears, the join a soft chin.
+ */
+const MAY_MARK: Mark = {
+  title: "May",
+  viewBox: "0 0 24 24",
+  paths: [
+    "M5.5 20c-.9-4.6-2-8.9-2-11.5C3.5 5 4.6 3.5 6.2 3.5c2 0 4 2.3 5.8 4.6 1.8-2.3 3.8-4.6 5.8-4.6 1.6 0 2.7 1.5 2.7 5 0 2.6-1.1 6.9-2 11.5H5.5z",
+  ],
+};
 export const AWS_MARK: Mark = assetMark("Amazon Web Services", awsAsset);
 export const AZURE_MARK: Mark = assetMark("Microsoft Azure", azureAsset);
 export const GOOGLE_CLOUD_MARK: Mark = iconMark(siGooglecloud);
@@ -89,6 +112,8 @@ export const HARNESS_MARK: Record<HarnessKind, Mark> = {
   codex: OPENAI_MARK,
   devin: DEVIN_MARK,
   antigravity: ANTIGRAVITY_MARK,
+  pi: PI_MARK,
+  may: MAY_MARK,
 };
 
 /**

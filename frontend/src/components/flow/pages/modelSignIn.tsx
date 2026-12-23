@@ -10,6 +10,7 @@
 import { Show, createSignal, onCleanup, onMount } from "solid-js";
 import CopyButton from "../../CopyButton";
 import ProblemNotice from "../../ProblemNotice";
+import { useReadiness } from "../../Readiness";
 import { pollModelOauth, startModelOauth } from "../../../api/client";
 import {
   CHATGPT_SECURITY_SETTINGS_URL,
@@ -41,6 +42,7 @@ export const ModelSignInPage: PageComponent<{
   id: "model-sign-in";
   provider: "openai" | "xai";
 }> = (props) => {
+  const readiness = useReadiness();
   const [signIn, setSignIn] = createSignal<SignIn>(IDLE);
 
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -88,6 +90,12 @@ export const ModelSignInPage: PageComponent<{
       }
       if (outcome.state === "linked") {
         transition({ kind: "linked" });
+        // Readiness sees the new account before the flow advances, so a
+        // page that reads it on the next stage never catches it stale.
+        await readiness.refresh();
+        if (closed) {
+          return;
+        }
         props.linkedModel(props.page.provider, outcome.account);
         return;
       }

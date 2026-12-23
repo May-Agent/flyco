@@ -8,7 +8,6 @@
 import { For, Show, createSignal } from "solid-js";
 import { ArrowLeft } from "lucide-solid";
 import {
-  listModelAccounts,
   unlinkModelAccount,
   type ModelAccountView,
   type ModelProvider,
@@ -18,7 +17,7 @@ import Flow from "../../components/flow/Flow";
 import Logomark, { OPENAI_MARK, XAI_MARK, type Mark } from "../../components/Logomark";
 import ProblemNotice from "../../components/ProblemNotice";
 import { linkedModels } from "../../lib/flow";
-import { createQuery } from "../../lib/query";
+import { useReadiness } from "../../components/Readiness";
 import { cx } from "../../lib/cx";
 import styles from "./Settings.module.css";
 
@@ -34,7 +33,9 @@ const PROVIDERS: readonly Provider[] = [
 ];
 
 export default function ModelsSection() {
-  const [accounts, { refetch }] = createQuery(() => listModelAccounts());
+  const readiness = useReadiness();
+  const accounts = () => readiness.models();
+  const refetch = () => readiness.refresh();
   const [connecting, setConnecting] = createSignal<ModelProvider | null>(null);
   const [unlinking, setUnlinking] = createSignal<ModelAccountView | null>(null);
   const [busy, setBusy] = createSignal(false);
@@ -66,11 +67,11 @@ export default function ModelsSection() {
               <h2>Models</h2>
             </header>
             <ProblemNotice
-              error={accounts.error}
+              error={readiness.error()}
               action={{ label: "Retry", onClick: () => void refetch() }}
             />
 
-            <Show when={accounts() !== undefined}>
+            <Show when={!readiness.loading() && readiness.error() === undefined}>
               <div class={styles.insetList}>
                 <For each={PROVIDERS}>
                   {(choice) => {
@@ -166,10 +167,9 @@ export default function ModelsSection() {
               stages={["model"]}
               models={[provider()]}
               answers={{ models: linkedModels(accounts() ?? []) }}
-              onDone={() => {
-                void refetch();
-                setConnecting(null);
-              }}
+              // The sign-in page already refreshed readiness as the link
+              // landed — refreshing again here asks for the same list twice.
+              onDone={() => setConnecting(null)}
               onLeave={() => setConnecting(null)}
             />
           </>

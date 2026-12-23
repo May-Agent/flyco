@@ -43,6 +43,7 @@ import {
   type HarnessKind,
   type MachineCatalogEntry,
   type MachineDefault,
+  type ModelAccountView,
   type ModelChoice,
   type ProviderAccountView,
   type RepoSummary,
@@ -54,6 +55,7 @@ import type { NewSessionInput, NewSessionRepo } from "../api/sessions";
 import { cx } from "../lib/cx";
 import { HARNESS_LABEL } from "../lib/harnesses";
 import { defaultChoice, optionOf } from "../lib/models";
+import { MODEL_PRODUCT } from "./flow/pages/models";
 import {
   MAX_RECENT_REPOS,
   recentRepos,
@@ -112,9 +114,22 @@ export default function Composer(props: ComposerProps) {
   const [spot, setSpot] = createSignal(spotPreference());
   const [chosenKey, setChosenKey] = createSignal<string | null>(null);
   const [harnessChoice, setHarnessChoice] = createSignal<HarnessKind | null>(null);
+  /**
+   * Where the session's agent gets its credential, in three states:
+   *
+   * - `undefined` — nobody picked: native when a linked account drives
+   *   this harness, the first compatible model account otherwise.
+   * - `null` — the user picked native, explicitly.
+   * - a model account's id — the user picked that subscription.
+   *
+   * A picked id is never quietly replaced: if a refresh drops the
+   * account it names, the composer blocks on a reselection rather than
+   * signing the session into a different account.
+   */
+  const [source, setSource] = createSignal<string | null | undefined>(undefined);
   // `null` is "whatever the agent runs by default", resolved against the
-  // agent's own list at send time; a choice is kept only while the list it
-  // was made against is still the one on the chip.
+  // chosen account's list at send time; a choice is kept only while the
+  // list it was made against is still the one on the chip.
   const [modelChoice, setModelChoice] = createSignal<ModelChoice | null>(null);
   const [sending, setSending] = createSignal(false);
   const [error, setError] = createSignal<unknown>(null);
@@ -270,22 +285,78 @@ export default function Composer(props: ComposerProps) {
   });
 
   /**
-   * The harness a session opens on: the one picked on the chip while it is
-   * still linked, else the first linked account, else Claude.
+   * The agents a session can open on: every linked native harness plus
+   * every harness a usable model account names, deduplicated. Pi and May
+   * appear here only through an account — they take no native credential.
    */
+  const agents = createMemo<HarnessKind[]>(() => [
+    ...new Set<HarnessKind>([
+      ...readiness.harness().map((account) => account.harness),
+      ...readiness
+        .models()
+        .filter((account) => account.models.length > 0)
+        .flatMap((account) => account.harnesses),
+    ]),
+  ]);
+
+  /** The harness a session opens on: the pick while it is still offered. */
   const harness = createMemo<HarnessKind>(() => {
-    const linked = readiness.harness();
+    const offered = agents();
     const wanted = harnessChoice();
-    if (wanted !== null && linked.some((account) => account.harness === wanted)) {
+    if (wanted !== null && offered.includes(wanted)) {
       return wanted;
     }
-    return linked[0]?.harness ?? "claude_code";
+    return offered[0] ?? "claude_code";
   });
 
-  /** The models the chosen agent offers, as its account lists them. */
-  const models = createMemo(
-    () => readiness.harness().find((account) => account.harness === harness())?.models ?? [],
+  /** The native account the chosen agent would run on, when linked. */
+  const nativeAccount = createMemo(
+    () =>
+      readiness.harness().find((account) => account.harness === harness()) ??
+      undefined,
   );
+
+  /** The model subscriptions that can drive the chosen agent. */
+  const compatibleAccounts = createMemo(() =>
+    readiness
+      .models()
+      .filter(
+        (account) =>
+          account.models.length > 0 &&
+          account.harnesses.some((kind) => kind === harness()),
+      ),
+  );
+
+  /**
+   * The credential the session binds to, resolved from `source`.
+   *
+   * `undefined` falls back in order — native for this harness, the first
+   * compatible account — while a picked id is looked up and stays what it
+   * is even when the lookup comes back empty: a vanished account is a
+   * blocker, not a reselection.
+   */
+  const resolved = createMemo<ModelAccountView | "native" | "missing" | "none">(() => {
+    const picked = source();
+    if (picked === undefined) {
+      if (nativeAccount() !== undefined) {
+        return "native";
+      }
+      return compatibleAccounts()[0] ?? "none";
+    }
+    if (picked === null) {
+      return "native";
+    }
+    return compatibleAccounts().find((account) => account.id === picked) ?? "missing";
+  });
+
+  /** The models the chosen source offers — the account's catalog only. */
+  const models = createMemo(() => {
+    const where = resolved();
+    if (where === "native") {
+      return nativeAccount()?.models ?? [];
+    }
+    return typeof where === "object" ? where.models : [];
+  });
 
   /**
    * The model the session opens on: what was picked while it is still on
@@ -322,8 +393,18 @@ export default function Composer(props: ComposerProps) {
 
   /** What stops this session from being started, in the order to fix it. */
   const blocker = createMemo<string | null>(() => {
-    if (readiness.harness().length === 0) {
+    if (agents().length === 0) {
       return "Connect an agent first";
+    }
+    const where = resolved();
+    if (where === "missing") {
+      return "The linked model account is gone — pick another";
+    }
+    if (where === "none") {
+      return `Link a model account for ${HARNESS_LABEL[harness()]}`;
+    }
+    if (where === "native" && nativeAccount() === undefined) {
+      return `Connect ${HARNESS_LABEL[harness()]} natively, or pick a model account`;
     }
     if (readiness.compute().length === 0) {
       return "Add compute first";
@@ -336,6 +417,40 @@ export default function Composer(props: ComposerProps) {
     }
     return null;
   });
+
+  /**
+   * A deliberate agent change: the effective account — implicit or
+   * explicit — keeps its place while it can drive the new agent; one
+   * that cannot resets to the automatic rule, explicit native included,
+   * since Pi and May carry no native login.
+   */
+  function chooseHarness(next: HarnessKind): void {
+    if (next === harness()) {
+      return;
+    }
+    const where = resolved();
+    setHarnessChoice(next);
+    if (typeof where === "object") {
+      if (where.harnesses.some((kind) => kind === next)) {
+        // Same account drives the new agent — the picked model and its
+        // effort ride along.
+        setSource(where.id);
+      } else {
+        setSource(undefined);
+        setModelChoice(null);
+      }
+      return;
+    }
+    if (where === "native") {
+      const supportsNative = readiness
+        .harness()
+        .some((account) => account.harness === next);
+      if (!supportsNative) {
+        setSource(undefined);
+      }
+      setModelChoice(null);
+    }
+  }
 
   /** Toggles a repository in or out of the selection, keeping pick order. */
   function toggleRepo(slug: string): void {
@@ -386,6 +501,9 @@ export default function Composer(props: ComposerProps) {
     setSending(true);
     setError(null);
     try {
+      // Snapshot once: a readiness refresh mid-send must not change who
+      // the session is being bound to.
+      const where = resolved();
       const entry = chosen();
       const account = entry?.account;
       const chosenModel = model();
@@ -394,6 +512,7 @@ export default function Composer(props: ComposerProps) {
         repos: picked,
         ...(chosenModel === null ? {} : { model: chosenModel }),
         harness: harness(),
+        ...(typeof where === "object" ? { modelAccountId: where.id } : {}),
         budgetLimitDollars: budget(),
         // An explicit machine is only sent when the user picked one: that
         // is what makes the session's `machine_origin` say `user`.
@@ -426,11 +545,28 @@ export default function Composer(props: ComposerProps) {
       label="Describe a task"
       disabled={sending()}
       controls={
-        <HarnessChip
-          harness={harness()}
-          accounts={readiness.harness()}
-          onChoose={setHarnessChoice}
-        />
+        <>
+          <HarnessChip harness={harness()} agents={agents()} onChoose={chooseHarness} />
+          <SourceChip
+            harness={harness()}
+            where={resolved()}
+            native={nativeAccount()}
+            compatible={compatibleAccounts()}
+            onChoose={(picked) => {
+              const where = resolved();
+              const same =
+                picked === null
+                  ? where === "native"
+                  : picked === undefined
+                    ? where !== "missing"
+                    : typeof where === "object" && where.id === picked;
+              setSource(picked);
+              if (!same) {
+                setModelChoice(null);
+              }
+            }}
+          />
+        </>
       }
       trailing={
         <Show when={model()}>
@@ -499,18 +635,20 @@ export default function Composer(props: ComposerProps) {
 /**
  * Which agent will drive the session, or the way to link one.
  *
- * Linked, the chip is a picker of the linked agents with the connect flow
- * as its last row — a readout that leaves the page when clicked is not a
- * chip, it is a link wearing one.
+ * The rows are the agents any credential makes possible — native accounts
+ * and model accounts alike — so Pi and May appear the moment an account
+ * can drive them, without an account row to fake a native one. The
+ * connect flow is the list's last row: a readout that leaves the page
+ * when clicked is not a chip, it is a link wearing one.
  */
 function HarnessChip(props: {
   harness: HarnessKind;
-  accounts: HarnessAccountView[];
+  agents: HarnessKind[];
   onChoose: (harness: HarnessKind) => void;
 }) {
   return (
     <Show
-      when={props.accounts.length > 0}
+      when={props.agents.length > 0}
       fallback={
         <A href="/connect/harness" class={cx(styles.chip, styles.chipMissing)}>
           <Plus size={13} aria-hidden="true" />
@@ -537,29 +675,24 @@ function HarnessChip(props: {
         {(close) => (
           <div class={styles.popover}>
             <ul class={styles.optionsFill}>
-              <For each={props.accounts}>
-                {(account) => (
+              <For each={props.agents}>
+                {(agent) => (
                   <li>
                     <button
                       type="button"
                       class={cx(
                         styles.option,
-                        account.harness === props.harness && styles.optionChosen,
+                        agent === props.harness && styles.optionChosen,
                       )}
                       onClick={() => {
-                        props.onChoose(account.harness);
+                        props.onChoose(agent);
                         close();
                       }}
                     >
-                      <Logomark mark={HARNESS_MARK[account.harness]} size={13} />
-                      {HARNESS_LABEL[account.harness]}
-                      <Show
-                        when={
-                          props.accounts.filter((a) => a.harness === account.harness)
-                            .length > 1
-                        }
-                      >
-                        <span class={styles.optionMeta}>{account.label}</span>
+                      <Logomark mark={HARNESS_MARK[agent]} size={13} />
+                      {HARNESS_LABEL[agent]}
+                      <Show when={agent === props.harness}>
+                        <Check size={13} aria-hidden="true" />
                       </Show>
                     </button>
                   </li>
@@ -574,6 +707,113 @@ function HarnessChip(props: {
         )}
       </Popover>
     </Show>
+  );
+}
+
+/**
+ * Where the agent's credential comes from — native, or a model account.
+ *
+ * One compact chip beside the agent: its label is the account's vendor
+ * when a subscription is bound and `Agent account` for the native
+ * credential, and the popover rows are native (only when the agent is
+ * linked), then every compatible subscription. A gateway agent has no
+ * native row at all — there is nothing native to point at.
+ */
+function SourceChip(props: {
+  harness: HarnessKind;
+  where: ModelAccountView | "native" | "missing" | "none";
+  native: HarnessAccountView | undefined;
+  compatible: ModelAccountView[];
+  onChoose: (source: string | null | undefined) => void;
+}) {
+  const label = () => {
+    const where = props.where;
+    if (where === "native") {
+      return "Agent account";
+    }
+    if (where === "missing" || where === "none") {
+      return "Model account";
+    }
+    return MODEL_PRODUCT[where.provider];
+  };
+  return (
+    <Popover
+      label="Model account"
+      trigger={(attrs) => (
+        <button
+          id={attrs.id}
+          onClick={attrs.onClick}
+          aria-expanded={attrs.expanded()}
+          aria-haspopup="dialog"
+          type="button"
+          class={styles.chip}
+        >
+          <span class={styles.chipLabel}>{label()}</span>
+        </button>
+      )}
+    >
+      {(close) => (
+        <div class={styles.popover}>
+          <ul class={styles.optionsFill}>
+            <Show when={props.native !== undefined}>
+              <li>
+                <button
+                  type="button"
+                  class={cx(
+                    styles.option,
+                    props.where === "native" && styles.optionChosen,
+                  )}
+                  onClick={() => {
+                    props.onChoose(null);
+                    close();
+                  }}
+                >
+                  <Logomark mark={HARNESS_MARK[props.harness]} size={13} />
+                  Agent account
+                  <Show when={props.where === "native"}>
+                    <Check size={13} aria-hidden="true" />
+                  </Show>
+                </button>
+              </li>
+            </Show>
+            <For each={props.compatible}>
+              {(account) => (
+                <li>
+                  <button
+                    type="button"
+                    class={cx(
+                      styles.option,
+                      typeof props.where === "object" &&
+                        props.where.id === account.id &&
+                        styles.optionChosen,
+                    )}
+                    onClick={() => {
+                      props.onChoose(account.id);
+                      close();
+                    }}
+                  >
+                    <span>{MODEL_PRODUCT[account.provider]}</span>
+                    <span class={styles.optionMeta}>{account.label}</span>
+                    <Show
+                      when={
+                        typeof props.where === "object" &&
+                        props.where.id === account.id
+                      }
+                    >
+                      <Check size={13} aria-hidden="true" />
+                    </Show>
+                  </button>
+                </li>
+              )}
+            </For>
+          </ul>
+          <A href="/connect/models" class={styles.option}>
+            <Plus size={13} aria-hidden="true" />
+            Link a model account
+          </A>
+        </div>
+      )}
+    </Popover>
   );
 }
 

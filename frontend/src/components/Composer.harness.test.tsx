@@ -22,6 +22,8 @@ const singleAccount: Readiness = {
   ],
   compute: () => [],
   ready: () => false,
+  models: () => [],
+  hasAgent: () => true,
   loading: () => false,
   error: () => undefined,
   refresh: () => Promise.resolve(),
@@ -87,7 +89,7 @@ describe("the composer's agent chip", () => {
     expect(history.get()).toBe("/");
   });
 
-  it("names accounts only when two share a harness", async () => {
+  it("lists an agent once however many accounts share its harness", async () => {
     readiness = duplicateHarness;
     const { findByRole, getByRole } = mount();
 
@@ -95,8 +97,12 @@ describe("the composer's agent chip", () => {
     chip.click();
 
     const picker = getByRole("dialog", { name: /Claude Code/ });
-    expect(picker.textContent).toContain("lexo@flyco.dev");
-    expect(picker.textContent).toContain("team@flyco.dev");
+    // The rows are agents, not accounts — which of the two linked
+    // Claude accounts runs the session is the control plane's pick, so
+    // neither label is a row here.
+    expect(picker.querySelectorAll("li")).toHaveLength(1);
+    expect(picker.textContent).not.toContain("lexo@flyco.dev");
+    expect(picker.textContent).not.toContain("team@flyco.dev");
   });
 
   it("renders Antigravity when linked in readiness", async () => {

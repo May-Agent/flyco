@@ -13,25 +13,18 @@
  * lets a settings card name the one agent to link, so its page is the whole
  * flow; `?provider=` does the same for a model vendor.
  */
-import { Show } from "solid-js";
 import { useNavigate, useSearchParams } from "@solidjs/router";
 import Flow from "../../components/flow/Flow";
-import ProblemNotice from "../../components/ProblemNotice";
-import { createQuery } from "../../lib/query";
 import { ReadinessGate, useReadiness } from "../../components/Readiness";
-import {
-  listModelAccounts,
-  type HarnessKind,
-  type ModelProvider,
-} from "../../api/client";
+import type { ModelProvider } from "../../api/client";
 import {
   EVERY_AGENT,
   EVERY_MODEL_PROVIDER,
   linkedAgents,
   linkedModels,
+  type NativeHarness,
   type Stage,
 } from "../../lib/flow";
-import { HARNESS_LABEL } from "../../lib/harnesses";
 
 /** Where a connect flow goes when it is over, or abandoned. */
 function returnPath(param: string | undefined): string {
@@ -42,14 +35,14 @@ function returnPath(param: string | undefined): string {
     : "/";
 }
 
-/** The agent a settings card named, when it named one flyco runs. */
-function agentParam(param: string | undefined): HarnessKind | null {
-  return param !== undefined && param in HARNESS_LABEL
-    ? (param as HarnessKind)
+/** The agent a settings card named, when it named one flyco links natively. */
+function agentParam(param: string | undefined): NativeHarness | null {
+  return (EVERY_AGENT as readonly string[]).includes(param ?? "")
+    ? (param as NativeHarness)
     : null;
 }
 
-function ConnectStage(props: { stage: Stage; agents: readonly HarnessKind[] }) {
+function ConnectStage(props: { stage: Stage; agents: readonly NativeHarness[] }) {
   const navigate = useNavigate();
   const readiness = useReadiness();
   const [params] = useSearchParams<{ return?: string }>();
@@ -60,7 +53,10 @@ function ConnectStage(props: { stage: Stage; agents: readonly HarnessKind[] }) {
       <Flow
         stages={[props.stage]}
         agents={props.agents}
-        answers={{ agents: linkedAgents(readiness.harness()) }}
+        answers={{
+          agents: linkedAgents(readiness.harness()),
+          models: linkedModels(readiness.models()),
+        }}
         onDone={leave}
         onLeave={leave}
       />
@@ -91,32 +87,25 @@ function modelParam(param: string | undefined): ModelProvider | null {
 /** `/connect/models`: the model stage on its own, in the same frame. */
 export function ConnectModels() {
   const navigate = useNavigate();
+  const readiness = useReadiness();
   const [params] = useSearchParams<{ return?: string; provider?: string }>();
   const provider = modelParam(params.provider);
-  const [accounts, { refetch }] = createQuery(listModelAccounts);
+  // No refresh here: the sign-in page refreshes readiness as the link
+  // lands, so a second one would only pay for the same reads again.
   const leave = () => navigate(returnPath(params.return));
 
   return (
     <ReadinessGate>
-      <Show
-        when={accounts() !== undefined}
-        fallback={
-          <Show when={accounts.error}>
-            <ProblemNotice
-              error={accounts.error}
-              action={{ label: "Retry", onClick: () => void refetch() }}
-            />
-          </Show>
-        }
-      >
-        <Flow
-          stages={["model"]}
-          models={provider === null ? EVERY_MODEL_PROVIDER : [provider]}
-          answers={{ models: linkedModels(accounts() ?? []) }}
-          onDone={leave}
-          onLeave={leave}
-        />
-      </Show>
+      <Flow
+        stages={["model"]}
+        models={provider === null ? EVERY_MODEL_PROVIDER : [provider]}
+        answers={{
+          agents: linkedAgents(readiness.harness()),
+          models: linkedModels(readiness.models()),
+        }}
+        onDone={leave}
+        onLeave={leave}
+      />
     </ReadinessGate>
   );
 }
