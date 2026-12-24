@@ -118,7 +118,7 @@ pub struct SwarmSnapshot {
 impl SwarmSnapshot {
     /// Whether the snapshot carries no observable swarm state at all.
     #[must_use]
-    pub fn is_empty(&self) -> bool {
+    pub const fn is_empty(&self) -> bool {
         self.swarm_id.is_none()
             && self.title.is_none()
             && self.goal.is_none()
