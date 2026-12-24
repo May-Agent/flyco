@@ -82,7 +82,7 @@ export class NotImplementedError extends ApiProblem {
  * `/not-implemented` is the generic suffix the spec describes for a
  * handler that has not shipped. `/relay-unavailable` is the one concrete
  * 501 flyco emits today (`ApiError::RelayUnavailable` in
- * `crates/api/src/error.rs`) — the session relay is unbuildable on a
+ * `api/src/error.rs`) — the session relay is unbuildable on a
  * native/dev run of the control plane (no Durable Object simulator), which
  * is the same "not on this build" fact from the browser's point of view,
  * so it gets the same calm treatment rather than a distinct error class.

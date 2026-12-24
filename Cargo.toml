@@ -1,11 +1,23 @@
+[package]
+name = "flyco"
+description = "flyco: the flyco terminal client — interactive ACP/SSE sessions for humans, a --json surface for agents"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[[bin]]
+name = "flyco"
+path = "src/main.rs"
+
 [workspace]
 members = [
-    "crates/core",
-    "crates/api",
-    "crates/cli",
-    "crates/daemon",
-    "crates/provider",
-    "crates/xtask",
+    "core",
+    "api",
+    "daemon",
+    "provider",
+    "xtask",
 ]
 resolver = "3"
 
@@ -17,8 +29,8 @@ repository = "https://github.com/May-Agent/flyco"
 authors = ["Lexo Liu <me@lexo.cool>"]
 
 [workspace.dependencies]
-flyco-core = { path = "crates/core" }
-flyco-provider = { path = "crates/provider" }
+flyco-core = { path = "core" }
+flyco-provider = { path = "provider" }
 
 # Skyzen's traits and macros cross crate boundaries, so the family must
 # resolve to one release line (`0.6.x` / `0.4.x`), carrying `&self`
@@ -28,7 +40,7 @@ skyzen = { version = "0.6.1", default-features = false }
 # (postgres, mysql, sqlite), and the Worker build has no business compiling
 # any of them — its database is D1. The one target that needs a real driver,
 # the native binary behind `skyzen dev` and the `openapi.json` export, names
-# `sqlite` itself in `crates/api`. Declared here rather than per member
+# `sqlite` itself in `api`. Declared here rather than per member
 # because a member may not turn a workspace dependency's default features
 # off, only leave them off.
 skyzen-services = { version = "0.4.0", default-features = false }
@@ -137,7 +149,7 @@ dialoguer = { version = "0.12", default-features = false }
 # `flyco login` opens the approval page in the user's browser when there is
 # one to open.
 open = { version = "5", default-features = false }
-# Full-screen interactive terminal UI (`crates/cli`): ratatui + crossterm 0.29
+# Full-screen interactive terminal UI (the repository root): ratatui + crossterm 0.29
 # with UTF-8 / CJK display-width measurement.
 ratatui = { version = "0.30.2", default-features = false, features = ["crossterm_0_29", "layout-cache", "underline-color"] }
 crossterm = { version = "0.29.0", default-features = false, features = ["bracketed-paste", "events", "event-stream"] }
@@ -205,7 +217,7 @@ url = { version = "2", default-features = false, features = ["serde"] }
 jwt-compact = { version = "0.9.0-beta.1", default-features = false, features = ["p256", "std"] }
 web-push-native = { version = "0.5", default-features = false }
 
-# Workspace automation only (crates/xtask). None of this reaches either plane:
+# Workspace automation only (xtask). None of this reaches either plane:
 # it is the release procedure, run from a developer machine or a dispatched
 # workflow.
 #
@@ -217,6 +229,39 @@ anyhow = { version = "1", default-features = false, features = ["std"] }
 # reconstruct from the environment.
 cargo_metadata = { version = "0.23", default-features = false }
 which = { version = "8", default-features = false, features = ["real-sys"] }
+
+
+[dependencies]
+flyco-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+hex.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+zenwave = { workspace = true, features = ["hyper-rustls"] }
+clap.workspace = true
+crossterm.workspace = true
+dialoguer.workspace = true
+eventsource-stream.workspace = true
+futures-core.workspace = true
+open.workspace = true
+rand.workspace = true
+ratatui.workspace = true
+rustix.workspace = true
+sqlx.workspace = true
+tokio.workspace = true
+unicode-width.workspace = true
+futures-util.workspace = true
+url.workspace = true
+
+[dev-dependencies]
+# `start_paused`/`advance`: the reconnect-ladder tests measure virtual
+# waits instead of sleeping real seconds.
+tokio = { workspace = true, features = ["test-util"] }
+
+[lints]
+workspace = true
 
 [workspace.lints.rust]
 missing_docs = "warn"

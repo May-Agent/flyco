@@ -2164,6 +2164,34 @@ dependencies = [
 ]
 
 [[package]]
+name = "flyco"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "crossterm",
+ "dialoguer",
+ "eventsource-stream",
+ "flyco-core",
+ "futures-core",
+ "futures-util",
+ "hex",
+ "open",
+ "rand 0.10.4",
+ "ratatui",
+ "rustix",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "sqlx",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "unicode-width",
+ "url",
+ "zenwave",
+]
+
+[[package]]
 name = "flyco-api"
 version = "0.1.0"
 dependencies = [
@@ -2202,34 +2230,6 @@ dependencies = [
  "web-push-native",
  "zenwave",
  "zip",
-]
-
-[[package]]
-name = "flyco-cli"
-version = "0.1.0"
-dependencies = [
- "clap",
- "crossterm",
- "dialoguer",
- "eventsource-stream",
- "flyco-core",
- "futures-core",
- "futures-util",
- "hex",
- "open",
- "rand 0.10.4",
- "ratatui",
- "rustix",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "sqlx",
- "thiserror 2.0.21",
- "tokio",
- "tracing",
- "unicode-width",
- "url",
- "zenwave",
 ]
 
 [[package]]

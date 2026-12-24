@@ -196,7 +196,7 @@ function collapse(value: string): string {
  * `ok` is the outcome the harness reported — `false` for a call that
  * failed, `null` while it is still running. A failed call says so in the
  * verb rather than in a glyph at the end of the row: `Edited
- * crates/daemon/src/compaction.rs` beside a small ✕ is a line that reads as
+ * daemon/src/compaction.rs` beside a small ✕ is a line that reads as
  * a success to everyone who does not study the icon (issue #136).
  */
 export function summarizeTool(tool: string, input: unknown, ok: boolean | null): string {

@@ -19,7 +19,7 @@ the PWA alone:
 
 ## Platform invariant: the control plane runs on a free-plan quota
 
-The control plane (`crates/api`) is one Cloudflare Worker on the free plan.
+The control plane (`api`) is one Cloudflare Worker on the free plan.
 Its ceilings are **account-wide and daily**: 100k Worker requests, 100k
 Durable Object requests, 5M Durable Object row reads, 100k D1 row writes,
 100k KV reads. When one is spent, every session of every user is down
@@ -29,7 +29,7 @@ request (#174), a CLI gap-fill re-reading a page every 400 ms (#288), two
 daemons ping-ponging `relay/attach` at 3 req/s (#336), and a Devin session
 that spent the day's Worker usage (#342).
 
-The control plane now defends itself — `crates/api/src/request_budget.rs`
+The control plane now defends itself — `api/src/request_budget.rs`
 charges every request to a principal (user, session daemon, host, or
 address), refuses a principal over its per-minute limit before any storage
 is read, and refuses one over its daily ceiling until midnight, always with
@@ -39,12 +39,12 @@ not written yet. The rules below are what keep us from writing it.
 
 ### Rules for code that talks to the control plane
 
-Every client — `flycod` (`crates/daemon`), the `flyco` CLI (`crates/cli`),
+Every client — `flycod` (`daemon`), the `flyco` CLI (the repository root),
 the PWA (`frontend/`), and anything new — obeys these, and a PR that adds
 or changes a loop says in its description which line satisfies each:
 
 1. **Every reconnect or retry loop backs off**: capped exponential with
-   full jitter (`crates/daemon/src/control/wire.rs::backoff` is the
+   full jitter (`daemon/src/control/wire.rs::backoff` is the
    reference), and the ladder resets only after a connection *held* for
    `ATTACH_STABLE`, never on the open — a stream that opens and dies in a
    second must climb the ladder, not stay at its floor.

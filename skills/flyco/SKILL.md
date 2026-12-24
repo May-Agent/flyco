@@ -39,7 +39,7 @@ All agent commands share the session-spec flags where noted: `--repo owner/name`
 
 ```sh
 flyco run --harness claude --repo owner/name --budget 5.00 \
-  -p "Fix the flaky test in crates/api" --stop --timeout 30m
+  -p "Fix the flaky test in api" --stop --timeout 30m
 ```
 
 Streams the session's events as JSONL, then emits one synthesized closing line:

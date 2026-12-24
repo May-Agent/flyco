@@ -4,7 +4,7 @@
  * This is hand-typed rather than generated: `flyco_core::wire` is the
  * event vocabulary the SSE stream carries — `SessionEvent` envelopes on
  * `GET /v1/events`, `StoredEvent.event` on catch-up pages — with no
- * OpenAPI schema of its own (see `crates/core/src/wire.rs`). Only
+ * OpenAPI schema of its own (see `core/src/wire.rs`). Only
  * `ClientEvent`, the `SessionEvent` envelope, and the client-sendable
  * `ControlToDaemon` variants matter here — everything else in that module
  * (`DaemonToControl`, the control-plane-only `ControlToDaemon` variants)

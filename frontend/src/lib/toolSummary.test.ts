@@ -106,11 +106,11 @@ describe("summarizeTool", () => {
 
 describe("summarizeTool, on a call that failed", () => {
   it("says the tool did not do the thing, rather than that it did", () => {
-    // The row used to read `Edited crates/daemon/src/compaction.rs` with a
+    // The row used to read `Edited daemon/src/compaction.rs` with a
     // small ✕ beside it, which reads as a success to anybody who does not
     // study the icon (issue #136).
-    expect(summarizeTool("Edit", { file_path: "crates/daemon/src/compaction.rs" }, false)).toBe(
-      "Could not edit crates/daemon/src/compaction.rs",
+    expect(summarizeTool("Edit", { file_path: "daemon/src/compaction.rs" }, false)).toBe(
+      "Could not edit daemon/src/compaction.rs",
     );
     expect(summarizeTool("Bash", { command: "cargo test" }, false)).toBe("Could not run cargo test");
     expect(summarizeTool("Read", { file_path: "src/main.rs" }, false)).toBe(
