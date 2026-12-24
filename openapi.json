@@ -1880,7 +1880,9 @@
                       "claude_code",
                       "codex",
                       "devin",
-                      "antigravity"
+                      "antigravity",
+                      "pi",
+                      "may"
                     ],
                     "properties": {
                       "antigravity": {
@@ -1902,6 +1904,14 @@
                       "feature": {
                         "$ref": "#/components/schemas/Feature",
                         "description": "The capability."
+                      },
+                      "may": {
+                        "$ref": "#/components/schemas/Availability",
+                        "description": "Status on May."
+                      },
+                      "pi": {
+                        "$ref": "#/components/schemas/Availability",
+                        "description": "Status on Pi."
                       }
                     }
                   }
@@ -3828,7 +3838,9 @@
                       "provider",
                       "label",
                       "linked_at_unix",
-                      "expires_at_unix"
+                      "expires_at_unix",
+                      "models",
+                      "harnesses"
                     ],
                     "properties": {
                       "expires_at_unix": {
@@ -3836,6 +3848,13 @@
                         "format": "int64",
                         "description": "When the current access token expires. The account itself does not\nend here: its refresh token is redeemed at the point of use and the\nrotated grant is persisted.",
                         "minimum": 0
+                      },
+                      "harnesses": {
+                        "type": "array",
+                        "items": {
+                          "$ref": "#/components/schemas/GatewayHarness"
+                        },
+                        "description": "The harnesses this account can drive through a session gateway.\n\nServer-authoritative for the same reason `models` is: which\nharness may pair with the account is a control-plane decision, and\nsending it down is what keeps a client from offering a pairing the\nAPI would refuse."
                       },
                       "id": {
                         "$ref": "#/components/schemas/Uuid",
@@ -3850,6 +3869,13 @@
                         "format": "int64",
                         "description": "When it was linked, seconds since the Unix epoch.",
                         "minimum": 0
+                      },
+                      "models": {
+                        "type": "array",
+                        "items": {
+                          "$ref": "#/components/schemas/ModelOption"
+                        },
+                        "description": "The models a session on this account may run.\n\nServer-authoritative: the provider's own catalog, not something a\nclient lists — the picker chooses among what the account actually\noffers."
                       },
                       "provider": {
                         "$ref": "#/components/schemas/ModelProvider",
@@ -3926,7 +3952,9 @@
                     "provider",
                     "label",
                     "linked_at_unix",
-                    "expires_at_unix"
+                    "expires_at_unix",
+                    "models",
+                    "harnesses"
                   ],
                   "properties": {
                     "expires_at_unix": {
@@ -3934,6 +3962,13 @@
                       "format": "int64",
                       "description": "When the current access token expires. The account itself does not\nend here: its refresh token is redeemed at the point of use and the\nrotated grant is persisted.",
                       "minimum": 0
+                    },
+                    "harnesses": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/GatewayHarness"
+                      },
+                      "description": "The harnesses this account can drive through a session gateway.\n\nServer-authoritative for the same reason `models` is: which\nharness may pair with the account is a control-plane decision, and\nsending it down is what keeps a client from offering a pairing the\nAPI would refuse."
                     },
                     "id": {
                       "$ref": "#/components/schemas/Uuid",
@@ -3948,6 +3983,13 @@
                       "format": "int64",
                       "description": "When it was linked, seconds since the Unix epoch.",
                       "minimum": 0
+                    },
+                    "models": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/ModelOption"
+                      },
+                      "description": "The models a session on this account may run.\n\nServer-authoritative: the provider's own catalog, not something a\nclient lists — the picker chooses among what the account actually\noffers."
                     },
                     "provider": {
                       "$ref": "#/components/schemas/ModelProvider",
@@ -6054,6 +6096,17 @@
                         "$ref": "#/components/schemas/ModelChoice",
                         "description": "What it runs on, and at what effort.\n\nAlways concrete, never \"whatever the CLI picks\": a session opened\nwithout a model named carries the harness's default resolved at\ncreation, so the header can state the model on every row rather than\nleaving one blank for the sessions nobody chose one for."
                       },
+                      "model_account_id": {
+                        "oneOf": [
+                          {
+                            "type": "null"
+                          },
+                          {
+                            "$ref": "#/components/schemas/Uuid",
+                            "description": "The model account the session's inference bills to, when it uses\none.\n\n`None` for a session on a native harness credential. A row that\nnames one keeps it through archive and resume — unlinking while the\nsession lives is refused, so a selection here is the account the\nsession actually runs on, not a stale hint."
+                          }
+                        ]
+                      },
                       "paused_reason": {
                         "oneOf": [
                           {
@@ -6094,7 +6147,7 @@
       },
       "post": {
         "summary": "Starts a session: reserves its budget and its machine, and queues the machine to be built. No machine exists yet.",
-        "description": "Starts a session: reserves its budget and its machine, and queues the\nmachine to be built. No machine exists yet.\n\nThe choice of machine is validated against the named account's own\ncatalog *before* anything is written, so a machine the account cannot\ndeploy is refused here rather than accepted and then failed minutes later\nby a queue consumer the caller is no longer watching.",
+        "description": "Starts a session: reserves its budget and its machine, and queues the\nmachine to be built. No machine exists yet.\n\nThe choice of machine is validated against the named account's own\ncatalog *before* anything is written, so a machine the account cannot\ndeploy is refused here rather than accepted and then failed minutes later\nby a queue consumer the caller is no longer watching.\n\nCosts: a create on a linked model account adds one `model_accounts`\nread (the provider lookup) over a native create; the row itself is\nwritten through a guarded batch — the account is re-checked inside the\n`INSERT` so an unlink mid-request leaves neither a session nor an\norphan budget.",
         "operationId": "flyco_api::app::create_session",
         "requestBody": {
           "description": "Extractor arguments",
@@ -6137,6 +6190,17 @@
                       {
                         "$ref": "#/components/schemas/ModelChoice",
                         "description": "The model the session runs on, and the effort it runs at.\n\nOmitted, the control plane records the default of the harness\naccount's own model list — resolved *here*, once, so the session row\nalways names what it is running rather than deferring to whatever\nthe CLI happens to default to on the day its machine boots."
+                      }
+                    ]
+                  },
+                  "model_account_id": {
+                    "oneOf": [
+                      {
+                        "type": "null"
+                      },
+                      {
+                        "$ref": "#/components/schemas/Uuid",
+                        "description": "The linked model account the session's inference bills to.\n\nNamed beside `harness` because the two are independent choices: a\ngateway-capable harness (`claude_code`, `codex`, `pi`, `may`) may\npair with a linked `ChatGPT` or Grok subscription instead of a\nnative harness credential. `None` opens on the harness account as\nalways, and `pi`/`may` — which have no native credential — refuse\nevery create that leaves it empty."
                       }
                     ]
                   },
@@ -6299,7 +6363,7 @@
       },
       "patch": {
         "summary": "Changes what one of the caller's sessions is called, what it may spend, what it runs on, or any combination of the three.",
-        "description": "Changes what one of the caller's sessions is called, what it may spend,\nwhat it runs on, or any combination of the three.\n\nThe title opens as the excerpt of the prompt the session was created\nwith; this is how it becomes something the user chose. The budget limit\nis the one thing that releases a session paused on an exhausted budget,\nand raising it past the spend both puts the session back to\n[`SessionState::Active`] and tells its daemon to carry on — the daemon\nstopped accepting work when the pause reached it and nothing in the\ndatabase can lift that. The model is recorded and then sent to the\nsession's room, which echoes it into the transcript and hands it to the\nharness mid-conversation. The permission mode is recorded and announced\non the same path: Claude applies it to the live query and Codex applies\nit from the next turn.",
+        "description": "Changes what one of the caller's sessions is called, what it may spend,\nwhat it runs on, or any combination of the three.\n\nThe title opens as the excerpt of the prompt the session was created\nwith; this is how it becomes something the user chose. The budget limit\nis the one thing that releases a session paused on an exhausted budget,\nand raising it past the spend both puts the session back to\n[`SessionState::Active`] and tells its daemon to carry on — the daemon\nstopped accepting work when the pause reached it and nothing in the\ndatabase can lift that. The model is recorded and then sent to the\nsession's room, which echoes it into the transcript and hands it to the\nharness mid-conversation. The permission mode is recorded and announced\non the same path: Claude applies it to the live query and Codex applies\nit from the next turn.\n\nCosts: when a model or mode is named, one session read ahead of any\nwrite runs both validations — a refused selection changes nothing.",
         "operationId": "flyco_api::app::update_session",
         "parameters": [
           {
@@ -8833,7 +8897,7 @@
     "/v1/sessions/{id}/resume": {
       "post": {
         "summary": "Puts an interrupted, failed, or archived session back on a machine.",
-        "description": "Puts an interrupted, failed, or archived session back on a machine.\n\nThe same queue every other machine comes from — there is one\nimplementation of provisioning and this is not a second one. The session\nmoves back to `provisioning` durably before the job is enqueued, so a\nbrowser that reloads immediately sees a session on its way back rather\nthan the state it was resumed out of.\n\nThe machine row keeps its identity, which is what lets the provider\nrecognise the machine it already made: what a resume rebuilds is the\nsession's own machine, not another one beside it.",
+        "description": "Puts an interrupted, failed, or archived session back on a machine.\n\nThe same queue every other machine comes from — there is one\nimplementation of provisioning and this is not a second one. The session\nmoves back to `provisioning` durably before the job is enqueued, so a\nbrowser that reloads immediately sees a session on its way back rather\nthan the state it was resumed out of.\n\nThe machine row keeps its identity, which is what lets the provider\nrecognise the machine it already made: what a resume rebuilds is the\nsession's own machine, not another one beside it.\n\nCosts: resuming a session bound to a model account adds one\n`model_accounts` ownership read; the transition itself is a guarded\n`UPDATE`, so a session whose account was unlinked fails without\nqueueing a machine.",
         "operationId": "flyco_api::app::resume_session",
         "parameters": [
           {
@@ -11326,6 +11390,17 @@
               }
             ]
           },
+          "model_account_id": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/Uuid",
+                "description": "The linked model account the session's inference bills to.\n\nNamed beside `harness` because the two are independent choices: a\ngateway-capable harness (`claude_code`, `codex`, `pi`, `may`) may\npair with a linked `ChatGPT` or Grok subscription instead of a\nnative harness credential. `None` opens on the harness account as\nalways, and `pi`/`may` — which have no native credential — refuse\nevery create that leaves it empty."
+              }
+            ]
+          },
           "permission_mode": {
             "oneOf": [
               {
@@ -12733,6 +12808,16 @@
           }
         }
       },
+      "GatewayHarness": {
+        "type": "string",
+        "description": "A harness a session can pair with a linked model account.\n\nFour of the six harnesses let a session route its model traffic through\na session-local gateway — one URL, one bearer, issued per session —\nrather than a harness-native credential. Devin and\nAntigravity have no such surface: they authenticate inside their own\nCLI, so they are refused at [`Self::for_harness`] rather than spelled\nand dropped later.",
+        "enum": [
+          "claude_code",
+          "codex",
+          "pi",
+          "may"
+        ]
+      },
       "GithubSession": {
         "type": "object",
         "description": "What `POST /v1/auth/github/exchange` answers with on success.\n\nThe plaintext session token is returned once over JSON to the browser tab\nthat initiated sign-in; flyco sets no cookies.",
@@ -13334,7 +13419,9 @@
           "claude_code",
           "codex",
           "devin",
-          "antigravity"
+          "antigravity",
+          "pi",
+          "may"
         ],
         "properties": {
           "antigravity": {
@@ -13356,6 +13443,14 @@
           "feature": {
             "$ref": "#/components/schemas/Feature",
             "description": "The capability."
+          },
+          "may": {
+            "$ref": "#/components/schemas/Availability",
+            "description": "Status on May."
+          },
+          "pi": {
+            "$ref": "#/components/schemas/Availability",
+            "description": "Status on Pi."
           }
         }
       },
@@ -13366,7 +13461,9 @@
           "claude_code",
           "codex",
           "devin",
-          "antigravity"
+          "antigravity",
+          "pi",
+          "may"
         ]
       },
       "HarnessObservation": {
@@ -14737,7 +14834,9 @@
           "provider",
           "label",
           "linked_at_unix",
-          "expires_at_unix"
+          "expires_at_unix",
+          "models",
+          "harnesses"
         ],
         "properties": {
           "expires_at_unix": {
@@ -14745,6 +14844,13 @@
             "format": "int64",
             "description": "When the current access token expires. The account itself does not\nend here: its refresh token is redeemed at the point of use and the\nrotated grant is persisted.",
             "minimum": 0
+          },
+          "harnesses": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/GatewayHarness"
+            },
+            "description": "The harnesses this account can drive through a session gateway.\n\nServer-authoritative for the same reason `models` is: which\nharness may pair with the account is a control-plane decision, and\nsending it down is what keeps a client from offering a pairing the\nAPI would refuse."
           },
           "id": {
             "$ref": "#/components/schemas/Uuid",
@@ -14759,6 +14865,13 @@
             "format": "int64",
             "description": "When it was linked, seconds since the Unix epoch.",
             "minimum": 0
+          },
+          "models": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ModelOption"
+            },
+            "description": "The models a session on this account may run.\n\nServer-authoritative: the provider's own catalog, not something a\nclient lists — the picker chooses among what the account actually\noffers."
           },
           "provider": {
             "$ref": "#/components/schemas/ModelProvider",
@@ -16134,6 +16247,17 @@
           "model": {
             "$ref": "#/components/schemas/ModelChoice",
             "description": "What it runs on, and at what effort.\n\nAlways concrete, never \"whatever the CLI picks\": a session opened\nwithout a model named carries the harness's default resolved at\ncreation, so the header can state the model on every row rather than\nleaving one blank for the sessions nobody chose one for."
+          },
+          "model_account_id": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/Uuid",
+                "description": "The model account the session's inference bills to, when it uses\none.\n\n`None` for a session on a native harness credential. A row that\nnames one keeps it through archive and resume — unlinking while the\nsession lives is refused, so a selection here is the account the\nsession actually runs on, not a stale hint."
+              }
+            ]
           },
           "paused_reason": {
             "oneOf": [

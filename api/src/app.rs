@@ -7,14 +7,15 @@ use flyco_core::{
     AgentMachineView, ApiKeyId, ApiKeySummary, ApprovalDecision, ApprovalId, ApprovalState,
     ApprovalView, BranchName, BudgetConfig, BudgetView, ClientEvent, ControlToDaemon, CreateApiKey,
     CreateSession, CreatedApiKey, CurrentUser, DaemonToken, DecideApproval, DesktopInputRequest,
-    DesktopTakeoverRequest, EnvDocument, HarnessFeature, HarnessObservation, HarnessSessionView,
-    HarnessTui, InterruptedReason, KeepAwake, MAX_SESSION_TITLE_CHARS, MachineCatalogEntry,
-    MachineOrigin, MachineSpec, MessageOrigin, ModelChoice, ProvisioningStage, RegionLocation,
-    RepoAddedBy, RepoSelection, RepoSlug, RepoStatus, ReportModels, ReportProvisioningStage,
-    ReportSpotNotice, ReportStartupFailure, ReportStopping, ResizeMachine, RunShell, SendMessage,
-    SessionActivity, SessionDetail, SessionId, SessionRepo, SessionState, SessionSummary, SkillId,
-    SkillMount, TerminalInput, TerminalSize, TurnPage, UpdateEnv, UpdateMe, UpdateSession,
-    UsageLimitHit, UserId,
+    DesktopTakeoverRequest, EnvDocument, GatewayHarness, HarnessFeature, HarnessKind,
+    HarnessObservation, HarnessSessionView, HarnessTui, InterruptedReason, KeepAwake,
+    MAX_SESSION_TITLE_CHARS, MachineCatalogEntry, MachineOrigin, MachineSpec, MessageOrigin,
+    ModelChoice, PermissionMode, ProvisioningStage, RegionLocation, RepoAddedBy, RepoSelection,
+    RepoSlug, RepoStatus, ReportModels, ReportProvisioningStage, ReportSpotNotice,
+    ReportStartupFailure, ReportStopping, ResizeMachine, RunShell, SendMessage, SessionActivity,
+    SessionDetail, SessionId, SessionRepo, SessionState, SessionSummary, SkillId, SkillMount,
+    TerminalInput, TerminalSize, TurnPage, UpdateEnv, UpdateMe, UpdateSession, UsageLimitHit,
+    UserId,
     wire::{ApprovalPayload, DaemonAttach, DaemonAttached, DaemonFrames},
 };
 use flyco_provider::host::{HostAttach, HostFrames};
@@ -219,6 +220,12 @@ async fn revoke(user: &CurrentUser, params: &Params, db: &Db) -> Result<NoConten
 /// catalog *before* anything is written, so a machine the account cannot
 /// deploy is refused here rather than accepted and then failed minutes later
 /// by a queue consumer the caller is no longer watching.
+///
+/// Costs: a create on a linked model account adds one `model_accounts`
+/// read (the provider lookup) over a native create; the row itself is
+/// written through a guarded batch — the account is re-checked inside the
+/// `INSERT` so an unlink mid-request leaves neither a session nor an
+/// orphan budget.
 #[skyzen::openapi]
 #[expect(
     clippy::too_many_arguments,
@@ -296,6 +303,7 @@ async fn start_session(
             budget: resolved.budget,
             model: &resolved.model,
             permission_mode: resolved.permission_mode,
+            model_account_id: resolved.model_account_id,
         },
     )
     .await
@@ -422,6 +430,9 @@ struct ResolvedSession {
     budget: BudgetConfig,
     /// The model the session opens on, off the account's own list.
     model: ModelChoice,
+    /// The model account the session's inference bills to — `None`
+    /// opens on the native harness credential.
+    model_account_id: Option<flyco_core::ModelAccountId>,
     /// The provider account the machine bills to.
     account: provisioning::LinkedAccount,
     /// What the machine is.
@@ -468,6 +479,30 @@ async fn record_pending_handoff(
     .await
 }
 
+/// The `LocalHandoff` pairing rules: the handoff's harness must be the
+/// session's, and local transcript import must be supported for it —
+/// Pi and May are refused.
+fn check_handoff_source(
+    source: Option<&flyco_core::SessionSource>,
+    harness: HarnessKind,
+) -> Result<(), ApiError> {
+    let Some(flyco_core::SessionSource::LocalHandoff(handoff)) = source else {
+        return Ok(());
+    };
+    if handoff.harness != harness {
+        return Err(ApiError::HandoffHarnessMismatch {
+            source: handoff.harness,
+            target: harness,
+        });
+    }
+    if matches!(harness, HarnessKind::Pi | HarnessKind::May) {
+        return Err(ApiError::InvalidModelSource(
+            "a local transcript handoff cannot be imported onto this harness",
+        ));
+    }
+    Ok(())
+}
+
 /// The resolution half of `start_session`: every check a create request can
 /// fail, done before anything is written.
 ///
@@ -489,14 +524,7 @@ async fn resolve_request(
     kv: &Kv,
     queue: &Queue,
 ) -> Result<ResolvedSession, ApiError> {
-    if let Some(flyco_core::SessionSource::LocalHandoff(ref handoff)) = request.source
-        && handoff.harness != request.harness
-    {
-        return Err(ApiError::HandoffHarnessMismatch {
-            source: handoff.harness,
-            target: request.harness,
-        });
-    }
+    check_handoff_source(request.source.as_ref(), request.harness)?;
     let prompt = request.prompt.trim();
     if prompt.is_empty() && request.source.is_none() {
         return Err(ApiError::EmptyMessage);
@@ -532,13 +560,48 @@ async fn resolve_request(
     // discovered by a daemon the caller is no longer watching. A request
     // that named none opens on the list's default, so the session row
     // always states what it runs.
-    let models = harness_accounts::models(db, user.id, request.harness).await?;
+    // A model account pairs only with a gateway-capable harness — Devin
+    // and Antigravity authenticate inside their own CLIs, so the request
+    // names the pairing out of existence rather than carrying it. Pi and
+    // May have no native credential at all, so for them the account is
+    // the only source a session may run on.
+    let models = match request.model_account_id {
+        Some(id) => {
+            GatewayHarness::for_harness(request.harness).ok_or(ApiError::InvalidModelSource(
+                "this harness cannot use a linked model account",
+            ))?;
+            model_accounts::provider_for(db, user.id, id)
+                .await?
+                .models()
+        }
+        None if matches!(request.harness, HarnessKind::Pi | HarnessKind::May) => {
+            return Err(ApiError::InvalidModelSource(
+                "this harness requires a linked model account",
+            ));
+        }
+        None => harness_accounts::models(db, user.id, request.harness).await?,
+    };
     let model = match request.model {
         Some(model) => {
             model.validate(&models).map_err(ApiError::InvalidModel)?;
             model
         }
         None => ModelChoice::default_of(&models),
+    };
+    // Pi and May mediate approvals through the session's own agent —
+    // `PermissionMode::Default` is the one mode they spell, so an omitted
+    // choice normalizes to it and anything else is refused by name.
+    let permission_mode = match (request.harness, request.permission_mode) {
+        (HarnessKind::Pi | HarnessKind::May, None) => Some(PermissionMode::Default),
+        (HarnessKind::Pi | HarnessKind::May, Some(PermissionMode::Default)) => {
+            Some(PermissionMode::Default)
+        }
+        (HarnessKind::Pi | HarnessKind::May, Some(_)) => {
+            return Err(ApiError::InvalidModelSource(
+                "this harness supports only the default permission mode",
+            ));
+        }
+        (_, mode) => mode,
     };
     let account =
         provisioning::account(db, config, github, user.id, choice.provider_account).await?;
@@ -569,7 +632,8 @@ async fn resolve_request(
         prompt: prompt.to_owned(),
         repos,
         harness: request.harness,
-        permission_mode: request.permission_mode,
+        permission_mode,
+        model_account_id: request.model_account_id,
         machine_origin,
         budget: BudgetConfig::new(request.budget_limit).map_err(|_| ApiError::InvalidBudget)?,
         model,
@@ -738,6 +802,9 @@ async fn read_session(
 /// harness mid-conversation. The permission mode is recorded and announced
 /// on the same path: Claude applies it to the live query and Codex applies
 /// it from the next turn.
+///
+/// Costs: when a model or mode is named, one session read ahead of any
+/// write runs both validations — a refused selection changes nothing.
 #[skyzen::openapi]
 async fn update_session(
     State(user): State<CurrentUser>,
@@ -760,6 +827,43 @@ async fn apply_session_update(
 ) -> Result<Json<SessionDetail>, ApiError> {
     let id = path_id::<SessionId>(params, "id")?;
 
+    // Every selection is validated before any write: a PATCH that part
+    // refuses must not rename or re-budget the session on its way out.
+    // The session is read once here — the harness a model is validated
+    // against and the harness a mode is allowed on are the same row.
+    let session = if update.model.is_some() || update.permission_mode.is_some() {
+        Some(sessions::find(db, user.id, id).await?)
+    } else {
+        None
+    };
+    if let Some(choice) = &update.model {
+        let session = session.as_ref().expect("a model names a session");
+        // Validated against the harness the *session* runs, read off
+        // the session rather than taken from the caller: a body naming
+        // a Codex model for a Claude session is a stale picker, and it
+        // is refused with the model it named rather than accepted.
+        if session.summary.model_account_id.is_some() {
+            // The gateway is bound to the account and model its
+            // session was opened with — a PATCH cannot re-seat the
+            // pairing, only a new session may.
+            return Err(ApiError::InvalidModelSource(
+                "a session's model account and model cannot be changed",
+            ));
+        }
+        let models = harness_accounts::models(db, user.id, session.summary.harness).await?;
+        choice.validate(&models).map_err(ApiError::InvalidModel)?;
+    }
+    if let Some(mode) = update.permission_mode {
+        let session = session.as_ref().expect("a mode names a session");
+        if matches!(session.summary.harness, HarnessKind::Pi | HarnessKind::May)
+            && mode != PermissionMode::Default
+        {
+            return Err(ApiError::InvalidModelSource(
+                "this harness supports only the default permission mode",
+            ));
+        }
+    }
+
     let renamed = match &update.title {
         Some(title) => Some(sessions::rename(db, user.id, id, title).await?),
         None => None,
@@ -767,13 +871,6 @@ async fn apply_session_update(
 
     let remodelled = match &update.model {
         Some(choice) => {
-            // Validated against the harness the *session* runs, read off
-            // the session rather than taken from the caller: a body naming
-            // a Codex model for a Claude session is a stale picker, and it
-            // is refused with the model it named rather than accepted.
-            let session = sessions::find(db, user.id, id).await?;
-            let models = harness_accounts::models(db, user.id, session.summary.harness).await?;
-            choice.validate(&models).map_err(ApiError::InvalidModel)?;
             let session = sessions::set_model(db, user.id, id, choice).await?;
             // Recorded first, announced second: the room's echo is what the
             // transcript shows, and an echo the database had not yet agreed
@@ -2042,6 +2139,11 @@ async fn drive(
 /// The machine row keeps its identity, which is what lets the provider
 /// recognise the machine it already made: what a resume rebuilds is the
 /// session's own machine, not another one beside it.
+///
+/// Costs: resuming a session bound to a model account adds one
+/// `model_accounts` ownership read; the transition itself is a guarded
+/// `UPDATE`, so a session whose account was unlinked fails without
+/// queueing a machine.
 #[skyzen::openapi]
 async fn resume_session(
     State(user): State<CurrentUser>,
@@ -2538,6 +2640,11 @@ async fn record_reported_models(
     let target = sessions::provisioning_target(db, id)
         .await?
         .ok_or(ApiError::SessionNotFound)?;
+    if target.model_account_id.is_some() {
+        // A session on a linked model account has no native account to
+        // write a list onto — the report is acknowledged and dropped.
+        return Ok(NoContent);
+    }
     let models = report.models;
     harness_accounts::record_models(db, target.user_id, target.harness, &models).await?;
     rooms

@@ -6,4 +6,6 @@ export const HARNESS_LABEL: Record<HarnessKind, string> = {
   codex: "Codex",
   devin: "Devin",
   antigravity: "Antigravity",
+  pi: "Pi",
+  may: "May",
 };

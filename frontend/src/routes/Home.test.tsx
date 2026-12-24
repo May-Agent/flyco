@@ -13,11 +13,12 @@ import Home from "./Home";
 const [loading, setLoading] = createSignal(true);
 const [ready, setReady] = createSignal(false);
 const [error, setError] = createSignal<unknown>(undefined);
-
 vi.mock("../components/Readiness", () => ({
   useReadiness: (): Readiness => ({
     harness: () => [],
     compute: () => [],
+    models: () => [],
+    hasAgent: () => false,
     ready,
     loading,
     error,

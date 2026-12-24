@@ -8,7 +8,7 @@
 //! compare-and-swap write, matching [`crate::harness_accounts`].
 
 use flyco_core::{
-    CurrentUser, ModelAccess, ModelAccessRequest, ModelAccountId, ModelAccountView,
+    CurrentUser, GatewayHarness, ModelAccess, ModelAccessRequest, ModelAccountId, ModelAccountView,
     ModelOauthAttemptId, ModelOauthPending, ModelOauthStart, ModelProvider, SessionId,
     SessionState, UserId,
 };
@@ -282,6 +282,11 @@ impl ModelAccountRow {
             label: self.label,
             linked_at_unix: self.linked_at_unix,
             expires_at_unix: self.expires_at_unix,
+            // Server-authoritative choices: what the account may run and
+            // which harnesses may pair with it are the control plane's
+            // answer, not the client's.
+            models: self.provider.models(),
+            harnesses: GatewayHarness::ALL.to_vec(),
         }
     }
 }
@@ -586,7 +591,7 @@ pub async fn credential_for(
 ///
 /// Relinking replaces the row through the `(user_id, provider)` uniqueness
 /// invariant rather than creating a second credential for the same vendor.
-async fn store(
+pub(crate) async fn store(
     db: &Db,
     config: &ApiConfig,
     user: UserId,
@@ -620,6 +625,8 @@ async fn store(
         label: label.to_owned(),
         linked_at_unix: now,
         expires_at_unix,
+        models: provider.models(),
+        harnesses: GatewayHarness::ALL.to_vec(),
     })
 }
 
@@ -634,6 +641,30 @@ async fn list_model_accounts(
     db: Db,
 ) -> Outcome<Json<Vec<ModelAccountView>>> {
     list(&db, user.id).await.map(Json).into()
+}
+
+/// The provider one of the caller's model accounts belongs to.
+///
+/// A one-column read rather than a row load: session creation asks for
+/// nothing else, and the account's sealed credential never moves for a
+/// question this small.
+///
+/// # Errors
+///
+/// Returns [`ApiError::ModelAccountNotFound`] when the account is gone or
+/// another user's, or a database error otherwise.
+pub(crate) async fn provider_for(
+    db: &Db,
+    user: UserId,
+    id: ModelAccountId,
+) -> Result<ModelProvider, ApiError> {
+    sql!(
+        db,
+        "SELECT provider FROM model_accounts WHERE id = {id} AND user_id = {user}"
+    )
+    .fetch_scalar_optional()
+    .await?
+    .ok_or(ApiError::ModelAccountNotFound)
 }
 
 async fn list(db: &Db, user: UserId) -> Result<Vec<ModelAccountView>, ApiError> {

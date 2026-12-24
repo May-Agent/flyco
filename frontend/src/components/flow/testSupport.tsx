@@ -5,16 +5,17 @@
  */
 import { expect, vi } from "vitest";
 import { fireEvent, render } from "@solidjs/testing-library";
+import { MemoryRouter, Route, createMemoryHistory } from "@solidjs/router";
 import Flow from "./Flow";
 import { ReadinessProvider } from "../Readiness";
-import type { HarnessKind, ModelProvider } from "../../api/client";
-import type { FlowAnswers, Stage } from "../../lib/flow";
+import type { ModelProvider } from "../../api/client";
+import type { FlowAnswers, NativeHarness, Stage } from "../../lib/flow";
 import styles from "./Flow.module.css";
 
 export function renderFlow(
   stages: readonly Stage[],
   options: {
-    agents?: readonly HarnessKind[];
+    agents?: readonly NativeHarness[];
     models?: readonly ModelProvider[];
     answers?: Partial<FlowAnswers>;
     position?: number;
@@ -22,7 +23,11 @@ export function renderFlow(
   } = {},
 ) {
   const onDone = vi.fn();
+  const history = createMemoryHistory();
+  history.set({ value: "/", replace: true, scroll: false });
   const rendered = render(() => (
+    <MemoryRouter history={history}>
+      <Route path="/" component={() => (
     <ReadinessProvider enabled={() => true}>
       <Flow
         stages={stages}
@@ -34,6 +39,8 @@ export function renderFlow(
         onLeave={options.onLeave}
       />
     </ReadinessProvider>
+    )} />
+    </MemoryRouter>
   ));
   return { ...rendered, onDone };
 }

@@ -184,17 +184,29 @@ impl StoredCredential {
     /// other vendor's row is a corrupt record rather than a mode to try.
     const fn suits(&self, harness: HarnessKind) -> bool {
         match (self, harness) {
-            (Self::ApiKey { .. }, _)
-            | (Self::OauthToken { .. } | Self::ClaudeOauth { .. }, HarnessKind::ClaudeCode)
-            | (Self::CodexOauth { .. }, HarnessKind::Codex) => true,
-            (
+            // The false arm covers Pi and May for every credential shape:
+            // a gateway-only harness has no native credential any key or
+            // grant could be.
+            (Self::ApiKey { .. }, HarnessKind::Pi | HarnessKind::May)
+            | (
                 Self::OauthToken { .. } | Self::ClaudeOauth { .. },
-                HarnessKind::Codex | HarnessKind::Devin | HarnessKind::Antigravity,
+                HarnessKind::Codex
+                | HarnessKind::Devin
+                | HarnessKind::Antigravity
+                | HarnessKind::Pi
+                | HarnessKind::May,
             )
             | (
                 Self::CodexOauth { .. },
-                HarnessKind::ClaudeCode | HarnessKind::Devin | HarnessKind::Antigravity,
+                HarnessKind::ClaudeCode
+                | HarnessKind::Devin
+                | HarnessKind::Antigravity
+                | HarnessKind::Pi
+                | HarnessKind::May,
             ) => false,
+            (Self::ApiKey { .. }, _)
+            | (Self::OauthToken { .. } | Self::ClaudeOauth { .. }, HarnessKind::ClaudeCode)
+            | (Self::CodexOauth { .. }, HarnessKind::Codex) => true,
         }
     }
 
@@ -245,6 +257,11 @@ impl StoredCredential {
                 refresh_token,
                 account_id,
             }),
+            (_, HarnessKind::Pi | HarnessKind::May) => {
+                // A gateway-only harness stores no credential — `suits`
+                // has already refused every pairing that could land here.
+                unreachable!("a gateway harness carries no stored credential")
+            }
         }
     }
 }
@@ -768,7 +785,13 @@ pub async fn credential(
     harness: HarnessKind,
 ) -> Result<HarnessCredential, ApiError> {
     let Some((prev_sealed, credential)) = stored_row(db, config, user, harness).await? else {
-        return Ok(HarnessCredential::inherit(harness));
+        // Pi and May never reach this lookup for real — a gateway session
+        // is provisioned off its model account, not a native credential —
+        // so an inherit with no answer for them is refused by name rather
+        // than silently handed an empty harness.
+        return HarnessCredential::inherit(harness).ok_or(ApiError::InvalidModelSource(
+            "this harness has no native credential to inherit",
+        ));
     };
 
     let credential = if expiring_soon(&credential) {

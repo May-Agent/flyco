@@ -953,6 +953,8 @@ const fn harness_color(harness: HarnessKind) -> Color {
         HarnessKind::Codex => Color::Green,
         HarnessKind::Devin => Color::Blue,
         HarnessKind::Antigravity => Color::Yellow,
+        HarnessKind::Pi => Color::Cyan,
+        HarnessKind::May => Color::LightRed,
     }
 }
 

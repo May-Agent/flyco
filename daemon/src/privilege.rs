@@ -493,6 +493,133 @@ fn prepend_path_dir(dir: &Path, current: &OsStr) -> OsString {
     combined
 }
 
+/// `python3 -I` writing one file privately and atomically — see
+/// `write_file.py` for the contract.
+const WRITE_FILE: &str = include_str!("privilege/write_file.py");
+
+/// How long the helper has to finish before it is killed.
+const WRITE_HELPER_BUDGET: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// Writes `contents` to `path`, privately and atomically, as the session's
+/// agent user.
+///
+/// Agent-owned trees (a harness's isolated home under `/var/lib/flyco`)
+/// are writable by the agent's uid, so the write goes through a `python3
+/// -I` helper spawned *as that uid* — a root process that wrote and
+/// chown'd instead would follow links the agent could have swapped.
+/// When the session already runs unprivileged there is no uid to switch
+/// and the file is written directly, with the same unique-temp,
+/// create-new, 0600, rename shape. `home` is only the helper's `HOME`
+/// environment — pass the agent home the file lives under.
+///
+/// # Errors
+///
+/// Returns [`io::Error`] when the helper cannot run or the write fails;
+/// the helper's own output is never echoed into the error, so no
+/// content or path the agent controls reaches it.
+///
+/// # Panics
+///
+/// Panics if the helper child was spawned without the piped stdin it is
+/// configured with — a bug in this function, not a runtime condition.
+pub async fn write_agent_file(
+    path: &Path,
+    contents: &[u8],
+    home: &Path,
+    agent: Option<&AgentUser>,
+) -> io::Result<()> {
+    match agent {
+        Some(user) if user.needs_uid_switch() => {
+            let mut command = tokio::process::Command::new("python3");
+            command
+                .arg("-I")
+                .arg("-c")
+                .arg(WRITE_FILE)
+                .arg(path.as_os_str())
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .kill_on_drop(true);
+            user.apply_tokio_command(
+                &mut command,
+                [
+                    ("HOME".to_owned(), home.to_string_lossy().into_owned()),
+                    ("PATH".to_owned(), "/usr/local/bin:/usr/bin:/bin".to_owned()),
+                ],
+            );
+            let mut child = command
+                .spawn()
+                .map_err(|_| io::Error::other("python3 could not run the file helper"))?;
+            let mut stdin = child.stdin.take().expect("stdin piped");
+            tokio::io::AsyncWriteExt::write_all(&mut stdin, contents)
+                .await
+                .map_err(|_| io::Error::other("the file helper's stdin closed early"))?;
+            drop(stdin);
+            let output =
+                match tokio::time::timeout(WRITE_HELPER_BUDGET, child.wait_with_output()).await {
+                    Ok(output) => {
+                        output.map_err(|_| io::Error::other("the file helper never reported"))?
+                    }
+                    // `kill_on_drop` reaps the helper when its wait future
+                    // — and the child inside it — is dropped on timeout.
+                    Err(_) => return Err(io::Error::from(io::ErrorKind::TimedOut)),
+                };
+            if output.status.success() {
+                Ok(())
+            } else {
+                Err(io::Error::other(format!(
+                    "the file helper failed with status {}",
+                    output.status
+                )))
+            }
+        }
+        _ => write_private_atomic(path, contents).await,
+    }
+}
+
+/// The same-uid half of [`write_agent_file`]: a unique `create_new`
+/// temporary beside `path` at mode 0600, fsync'd, then renamed over it.
+async fn write_private_atomic(path: &Path, contents: &[u8]) -> io::Result<()> {
+    if let Some(parent) = path.parent() {
+        tokio::fs::create_dir_all(parent).await?;
+    }
+    let parent = path.parent().map_or_else(PathBuf::new, Path::to_owned);
+    let name = path
+        .file_name()
+        .unwrap_or_else(|| std::ffi::OsStr::new("file"))
+        .to_string_lossy();
+    for attempt in 0..16u32 {
+        let temp = parent.join(format!(".{name}.flycod-{}-{attempt}", std::process::id()));
+        let mut file = match tokio::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&temp)
+            .await
+        {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        };
+        let result = async {
+            tokio::io::AsyncWriteExt::write_all(&mut file, contents).await?;
+            tokio::io::AsyncWriteExt::flush(&mut file).await?;
+            file.sync_all().await?;
+            drop(file);
+            tokio::fs::rename(&temp, path).await
+        }
+        .await;
+        if result.is_err() {
+            let _ = tokio::fs::remove_file(&temp).await;
+        }
+        return result;
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "no unique temporary name for the private write",
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;

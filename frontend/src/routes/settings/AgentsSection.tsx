@@ -21,14 +21,14 @@ import {
   type HarnessAccountView,
   type HarnessKind,
 } from "../../api/client";
-import { linkedAgents } from "../../lib/flow";
+import { linkedAgents, linkedModels, type NativeHarness } from "../../lib/flow";
 import { formatDate } from "../../lib/dates";
 import { credentialExpiry } from "../../lib/expiry";
 import { cx } from "../../lib/cx";
 import { inUseRefusal, sessionsStillRunning, type InUseRefusal } from "../../lib/inUse";
 import styles from "./Settings.module.css";
 
-const HARNESSES: readonly { kind: HarnessKind; label: string }[] = [
+const HARNESSES: readonly { kind: NativeHarness; label: string }[] = [
   { kind: "claude_code", label: "Claude Code" },
   { kind: "codex", label: "Codex" },
   { kind: "devin", label: "Devin" },
@@ -43,7 +43,7 @@ export default function AgentsSection() {
   const ticker = setInterval(() => setNow(Math.floor(Date.now() / 1000)), TICK_MS);
   onCleanup(() => clearInterval(ticker));
   const [usage, { refetch: refetchUsage }] = createQuery(listLlmUsage);
-  const [connecting, setConnecting] = createSignal<HarnessKind | null>(null);
+  const [connecting, setConnecting] = createSignal<NativeHarness | null>(null);
   const [actionError, setActionError] = createSignal<unknown>(null);
   const [unlinking, setUnlinking] = createSignal<HarnessAccountView | null>(null);
   const [refused, setRefused] = createSignal<InUseRefusal | null>(null);
@@ -259,7 +259,10 @@ export default function AgentsSection() {
               embedded
               stages={["agent"]}
               agents={[kind()]}
-              answers={{ agents: linkedAgents(readiness.harness()) }}
+              answers={{
+                agents: linkedAgents(readiness.harness()),
+                models: linkedModels(readiness.models()),
+              }}
               onDone={() => {
                 void readiness.refresh();
                 void refetchUsage();

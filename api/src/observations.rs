@@ -61,7 +61,12 @@ pub async fn record(
     if observation.is_empty() {
         return Err(ApiError::EmptyObservation);
     }
-    let account = attribution(db, session).await?;
+    let account = match attribution(db, session).await? {
+        Attribution::Native(account) => account,
+        // A session billing a model account records no native
+        // observation — acknowledged and dropped, not a retryable 404.
+        Attribution::ModelAccount => return Ok(()),
+    };
 
     let at = now_unix();
     // A rate limit is stamped with the moment flyco was told about it: the
@@ -86,21 +91,50 @@ pub async fn record(
     Ok(())
 }
 
+/// What a session's usage may be attributed to.
+enum Attribution {
+    /// A native harness account of the session's own user.
+    Native(AttributionRow),
+    /// The session bills a linked model account — nothing native to
+    /// attribute, which is an answer, not a failure.
+    ModelAccount,
+}
+
 /// The account a session's usage is attributed to.
 ///
 /// The join is the scope check: a session reaches exactly the account its
 /// own user linked for its own harness, so there is no account id on the
-/// wire for a caller to substitute.
-async fn attribution(db: &Db, session: SessionId) -> Result<AttributionRow, ApiError> {
-    sql!(
+/// wire for a caller to substitute. The `LEFT JOIN` keeps a session bound
+/// to a model account off the account join entirely — billing a model
+/// account is a no-native answer rather than a missing account, and a
+/// `HarnessAccountNotFound` retry loop must not be spent on it.
+async fn attribution(db: &Db, session: SessionId) -> Result<Attribution, ApiError> {
+    #[derive(Debug, skyzen::FromRow)]
+    struct Row {
+        model_account_id: Option<flyco_core::ModelAccountId>,
+        id: Option<HarnessAccountId>,
+        user_id: Option<UserId>,
+    }
+    let Some(row): Option<Row> = sql!(
         db,
-        "SELECT a.id, a.user_id FROM harness_accounts a \
-         JOIN sessions s ON s.user_id = a.user_id AND s.harness = a.harness \
+        "SELECT s.model_account_id, a.id, a.user_id FROM sessions s \
+         LEFT JOIN harness_accounts a \
+           ON s.model_account_id IS NULL \
+          AND a.user_id = s.user_id AND a.harness = s.harness \
          WHERE s.id = {session}"
     )
     .fetch_optional()
     .await?
-    .ok_or(ApiError::HarnessAccountNotFound)
+    else {
+        return Err(ApiError::SessionNotFound);
+    };
+    if row.model_account_id.is_some() {
+        return Ok(Attribution::ModelAccount);
+    }
+    match (row.id, row.user_id) {
+        (Some(id), Some(user_id)) => Ok(Attribution::Native(AttributionRow { id, user_id })),
+        _ => Err(ApiError::HarnessAccountNotFound),
+    }
 }
 
 /// What flyco has observed of each of the caller's harness accounts.

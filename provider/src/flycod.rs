@@ -22,8 +22,8 @@ use std::path::PathBuf;
 
 use flyco_core::machine::SessionMachine;
 use flyco_core::{
-    BranchName, CloudProviderKind, DriverKind, HarnessKind, MachineOrigin, McpServerConfig,
-    McpServerMount, PermissionMode, RepoSlug, Runtime, SessionId,
+    BranchName, CloudProviderKind, DriverKind, GatewayHarness, HarnessKind, MachineOrigin,
+    McpServerConfig, McpServerMount, ModelGateway, PermissionMode, RepoSlug, Runtime, SessionId,
 };
 use serde::Serialize;
 
@@ -69,6 +69,21 @@ pub const CLAUDE_PROJECT_DIR_NAME: &str = "flyco-session";
 
 /// The isolated `CODEX_HOME` an injected Codex credential runs under.
 pub const CODEX_HOME: &str = "/var/lib/flyco/codex";
+
+/// The isolated `PI_CODING_AGENT_DIR` the `pi-acp` adapter keeps Pi's
+/// `models.json`/`settings.json`, MCP registry and session state in.
+pub const PI_AGENT_DIR: &str = "/var/lib/flyco/pi-agent";
+
+/// The `HOME` a May session's own daemon runs under — its `config.toml`,
+/// `history.db` and skills all live beneath it.
+pub const MAY_HOME: &str = "/var/lib/flyco/may-home";
+
+/// The provisioned `pi` binary `pi-acp` shells out to.
+pub const PI_BIN: &str = "/usr/local/bin/pi";
+
+/// The provisioned `may` binary — the session's daemon supervisor and its
+/// TUI are the same executable.
+pub const MAY_BIN: &str = "/usr/local/bin/may";
 
 /// Where the session image and the installer put the daemon binary.
 ///
@@ -264,6 +279,11 @@ pub enum HarnessCredential {
     Devin(DevinCredential),
     /// Antigravity's credential.
     Antigravity(AntigravityCredential),
+    /// No harness credential at all: the session's inference runs through
+    /// its own model gateway on a linked model account, which is the whole
+    /// fact the bootstrap carries — the gateway is issued per session and
+    /// holds the secrets, so nothing credential-shaped is written here.
+    Gateway(ModelGateway),
 }
 
 impl fmt::Debug for HarnessCredential {
@@ -285,6 +305,10 @@ impl fmt::Debug for HarnessCredential {
                 .debug_tuple("HarnessCredential::Antigravity")
                 .field(credential)
                 .finish(),
+            Self::Gateway(gateway) => f
+                .debug_tuple("HarnessCredential::Gateway")
+                .field(gateway)
+                .finish(),
         }
     }
 }
@@ -298,17 +322,23 @@ impl HarnessCredential {
             Self::Codex(_) => HarnessKind::Codex,
             Self::Devin(_) => HarnessKind::Devin,
             Self::Antigravity(_) => HarnessKind::Antigravity,
+            Self::Gateway(gateway) => gateway.harness.harness(),
         }
     }
 
-    /// The credential a machine gets when the user has linked no account.
+    /// The credential a machine gets when the user has linked no account,
+    /// or `None` for a harness that has no native credential at all.
+    ///
+    /// Pi and May exist only on a linked model account — answered
+    /// explicitly rather than defaulted into a credential nobody issued.
     #[must_use]
-    pub const fn inherit(harness: HarnessKind) -> Self {
+    pub const fn inherit(harness: HarnessKind) -> Option<Self> {
         match harness {
-            HarnessKind::ClaudeCode => Self::ClaudeCode(ClaudeCredential::Inherit),
-            HarnessKind::Codex => Self::Codex(CodexCredential::Inherit),
-            HarnessKind::Devin => Self::Devin(DevinCredential::Inherit),
-            HarnessKind::Antigravity => Self::Antigravity(AntigravityCredential::Inherit),
+            HarnessKind::ClaudeCode => Some(Self::ClaudeCode(ClaudeCredential::Inherit)),
+            HarnessKind::Codex => Some(Self::Codex(CodexCredential::Inherit)),
+            HarnessKind::Devin => Some(Self::Devin(DevinCredential::Inherit)),
+            HarnessKind::Antigravity => Some(Self::Antigravity(AntigravityCredential::Inherit)),
+            HarnessKind::Pi | HarnessKind::May => None,
         }
     }
 }
@@ -481,6 +511,16 @@ struct Acp<'a> {
     tui: Option<AcpTui>,
 }
 
+/// The `[may]` table — the session's model, effort, and permission mode
+/// for the May driver.
+#[derive(Debug, Clone, Serialize)]
+struct May<'a> {
+    model: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    effort: Option<&'a str>,
+    permission_mode: PermissionMode,
+}
+
 /// The `[computer]` table.
 ///
 /// Carries only the flag: the display's geometry and the encoder's budget
@@ -528,6 +568,19 @@ struct Document<'a> {
     claude: Option<Claude<'a>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     acp: Option<Acp<'a>>,
+    /// The `[may]` table — the May driver's configuration, present only
+    /// when the session's harness is May. Carries no credential: the
+    /// session's model gateway holds the secrets its requests go out under.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    may: Option<May<'a>>,
+    /// The `[gateway]` table — the selection the session was opened with,
+    /// written only when the session runs on a linked model account so
+    /// the daemon knows which gateway to stand up. The provider and
+    /// harness are both stated rather than derived from the driver: a
+    /// gateway session's `[claude]`/`[acp]`/`[may]` says how the agent
+    /// runs and this says who it bills to.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    gateway: Option<ModelGateway>,
     /// `[[repos]]`, at the tail with `mcp_servers` because an array of
     /// tables opens a new table context: a table after it would be parsed
     /// as a sub-table of its last element.
@@ -997,6 +1050,33 @@ fn antigravity_modes() -> BTreeMap<PermissionMode, AcpMode> {
     ])
 }
 
+/// The `[acp]` table a Pi session is rendered into.
+///
+/// Pi speaks ACP over `pi-acp`; every credential and model reaches it
+/// through the session's gateway rather than a file or an environment the
+/// provisioner writes, so the table names the agent and the model and
+/// nothing else.
+fn pi_acp<'a>(model: &'a str, effort: Option<&'a str>, permission_mode: PermissionMode) -> Acp<'a> {
+    Acp {
+        agent: "pi",
+        in_process: None,
+        program: "pi-acp",
+        args: Vec::new(),
+        auth_method: None,
+        mcp_via_files: false,
+        env: BTreeMap::new(),
+        files: Vec::new(),
+        model: Some(model),
+        effort,
+        model_option: "model",
+        effort_option: None,
+        permission_mode,
+        modes: BTreeMap::new(),
+        methods: AcpMethods::default(),
+        tui: None,
+    }
+}
+
 /// The `[acp]` table a Codex session is rendered into.
 fn codex_acp<'a>(
     credential: &CodexCredential,
@@ -1189,20 +1269,15 @@ const fn spot_provider(bootstrap: &DaemonBootstrap) -> Option<CloudProviderKind>
     }
 }
 
-/// Renders the configuration a machine's `flycod` boots with.
-///
-/// # Errors
-///
-/// Returns [`RenderError`] if the document does not serialize, which would
-/// mean this module's own structure is malformed rather than anything the
-/// caller did.
-pub fn render(bootstrap: &DaemonBootstrap) -> Result<String, RenderError> {
-    // The session's model reaches exactly one of the two tables, because
-    // exactly one harness is being configured — and it reaches the one the
-    // credential names, so a Codex model can never land in `[claude]`.
+/// The three optional harness tables one credential configures — and,
+/// through `gateway`, the `[gateway]` selection it renders with.
+fn tables<'a>(
+    bootstrap: &'a DaemonBootstrap,
+    gateway: &mut Option<ModelGateway>,
+) -> (Option<Claude<'a>>, Option<Acp<'a>>, Option<May<'a>>) {
     let model = bootstrap.model.model.as_str();
     let effort = bootstrap.model.effort.as_deref();
-    let (claude, acp) = match &bootstrap.auth {
+    match &bootstrap.auth {
         HarnessCredential::ClaudeCode(credential) => (
             Some(Claude {
                 model: Some(model),
@@ -1212,6 +1287,7 @@ pub fn render(bootstrap: &DaemonBootstrap) -> Result<String, RenderError> {
                 managed_dir: CLAUDE_MANAGED_DIR,
                 auth: claude_auth(credential),
             }),
+            None,
             None,
         ),
         HarnessCredential::Codex(credential) => (
@@ -1223,6 +1299,7 @@ pub fn render(bootstrap: &DaemonBootstrap) -> Result<String, RenderError> {
                 bootstrap.permission_mode,
                 &bootstrap.mcp_servers,
             )),
+            None,
         ),
         HarnessCredential::Devin(credential) => (
             None,
@@ -1233,6 +1310,7 @@ pub fn render(bootstrap: &DaemonBootstrap) -> Result<String, RenderError> {
                 bootstrap.permission_mode,
                 &bootstrap.mcp_servers,
             )),
+            None,
         ),
         HarnessCredential::Antigravity(credential) => (
             None,
@@ -1243,12 +1321,80 @@ pub fn render(bootstrap: &DaemonBootstrap) -> Result<String, RenderError> {
                 bootstrap.permission_mode,
                 &bootstrap.mcp_servers,
             )),
+            None,
         ),
-    };
+        HarnessCredential::Gateway(selection) => {
+            *gateway = Some(*selection);
+            match selection.harness {
+                GatewayHarness::ClaudeCode => (
+                    // A gateway Claude session carries no credential — the
+                    // daemon stands the gateway up and points the agent's
+                    // tree at it, so the bootstrap writes the isolated
+                    // harness configuration and nothing secret-shaped.
+                    Some(Claude {
+                        model: Some(model),
+                        effort,
+                        permission_mode: bootstrap.permission_mode,
+                        claude_path: CLAUDE_BIN,
+                        managed_dir: CLAUDE_MANAGED_DIR,
+                        auth: Auth::Inherit,
+                    }),
+                    None,
+                    None,
+                ),
+                GatewayHarness::Codex => (
+                    None,
+                    // `Inherit` writes the MCP registry and no `auth.json`
+                    // at all — the session's requests reach `ChatGPT`
+                    // through the gateway, never through Codex's own login.
+                    Some(codex_acp(
+                        &CodexCredential::Inherit,
+                        model,
+                        effort,
+                        bootstrap.permission_mode,
+                        &bootstrap.mcp_servers,
+                    )),
+                    None,
+                ),
+                GatewayHarness::Pi => (
+                    None,
+                    Some(pi_acp(model, effort, bootstrap.permission_mode)),
+                    None,
+                ),
+                GatewayHarness::May => (
+                    None,
+                    None,
+                    Some(May {
+                        model,
+                        effort,
+                        permission_mode: bootstrap.permission_mode,
+                    }),
+                ),
+            }
+        }
+    }
+}
 
+/// Renders the configuration a machine's `flycod` boots with.
+///
+/// # Errors
+///
+/// Returns [`RenderError`] if the document does not serialize, which would
+/// mean this module's own structure is malformed rather than anything the
+/// caller did.
+pub fn render(bootstrap: &DaemonBootstrap) -> Result<String, RenderError> {
+    // The session's model reaches exactly one of the harness tables,
+    // because exactly one harness is being configured — and it reaches the
+    // one the credential names, so a Codex model can never land in
+    // `[claude]`.
+    let mut gateway = None;
+    let (claude, acp, may) = tables(bootstrap, &mut gateway);
     let driver = match bootstrap.auth.harness() {
         HarnessKind::ClaudeCode => DriverKind::ClaudeCode,
-        HarnessKind::Codex | HarnessKind::Devin | HarnessKind::Antigravity => DriverKind::Acp,
+        HarnessKind::Codex | HarnessKind::Devin | HarnessKind::Antigravity | HarnessKind::Pi => {
+            DriverKind::Acp
+        }
+        HarnessKind::May => DriverKind::May,
     };
     let document = Document {
         session: bootstrap.session,
@@ -1273,6 +1419,8 @@ pub fn render(bootstrap: &DaemonBootstrap) -> Result<String, RenderError> {
         },
         claude,
         acp,
+        may,
+        gateway,
         repos: bootstrap
             .repos
             .iter()
@@ -1291,7 +1439,8 @@ pub fn render(bootstrap: &DaemonBootstrap) -> Result<String, RenderError> {
 #[cfg(test)]
 mod tests {
     use flyco_core::{
-        CloudProviderKind, HarnessKind, MachineOrigin, PermissionMode, Runtime, SessionId,
+        CloudProviderKind, GatewayHarness, HarnessKind, MachineOrigin, ModelGateway, ModelProvider,
+        PermissionMode, Runtime, SessionId,
     };
 
     use super::{
@@ -1516,13 +1665,20 @@ mod tests {
             HarnessKind::Codex
         );
         assert_eq!(
-            HarnessCredential::inherit(HarnessKind::ClaudeCode).harness(),
+            HarnessCredential::inherit(HarnessKind::ClaudeCode)
+                .expect("claude has a native credential")
+                .harness(),
             HarnessKind::ClaudeCode
         );
         assert_eq!(
-            HarnessCredential::inherit(HarnessKind::Antigravity).harness(),
+            HarnessCredential::inherit(HarnessKind::Antigravity)
+                .expect("antigravity has a native credential")
+                .harness(),
             HarnessKind::Antigravity
         );
+        // Gateway-only harnesses have nothing to inherit.
+        assert_eq!(HarnessCredential::inherit(HarnessKind::Pi), None);
+        assert_eq!(HarnessCredential::inherit(HarnessKind::May), None);
     }
 
     #[test]
@@ -1679,5 +1835,108 @@ mod tests {
                 if command == super::FLYCOD
                     && args == &["mcp", "--socket", super::MCP_SOCKET_PATH]
         ));
+    }
+
+    fn gateway(provider: ModelProvider, harness: GatewayHarness) -> DaemonBootstrap {
+        bootstrap(HarnessCredential::Gateway(ModelGateway {
+            provider,
+            harness,
+        }))
+    }
+
+    #[test]
+    fn a_gateway_selection_renders_its_pairing_and_no_native_credential() {
+        for harness in [
+            GatewayHarness::ClaudeCode,
+            GatewayHarness::Codex,
+            GatewayHarness::Pi,
+            GatewayHarness::May,
+        ] {
+            let rendered = render(&gateway(ModelProvider::OpenAi, harness)).expect("render");
+            assert!(rendered.contains("[gateway]"), "{rendered}");
+            assert!(rendered.contains("provider = \"openai\""), "{rendered}");
+            let harness_token = serde_json::to_value(harness)
+                .expect("a gateway harness serializes")
+                .as_str()
+                .expect("the token is a string")
+                .to_owned();
+            assert!(
+                rendered.contains(&format!("harness = \"{harness_token}\"")),
+                "{rendered}"
+            );
+            // Nothing credential-shaped is written: no token, no key, no
+            // auth file — the session's gateway holds all of it.
+            assert!(!rendered.contains("sk-ant"), "{rendered}");
+            assert!(!rendered.contains("OPENAI_API_KEY"), "{rendered}");
+            assert!(!rendered.contains("auth_mode"), "{rendered}");
+        }
+    }
+
+    #[test]
+    fn a_gateway_claude_session_inherits_no_credential() {
+        let rendered =
+            render(&gateway(ModelProvider::Xai, GatewayHarness::ClaudeCode)).expect("render");
+        assert!(rendered.contains("[claude]"), "{rendered}");
+        assert!(rendered.contains("[claude.auth]"), "{rendered}");
+        assert!(rendered.contains("mode = \"inherit\""), "{rendered}");
+        assert!(!rendered.contains("oauth_token"), "{rendered}");
+        assert!(!rendered.contains("api_key"), "{rendered}");
+        assert!(!rendered.contains("[acp]"), "{rendered}");
+    }
+
+    #[test]
+    fn a_gateway_codex_session_writes_no_auth_file() {
+        let rendered =
+            render(&gateway(ModelProvider::OpenAi, GatewayHarness::Codex)).expect("render");
+        assert!(rendered.contains("agent = \"codex\""), "{rendered}");
+        assert!(rendered.contains("config.toml"), "{rendered}");
+        // `Inherit` writes the MCP registry and no `auth.json`.
+        assert!(!rendered.contains("auth.json"), "{rendered}");
+        assert!(!rendered.contains("chatgpt"), "{rendered}");
+    }
+
+    #[test]
+    fn a_gateway_pi_session_is_a_bare_acp_table() {
+        let rendered = render(&gateway(ModelProvider::Xai, GatewayHarness::Pi)).expect("render");
+        assert!(rendered.contains("[acp]"), "{rendered}");
+        assert!(rendered.contains("agent = \"pi\""), "{rendered}");
+        assert!(rendered.contains("program = \"pi-acp\""), "{rendered}");
+        assert!(rendered.contains("model = \"sonnet\""), "{rendered}");
+        assert!(rendered.contains("effort = \"high\""), "{rendered}");
+        assert!(!rendered.contains("[claude]"), "{rendered}");
+        assert!(!rendered.contains("[may]"), "{rendered}");
+        // No files, env, or login machinery at all: `files` is an empty
+        // list and the `env`/`methods` tables carry no entries.
+        assert!(rendered.contains("files = []"), "{rendered}");
+        let env = rendered
+            .split("[acp.env]")
+            .nth(1)
+            .expect("env table")
+            .split('[')
+            .next()
+            .expect("env section");
+        assert!(!env.contains('='), "{rendered}");
+        let methods = rendered
+            .split("[acp.methods]")
+            .nth(1)
+            .expect("methods table")
+            .split('[')
+            .next()
+            .expect("methods section");
+        assert!(!methods.contains('='), "{rendered}");
+        assert!(!rendered.contains("auth_method"), "{rendered}");
+        assert!(!rendered.contains("[acp.tui]"), "{rendered}");
+    }
+
+    #[test]
+    fn a_gateway_may_session_is_its_own_table() {
+        let rendered = render(&gateway(ModelProvider::Xai, GatewayHarness::May)).expect("render");
+        assert!(rendered.contains("harness = \"may\""), "{rendered}");
+        assert!(rendered.contains("[may]"), "{rendered}");
+        assert!(rendered.contains("model = \"sonnet\""), "{rendered}");
+        assert!(rendered.contains("effort = \"high\""), "{rendered}");
+        assert!(rendered.contains("permission_mode"), "{rendered}");
+        assert!(!rendered.contains("[acp]"), "{rendered}");
+        assert!(!rendered.contains("[claude]"), "{rendered}");
     }
 }

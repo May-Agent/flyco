@@ -108,6 +108,7 @@ async fn active_session(db: &Db, user: &CurrentUser, repo: &str) -> SessionId {
                 flyco_core::HarnessKind::ClaudeCode,
             )),
             permission_mode: None,
+            model_account_id: None,
         },
     )
     .await

@@ -1306,6 +1306,16 @@ pub enum ApiError {
     #[error("{0}", status = StatusCode::BAD_REQUEST)]
     InvalidModel(flyco_core::ModelChoiceError),
 
+    /// The create or update paired a harness, a model account, or a mode
+    /// in a way the gateway selection cannot honour.
+    ///
+    /// `400` on the same terms as [`InvalidModel`](Self::InvalidModel): a
+    /// body flyco understood and refused on its own terms. The detail says
+    /// which pairing was refused, because "invalid selection" alone leaves
+    /// the user guessing which half they got wrong.
+    #[error("{0}", status = StatusCode::BAD_REQUEST)]
+    InvalidModelSource(&'static str),
+
     /// A `PATCH` body named nothing to change.
     ///
     /// Every field of an update is optional, so a body with none of them is
@@ -1948,6 +1958,7 @@ impl ApiError {
             Self::InvalidTitle { .. } => "invalid-title",
             Self::InvalidBudget => "invalid-budget",
             Self::InvalidModel(_) => "invalid-model",
+            Self::InvalidModelSource(_) => "invalid-model-source",
             Self::EmptyUpdate => "empty-update",
             Self::InvalidSessionCap { .. } => "invalid-session-cap",
             Self::EmptyMessage => "empty-message",

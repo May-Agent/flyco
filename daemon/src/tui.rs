@@ -16,6 +16,10 @@ use serde::Serialize;
 use crate::config::{ClaudeAuth, DaemonConfig};
 use crate::privilege::{AgentUser, chown_path};
 
+/// The `may` binary the installer provisions — the session's TUI and
+/// daemon are the same executable.
+const MAY_BIN: &str = flyco_provider::flycod::MAY_BIN;
+
 /// Why a harness TUI cannot be launched.
 #[derive(Debug, Clone, thiserror::Error)]
 pub enum TuiError {
@@ -183,6 +187,10 @@ impl HarnessTui {
         match config.harness {
             DriverKind::ClaudeCode => Self::claude(config, agent).await,
             DriverKind::Acp => Self::acp(config, agent),
+            // May's TUI is the same `may` binary, on the session's own
+            // home: `may resume <id>` re-enters the conversation the
+            // daemon is already running there.
+            DriverKind::May => Self::may(config, agent),
         }
     }
 
@@ -222,30 +230,24 @@ impl HarnessTui {
     async fn claude(config: &DaemonConfig, agent: Option<AgentUser>) -> Self {
         let claude = config.claude();
 
-        let mut env: Vec<(OsString, OsString)> = Vec::new();
-        if let Some(isolation) = claude.auth.isolation() {
-            env.push((
-                OsStr::new("CLAUDE_CONFIG_DIR").to_owned(),
-                isolation.config_dir.clone().into_os_string(),
-            ));
-            env.push((
-                OsStr::new("CLAUDE_CODE_PROJECT_DIR_NAME").to_owned(),
-                isolation.project_dir_name.clone().into(),
-            ));
-        }
+        // The environment — isolation dir, credentials, and for a gateway
+        // session the loopback origin — is one helper shared with the
+        // in-process host, so a `flyco claude` attach authenticates exactly
+        // like the supervised launch.
+        let env: Vec<(OsString, OsString)> = claude
+            .auth
+            .env(claude.model.as_deref())
+            .into_iter()
+            .map(|(name, value)| (OsString::from(name), OsString::from(value)))
+            .collect();
         // The OAuth token reaches the CLI as `.credentials.json` inside the
         // isolated config tree, written at launch — env injection resolves
         // as env-quad auth, which is ineligible for plan rate limits.
-        let mut oauth_credential = None;
-        match &claude.auth {
-            ClaudeAuth::Inherit => {}
-            ClaudeAuth::OauthToken { token, isolation } => {
-                oauth_credential = Some((isolation.config_dir.clone(), token.clone()));
-            }
-            ClaudeAuth::ApiKey { key, .. } => {
-                env.push((OsStr::new("ANTHROPIC_API_KEY").to_owned(), key.into()));
-            }
-        }
+        let oauth_credential = if let ClaudeAuth::OauthToken { token, isolation } = &claude.auth {
+            Some((isolation.config_dir.clone(), token.clone()))
+        } else {
+            None
+        };
 
         let mut args: Vec<OsString> = Vec::new();
         if let Some(model) = &claude.model {
@@ -332,6 +334,50 @@ impl HarnessTui {
             args: fill(&tui.args),
             resume_args: fill(&tui.resume_args),
             env,
+            oauth_credential: None,
+            agent,
+        }
+    }
+
+    /// `may resume <id>` or a bare `may`, under the same `HOME` the
+    /// driver spawned the session's daemon with — the TUI reaches it
+    /// through the socket under that home.
+    fn may(config: &DaemonConfig, agent: Option<AgentUser>) -> Self {
+        let may = config.may();
+        let Some(gateway) = may.gateway.as_ref() else {
+            return Self {
+                program: Program::None("may".to_owned()),
+                args: Vec::new(),
+                resume_args: Vec::new(),
+                env: Vec::new(),
+                oauth_credential: None,
+                agent,
+            };
+        };
+        // `may resume <id>` names the session the daemon holds — the id
+        // is recorded on `config.resume_session_id` (drive_may keeps it
+        // current when the daemon issues a fresh one after a restore),
+        // and without one there is only a bare `may` to launch.
+        let resume_args = config
+            .resume_session_id
+            .as_ref()
+            .map_or_else(Vec::new, |id| {
+                vec![OsString::from("resume"), OsString::from(id)]
+            });
+        Self {
+            program: Program::Bin(PathBuf::from(MAY_BIN)),
+            args: Vec::new(),
+            resume_args,
+            env: vec![
+                (
+                    OsStr::new("HOME").to_owned(),
+                    gateway.home.clone().into_os_string(),
+                ),
+                (
+                    OsStr::new("PATH").to_owned(),
+                    OsString::from("/usr/local/bin:/usr/bin:/bin"),
+                ),
+            ],
             oauth_credential: None,
             agent,
         }

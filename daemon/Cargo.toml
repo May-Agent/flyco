@@ -28,6 +28,7 @@ aither-acp.workspace = true
 # The session-local model gateway: aither-core is the canonical
 # conversation/tools/tokenizer/reasoning state inside it.
 aither-core.workspace = true
+aither-models.workspace = true
 claude-acp.workspace = true
 claude-acp-sdk.workspace = true
 codex-acp.workspace = true

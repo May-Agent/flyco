@@ -1,0 +1,1190 @@
+//! The May harness: `flycod` supervises the session's own `may daemon`
+//! and speaks its unix-socket REST API — never `may acp`.
+//!
+//! The model gateway holds the credential — May's `provider.flyco` is
+//! configured against the loopback origin — and the daemon's own event
+//! stream, turns, interactions and checkpoints are the whole interface.
+//! A `may` child runs as the session's agent user under a dedicated
+//! `HOME` (`/var/lib/flyco/may-home`) — its `config.toml`, `history.db`
+//! and skills all live beneath it — and every file inside that home is
+//! written by that uid through a `python3 -I` helper, never by a root
+//! that followed a link the agent could have swapped.
+
+mod checkpoint;
+mod client;
+mod events;
+
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::Duration;
+
+use flyco_core::id::ApprovalId;
+use flyco_core::{HarnessEvent, ModelChoice, PermissionMode};
+use futures_util::StreamExt as _;
+use serde::Serialize;
+use tokio::sync::{mpsc, oneshot};
+
+use crate::config::{MayConfig, MayGateway};
+use crate::control::rest::{ControlApi as _, ControlApiError, HttpControlApi};
+use crate::harness::{SessionOutput, StartRequest, Started, ToolApproval};
+use crate::mount::Mount;
+use crate::privilege::{AgentUser, chown_path, write_agent_file};
+
+use client::MayClient;
+use events::{AskUserQuestion, Frame};
+
+/// The May binary the installer provisions.
+const MAY_BIN: &str = flyco_provider::flycod::MAY_BIN;
+
+/// The channel depth every driver channel shares — deep enough that one
+/// burst of stream events never stalls the loop, shallow enough that a
+/// stuck producer is noticed.
+const CHANNEL_DEPTH: usize = 32;
+
+/// How long the daemon has to bind its socket and answer before startup
+/// is declared failed.
+const STARTUP_BUDGET: Duration = Duration::from_secs(15);
+
+/// The reconnect ladder's cap after an event stream dies.
+const RECONNECT_ATTEMPTS: u32 = 10;
+
+/// How long an event stream must stay open before the reconnect ladder
+/// resets — a stream that dies sooner climbs instead of resetting.
+const STREAM_STABLE: Duration = Duration::from_secs(10);
+
+/// Why a May session cannot run or continue.
+#[derive(Debug, thiserror::Error)]
+pub enum MayError {
+    /// The session's own daemon could not be spawned, reached or kept
+    /// alive.
+    #[error("{context}: {source}")]
+    Daemon {
+        /// Which step failed.
+        context: &'static str,
+        /// What the OS said.
+        #[source]
+        source: std::io::Error,
+    },
+    /// The daemon answered with a non-success status. The body is never
+    /// read — it is free-form and this surface never logs it.
+    #[error("{context}: the session's daemon answered {status}")]
+    Upstream {
+        /// Which endpoint refused.
+        context: &'static str,
+        /// The status it gave.
+        status: hyper::StatusCode,
+    },
+    /// A body or frame did not parse.
+    #[error("{context}: {source}")]
+    Malformed {
+        /// What failed to parse.
+        context: &'static str,
+        /// The serde error.
+        #[source]
+        source: serde_json::Error,
+    },
+    /// The daemon spoke outside the protocol this driver understands —
+    /// a frame for another session, a `tool_start` with unparseable
+    /// arguments.
+    #[error("{0}")]
+    Protocol(String),
+    /// The SSE connection itself broke.
+    #[error("{0}")]
+    Stream(String),
+    /// A provisioning precondition the gateway launcher promised — a
+    /// `[gateway]` binding, a model — was missing.
+    #[error("{0}")]
+    Config(&'static str),
+    /// An operation the May session does not offer — a model swap on a
+    /// gateway-bound session, a non-default permission mode.
+    #[error("{0}")]
+    Unsupported(&'static str),
+    /// The control plane refused or could not be reached during a
+    /// checkpoint read or write.
+    #[error("the checkpoint stream could not reach the control plane: {0}")]
+    Control(#[source] crate::control::rest::ControlApiError),
+    /// The command channel closed before its answer — the driver is
+    /// gone.
+    #[error("the session's driver stopped")]
+    Stopped,
+    /// A child or file operation reported something without a cleaner
+    /// name.
+    #[error("{0}")]
+    Internal(String),
+}
+
+/// The session's May driver: spawned daemon, unix-socket client and the
+/// checkpoint stream the control plane carries between machines.
+#[derive(Debug)]
+pub struct MayHarness {
+    config: MayConfig,
+    mount: Mount,
+    agent: Option<AgentUser>,
+    api: Option<HttpControlApi>,
+}
+
+impl MayHarness {
+    /// `api` carries the checkpoint stream; the May harness only ever
+    /// runs behind a control plane, but a test may drive it without.
+    #[must_use]
+    pub const fn new(
+        config: MayConfig,
+        mount: Mount,
+        agent: Option<AgentUser>,
+        api: Option<HttpControlApi>,
+    ) -> Self {
+        Self {
+            config,
+            mount,
+            agent,
+            api,
+        }
+    }
+}
+
+impl crate::harness::Harness for MayHarness {
+    type Session = MaySession;
+    type Error = MayError;
+
+    async fn start(self, request: StartRequest) -> Result<Started<MaySession>, MayError> {
+        let gateway = self.config.gateway.clone().ok_or(MayError::Config(
+            "a may session runs only on a model gateway",
+        ))?;
+        let model = self
+            .config
+            .model
+            .clone()
+            .ok_or(MayError::Config("a may session requires a model"))?;
+        let home = gateway.home.clone();
+
+        provision_home(&home, &self.mount, &gateway, &model, self.agent.as_ref()).await?;
+        #[cfg(test)]
+        let child = spawn_daemon(&home, self.config.program.as_deref(), self.agent.as_ref())?;
+        #[cfg(not(test))]
+        let child = spawn_daemon(&home, None, self.agent.as_ref())?;
+        #[cfg(test)]
+        let socket = self
+            .config
+            .socket
+            .clone()
+            .unwrap_or_else(|| MayClient::socket_in(&home));
+        #[cfg(not(test))]
+        let socket = MayClient::socket_in(&home);
+        let client = MayClient::new(socket);
+        wait_ready(&client).await?;
+
+        let opened = open_session(
+            &client,
+            &request,
+            &model,
+            &home,
+            self.agent.as_ref(),
+            self.api.as_ref(),
+        )
+        .await?;
+        // The stream subscribes before `Started` leaves — a turn that
+        // begins against an unsubscribed session has already lost its
+        // opening events.
+        let stream = client.events(&opened.id, opened.cursor.as_deref()).await?;
+        let session_id = opened.id.clone();
+        let cursor = opened.cursor.clone();
+        let initial_runtime = opened.runtime;
+
+        let (commands, inbox) = mpsc::channel(CHANNEL_DEPTH);
+        let (outputs, output_rx) = mpsc::channel(CHANNEL_DEPTH);
+        let driver = Driver {
+            client: client.clone(),
+            session: session_id.clone(),
+            home,
+            agent: self.agent.clone(),
+            api: self.api.clone(),
+            outputs,
+            child,
+            stream: Box::pin(stream),
+            cursor,
+            running: false,
+            active_turn: None,
+            approvals: HashMap::new(),
+            seen_interactions: HashMap::new(),
+            ask_user: None,
+            checkpoint_seq: None,
+            checkpoint_digest: None,
+            control_wait: None,
+            checkpoint_dirty: false,
+            initial_runtime,
+            stream_opened: None,
+            reconnect_attempt: 0,
+        };
+        tokio::spawn(driver.run(inbox));
+        Ok(Started {
+            session: MaySession {
+                commands,
+                daemon_session: session_id,
+            },
+            outputs: output_rx,
+        })
+    }
+}
+
+/// The control handle of a running May session.
+#[derive(Debug, Clone)]
+pub struct MaySession {
+    commands: mpsc::Sender<Command>,
+    /// The id the May daemon issued — the recorded id when it knew the
+    /// session, the fresh one when a checkpoint was restored under a new
+    /// id. What `config.resume_session_id` and the TUI's `may resume`
+    /// should carry.
+    daemon_session: String,
+}
+
+impl MaySession {
+    /// The id May's daemon gave the session — fresh when the recorded
+    /// id was unknown and a checkpoint was restored under a new one.
+    #[must_use]
+    pub fn daemon_session_id(&self) -> &str {
+        &self.daemon_session
+    }
+
+    async fn ask(
+        &self,
+        make: impl FnOnce(oneshot::Sender<Result<(), MayError>>) -> Command,
+    ) -> Result<(), MayError> {
+        let (ack, answer) = oneshot::channel();
+        self.commands
+            .send(make(ack))
+            .await
+            .map_err(|_| MayError::Stopped)?;
+        answer.await.map_err(|_| MayError::Stopped)?
+    }
+}
+
+impl crate::harness::HarnessSession for MaySession {
+    type Error = MayError;
+
+    async fn send_user_message(&self, text: String) -> Result<(), MayError> {
+        self.ask(|ack| Command::UserMessage { text, ack }).await
+    }
+
+    async fn interrupt(&self) -> Result<(), MayError> {
+        self.ask(|ack| Command::Interrupt { ack }).await
+    }
+
+    async fn flush(&self) -> Result<(), MayError> {
+        self.ask(|ack| Command::Flush { ack }).await
+    }
+
+    async fn compact(&self) -> Result<(), MayError> {
+        self.ask(|ack| Command::Compact { ack }).await
+    }
+
+    async fn context_usage(&self) -> Result<(), MayError> {
+        self.ask(|ack| Command::ContextUsage { ack }).await
+    }
+
+    async fn set_model(&self, model: ModelChoice) -> Result<(), MayError> {
+        let _ = model;
+        self.ask(|ack| Command::SetModel { ack }).await
+    }
+
+    async fn set_permission_mode(&self, mode: PermissionMode) -> Result<(), MayError> {
+        self.ask(|ack| Command::SetPermissionMode { mode, ack })
+            .await
+    }
+
+    async fn decide_approval(&self, approval: ToolApproval) -> Result<(), MayError> {
+        self.ask(|ack| Command::Approval { approval, ack }).await
+    }
+
+    async fn shutdown(self) -> Result<(), MayError> {
+        self.ask(|ack| Command::Shutdown { ack }).await
+    }
+}
+
+#[derive(Debug)]
+enum Command {
+    UserMessage {
+        text: String,
+        ack: oneshot::Sender<Result<(), MayError>>,
+    },
+    Interrupt {
+        ack: oneshot::Sender<Result<(), MayError>>,
+    },
+    Flush {
+        ack: oneshot::Sender<Result<(), MayError>>,
+    },
+    Compact {
+        ack: oneshot::Sender<Result<(), MayError>>,
+    },
+    ContextUsage {
+        ack: oneshot::Sender<Result<(), MayError>>,
+    },
+    SetModel {
+        ack: oneshot::Sender<Result<(), MayError>>,
+    },
+    SetPermissionMode {
+        mode: PermissionMode,
+        ack: oneshot::Sender<Result<(), MayError>>,
+    },
+    Approval {
+        approval: ToolApproval,
+        ack: oneshot::Sender<Result<(), MayError>>,
+    },
+    Shutdown {
+        ack: oneshot::Sender<Result<(), MayError>>,
+    },
+}
+
+/// A `runtime.changed` wait turned into a flyco approval — which
+/// interaction id it answers, and which kind it is.
+struct PendingWait {
+    interaction_id: String,
+    kind: &'static str,
+}
+
+/// An ask-user request mid-answer: questions left, answers gathered.
+struct AskUser {
+    id: String,
+    questions: VecDeque<AskUserQuestion>,
+    answers: Vec<serde_json::Value>,
+}
+
+struct Driver {
+    client: MayClient,
+    session: String,
+    home: PathBuf,
+    agent: Option<AgentUser>,
+    api: Option<HttpControlApi>,
+    outputs: mpsc::Sender<SessionOutput>,
+    child: tokio::process::Child,
+    stream: client::EventStream,
+    cursor: Option<String>,
+    /// Whether a turn is believed running — `start` vs `steer` on the
+    /// next user message.
+    running: bool,
+    /// The turn `session_turn` frames belong to, while one is open.
+    active_turn: Option<String>,
+    /// Interaction id → the approval that was minted for it.
+    approvals: HashMap<ApprovalId, PendingWait>,
+    /// Interaction ids already minted — `runtime.changed` repeats its
+    /// waits on every poll item, and a wait is one approval, not one per
+    /// sighting.
+    seen_interactions: HashMap<String, ApprovalId>,
+    ask_user: Option<AskUser>,
+    /// Next batch number on the checkpoint stream — `None` until the
+    /// stream's batch count seeds it on the first upload.
+    checkpoint_seq: Option<u64>,
+    /// The sha2 digest of the last uploaded dump — an unchanged one
+    /// never uploads twice.
+    checkpoint_digest: Option<[u8; 32]>,
+    /// The cooldown a `429` latched — while it lasts a checkpoint
+    /// write surfaces the exhaustion instead of spending requests.
+    control_wait: Option<tokio::time::Instant>,
+    /// A checkpoint is owed once the loop quiets — set on `done` and on
+    /// `session_compaction`, flushed on `flush`/`shutdown`.
+    checkpoint_dirty: bool,
+    /// The runtime snapshot `GET /api/sessions/{id}` already carried —
+    /// applied once at startup so waits pending before the subscribe
+    /// are not skipped by `?after=`.
+    initial_runtime: Option<events::RuntimeSnapshot>,
+    /// When the current event stream opened — a stream that dies before
+    /// it holds climbs the reconnect ladder instead of resetting it.
+    stream_opened: Option<tokio::time::Instant>,
+    /// The reconnect ladder's rung — reset only by a stream that held.
+    reconnect_attempt: u32,
+}
+
+impl Driver {
+    async fn run(mut self, mut inbox: mpsc::Receiver<Command>) {
+        if !emit(
+            &self.outputs,
+            SessionOutput::Started {
+                session_id: self.session.clone(),
+            },
+        )
+        .await
+        {
+            return;
+        }
+        // Pending waits already queued before the subscribe — the
+        // `?after=` cursor would have skipped them, so the snapshot the
+        // session read carried applies first.
+        if let Some(runtime) = self.initial_runtime.take() {
+            let changed = events::RuntimeChanged {
+                session_id: self.session.clone(),
+                runtime,
+            };
+            if let Err(error) = self.runtime_changed(&changed).await {
+                let _ = emit(
+                    &self.outputs,
+                    SessionOutput::Fatal {
+                        error: error.to_string(),
+                    },
+                )
+                .await;
+                self.child.start_kill().ok();
+                let _ = self.child.wait().await;
+                return;
+            }
+        }
+        loop {
+            tokio::select! {
+                command = inbox.recv() => {
+                    match command {
+                        Some(command) => {
+                            if !self.command(command).await {
+                                break;
+                            }
+                        }
+                        None => break,
+                    }
+                }
+                frame = self.stream.next() => {
+                    match frame {
+                        Some(Ok(event)) => {
+                            self.cursor = Some(event.id.clone());
+                            if let Err(error) = self.frame(event).await {
+                                let _ = emit(&self.outputs, SessionOutput::Fatal {
+                                    error: error.to_string(),
+                                }).await;
+                                break;
+                            }
+                        }
+                        Some(Err(error)) => {
+                            if !self.reconnect().await {
+                                let _ = emit(&self.outputs, SessionOutput::Fatal {
+                                    error: format!("the session's event stream broke: {error}"),
+                                }).await;
+                                break;
+                            }
+                        }
+                        None => {
+                            if !self.reconnect().await {
+                                let _ = emit(&self.outputs, SessionOutput::Fatal {
+                                    error: "the session's event stream ended".to_owned(),
+                                }).await;
+                                break;
+                            }
+                        }
+                    }
+                }
+                exit = self.child.wait() => {
+                    let _ = emit(&self.outputs, SessionOutput::Fatal {
+                        error: match exit {
+                            Ok(status) => format!("the session's daemon exited ({status})"),
+                            Err(error) => format!("the session's daemon could not be waited on: {error}"),
+                        },
+                    }).await;
+                    break;
+                }
+            }
+        }
+        // The channel closed or the driver gave up — reap the child so a
+        // daemon never outlives the session it served.
+        self.child.start_kill().ok();
+        let _ = self.child.wait().await;
+    }
+
+    /// One command's dispatch; `false` ends the loop.
+    async fn command(&mut self, command: Command) -> bool {
+        match command {
+            Command::UserMessage { text, ack } => {
+                let result = self.user_message(text).await;
+                let _ = ack.send(result);
+            }
+            Command::Interrupt { ack } => {
+                let _ = ack.send(self.client.interrupt(&self.session).await);
+            }
+            Command::Flush { ack } => {
+                let _ = ack.send(self.snapshot_checkpoint().await);
+            }
+            Command::Compact { ack } => {
+                // The POST only asks for the compaction — the applied
+                // `session_compaction` frame is what emits the event
+                // and takes the checkpoint.
+                let _ = ack.send(self.client.compact(&self.session).await);
+            }
+            Command::ContextUsage { ack } => {
+                let result = async {
+                    let report = self.client.context_report(&self.session).await?;
+                    emit(
+                        &self.outputs,
+                        SessionOutput::Event {
+                            event: events::context_usage(&report),
+                        },
+                    )
+                    .await;
+                    Ok(())
+                }
+                .await;
+                let _ = ack.send(result);
+            }
+            Command::SetModel { ack } => {
+                // The session's model is the account's selection; PATCH
+                // could not move it either.
+                let _ = ack.send(Err(MayError::Unsupported(
+                    "the session's model is bound to its model account",
+                )));
+            }
+            Command::SetPermissionMode { mode, ack } => {
+                let _ = ack.send(match mode {
+                    PermissionMode::Default => Ok(()),
+                    _ => Err(MayError::Unsupported(
+                        "a may session runs only under the default permission mode",
+                    )),
+                });
+            }
+            Command::Approval { approval, ack } => {
+                let _ = ack.send(self.approval(approval).await);
+            }
+            Command::Shutdown { ack } => {
+                let _ = ack.send(self.shutdown().await);
+                return false;
+            }
+        }
+        true
+    }
+
+    /// A user message either answers the pending ask-user question — the
+    /// next non-secret reply per question, in order — or starts a turn.
+    async fn user_message(&mut self, text: String) -> Result<(), MayError> {
+        if self.ask_user.is_some() {
+            self.answer_ask_user(text).await?;
+            return Ok(());
+        }
+        self.client
+            .post_turn(&self.session, &text, self.running)
+            .await
+    }
+
+    /// Consumes `text` as the answer to the question waiting at the
+    /// front — always a non-secret one, since secrets advance as
+    /// declines without ever asking for text.
+    async fn answer_ask_user(&mut self, text: String) -> Result<(), MayError> {
+        let Some(mut ask) = self.ask_user.take() else {
+            return Ok(());
+        };
+        if let Some(question) = ask.questions.pop_front() {
+            ask.answers.push(serde_json::json!({
+                "section": question.section,
+                "answer": { "kind": "custom", "text": text },
+            }));
+        }
+        self.ask_user = Some(ask);
+        self.advance_ask().await
+    }
+
+    /// Drives the ask-user state machine to its next visible step:
+    /// leading secret questions answer `declined` without consuming any
+    /// typed text — trailing and all-secret requests post what was
+    /// gathered with no prompt at all — then either the complete answer
+    /// set posts to the interaction, or the ONE non-secret question now
+    /// at the front renders as the next prompt.
+    async fn advance_ask(&mut self) -> Result<(), MayError> {
+        let Some(mut ask) = self.ask_user.take() else {
+            return Ok(());
+        };
+        while let Some(question) = ask.questions.front() {
+            if question.secret.is_none() {
+                break;
+            }
+            let question = ask.questions.pop_front().expect("front was checked");
+            ask.answers.push(serde_json::json!({
+                "section": question.section,
+                "answer": { "kind": "declined" },
+            }));
+        }
+        if let Some(next) = ask.questions.front() {
+            let display = render_question(next);
+            self.ask_user = Some(ask);
+            if !emit(
+                &self.outputs,
+                SessionOutput::Event {
+                    event: HarnessEvent::LocalCommandOutput { content: display },
+                },
+            )
+            .await
+            {
+                return Ok(());
+            }
+            return Ok(());
+        }
+        let body = serde_json::json!({
+            "kind": "askUser",
+            "answers": ask.answers,
+        });
+        self.client.respond_interaction(&ask.id, &body).await
+    }
+
+    /// `decide_approval` → `POST /api/interactions/{id}`.
+    async fn approval(&mut self, approval: ToolApproval) -> Result<(), MayError> {
+        let Some(wait) = self.approvals.remove(&approval.id()) else {
+            return Err(MayError::Unsupported(
+                "the approval is no longer waiting — the session moved on",
+            ));
+        };
+        let approved = matches!(approval, ToolApproval::Allow { .. });
+        let body = serde_json::json!({
+            "kind": wait.kind,
+            "approved": approved,
+        });
+        self.client
+            .respond_interaction(&wait.interaction_id, &body)
+            .await
+    }
+
+    /// A `runtime.changed` diff: raise approvals for fresh waits, drop
+    /// the ones that resolved, and open the ask-user state machine when
+    /// a question lands.
+    async fn runtime_changed(&mut self, changed: &events::RuntimeChanged) -> Result<(), MayError> {
+        let mut live = std::collections::HashSet::new();
+        if let Some(wait) = &changed.runtime.waiting_permission
+            && !self.seen_interactions.contains_key(&wait.id)
+        {
+            self.open_wait(
+                &wait.id,
+                "permission",
+                format!("permission:{}", wait.mode),
+                serde_json::json!({
+                    "mode": wait.mode,
+                    "script": wait.script,
+                }),
+            )
+            .await;
+        }
+        if let Some(wait) = &changed.runtime.waiting_workspace
+            && !self.seen_interactions.contains_key(&wait.id)
+        {
+            self.open_wait(
+                &wait.id,
+                "workspace",
+                "workspace".to_owned(),
+                serde_json::json!({
+                    "path": wait.path,
+                    "reason": wait.reason,
+                }),
+            )
+            .await;
+        }
+        live.extend(
+            changed
+                .runtime
+                .waiting_permission
+                .iter()
+                .map(|w| w.id.clone()),
+        );
+        live.extend(
+            changed
+                .runtime
+                .waiting_workspace
+                .iter()
+                .map(|w| w.id.clone()),
+        );
+        // Resolved waits free their approvals — a late decision answers
+        // "no longer waiting" rather than reviving a stale request.
+        self.approvals
+            .retain(|_, wait| live.contains(&wait.interaction_id));
+        self.seen_interactions.retain(|id, _| live.contains(id));
+
+        if let Some(wait) = &changed.runtime.waiting_ask_user
+            && self
+                .ask_user
+                .as_ref()
+                .is_none_or(|open: &AskUser| open.id != wait.id)
+        {
+            self.ask_user = Some(AskUser {
+                id: wait.id.clone(),
+                questions: wait.questions.iter().cloned().collect(),
+                answers: Vec::new(),
+            });
+            self.advance_ask().await?;
+        }
+        if changed.runtime.waiting_ask_user.is_none() {
+            self.ask_user = None;
+        }
+        Ok(())
+    }
+
+    /// A fresh permission or workspace wait becomes one
+    /// [`SessionOutput::ApprovalRequest`] — the daemon's interaction id
+    /// remembered under our approval id so the answer routes back.
+    async fn open_wait(
+        &mut self,
+        wait_id: &str,
+        kind: &'static str,
+        tool: String,
+        input: serde_json::Value,
+    ) {
+        let approval = ApprovalId::generate();
+        self.seen_interactions.insert(wait_id.to_owned(), approval);
+        self.approvals.insert(
+            approval,
+            PendingWait {
+                interaction_id: wait_id.to_owned(),
+                kind,
+            },
+        );
+        emit(
+            &self.outputs,
+            SessionOutput::ApprovalRequest {
+                id: approval,
+                tool,
+                input,
+                suggestions: None,
+            },
+        )
+        .await;
+    }
+
+    /// One SSE frame's dispatch.
+    async fn frame(&mut self, event: client::Event) -> Result<(), MayError> {
+        match events::translate(&self.session, &event)? {
+            Frame::Event(event) => {
+                let completed = matches!(
+                    &event,
+                    HarnessEvent::TurnCompleted { .. } | HarnessEvent::TurnFailed { .. }
+                );
+                match &event {
+                    HarnessEvent::TurnStarted { turn_id } => {
+                        self.running = true;
+                        self.active_turn = Some(turn_id.clone());
+                    }
+                    HarnessEvent::TurnCompleted { .. } | HarnessEvent::TurnFailed { .. } => {
+                        self.running = false;
+                        self.active_turn = None;
+                    }
+                    _ => {}
+                }
+                emit(&self.outputs, SessionOutput::Event { event }).await;
+                // The checkpoint follows the turn's real ending, not the
+                // flush — a machine reclaimed mid-idle otherwise carries
+                // nothing.
+                if completed {
+                    self.checkpoint_dirty = true;
+                    self.checkpoint_if_dirty().await?;
+                }
+            }
+            Frame::Runtime(changed) => {
+                self.running = changed.runtime.state == "running";
+                self.runtime_changed(&changed).await?;
+            }
+            Frame::Notice(message) => {
+                emit(
+                    &self.outputs,
+                    SessionOutput::Event {
+                        event: HarnessEvent::LocalCommandOutput { content: message },
+                    },
+                )
+                .await;
+            }
+            Frame::Compacted => {
+                // `session_compaction` `applied` — the POST's 200 was
+                // never the success, this frame is.
+                emit(
+                    &self.outputs,
+                    SessionOutput::Event {
+                        event: HarnessEvent::ContextCompacted,
+                    },
+                )
+                .await;
+                self.checkpoint_dirty = true;
+                self.checkpoint_if_dirty().await?;
+            }
+            Frame::End { turn_id, outcome } => {
+                // `end` is the daemon's own close — a turn that already
+                // produced `done`/`error`/`paused` has its ending, and
+                // only one still open owes the transcript a failure.
+                if self.active_turn.as_deref() == Some(turn_id.as_str()) {
+                    self.active_turn = None;
+                    self.running = false;
+                    emit(
+                        &self.outputs,
+                        SessionOutput::Event {
+                            event: HarnessEvent::TurnFailed {
+                                turn_id,
+                                error: format!("the turn ended {outcome}"),
+                            },
+                        },
+                    )
+                    .await;
+                    self.checkpoint_dirty = true;
+                    self.checkpoint_if_dirty().await?;
+                }
+            }
+            Frame::Reset => {
+                // The daemon restarted its epoch — frames before the
+                // reset are gone, and continuing on a partial history is
+                // worse than stopping honestly.
+                return Err(MayError::Protocol(
+                    "the session's daemon reset its event stream".to_owned(),
+                ));
+            }
+            Frame::Ignored => {}
+        }
+        Ok(())
+    }
+
+    /// The stream died or ended — reopen at the last cursor, a bounded
+    /// full-jitter climb. A stream that died before it held for
+    /// [`STREAM_STABLE`] keeps climbing; only a held one resets the
+    /// ladder — an instant-EOF loop must not stay at its floor.
+    async fn reconnect(&mut self) -> bool {
+        if let Some(opened) = self.stream_opened.take()
+            && opened.elapsed() >= STREAM_STABLE
+        {
+            self.reconnect_attempt = 0;
+        }
+        loop {
+            if self.reconnect_attempt >= RECONNECT_ATTEMPTS {
+                return false;
+            }
+            self.reconnect_attempt += 1;
+            let cap = 50u64
+                .saturating_mul(1u64 << self.reconnect_attempt.min(5))
+                .min(2_000);
+            tokio::time::sleep(Duration::from_millis(rand::random_range(0..=cap))).await;
+            if let Ok(stream) = self
+                .client
+                .events(&self.session, self.cursor.as_deref())
+                .await
+            {
+                self.stream = Box::pin(stream);
+                self.stream_opened = Some(tokio::time::Instant::now());
+                return true;
+            }
+        }
+    }
+
+    /// Reads the local checkpoint and uploads it when it moved — the
+    /// sha2 digest is the comparison, so entries appended after a mark
+    /// count as change too. A `429`'s `Retry-After` is latched: until it
+    /// elapses the next snapshot surfaces the exhaustion instead of
+    /// spending the request.
+    async fn snapshot_checkpoint(&mut self) -> Result<(), MayError> {
+        let Some(dump) = checkpoint::read(&self.home, &self.session, self.agent.as_ref()).await?
+        else {
+            return Ok(());
+        };
+        let digest = checkpoint::digest(&dump.jsonl);
+        if self.checkpoint_digest == Some(digest) {
+            self.checkpoint_dirty = false;
+            return Ok(());
+        }
+        let Some(api) = &self.api else {
+            self.checkpoint_digest = Some(digest);
+            self.checkpoint_dirty = false;
+            return Ok(());
+        };
+        if let Some(until) = self.control_wait {
+            if until > tokio::time::Instant::now() {
+                return Err(MayError::Control(ControlApiError::Transport(
+                    "The control plane asked May to wait before saving another checkpoint."
+                        .to_owned(),
+                )));
+            }
+            self.control_wait = None;
+        }
+        // The batch cursor seeds from the stored count — a host picking
+        // the session up mid-flight continues the number, never 0. A
+        // refusal of the READ latches the same cooldown as a refused put.
+        if self.checkpoint_seq.is_none() {
+            let read = match api.get_transcript(checkpoint::stream()).await {
+                Ok(read) => read,
+                Err(error) => {
+                    if let Some(wait) = error.retry_after() {
+                        self.control_wait = Some(tokio::time::Instant::now() + wait);
+                    }
+                    return Err(MayError::Control(error));
+                }
+            };
+            self.checkpoint_seq = Some(read.batches);
+        }
+        if let Some(seq) = self.checkpoint_seq.as_mut()
+            && let Err(error) = checkpoint::upload(api, seq, &dump.jsonl).await
+        {
+            // `seq` already moved past the puts that landed — whether
+            // the refused one did too is unknowable, so the seeded
+            // position is spent rather than reused.
+            self.checkpoint_seq = None;
+            if let Some(wait) = error.retry_after() {
+                self.control_wait = Some(tokio::time::Instant::now() + wait);
+            }
+            return Err(MayError::Control(error));
+        }
+        self.checkpoint_digest = Some(digest);
+        self.checkpoint_dirty = false;
+        Ok(())
+    }
+
+    /// A completed turn or a finished compaction owes the checkpoint
+    /// stream a fresh dump — taken lazily on flush/shutdown rather than
+    /// per event, so a burst of frames is one read.
+    async fn checkpoint_if_dirty(&mut self) -> Result<(), MayError> {
+        if self.checkpoint_dirty {
+            self.snapshot_checkpoint().await?;
+        }
+        Ok(())
+    }
+
+    /// `shutdown`: the checkpoint first — a machine dying before its
+    /// dump leaves is a session that cannot resume — then the child.
+    async fn shutdown(&mut self) -> Result<(), MayError> {
+        self.checkpoint_if_dirty().await?;
+        let _ = self.child.start_kill();
+        let _ = self.child.wait().await;
+        Ok(())
+    }
+}
+
+/// One ask-user question's prompt — the only text an answered step
+/// emits, and never for a secret question (those decline unseen).
+fn render_question(question: &AskUserQuestion) -> String {
+    use core::fmt::Write as _;
+    let mut out = format!("May asks: [{}] {}", question.section, question.question);
+    if !question.option.is_empty() {
+        let _ = write!(out, " [{}]", question.option.join(" / "));
+    }
+    if question.multi_select {
+        out.push_str(" (several may apply)");
+    }
+    out
+}
+
+/// Writes `~/.may/config.toml` and `~/.may/mcp.json` under the agent's
+/// home — every write by the agent's own uid through the helper, since
+/// the home is the agent's tree and only its parent is managed.
+async fn provision_home(
+    home: &Path,
+    mount: &Mount,
+    gateway: &MayGateway,
+    model: &str,
+    agent: Option<&AgentUser>,
+) -> Result<(), MayError> {
+    tokio::fs::create_dir_all(home)
+        .await
+        .map_err(|source| MayError::Daemon {
+            context: "the May home could not be created",
+            source,
+        })?;
+    if let Some(user) = agent
+        && user.needs_uid_switch()
+    {
+        // The home belongs to the agent; every file inside it is written
+        // by the helper under that uid.
+        chown_path(home, Some(user.uid), Some(user.gid)).map_err(|error| MayError::Daemon {
+            context: "the May home could not be handed to the agent user",
+            source: std::io::Error::other(error),
+        })?;
+    }
+
+    let config = may_config_toml(&gateway.origin, &gateway.key, model)?;
+    write_agent_file(
+        &home.join(".may/config.toml"),
+        config.as_bytes(),
+        home,
+        agent,
+    )
+    .await
+    .map_err(|source| MayError::Daemon {
+        context: "the May config could not be written",
+        source,
+    })?;
+    write_agent_file(
+        &home.join(".may/mcp.json"),
+        mount.claude_managed_mcp().as_bytes(),
+        home,
+        agent,
+    )
+    .await
+    .map_err(|source| MayError::Daemon {
+        context: "the May MCP registry could not be written",
+        source,
+    })?;
+    Ok(())
+}
+
+/// `~/.may/config.toml`, rendered typed — the gateway's loopback origin
+/// and local key are the whole "credential" May ever sees.
+fn may_config_toml(origin: &str, key: &str, model: &str) -> Result<String, MayError> {
+    #[derive(Serialize)]
+    struct Daemon {
+        port: u16,
+    }
+    #[derive(Serialize)]
+    struct Provider<'a> {
+        #[serde(rename = "type")]
+        kind: &'a str,
+        api: &'a str,
+        base_url: String,
+        api_key: &'a str,
+    }
+    #[derive(Serialize)]
+    struct Models<'a> {
+        advanced: Vec<&'a str>,
+        balanced: Vec<&'a str>,
+        fast: Vec<&'a str>,
+    }
+    #[derive(Serialize)]
+    struct Config<'a> {
+        daemon: Daemon,
+        provider: BTreeMap<&'a str, Provider<'a>>,
+        models: Models<'a>,
+    }
+
+    let qualified = format!("flyco::{model}");
+    let config = Config {
+        daemon: Daemon { port: 0 },
+        provider: BTreeMap::from([(
+            "flyco",
+            Provider {
+                kind: "custom",
+                api: "responses",
+                base_url: format!("{origin}/v1"),
+                api_key: key,
+            },
+        )]),
+        models: Models {
+            advanced: vec![qualified.as_str()],
+            balanced: vec![qualified.as_str()],
+            fast: vec![qualified.as_str()],
+        },
+    };
+    toml::to_string(&config)
+        .map_err(|error| MayError::Internal(format!("the may config did not serialize: {error}")))
+}
+
+/// The `may daemon` child: agent-user, HOME under the managed tree,
+/// stdio to nothing — its log is the socket's events, not our terminal.
+/// `kill_on_drop` keeps the reaper honest on every return path.
+fn spawn_daemon(
+    home: &Path,
+    program: Option<&Path>,
+    agent: Option<&AgentUser>,
+) -> Result<tokio::process::Child, MayError> {
+    let mut command =
+        tokio::process::Command::new(program.map_or_else(|| Path::new(MAY_BIN), Path::new));
+    command.arg("daemon");
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .current_dir(home);
+    command.kill_on_drop(true);
+    match agent {
+        Some(user) => user.apply_tokio_command(
+            &mut command,
+            [
+                ("HOME".to_owned(), home.to_string_lossy().into_owned()),
+                ("PATH".to_owned(), "/usr/local/bin:/usr/bin:/bin".to_owned()),
+            ],
+        ),
+        None => {
+            command.env("HOME", home);
+        }
+    }
+    command.spawn().map_err(|source| MayError::Daemon {
+        context: "the session's `may daemon` could not be spawned",
+        source,
+    })
+}
+
+/// Bounded connect with full jitter — the socket binds on the daemon's
+/// own clock, so startup retries rather than asserting once.
+async fn wait_ready(client: &MayClient) -> Result<(), MayError> {
+    let deadline = tokio::time::Instant::now() + STARTUP_BUDGET;
+    let mut attempt = 0u32;
+    loop {
+        if matches!(
+            tokio::time::timeout(Duration::from_secs(5), client.probe()).await,
+            Ok(Ok(()))
+        ) {
+            return Ok(());
+        }
+        {
+            if tokio::time::Instant::now() >= deadline {
+                return Err(MayError::Daemon {
+                    context: "the session's daemon never answered on its socket",
+                    source: std::io::Error::from(std::io::ErrorKind::TimedOut),
+                });
+            }
+            attempt += 1;
+            let cap = 25u64.saturating_mul(1u64 << attempt.min(6)).min(1_000);
+            tokio::time::sleep(Duration::from_millis(rand::random_range(0..=cap))).await;
+        }
+    }
+}
+
+/// Resume-or-create: a same-machine resume reads the recorded id's
+/// cursor; a new machine gets a fresh native session restored from the
+/// checkpoint the control plane carries. Neither path throws an existing
+/// conversation away.
+async fn open_session(
+    client: &MayClient,
+    request: &StartRequest,
+    model: &str,
+    home: &Path,
+    agent: Option<&AgentUser>,
+    api: Option<&HttpControlApi>,
+) -> Result<client::ApiSession, MayError> {
+    let qualified = format!("flyco::{model}");
+    // A session the daemon already runs stays on the model it was
+    // created with — quietly continuing on another one would bill the
+    // wrong selection to the account.
+    let model_check = |session: &client::ApiSession| {
+        if session.model.is_empty() || session.model == qualified {
+            Ok(())
+        } else {
+            Err(MayError::Protocol(format!(
+                "the recorded session runs `{}`, not the selected `{qualified}`",
+                session.model
+            )))
+        }
+    };
+    if let Some(recorded) = request.resume_session_id.as_deref() {
+        if let Some(session) = client.get_session(recorded).await? {
+            model_check(&session)?;
+            return Ok(session);
+        }
+        {
+            // The id is unknown here — this is another machine. The
+            // checkpoint the previous host flushed is the conversation;
+            // without one there is nothing to continue and saying so
+            // beats a silently blank session.
+            let dump = match api {
+                Some(api) => match checkpoint::download(api).await.map_err(MayError::Control)? {
+                    Some((_, body)) => checkpoint::decode(&body)?,
+                    None => None,
+                },
+                None => None,
+            };
+            let Some(dump) = dump else {
+                return Err(MayError::Protocol(format!(
+                    "session `{recorded}` is unknown on this machine and no checkpoint \
+                     survives it — the conversation cannot be resumed here"
+                )));
+            };
+            let fresh = client.create_session(&qualified, &request.workdir).await?;
+            checkpoint::restore(home, &fresh, &dump, agent).await?;
+            let session = client.get_session(&fresh).await?.ok_or_else(|| {
+                MayError::Protocol(
+                    "the restored session vanished between create and read".to_owned(),
+                )
+            })?;
+            model_check(&session)?;
+            return Ok(session);
+        }
+    }
+    let id = client.create_session(&qualified, &request.workdir).await?;
+    let session = client.get_session(&id).await?.ok_or_else(|| {
+        MayError::Protocol("the created session could not be read back".to_owned())
+    })?;
+    model_check(&session)?;
+    Ok(session)
+}
+
+async fn emit(outputs: &mpsc::Sender<SessionOutput>, output: SessionOutput) -> bool {
+    outputs.send(output).await.is_ok()
+}
+
+#[cfg(test)]
+mod tests;

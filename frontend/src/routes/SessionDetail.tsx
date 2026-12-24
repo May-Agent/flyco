@@ -424,6 +424,21 @@ function SessionView(props: { id: string }) {
   });
 
   /**
+   * The model subscription this session is bound to, when it is bound.
+   *
+   * A bound session keeps everything on the account it was created with:
+   * the model is read out, never re-picked, and there is no plan-usage
+   * quota of a native account to show because no native credential was
+   * ever involved.
+   */
+  const bound = createMemo(() => {
+    const id = session()?.model_account_id;
+    return id === null || id === undefined
+      ? null
+      : (readiness.models().find((account) => account.id === id) ?? undefined);
+  });
+
+  /**
    * The models this session's agent offers.
    *
    * The list the agent itself reported over the relay is the newest and
@@ -431,6 +446,11 @@ function SessionView(props: { id: string }) {
    * last session on it reported, or flyco's built-in one — stands in.
    */
   const models = createMemo<ModelOption[]>(() => {
+    // A bound session's catalog is its account's — a native account's
+    // list, or whatever a gateway session reported, does not apply.
+    if (session()?.model_account_id != null) {
+      return bound()?.models ?? [];
+    }
     const events = relay.events();
     for (let i = events.length - 1; i >= 0; i -= 1) {
       const entry = events[i];
@@ -453,6 +473,11 @@ function SessionView(props: { id: string }) {
    * draw is nothing drawn.
    */
   const planUsage = createMemo<UsageWindow[]>(() => {
+    if (session()?.model_account_id != null) {
+      // A bound session draws no native quota — the model account's plan
+      // is what limits it, and the gateway meters it the same way.
+      return [];
+    }
     const harness = session()?.harness;
     const usage = readiness.harness().find((account) => account.harness === harness)?.usage;
     return orderedWindows(usage?.state === "windows" ? usage.windows : []);
@@ -1234,7 +1259,7 @@ function SessionView(props: { id: string }) {
                           : undefined
                       }
                     />
-                    <Show when={session()}>
+                    <Show when={session() && modesFor(session()!.harness).length > 1 && session()}>
                       {(current) => (
                         <ModeChip
                           modes={modesFor(current().harness)}
@@ -1249,15 +1274,33 @@ function SessionView(props: { id: string }) {
                 }
                 trailing={
                   <>
-                    <Show when={session() !== undefined && models().length > 0 && session()}>
+                    <Show when={session()}>
                       {(current) => (
-                        <ModelChip
-                          models={models()}
-                          choice={current().model}
-                          saving={settingModel()}
-                          align="end"
-                          onChoose={(choice) => void onSetModel(choice)}
-                        />
+                        <Show
+                          when={current().model_account_id == null}
+                          fallback={
+                            <span class={styles.boundModel}>
+                              {current().model.model}
+                              <Show when={bound()}>
+                                {(account) => (
+                                  <span class={styles.boundAccount}>
+                                    {account().label}
+                                  </span>
+                                )}
+                              </Show>
+                            </span>
+                          }
+                        >
+                          <Show when={models().length > 0}>
+                            <ModelChip
+                              models={models()}
+                              choice={current().model}
+                              saving={settingModel()}
+                              align="end"
+                              onChoose={(choice) => void onSetModel(choice)}
+                            />
+                          </Show>
+                        </Show>
                       )}
                     </Show>
                     <Show when={latestContext() !== null || planUsage().length > 0}>

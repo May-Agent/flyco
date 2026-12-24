@@ -13,6 +13,7 @@
 //! [`flyco_core::wire::DaemonToControl`].
 
 pub mod acp;
+pub mod may;
 
 use std::future::Future;
 use std::path::PathBuf;

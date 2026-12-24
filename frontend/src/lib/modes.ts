@@ -92,6 +92,11 @@ const MODES: readonly ModeOption[] = [AUTO, ASK, PLAN, ACCEPT_EDITS, BYPASS, DON
  * second row for `plan`'s behavior and the list stops at five.
  */
 export function modesFor(harness: HarnessKind): ModeOption[] {
+  // Pi and May run gateway sessions, which accept the harness's own rules
+  // only: one entry, and a picker of one is no picker — callers hide it.
+  if (harness === "pi" || harness === "may") {
+    return [ASK];
+  }
   if (harness === "codex" || harness === "devin" || harness === "antigravity") {
     return MODES.filter((mode) => mode.id !== "dontAsk");
   }

@@ -51,7 +51,7 @@ use crate::config::{
     AcpConfig, AcpMethodCall, AcpMethods, AcpMode, ClaudeAuth, ClaudeConfig, InProcessAgent,
 };
 use crate::mount::{Mount, MountState, MountedServer};
-use crate::privilege::{AgentUser, chown_path};
+use crate::privilege::{AgentUser, chown_path, write_agent_file};
 
 /// Capacity of the driver's command and output channels.
 const CHANNEL_DEPTH: usize = 256;
@@ -743,28 +743,12 @@ async fn connect_claude(
                 path: isolation.config_dir.clone(),
                 source,
             })?;
-            spawn_cfg.env.insert(
-                "CLAUDE_CONFIG_DIR".to_owned(),
-                isolation.config_dir.to_string_lossy().into_owned(),
-            );
-            spawn_cfg.env.insert(
-                "CLAUDE_CODE_PROJECT_DIR_NAME".to_owned(),
-                isolation.project_dir_name.clone(),
-            );
             prepare_claude_transcript_home(transcript_dir, &isolation.config_dir, agent).await?
         }
-        ClaudeAuth::ApiKey { key, isolation } => {
-            spawn_cfg
-                .env
-                .insert("ANTHROPIC_API_KEY".to_owned(), key.clone());
-            spawn_cfg.env.insert(
-                "CLAUDE_CONFIG_DIR".to_owned(),
-                isolation.config_dir.to_string_lossy().into_owned(),
-            );
-            spawn_cfg.env.insert(
-                "CLAUDE_CODE_PROJECT_DIR_NAME".to_owned(),
-                isolation.project_dir_name.clone(),
-            );
+        // A local API key and the session's model gateway both reach the
+        // CLI as `ANTHROPIC_*` env in an isolated tree — the gateway just
+        // also names the loopback origin and the session's model.
+        ClaudeAuth::ApiKey { isolation, .. } | ClaudeAuth::Gateway { isolation, .. } => {
             prepare_claude_transcript_home(transcript_dir, &isolation.config_dir, agent).await?
         }
         ClaudeAuth::Inherit => agent
@@ -772,6 +756,11 @@ async fn connect_claude(
             .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
             .unwrap_or_else(|| transcript_dir.to_path_buf()),
     };
+    // Credentials, isolation, and the gateway's env are one helper shared
+    // with the TUI bridge, so both launch paths authenticate identically.
+    spawn_cfg
+        .env
+        .extend(claude.auth.env(claude.model.as_deref()));
 
     let mut host_cfg = ClaudeAcpConfig::new()
         .spawn(spawn_cfg)
@@ -839,6 +828,33 @@ async fn connect_acp(
     codex_connector: Option<AnyAppServerConnector>,
 ) -> Result<Connected, AcpError> {
     let builder = client_builder(events.clone());
+
+    // Pi's adapter forwards no MCP: the registry the agent reads is a
+    // file inside its isolated agent directory — the same managed
+    // document Claude's managed policy carries. Only a Flyco-provisioned
+    // Pi (`mcp_via_files`, set by the provisioner and the gateway launch)
+    // gets it written — an operator's own `agent = "pi"` keeps whatever
+    // mcp.json it already has.
+    if config.agent == "pi"
+        && config.mcp_via_files
+        && let Some(dir) = config.env.get("PI_CODING_AGENT_DIR")
+        // … and only the managed agent directory ever — never one an
+        // operator's own env happened to set under the same name.
+        && Path::new(dir) == Path::new(flyco_provider::flycod::PI_AGENT_DIR)
+    {
+        let dir = Path::new(dir);
+        write_agent_file(
+            &dir.join("mcp.json"),
+            mount.claude_managed_mcp().as_bytes(),
+            dir,
+            agent,
+        )
+        .await
+        .map_err(|source| AcpError::File {
+            path: dir.join("mcp.json"),
+            source,
+        })?;
+    }
 
     let (client, connection_task) = match config.in_process {
         Some(InProcessAgent::Codex) => {
@@ -1320,6 +1336,23 @@ async fn materialize_files(config: &AcpConfig, agent: Option<&AgentUser>) -> Res
                 })?;
             }
         }
+        // A file inside an agent-owned home is written by the agent's
+        // own uid — root writing and chown'ing there would follow links
+        // the agent could have swapped.
+        if file.path.starts_with(flyco_provider::flycod::PI_AGENT_DIR) {
+            write_agent_file(
+                &file.path,
+                file.contents.as_bytes(),
+                Path::new(flyco_provider::flycod::PI_AGENT_DIR),
+                agent,
+            )
+            .await
+            .map_err(|source| AcpError::File {
+                path: file.path.clone(),
+                source,
+            })?;
+            continue;
+        }
         tokio::fs::write(&file.path, &file.contents)
             .await
             .map_err(|source| AcpError::File {
@@ -1343,6 +1376,28 @@ async fn materialize_files(config: &AcpConfig, agent: Option<&AgentUser>) -> Res
         {
             chown_path(&file.path, None, Some(user.gid)).map_err(|error| AcpError::File {
                 path: file.path.clone(),
+                source: std::io::Error::other(error),
+            })?;
+        }
+    }
+    // Codex keeps rollout sessions and logs under `CODEX_HOME` — which
+    // holds the root-managed config — so the state subdirs are the
+    // agent's while the directory above them stays managed.
+    if let Some(user) = agent
+        && user.needs_uid_switch()
+        && config.in_process == Some(InProcessAgent::Codex)
+        && let Some(home) = config.env.get("CODEX_HOME")
+    {
+        for sub in ["sessions", "log", "tmp"] {
+            let dir = Path::new(home).join(sub);
+            tokio::fs::create_dir_all(&dir)
+                .await
+                .map_err(|source| AcpError::File {
+                    path: dir.clone(),
+                    source,
+                })?;
+            chown_path(&dir, Some(user.uid), Some(user.gid)).map_err(|error| AcpError::File {
+                path: dir.clone(),
                 source: std::io::Error::other(error),
             })?;
         }

@@ -1,0 +1,371 @@
+//! The May session's own opaque checkpoint — `session_context_snapshots`
+//! plus the transcript entries that came after it.
+//!
+//! Read and restored session-scoped through tiny `python3 -I` helpers
+//! running as the session's agent user. The JSONL the helpers speak is
+//! the dump itself; what rides the control plane is a chunked form of
+//! it — base64 slices under one snapshot id per upload — so a torn tail
+//! never lands as a partial dump and the byte ceiling each batch keeps
+//! is honored.
+
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+
+use crate::control::rest::{ControlApi, ControlApiError, HttpControlApi};
+use crate::privilege::AgentUser;
+
+use super::MayError;
+
+/// `python3 -I`, reading the checkpoint and post-checkpoint entries of
+/// one session id out of `history.db`.
+const READ_CHECKPOINT: &str = include_str!("scripts/read_checkpoint.py");
+
+/// `python3 -I`, writing that same JSONL into `history.db` under a new
+/// session id, in one transaction.
+const RESTORE_CHECKPOINT: &str = include_str!("scripts/restore_checkpoint.py");
+
+/// The transcript stream a session's May checkpoint rides under.
+const CHECKPOINT_STREAM: &str = "may-checkpoint";
+
+/// The mark "skip unchanged" compares — the first line of a
+/// `read_checkpoint.py` dump.
+#[derive(serde::Deserialize)]
+struct CheckpointMark {
+    /// May's own `-1` means "no transcript entries yet" — signed like
+    /// the column it comes from.
+    applied_seq: i64,
+    updated_at: String,
+}
+
+/// A python3 child that cannot answer in time.
+const HELPER_BUDGET: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// A checkpoint dump read from `history.db`: the raw JSONL and the mark
+/// "skip unchanged" compares against.
+pub struct CheckpointDump {
+    /// The checkpoint's `applied_seq` — which transcript entries it
+    /// already folded in; `-1` is May's own "none yet".
+    pub applied_seq: i64,
+    /// Its `updated_at` — the timestamp the next dump is compared on.
+    pub updated_at: String,
+    /// The JSONL verbatim — what the stream stores and the restore
+    /// helper reads back.
+    pub jsonl: Vec<u8>,
+}
+
+impl core::fmt::Debug for CheckpointDump {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        // The blob is opaque session state — Debug names the mark only.
+        f.debug_struct("CheckpointDump")
+            .field("applied_seq", &self.applied_seq)
+            .field("updated_at", &self.updated_at)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The path May keeps `history.db` at under its home.
+#[must_use]
+pub fn history_db(home: &Path) -> PathBuf {
+    home.join(".may").join("history.db")
+}
+
+/// One `python3 -I` helper run — as the agent user when the session runs
+/// unprivileged, so a file inside the agent's own home is never written
+/// by a root that follows its links.
+async fn run_helper(
+    script: &str,
+    args: &[String],
+    stdin: Vec<u8>,
+    home: &Path,
+    agent: Option<&AgentUser>,
+) -> Result<Vec<u8>, MayError> {
+    let mut command = tokio::process::Command::new("python3");
+    command.arg("-I").arg("-c").arg(script);
+    command.args(args);
+    // No stderr capture — the helper's error text would carry whatever
+    // it ran against, and nothing here needs it.
+    command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    match agent {
+        Some(user) => user.apply_tokio_command(
+            &mut command,
+            [
+                ("HOME".to_owned(), home.to_string_lossy().into_owned()),
+                ("PATH".to_owned(), "/usr/local/bin:/usr/bin:/bin".to_owned()),
+            ],
+        ),
+        None => {
+            command.env("HOME", home);
+        }
+    }
+    let mut child = command.spawn().map_err(|source| MayError::Daemon {
+        context: "python3 could not run the checkpoint helper",
+        source,
+    })?;
+    let mut feed = child.stdin.take().expect("stdin piped");
+    let feeding = tokio::spawn(async move {
+        use tokio::io::AsyncWriteExt as _;
+        let _ = feed.write_all(&stdin).await;
+        let _ = feed.shutdown().await;
+    });
+    let output =
+        if let Ok(output) = tokio::time::timeout(HELPER_BUDGET, child.wait_with_output()).await {
+            output.map_err(|source| MayError::Daemon {
+                context: "the checkpoint helper never reported",
+                source,
+            })?
+        } else {
+            feeding.abort();
+            return Err(MayError::Daemon {
+                context: "the checkpoint helper took too long",
+                source: std::io::Error::from(std::io::ErrorKind::TimedOut),
+            });
+        };
+    let _ = feeding.await;
+    if !output.status.success() {
+        return Err(MayError::Internal(format!(
+            "the checkpoint helper failed with status {}",
+            output.status
+        )));
+    }
+    Ok(output.stdout)
+}
+
+/// `session_id`'s checkpoint dump, or `None` when May never wrote one —
+/// a session that finished no turn yet has nothing to carry.
+///
+/// # Errors
+///
+/// Returns [`MayError`] when the helper cannot run or its dump does not
+/// parse.
+pub async fn read(
+    home: &Path,
+    session_id: &str,
+    agent: Option<&AgentUser>,
+) -> Result<Option<CheckpointDump>, MayError> {
+    let db = history_db(home);
+    if !db.exists() {
+        return Ok(None);
+    }
+    let stdout = run_helper(
+        READ_CHECKPOINT,
+        &[db.to_string_lossy().into_owned(), session_id.to_owned()],
+        Vec::new(),
+        home,
+        agent,
+    )
+    .await?;
+    if stdout.is_empty() {
+        return Ok(None);
+    }
+    let first = stdout
+        .split(|byte| *byte == b'\n')
+        .find(|line| !line.is_empty())
+        .ok_or_else(|| MayError::Internal("the checkpoint dump was empty".to_owned()))?;
+    let mark: CheckpointMark =
+        serde_json::from_slice(first).map_err(|source| MayError::Malformed {
+            context: "the checkpoint helper's first line did not parse",
+            source,
+        })?;
+    Ok(Some(CheckpointDump {
+        applied_seq: mark.applied_seq,
+        updated_at: mark.updated_at,
+        jsonl: stdout,
+    }))
+}
+
+/// Writes `dump`'s lines into `history.db` under `session_id` — the NEW
+/// id the local daemon issued — in one transaction.
+///
+/// # Errors
+///
+/// Returns [`MayError`] when the helper cannot run or reports a failure.
+pub async fn restore(
+    home: &Path,
+    session_id: &str,
+    dump: &[u8],
+    agent: Option<&AgentUser>,
+) -> Result<(), MayError> {
+    let db = history_db(home);
+    run_helper(
+        RESTORE_CHECKPOINT,
+        &[db.to_string_lossy().into_owned(), session_id.to_owned()],
+        dump.to_vec(),
+        home,
+        agent,
+    )
+    .await?;
+    Ok(())
+}
+
+/// The checkpoint stream's name — one per flyco session, so a
+/// provisioning on another machine reads exactly this session's dump.
+#[must_use]
+pub const fn stream() -> &'static str {
+    CHECKPOINT_STREAM
+}
+
+/// One chunk's slice of the dump — the part ceiling keeps every batch
+/// under the 512KiB the control plane accepts per append.
+const CHUNK_DATA_BYTES: usize = 360 * 1024;
+
+/// One transcript batch's body: a base64 slice of the dump, addressed to
+/// the snapshot it belongs to so a torn tail is detectable.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Chunk {
+    snapshot: uuid::Uuid,
+    part: usize,
+    last: bool,
+    data: String,
+}
+
+/// `dump` as the JSONL chunk lines one upload appends — a fresh snapshot
+/// id, base64 parts of the raw dump, the last chunk flagged.
+#[must_use]
+pub fn chunk_lines(dump: &[u8]) -> Vec<String> {
+    use base64::Engine as _;
+    let snapshot = uuid::Uuid::new_v4();
+    let parts: Vec<&[u8]> = dump.chunks(CHUNK_DATA_BYTES).collect();
+    let last = parts.len().saturating_sub(1);
+    parts
+        .iter()
+        .enumerate()
+        .map(|(part, slice)| {
+            let line = serde_json::to_string(&Chunk {
+                snapshot,
+                part,
+                last: part == last,
+                data: base64::engine::general_purpose::STANDARD.encode(slice),
+            })
+            .expect("a chunk serializes");
+            format!("{line}\n")
+        })
+        .collect()
+}
+
+/// The stored stream's latest COMPLETE snapshot — every line a typed
+/// [`Chunk`], every part of the winning snapshot present and contiguous.
+/// A torn tail falls back to the snapshot before it; a line that is not
+/// a well-formed chunk rejects the whole stream rather than guess at
+/// which snapshot it belonged to.
+///
+/// # Errors
+///
+/// Returns [`MayError::Malformed`] when a stored line does not parse as
+/// a checkpoint chunk.
+pub fn decode(batches: &[u8]) -> Result<Option<Vec<u8>>, MayError> {
+    let mut last_complete: Option<Vec<u8>> = None;
+    let mut current: Option<(uuid::Uuid, std::collections::BTreeMap<usize, String>, usize)> = None;
+    for line in batches.split(|byte| *byte == b'\n') {
+        if line.is_empty() {
+            continue;
+        }
+        let chunk: Chunk = serde_json::from_slice(line).map_err(|source| MayError::Malformed {
+            context: "a stored checkpoint batch did not parse",
+            source,
+        })?;
+        match &mut current {
+            Some((snapshot, parts, last_part)) if *snapshot == chunk.snapshot => {
+                parts.insert(chunk.part, chunk.data);
+                if chunk.last {
+                    *last_part = chunk.part;
+                }
+            }
+            slot => {
+                if let Some((_, parts, last_part)) = slot.take()
+                    && let Some(dump) = finish_snapshot(parts, last_part)?
+                {
+                    last_complete = Some(dump);
+                }
+                let mut parts = std::collections::BTreeMap::new();
+                let mut last_part = usize::MAX;
+                parts.insert(chunk.part, chunk.data.clone());
+                if chunk.last {
+                    last_part = chunk.part;
+                }
+                *slot = Some((chunk.snapshot, parts, last_part));
+            }
+        }
+    }
+    if let Some((_, parts, last_part)) = current
+        && let Some(dump) = finish_snapshot(parts, last_part)?
+    {
+        last_complete = Some(dump);
+    }
+    Ok(last_complete)
+}
+
+/// One snapshot's parts joined — `None` when the snapshot is not whole:
+/// a missing part or no `last` marker means the upload was torn.
+fn finish_snapshot(
+    parts: std::collections::BTreeMap<usize, String>,
+    last_part: usize,
+) -> Result<Option<Vec<u8>>, MayError> {
+    use base64::Engine as _;
+    if last_part == usize::MAX
+        || parts.len() != last_part + 1
+        || !parts.keys().copied().eq(0..=last_part)
+    {
+        return Ok(None);
+    }
+    let mut dump = Vec::new();
+    for (part, data) in parts {
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(data)
+            .map_err(|_| MayError::Internal(format!("checkpoint part {part} was not base64")))?;
+        dump.extend_from_slice(&decoded);
+    }
+    Ok(Some(dump))
+}
+
+/// The sha2 digest an unchanged dump's upload is skipped on — entries
+/// appended after the mark change it too, which the old `(applied_seq,
+/// updated_at)` compare could miss.
+#[must_use]
+pub fn digest(dump: &[u8]) -> [u8; 32] {
+    use sha2::Digest as _;
+    sha2::Sha256::digest(dump).into()
+}
+
+/// Appends `dump`'s chunks as the stream's next batches — `next`
+/// advances one per accepted put, so a refusal mid-upload still leaves
+/// the caller holding the batch the next append must number from: the
+/// torn tail is real rows in the stream, and [`decode`] reads it as
+/// incomplete rather than as a partial dump.
+///
+/// # Errors
+///
+/// Returns [`ControlApiError`] when the control plane refuses a batch;
+/// `next` then counts the puts that landed — the caller cannot tell a
+/// failed put from one that landed unacknowledged, so it must not reuse
+/// the number.
+pub async fn upload(
+    api: &HttpControlApi,
+    next: &mut u64,
+    dump: &[u8],
+) -> Result<(), ControlApiError> {
+    for line in chunk_lines(dump) {
+        api.put_transcript_batch(CHECKPOINT_STREAM, *next, line.into_bytes())
+            .await?;
+        *next += 1;
+    }
+    Ok(())
+}
+
+/// The stored stream — the batch count a resuming daemon numbers its
+/// next append from, and the body [`decode`] picks the latest complete
+/// snapshot out of.
+///
+/// # Errors
+///
+/// Returns [`ControlApiError`] when the control plane refuses the read.
+pub async fn download(api: &HttpControlApi) -> Result<Option<(u64, Vec<u8>)>, ControlApiError> {
+    let read = api.get_transcript(CHECKPOINT_STREAM).await?;
+    if read.batches == 0 || read.body.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some((read.batches, read.body)))
+}

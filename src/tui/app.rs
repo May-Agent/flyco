@@ -86,6 +86,9 @@ pub struct LobbyConfig {
     pub env: Vec<String>,
     /// Optional permission mode override.
     pub permission_mode: Option<flyco_core::PermissionMode>,
+    /// The linked model account the session's inference bills to —
+    /// required when `harness` is `pi` or `may`.
+    pub model_account_id: Option<flyco_core::ModelAccountId>,
 }
 
 /// Active modal overlay, if any.
@@ -172,6 +175,7 @@ impl AppState {
             budget: opts.spec.budget.unwrap_or_else(|| Usd::from_dollars(10)),
             env: opts.spec.env.clone(),
             permission_mode: opts.spec.permission_mode,
+            model_account_id: opts.spec.model_account_id,
         };
         Self {
             session: opts.initial_session.clone().map(SessionTranscript::new),
@@ -1751,6 +1755,7 @@ fn create_session_from_lobby(
             spot: lobby.spot,
             model: lobby.model,
             permission_mode: lobby.permission_mode,
+            model_account_id: lobby.model_account_id,
             source: None,
         };
         match api

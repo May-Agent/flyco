@@ -231,7 +231,10 @@ async fn start(
 ) -> (Gateway, Fake, Fake) {
     start_with(
         flyco_core::ModelProvider::OpenAi,
-        MODEL,
+        flyco_core::ModelChoice {
+            model: MODEL.to_owned(),
+            effort: None,
+        },
         control,
         upstream_answer,
     )
@@ -242,7 +245,7 @@ async fn start(
 /// matching grant.
 async fn start_with(
     provider: flyco_core::ModelProvider,
-    model: &str,
+    model: flyco_core::ModelChoice,
     control: Arc<ControlAnswers>,
     upstream_answer: impl Fn(&Recorded) -> Answer + Send + Sync + 'static,
 ) -> (Gateway, Fake, Fake) {
@@ -267,7 +270,7 @@ async fn start_with(
         session,
         "fd_test".to_owned(),
     );
-    let gateway = Gateway::with_upstream(api, session, provider, model.to_owned(), upstream.url())
+    let gateway = Gateway::with_upstream(api, session, provider, model, upstream.url())
         .await
         .expect("gateway starts");
     (gateway, control_fake, upstream)
@@ -1079,7 +1082,10 @@ async fn grok_count_tokens_asks_tokenize_text() {
     let control = ControlAnswers::of(vec![Answer::json(200, grok_grant("v1", future_expiry()))]);
     let (gateway, _control, upstream) = start_with(
         flyco_core::ModelProvider::Xai,
-        "grok-4",
+        flyco_core::ModelChoice {
+            model: "grok-4".to_owned(),
+            effort: None,
+        },
         control,
         move |recorded| {
             assert_eq!(recorded.path, "/tokenize-text", "{}", recorded.path);
@@ -1474,7 +1480,10 @@ async fn count_tokens_needs_no_max_tokens_but_create_does() {
     // Grok path — the same allowance, same marker.
     let (gateway, _control, _upstream) = start_with(
         flyco_core::ModelProvider::Xai,
-        "grok-4",
+        flyco_core::ModelChoice {
+            model: "grok-4".to_owned(),
+            effort: None,
+        },
         ControlAnswers::of(vec![Answer::json(200, grok_grant("v1", future_expiry()))]),
         |_| Answer::json(200, Bytes::from_static(b"{\"token_ids\":[1,2,3]}")),
     )
@@ -1535,7 +1544,10 @@ async fn adaptive_thinking_and_typed_stream_are_handled() {
 async fn a_grok_token_answer_without_token_ids_is_502() {
     let (gateway, _control, _upstream) = start_with(
         flyco_core::ModelProvider::Xai,
-        "grok-4",
+        flyco_core::ModelChoice {
+            model: "grok-4".to_owned(),
+            effort: None,
+        },
         ControlAnswers::of(vec![Answer::json(200, grok_grant("v1", future_expiry()))]),
         |_| Answer::json(200, Bytes::from_static(b"{\"result\":\"nope\"}")),
     )
@@ -1777,4 +1789,556 @@ async fn a_second_401_on_the_rotated_grant_cools_down() {
     );
     assert_eq!(control.all().len(), 2);
     assert_eq!(upstream.all().len(), 2);
+}
+
+// ── Launch: provider render → daemon config → live listener ──
+//
+// The seam `GatewayConfig::upstream` (serde-skipped — a config file can
+// never name it) points `start_for` at the loopback fake, so the whole
+// path a provisioned machine would take is exercised except the vendor's
+// address.
+
+use crate::config::{ClaudeAuth, DaemonConfig, GatewayConfig, InProcessAgent};
+use flyco_provider::flycod;
+
+fn bootstrap(auth: flyco_provider::HarnessCredential) -> flyco_provider::DaemonBootstrap {
+    flyco_provider::DaemonBootstrap {
+        session: SessionId::generate(),
+        provider: flyco_core::CloudProviderKind::Azure,
+        runtime: flyco_core::Runtime::Vm,
+        control_plane_url: "https://flyco.test/".to_owned(),
+        daemon_token: "fd_test".to_owned(),
+        permission_mode: flyco_core::PermissionMode::Default,
+        auth,
+        repos: Vec::new(),
+        github: flyco_provider::GitAccess {
+            token: "gho_test".to_owned(),
+            identity: flyco_provider::GitIdentity {
+                name: "Test".to_owned(),
+                email: "test@example.com".to_owned(),
+            },
+        },
+        machine_origin: flyco_core::MachineOrigin::Auto,
+        machine: flyco_provider::testing::session_machine(),
+        resume_session_id: None,
+        model: flyco_core::ModelChoice {
+            model: MODEL.to_owned(),
+            effort: None,
+        },
+        computer_use: false,
+        mcp_servers: Vec::new(),
+    }
+}
+
+fn gateway_bootstrap(harness: flyco_core::GatewayHarness) -> flyco_provider::DaemonBootstrap {
+    bootstrap(flyco_provider::HarnessCredential::Gateway(
+        flyco_core::ModelGateway {
+            provider: flyco_core::ModelProvider::OpenAi,
+            harness,
+        },
+    ))
+}
+
+/// The rendered bootstrap as a `DaemonConfig` whose `[gateway].upstream`
+/// points at `upstream` — what `start_for` runs against a loopback fake.
+fn launch_ready(bootstrap: &flyco_provider::DaemonBootstrap, upstream: &Fake) -> DaemonConfig {
+    let rendered = flycod::render(bootstrap).expect("the provisioner renders");
+    assert!(
+        !rendered.contains("FLYCO_MODEL_KEY") || !rendered.contains("access-"),
+        "the rendered configuration carries no key material"
+    );
+    let mut config: DaemonConfig =
+        toml::from_str(&rendered).expect("the daemon's own loader accepts the render");
+    config
+        .gateway
+        .as_mut()
+        .expect("a gateway session has a [gateway] table")
+        .upstream = Some(upstream.url());
+    config
+}
+
+/// The upstream fake answers one terminal SSE event — the buffered path
+/// reads `response.completed` out of the event stream, so a bare JSON
+/// body would be the malformed answer it is.
+fn canned(_: &Recorded) -> Answer {
+    Answer {
+        status: 200,
+        content_type: "text/event-stream",
+        headers: Vec::new(),
+        body: Bytes::from_static(
+            b"data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"output\":[]}}\n\n",
+        ),
+    }
+}
+
+#[tokio::test]
+async fn a_rendered_claude_gateway_session_opens_a_real_listener() {
+    let upstream = fake(canned).await;
+    let mut config = launch_ready(
+        &gateway_bootstrap(flyco_core::GatewayHarness::ClaudeCode),
+        &upstream,
+    );
+    let api_control = ControlAnswers::single();
+    let control = fake(move |recorded| {
+        if recorded.method == "POST" && recorded.path.ends_with("/model-access") {
+            api_control
+                .queue
+                .lock()
+                .expect("answers")
+                .pop_front()
+                .unwrap_or_else(|| Answer::json(200, grant("v1", future_expiry())))
+        } else {
+            Answer::json(404, Bytes::from_static(b"{}"))
+        }
+    })
+    .await;
+    let api = HttpControlApi::new(
+        Url::parse(&control.url()).expect("control url"),
+        config.session,
+        "fd_test".to_owned(),
+    );
+    let gateway = super::start_for(&mut config, Some(&api))
+        .await
+        .expect("the gateway launches")
+        .expect("a gateway session gets a listener");
+
+    // The agent-side binding: an isolated auth pointing at the listener.
+    let claude = config.claude.as_ref().expect("claude");
+    match &claude.auth {
+        ClaudeAuth::Gateway {
+            origin, isolation, ..
+        } => {
+            assert_eq!(origin.as_str(), gateway.origin());
+            assert_eq!(
+                isolation.config_dir,
+                std::path::PathBuf::from(flycod::CLAUDE_CONFIG_DIR)
+            );
+        }
+        other => panic!("the gateway wiring replaced the auth: {other:?}"),
+    }
+    // The key reaches neither the config's Debug nor the render.
+    let debug = format!("{config:?}");
+    assert!(
+        !debug.contains(gateway.key()),
+        "Debug carries the local key"
+    );
+
+    // And the listener really answers /v1 — the local key is the bearer,
+    // and the vendor grant goes upstream.
+    let (status, _, _) = post(
+        &gateway,
+        "/v1/responses",
+        serde_json::json!({"model": MODEL, "input": "hi"}).to_string(),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let sent = upstream.all();
+    assert_eq!(
+        sent[0].header("authorization"),
+        Some("Bearer access-v1"),
+        "the vendor grant reached upstream"
+    );
+}
+
+#[tokio::test]
+async fn a_rendered_codex_gateway_session_merges_the_provider_table() {
+    let upstream = fake(canned).await;
+    let mut config = launch_ready(
+        &gateway_bootstrap(flyco_core::GatewayHarness::Codex),
+        &upstream,
+    );
+    let control = fake(|_| Answer::json(404, Bytes::from_static(b"{}"))).await;
+    let api = HttpControlApi::new(
+        Url::parse(&control.url()).expect("control url"),
+        config.session,
+        "fd_test".to_owned(),
+    );
+    let gateway = super::start_for(&mut config, Some(&api))
+        .await
+        .expect("the gateway launches")
+        .expect("a listener");
+
+    let acp = config.acp.as_ref().expect("acp");
+    assert_eq!(acp.in_process, Some(InProcessAgent::Codex));
+    assert_eq!(
+        acp.env.get("FLYCO_MODEL_KEY").map(String::as_str),
+        Some(gateway.key())
+    );
+    let config_toml = acp
+        .files
+        .iter()
+        .find(|file| file.path.file_name().is_some_and(|n| n == "config.toml"))
+        .expect("the provisioned config.toml is still there");
+    let table: toml::Table = config_toml.contents.parse().expect("merged toml parses");
+    assert_eq!(table["model_provider"].as_str(), Some("flyco"));
+    assert_eq!(table["model"].as_str(), Some(MODEL));
+    let provider = &table["model_providers"]["flyco"];
+    assert_eq!(
+        provider["base_url"].as_str(),
+        Some(format!("{}/v1", gateway.origin()).as_str())
+    );
+    assert_eq!(provider["wire_api"].as_str(), Some("responses"));
+    assert_eq!(provider["env_key"].as_str(), Some("FLYCO_MODEL_KEY"));
+    assert_eq!(provider["requires_openai_auth"].as_bool(), Some(false));
+
+    // The key is in `acp.env` by design — and nowhere else it could leak:
+    // not argv, not the merged file, not Debug.
+    assert!(
+        !acp.args.iter().any(|arg| arg.contains(gateway.key())),
+        "the key reached argv"
+    );
+    assert!(
+        !acp.files
+            .iter()
+            .any(|file| file.contents.contains(gateway.key())),
+        "the key reached a config file"
+    );
+    let debug = format!("{config:?}");
+    assert!(
+        !debug.contains(gateway.key()),
+        "Debug carries the local key"
+    );
+}
+
+#[tokio::test]
+async fn a_rendered_pi_gateway_session_writes_the_private_provider() {
+    let upstream = fake(canned).await;
+    let mut config = launch_ready(
+        &gateway_bootstrap(flyco_core::GatewayHarness::Pi),
+        &upstream,
+    );
+    let control = fake(|_| Answer::json(404, Bytes::from_static(b"{}"))).await;
+    let api = HttpControlApi::new(
+        Url::parse(&control.url()).expect("control url"),
+        config.session,
+        "fd_test".to_owned(),
+    );
+    let gateway = super::start_for(&mut config, Some(&api))
+        .await
+        .expect("the gateway launches")
+        .expect("a listener");
+
+    let acp = config.acp.as_ref().expect("acp");
+    assert_eq!(acp.agent, "pi");
+    assert_eq!(
+        acp.model.as_deref(),
+        Some(format!("flyco/{MODEL}").as_str())
+    );
+    for (name, value) in [
+        ("FLYCO_MODEL_KEY", gateway.key()),
+        ("PI_SKIP_VERSION_CHECK", "1"),
+        ("PI_ACP_PI_COMMAND", flycod::PI_BIN),
+        ("PI_CODING_AGENT_DIR", flycod::PI_AGENT_DIR),
+    ] {
+        assert_eq!(acp.env.get(name).map(String::as_str), Some(value), "{name}");
+    }
+    // The Default-only mode mapping the selection is pinned to.
+    assert!(
+        acp.modes.contains_key(&flyco_core::PermissionMode::Default),
+        "pi's mode table holds the default mode"
+    );
+
+    // models.json names the gateway provider — `apiKey` stays the
+    // environment *reference*, never the key itself.
+    let models_json = acp
+        .files
+        .iter()
+        .find(|file| file.path.ends_with("models.json"))
+        .expect("models.json");
+    let models: serde_json::Value =
+        serde_json::from_str(&models_json.contents).expect("models.json parses");
+    assert_eq!(
+        models["providers"]["flyco"]["baseUrl"],
+        serde_json::json!(format!("{}/v1", gateway.origin()))
+    );
+    assert_eq!(
+        models["providers"]["flyco"]["api"],
+        serde_json::json!("openai-responses")
+    );
+    assert_eq!(
+        models["providers"]["flyco"]["apiKey"],
+        serde_json::json!("$FLYCO_MODEL_KEY")
+    );
+    assert_eq!(
+        models["providers"]["flyco"]["models"][0]["id"],
+        serde_json::json!(MODEL)
+    );
+    assert!(
+        !models_json.contents.contains(gateway.key()),
+        "the key reached models.json"
+    );
+    let settings = acp
+        .files
+        .iter()
+        .find(|file| file.path.ends_with("settings.json"))
+        .expect("settings.json");
+    let settings: serde_json::Value =
+        serde_json::from_str(&settings.contents).expect("settings.json parses");
+    assert_eq!(settings["defaultProvider"], serde_json::json!("flyco"));
+    assert_eq!(settings["defaultModel"], serde_json::json!(MODEL));
+    let debug = format!("{config:?}");
+    assert!(
+        !debug.contains(gateway.key()),
+        "Debug carries the local key"
+    );
+}
+
+#[tokio::test]
+async fn a_rendered_may_gateway_session_binds_the_agent_home() {
+    let upstream = fake(canned).await;
+    let mut config = launch_ready(
+        &gateway_bootstrap(flyco_core::GatewayHarness::May),
+        &upstream,
+    );
+    let control = fake(|_| Answer::json(404, Bytes::from_static(b"{}"))).await;
+    let api = HttpControlApi::new(
+        Url::parse(&control.url()).expect("control url"),
+        config.session,
+        "fd_test".to_owned(),
+    );
+    let gateway = super::start_for(&mut config, Some(&api))
+        .await
+        .expect("the gateway launches")
+        .expect("a listener");
+
+    let may = config.may.as_ref().expect("may");
+    let binding = may.gateway.as_ref().expect("the gateway binding");
+    assert_eq!(binding.origin, gateway.origin());
+    assert_eq!(binding.key, gateway.key());
+    assert_eq!(binding.home, std::path::PathBuf::from(flycod::MAY_HOME));
+    assert_eq!(config.harness, flyco_core::DriverKind::May);
+    let debug = format!("{config:?}");
+    assert!(
+        !debug.contains(gateway.key()),
+        "Debug carries the local key"
+    );
+}
+
+#[tokio::test]
+async fn an_external_acp_gateway_session_gets_the_standard_env_pairs() {
+    // The operator's generic `[acp]` — not rendered by the provider, so
+    // the [gateway] table names a provider and no harness.
+    let upstream = fake(canned).await;
+    let mut bootstrap = bootstrap(flyco_provider::HarnessCredential::Codex(
+        flyco_provider::CodexCredential::Inherit,
+    ));
+    bootstrap.model.effort = Some("high".to_owned());
+    // An external agent: same table shape, no in-process driver and no
+    // auth method — an operator-written [acp] for the launcher's
+    // validation.
+    let mut config: DaemonConfig =
+        toml::from_str(&flycod::render(&bootstrap).expect("renders")).expect("loads");
+    let rendered_acp = config.acp.as_mut().expect("the render wrote [acp]");
+    rendered_acp.agent = "external-agent".to_owned();
+    rendered_acp.in_process = None;
+    rendered_acp.auth_method = None;
+    config.gateway = Some(GatewayConfig {
+        provider: flyco_core::ModelProvider::OpenAi,
+        harness: None,
+        upstream: Some(upstream.url()),
+    });
+    bootstrap.machine = flyco_provider::testing::session_machine();
+
+    let control = fake(|_| Answer::json(404, Bytes::from_static(b"{}"))).await;
+    let api = HttpControlApi::new(
+        Url::parse(&control.url()).expect("control url"),
+        config.session,
+        "fd_test".to_owned(),
+    );
+    let gateway = super::start_for(&mut config, Some(&api))
+        .await
+        .expect("the gateway launches")
+        .expect("a listener");
+
+    let acp = config.acp.as_ref().expect("acp");
+    for (name, value) in [
+        ("OPENAI_BASE_URL", format!("{}/v1", gateway.origin())),
+        ("OPENAI_API_KEY", gateway.key().to_owned()),
+        ("OPENAI_MODEL", MODEL.to_owned()),
+        ("ANTHROPIC_BASE_URL", gateway.origin()),
+        ("ANTHROPIC_API_KEY", gateway.key().to_owned()),
+        ("ANTHROPIC_MODEL", MODEL.to_owned()),
+    ] {
+        assert_eq!(
+            acp.env.get(name).map(String::as_str),
+            Some(value.as_str()),
+            "{name}"
+        );
+    }
+    // The external agent's effort stays its own config — `harness: None`
+    // never clears it, because there is no launcher-level reason to.
+    assert_eq!(acp.effort.as_deref(), Some("high"));
+}
+
+#[tokio::test]
+async fn a_native_configuration_opens_no_gateway() {
+    let upstream = fake(canned).await;
+    let bootstrap = bootstrap(flyco_provider::HarnessCredential::ClaudeCode(
+        flyco_provider::ClaudeCredential::ApiKey {
+            key: "sk-ant-native".to_owned(),
+        },
+    ));
+    let rendered = flycod::render(&bootstrap).expect("renders");
+    assert!(
+        !rendered.contains("[gateway]"),
+        "a native session renders no [gateway] table:\n{rendered}"
+    );
+    let mut config: DaemonConfig = toml::from_str(&rendered).expect("loads");
+    let control = fake(|_| Answer::json(404, Bytes::from_static(b"{}"))).await;
+    let api = HttpControlApi::new(
+        Url::parse(&control.url()).expect("control url"),
+        config.session,
+        "fd_test".to_owned(),
+    );
+    let gateway = super::start_for(&mut config, Some(&api))
+        .await
+        .expect("native is not an error");
+    assert!(gateway.is_none(), "no listener starts without [gateway]");
+    // And the Claude table kept its real credential — nothing was
+    // rewritten to the listener.
+    assert!(matches!(
+        config.claude.as_ref().expect("claude").auth,
+        ClaudeAuth::ApiKey { .. }
+    ));
+    drop(upstream);
+}
+
+#[tokio::test]
+async fn a_gateway_session_with_a_native_credential_is_refused() {
+    // A [claude] table still holding an API key while the [gateway]
+    // names it: the two disagree, and disagreement is a failed launch —
+    // never a login.
+    let upstream = fake(canned).await;
+    let bootstrap = bootstrap(flyco_provider::HarnessCredential::ClaudeCode(
+        flyco_provider::ClaudeCredential::ApiKey {
+            key: "sk-ant-native".to_owned(),
+        },
+    ));
+    let mut config: DaemonConfig =
+        toml::from_str(&flycod::render(&bootstrap).expect("renders")).expect("loads");
+    config.gateway = Some(GatewayConfig {
+        provider: flyco_core::ModelProvider::OpenAi,
+        harness: Some(flyco_core::GatewayHarness::ClaudeCode),
+        upstream: Some(upstream.url()),
+    });
+    let control = fake(|_| Answer::json(404, Bytes::from_static(b"{}"))).await;
+    let api = HttpControlApi::new(
+        Url::parse(&control.url()).expect("control url"),
+        config.session,
+        "fd_test".to_owned(),
+    );
+    let error = super::start_for(&mut config, Some(&api))
+        .await
+        .expect_err("a credential under a gateway selection is refused");
+    assert!(error.to_string().contains("credential"), "{error}");
+}
+
+#[tokio::test]
+async fn a_gateway_harness_that_does_not_match_the_driver_is_refused() {
+    // `[gateway] harness = "codex"` on a `[claude]` config — the two were
+    // rendered from different selections, so the launch stops.
+    let upstream = fake(canned).await;
+    let mut config = launch_ready(
+        &gateway_bootstrap(flyco_core::GatewayHarness::ClaudeCode),
+        &upstream,
+    );
+    config.gateway.as_mut().expect("gateway").harness = Some(flyco_core::GatewayHarness::Codex);
+    let control = fake(|_| Answer::json(404, Bytes::from_static(b"{}"))).await;
+    let api = HttpControlApi::new(
+        Url::parse(&control.url()).expect("control url"),
+        config.session,
+        "fd_test".to_owned(),
+    );
+    let error = super::start_for(&mut config, Some(&api))
+        .await
+        .expect_err("a mismatched selection is refused");
+    assert!(error.to_string().contains("codex"), "{error}");
+}
+
+// ── Effort, centrally applied ──
+
+/// The request's recorded body as parsed JSON.
+fn sent_body(sent: &Recorded) -> serde_json::Value {
+    serde_json::from_slice(&sent.body).expect("upstream body parses")
+}
+
+#[tokio::test]
+async fn the_selected_effort_reaches_the_responses_upstream() {
+    let (gateway, _control, upstream) = start_with(
+        flyco_core::ModelProvider::OpenAi,
+        flyco_core::ModelChoice {
+            model: MODEL.to_owned(),
+            effort: Some("high".to_owned()),
+        },
+        ControlAnswers::single(),
+        canned,
+    )
+    .await;
+    let (status, _, _) = post(
+        &gateway,
+        "/v1/responses",
+        serde_json::json!({"model": MODEL, "input": "hi"}).to_string(),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let sent = sent_body(&upstream.all()[0]);
+    assert_eq!(sent["reasoning"]["effort"], serde_json::json!("high"));
+}
+
+#[tokio::test]
+async fn the_selected_effort_reaches_the_messages_upstream_with_summary_intact() {
+    let (gateway, _control, upstream) = start_with(
+        flyco_core::ModelProvider::OpenAi,
+        flyco_core::ModelChoice {
+            model: MODEL.to_owned(),
+            effort: Some("low".to_owned()),
+        },
+        ControlAnswers::single(),
+        |_| {
+            Answer {
+                status: 200,
+                content_type: "text/event-stream",
+                headers: Vec::new(),
+                body: Bytes::from_static(
+                    b"data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r\",\"output\":[]}}\n\n",
+                ),
+            }
+        },
+    )
+    .await;
+    // A Messages request with thinking enabled — `to_wire` puts
+    // `summary: "auto"` beside the effort, and both must survive.
+    let (status, _, _) = post(
+        &gateway,
+        "/v1/messages",
+        serde_json::json!({
+            "model": MODEL,
+            "max_tokens": 64,
+            "thinking": {"type": "enabled", "budget_tokens": 32},
+            "messages": [{"role": "user", "content": "hi"}],
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let sent = sent_body(&upstream.all()[0]);
+    assert_eq!(sent["reasoning"]["effort"], serde_json::json!("low"));
+    assert_eq!(sent["reasoning"]["summary"], serde_json::json!("auto"));
+}
+
+#[tokio::test]
+async fn no_selected_effort_adds_no_reasoning_on_the_responses_path() {
+    let (gateway, _control, upstream) = start(ControlAnswers::single(), canned).await;
+    let (status, _, _) = post(
+        &gateway,
+        "/v1/responses",
+        serde_json::json!({"model": MODEL, "input": "hi"}).to_string(),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let sent = sent_body(&upstream.all()[0]);
+    assert!(
+        sent.get("reasoning").is_none(),
+        "no effort was chosen, so no reasoning field appears: {sent}"
+    );
 }
