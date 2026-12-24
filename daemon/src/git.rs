@@ -1453,10 +1453,13 @@ mod tests {
                 .spawn()
                 .expect("spawn sh");
             let mut stdin = child.stdin.take().expect("stdin");
-            stdin
-                .write_all(stdin_body.as_bytes())
-                .await
-                .expect("write stdin");
+            // `store` and `erase` exit before the first `read` — the pipe is
+            // legitimately closed before the write lands, and whether the
+            // write or the exit wins is the kernel's scheduling, not the
+            // helper's behavior.
+            if let Err(error) = stdin.write_all(stdin_body.as_bytes()).await {
+                assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe, "write stdin");
+            }
             drop(stdin);
             let output = child.wait_with_output().await.expect("wait");
             assert!(
