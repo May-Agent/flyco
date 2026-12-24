@@ -3,3 +3,10 @@
 # nothing is published to crates.io.
 publish = false
 git_release_enable = false
+
+# The main crate lives at the repository root: its tag is the bare version,
+# never `<package>-v<version>` (release-plz's default whenever `[workspace]`
+# is present).
+[[package]]
+name = "flyco"
+git_tag_name = "v{{ version }}"

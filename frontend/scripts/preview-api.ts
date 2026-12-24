@@ -285,7 +285,7 @@ const BUDGET_EVENTS = stored([
     event: {
       type: "user_message",
       origin: "user",
-      text: "One client looping at line rate keeps spending the whole account's daily Worker quota (#342). Add a per-principal request budget to crates/api: a per-minute bound before auth and a daily ceiling per user, session daemon and host, refused with 429 + Retry-After. Keep D1 writes off the request path.",
+      text: "One client looping at line rate keeps spending the whole account's daily Worker quota (#342). Add a per-principal request budget to api: a per-minute bound before auth and a daily ceiling per user, session daemon and host, refused with 429 + Retry-After. Keep D1 writes off the request path.",
     },
   },
   { at: T0 + 82, event: { type: "harness", event: { type: "turn_started", turn_id: TURN_1 } } },
@@ -300,7 +300,7 @@ const BUDGET_EVENTS = stored([
     at: T0 + 92,
     event: {
       type: "harness",
-      event: { type: "tool_started", turn_id: TURN_1, call_id: "call-1", tool: "Read", input: { file_path: "crates/api/src/authenticator.rs" } },
+      event: { type: "tool_started", turn_id: TURN_1, call_id: "call-1", tool: "Read", input: { file_path: "api/src/authenticator.rs" } },
     },
   },
   { at: T0 + 94, event: { type: "harness", event: { type: "tool_completed", turn_id: TURN_1, call_id: "call-1", ok: true } } },
@@ -308,7 +308,7 @@ const BUDGET_EVENTS = stored([
     at: T0 + 95,
     event: {
       type: "harness",
-      event: { type: "tool_started", turn_id: TURN_1, call_id: "call-2", tool: "Grep", input: { pattern: "fn bearer_token", path: "crates/api/src", description: "Find where the bearer is read off a request" } },
+      event: { type: "tool_started", turn_id: TURN_1, call_id: "call-2", tool: "Grep", input: { pattern: "fn bearer_token", path: "api/src", description: "Find where the bearer is read off a request" } },
     },
   },
   { at: T0 + 96, event: { type: "harness", event: { type: "tool_completed", turn_id: TURN_1, call_id: "call-2", ok: true } } },
@@ -327,7 +327,7 @@ const BUDGET_EVENTS = stored([
     at: T0 + 130,
     event: {
       type: "harness",
-      event: { type: "tool_started", turn_id: TURN_1, call_id: "call-3", tool: "Write", input: { file_path: "crates/api/src/request_budget.rs", content: "//! Per-principal request budgets (issue #342).\n" } },
+      event: { type: "tool_started", turn_id: TURN_1, call_id: "call-3", tool: "Write", input: { file_path: "api/src/request_budget.rs", content: "//! Per-principal request budgets (issue #342).\n" } },
     },
   },
   { at: T0 + 131, event: { type: "harness", event: { type: "tool_completed", turn_id: TURN_1, call_id: "call-3", ok: true } } },
@@ -340,7 +340,7 @@ const BUDGET_EVENTS = stored([
         turn_id: TURN_1,
         call_id: "call-4",
         tool: "Edit",
-        input: { file_path: "crates/api/src/app.rs", old_string: "with_rooms(Route::new((routes(), frontend())))", new_string: "with_rooms(Route::new((routes(), frontend())))\n    .with(request_budget::RequestBudget::new(limiter, limits))" },
+        input: { file_path: "api/src/app.rs", old_string: "with_rooms(Route::new((routes(), frontend())))", new_string: "with_rooms(Route::new((routes(), frontend())))\n    .with(request_budget::RequestBudget::new(limiter, limits))" },
       },
     },
   },
@@ -364,7 +364,7 @@ const BUDGET_EVENTS = stored([
     at: T0 + 302,
     event: {
       type: "harness",
-      event: { type: "tool_started", turn_id: TURN_1, call_id: "call-6", tool: "Edit", input: { file_path: "crates/api/src/tests/webhooks.rs", old_string: "router(config, github, turnstile, vendors, clouds, codespaces, db, queue)", new_string: "router(config, github, turnstile, vendors, clouds, codespaces, Limits::PRODUCTION, db, queue)" } },
+      event: { type: "tool_started", turn_id: TURN_1, call_id: "call-6", tool: "Edit", input: { file_path: "api/src/tests/webhooks.rs", old_string: "router(config, github, turnstile, vendors, clouds, codespaces, db, queue)", new_string: "router(config, github, turnstile, vendors, clouds, codespaces, Limits::PRODUCTION, db, queue)" } },
     },
   },
   { at: T0 + 303, event: { type: "harness", event: { type: "tool_completed", turn_id: TURN_1, call_id: "call-6", ok: true } } },
@@ -392,7 +392,7 @@ const BUDGET_EVENTS = stored([
   },
   { at: T0 + 482, event: { type: "usage", usage: { input_tokens: 184_220, output_tokens: 9_812, estimated_cost: 0.62 * USD, context: { size_tokens: 1_000_000, used_tokens: 212_400 } } } },
   { at: T0 + 600, event: { type: "shell_command", run: "run-1", command: "git status --short" } },
-  { at: T0 + 601, event: { type: "shell_output", run: "run-1", stream: "stdout", data: " M crates/api/src/app.rs\n M crates/api/src/error.rs\n?? crates/api/src/request_budget.rs\n?? migrations/0033_request_budgets.sql\n" } },
+  { at: T0 + 601, event: { type: "shell_output", run: "run-1", stream: "stdout", data: " M api/src/app.rs\n M api/src/error.rs\n?? api/src/request_budget.rs\n?? migrations/0033_request_budgets.sql\n" } },
   { at: T0 + 601, event: { type: "shell_exited", run: "run-1", outcome: { kind: "exited", code: 0 }, truncated: false } },
   { at: T0 + 700, event: { type: "model_changed", model: { model: "fable", effort: "high" } } },
   {
@@ -404,7 +404,7 @@ const BUDGET_EVENTS = stored([
     at: T0 + 910,
     event: {
       type: "harness",
-      event: { type: "tool_started", turn_id: TURN_2, call_id: "call-8", tool: "Read", input: { file_path: "crates/daemon/src/control/wire.rs" } },
+      event: { type: "tool_started", turn_id: TURN_2, call_id: "call-8", tool: "Read", input: { file_path: "daemon/src/control/wire.rs" } },
     },
   },
   { at: T0 + 912, event: { type: "harness", event: { type: "tool_completed", turn_id: TURN_2, call_id: "call-8", ok: true } } },
@@ -427,7 +427,7 @@ const BUDGET_EVENTS = stored([
 
 const RELAY_EVENTS = stored([
   { at: NOW - 40 * MINUTE, event: { type: "provisioning_stage", stage: "ready", at_unix: NOW - 40 * MINUTE } },
-  { at: NOW - 39 * MINUTE, event: { type: "user_message", origin: "user", text: "The attach test in crates/daemon flakes on CI about one run in five. Find the race and fix it." } },
+  { at: NOW - 39 * MINUTE, event: { type: "user_message", origin: "user", text: "The attach test in daemon flakes on CI about one run in five. Find the race and fix it." } },
   { at: NOW - 38 * MINUTE, event: { type: "harness", event: { type: "turn_started", turn_id: "turn-r1" } } },
   { at: NOW - 30 * MINUTE, event: { type: "harness", event: { type: "assistant_delta", turn_id: "turn-r1", text: "The room accepts the attach before its stream is registered, so a daemon that posts a frame within the gap gets `relay-epoch-stale`. The fix registers the stream first; the test needs the fixture's daemon to wait for `StreamOpened`. I'd like to merge `dev` in before pushing." } } },
   { at: NOW - 26 * MINUTE, event: { type: "harness", event: { type: "turn_completed", turn_id: "turn-r1", usage: { input_tokens: 62_100, output_tokens: 3_020, estimated_cost: 0.21 * USD, context: { size_tokens: 1_000_000, used_tokens: 71_000 } } } } },
@@ -716,14 +716,16 @@ function route(method: string, path: string, url: URL, body: string, origin: str
       if (rest === "events") return json({ events: EVENTS[sessionId] ?? [], more: false });
       if (rest === "machine") return json(machineOf(sessionId));
       if (rest === "budget") return json(found.budget);
-      if (rest === "repo-status") return json({ checkouts: found.repos.map((repo) => ({ dir: repo.dir, dirty: sessionId === SESSION_IDS.budgets, summary: sessionId === SESSION_IDS.budgets ? " M crates/api/src/app.rs\n?? crates/api/src/request_budget.rs" : "" })) });
+      if (rest === "repo-status") return json({ checkouts: found.repos.map((repo) => ({ dir: repo.dir, dirty: sessionId === SESSION_IDS.budgets, summary: sessionId === SESSION_IDS.budgets ? " M api/src/app.rs\n?? api/src/request_budget.rs" : "" })) });
       if (rest === "env") return json({ entries: [{ key: "RUST_LOG", value: "info" }], warning: "Agents can read this file but not edit it." });
       if (rest === "files") {
         return json({
           path: url.searchParams.get("path") ?? "",
           truncated: false,
           entries: [
-            { name: "crates", path: "crates", kind: "directory", size_bytes: null, ignored: false },
+            { name: "api", path: "api", kind: "directory", size_bytes: null, ignored: false },
+            { name: "daemon", path: "daemon", kind: "directory", size_bytes: null, ignored: false },
+            { name: "src", path: "src", kind: "directory", size_bytes: null, ignored: false },
             { name: "frontend", path: "frontend", kind: "directory", size_bytes: null, ignored: false },
             { name: "target", path: "target", kind: "directory", size_bytes: null, ignored: true },
             { name: "AGENTS.md", path: "AGENTS.md", kind: "file", size_bytes: 6_120, ignored: false },
@@ -739,8 +741,8 @@ function route(method: string, path: string, url: URL, body: string, origin: str
           removed_lines: 9,
           truncated: false,
           files: [
-            { path: "crates/api/src/request_budget.rs", change: "added", added_lines: 180, removed_lines: 0, patch: "@@ -0,0 +1,4 @@\n+//! Per-principal request budgets (issue #342).\n+\n+use std::collections::HashMap;\n+" },
-            { path: "crates/api/src/app.rs", change: "modified", added_lines: 32, removed_lines: 9, patch: "@@ -120,7 +120,8 @@\n-    with_rooms(Route::new((routes(), frontend())))\n+    with_rooms(Route::new((routes(), frontend())))\n+        .with(request_budget::RequestBudget::new(limiter, limits))" },
+            { path: "api/src/request_budget.rs", change: "added", added_lines: 180, removed_lines: 0, patch: "@@ -0,0 +1,4 @@\n+//! Per-principal request budgets (issue #342).\n+\n+use std::collections::HashMap;\n+" },
+            { path: "api/src/app.rs", change: "modified", added_lines: 32, removed_lines: 9, patch: "@@ -120,7 +120,8 @@\n-    with_rooms(Route::new((routes(), frontend())))\n+    with_rooms(Route::new((routes(), frontend())))\n+        .with(request_budget::RequestBudget::new(limiter, limits))" },
           ],
         });
       }

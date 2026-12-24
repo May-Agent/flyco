@@ -117,7 +117,7 @@ still running names the count and offers `Remove anyway`.
 2. Control plane: hosts table, enrollment routes, `HostRoom` DO, host
    provider account, provisioning dispatch to a host.
 3. ~~`flycod host`: enroll, run loop, local Podman executor, facts.~~ Done:
-   `crates/daemon/src/host`, root-only `/etc/flyco/host.toml`, jobs run
+   `daemon/src/host`, root-only `/etc/flyco/host.toml`, jobs run
    through `runuser` as the `flyco` user and idempotent under the room's
    at-least-once redelivery.
 4. ~~Installer `host` subcommand and Podman bootstrap.~~ Done: `flycod.sh

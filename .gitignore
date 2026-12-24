@@ -5,7 +5,7 @@
 .env
 .env.local
 /dist
-crates/api/dist/
+api/dist/
 node_modules
 
 # Claude Code: personal permissions and agent worktrees

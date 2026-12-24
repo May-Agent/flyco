@@ -208,7 +208,7 @@ describe("Transcript turn", () => {
                 key: "c1",
                 callId: "c1",
                 tool: "Edit",
-                input: { file_path: "crates/daemon/src/compaction.rs" },
+                input: { file_path: "daemon/src/compaction.rs" },
                 ok: false,
                 startedAtUnix: T0,
                 endedAtUnix: T0 + 2,
@@ -219,7 +219,7 @@ describe("Transcript turn", () => {
       }),
     );
 
-    expect(getByText("Could not edit crates/daemon/src/compaction.rs")).toBeInTheDocument();
+    expect(getByText("Could not edit daemon/src/compaction.rs")).toBeInTheDocument();
   });
 });
 

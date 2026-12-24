@@ -84,9 +84,9 @@ jobs:
       - run: npm install --global wrangler@4
       # `skyzen deploy` expands ${NAME} placeholders in Skyzen.toml from the
       # process environment, then `.env` next to the manifest. The secret is
-      # the whole .env file, as crates/api/Skyzen.toml's header prescribes.
+      # the whole .env file, as api/Skyzen.toml's header prescribes.
       - name: Write the deploy .env
-        working-directory: crates/api
+        working-directory: api
         env:
           FLYCO_DEPLOY_ENV: ${{ secrets.FLYCO_DEPLOY_ENV }}
         run: printf '%s\n' "$FLYCO_DEPLOY_ENV" > .env
@@ -99,12 +99,12 @@ jobs:
       # migration that fails stops the deploy here, with the old code still
       # serving.
       - name: Apply D1 migrations
-        working-directory: crates/api
+        working-directory: api
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
         run: skyzen migrate
       - name: Deploy the worker
-        working-directory: crates/api
+        working-directory: api
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
         run: skyzen deploy
