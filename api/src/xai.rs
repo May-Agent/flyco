@@ -397,19 +397,20 @@ pub fn refresh_request(client_id: &str, refresh_token: &str) -> HttpRequest {
 
 /// Turns a refusal into the reason xAI gave for it.
 fn refusal(response: &HttpResponse) -> XaiError {
-    response.json::<OauthError>().map_or_else(
-        |_| XaiError::Status(response.status),
-        |failure| match failure.error.as_str() {
-            "access_denied" | "authorization_denied" => XaiError::Denied,
-            "expired_token" => XaiError::Expired,
-            _ => XaiError::Rejected {
-                description: failure
-                    .error_description
-                    .unwrap_or_else(|| "no description".to_owned()),
-                code: failure.error,
-            },
-        },
-    )
+    response
+        .json::<OauthError>()
+        .map_or(XaiError::Status(response.status), |failure| {
+            match failure.error.as_str() {
+                "access_denied" | "authorization_denied" => XaiError::Denied,
+                "expired_token" => XaiError::Expired,
+                _ => XaiError::Rejected {
+                    description: failure
+                        .error_description
+                        .unwrap_or_else(|| "no description".to_owned()),
+                    code: failure.error,
+                },
+            }
+        })
 }
 
 /// Reads a JSON body, or reports why the exchange failed.

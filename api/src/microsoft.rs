@@ -296,8 +296,8 @@ fn refusal(response: &HttpResponse) -> MicrosoftError {
                 .unwrap_or_else(|| NO_DESCRIPTION.to_owned()),
         };
     }
-    response.json::<AzureErrorDocument>().map_or_else(
-        |_| MicrosoftError::Status(response.status),
+    response.json::<AzureErrorDocument>().map_or(
+        MicrosoftError::Status(response.status),
         |document| MicrosoftError::Rejected {
             code: document.error.code,
             description: document.error.message,

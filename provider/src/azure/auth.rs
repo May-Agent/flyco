@@ -195,6 +195,43 @@ impl TokenCache {
     }
 }
 
+/// The body Entra ID sends with a refused token request.
+///
+/// Only the two fields a person can act on. The description also carries
+/// a trace id, a correlation id and a timestamp for Microsoft support,
+/// which are noise to the user and are cut off.
+#[derive(serde::Deserialize)]
+struct TokenRefusal {
+    error: String,
+    error_description: String,
+}
+
+/// What to tell the user when Entra ID refused the principal.
+///
+/// "Wrong secret" and "no such application" are different sentences from
+/// Microsoft, so the sentence is surfaced rather than the status; a body
+/// that is not Microsoft's refusal document is shown as it came.
+fn refusal(response: &HttpResponse) -> String {
+    match response.json::<TokenRefusal>() {
+        Ok(TokenRefusal {
+            error,
+            error_description,
+        }) => {
+            let sentence = error_description
+                .split(" Trace ID:")
+                .next()
+                .unwrap_or(&error_description)
+                .trim();
+            format!("Entra ID refused the service principal ({error}): {sentence}")
+        }
+        Err(_) => format!(
+            "Entra ID refused the service principal (HTTP {}): {}",
+            response.status,
+            response.body_text()
+        ),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{GRANT_TYPE, SCOPE, ServicePrincipal, TokenCache};
@@ -341,42 +378,5 @@ mod tests {
     fn a_principal_never_debug_prints_its_client_secret() {
         assert!(!format!("{:?}", principal()).contains("app-secret"));
         assert!(!format!("{:?}", TokenCache::new(principal())).contains("app-secret"));
-    }
-}
-
-/// The body Entra ID sends with a refused token request.
-///
-/// Only the two fields a person can act on. The description also carries
-/// a trace id, a correlation id and a timestamp for Microsoft support,
-/// which are noise to the user and are cut off.
-#[derive(serde::Deserialize)]
-struct TokenRefusal {
-    error: String,
-    error_description: String,
-}
-
-/// What to tell the user when Entra ID refused the principal.
-///
-/// "Wrong secret" and "no such application" are different sentences from
-/// Microsoft, so the sentence is surfaced rather than the status; a body
-/// that is not Microsoft's refusal document is shown as it came.
-fn refusal(response: &HttpResponse) -> String {
-    match response.json::<TokenRefusal>() {
-        Ok(TokenRefusal {
-            error,
-            error_description,
-        }) => {
-            let sentence = error_description
-                .split(" Trace ID:")
-                .next()
-                .unwrap_or(&error_description)
-                .trim();
-            format!("Entra ID refused the service principal ({error}): {sentence}")
-        }
-        Err(_) => format!(
-            "Entra ID refused the service principal (HTTP {}): {}",
-            response.status,
-            response.body_text()
-        ),
     }
 }

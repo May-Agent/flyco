@@ -193,8 +193,8 @@ fn refusal(response: &HttpResponse) -> GoogleError {
                 .unwrap_or_else(|| NO_DESCRIPTION.to_owned()),
         };
     }
-    response.json::<GoogleErrorDocument>().map_or_else(
-        |_| GoogleError::Status(response.status),
+    response.json::<GoogleErrorDocument>().map_or(
+        GoogleError::Status(response.status),
         |document| GoogleError::Rejected {
             status: document
                 .error

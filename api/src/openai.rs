@@ -535,17 +535,18 @@ pub fn token_request(request: TokenRequest<'_>) -> Result<HttpRequest, HttpError
 
 /// Turns a refusal into the reason `OpenAI` gave for it.
 fn refusal(response: &HttpResponse) -> OpenAiError {
-    response.json::<OauthError>().map_or_else(
-        |_| OpenAiError::Status(response.status),
-        |failure| OpenAiError::Rejected {
-            description: failure
-                .error_description
-                .unwrap_or_else(|| "no description".to_owned()),
-            code: match failure.error {
-                ErrorCode::Flat(code) | ErrorCode::Nested { code } => code,
-            },
-        },
-    )
+    response
+        .json::<OauthError>()
+        .map_or(OpenAiError::Status(response.status), |failure| {
+            OpenAiError::Rejected {
+                description: failure
+                    .error_description
+                    .unwrap_or_else(|| "no description".to_owned()),
+                code: match failure.error {
+                    ErrorCode::Flat(code) | ErrorCode::Nested { code } => code,
+                },
+            }
+        })
 }
 
 /// Reads a JSON body, or reports why the exchange failed.

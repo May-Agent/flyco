@@ -217,17 +217,16 @@ fn token_set(response: &HttpResponse) -> Result<TokenSet, AnthropicError> {
             .map_err(|error| AnthropicError::Transport(error.to_string()));
     }
 
-    response.json::<OauthError>().map_or_else(
-        |_| Err(AnthropicError::Status(response.status)),
-        |failure| {
+    response
+        .json::<OauthError>()
+        .map_or(Err(AnthropicError::Status(response.status)), |failure| {
             Err(AnthropicError::Rejected {
                 description: failure
                     .error_description
                     .unwrap_or_else(|| "no description".to_owned()),
                 code: failure.error,
             })
-        },
-    )
+        })
 }
 
 /// The one call the two OAuth routes and the refresh-on-use path make.
