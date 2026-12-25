@@ -23,7 +23,7 @@ A credential is an `fk_` API key, minted in Flyco's Settings. Provide it one of 
 - `FLYCO_TOKEN=fk_…` in the environment — preferred for agents; no file is involved.
 - `flyco login --token fk_…` — validates and stores the key at `~/.config/flyco/credentials.json`.
 
-`FLYCO_API_URL` points the CLI at a non-production control plane (default `https://flyco.dev`). `flyco auth status --json` reports who the credential authenticates as; every command exits `3` when no credential resolves.
+`FLYCO_API_URL` points the CLI at another control plane. The default is `https://dev.flyco.dev` in a self-compiled binary and `https://flyco.dev` in a release-plz prebuilt. `flyco auth status --json` reports who the credential authenticates as; every command exits `3` when no credential resolves.
 
 ## Output contract
 
