@@ -712,19 +712,51 @@ fn draw_composer(frame: &mut Frame<'_>, area: Rect, app: &AppState) {
 }
 
 fn draw_overlay(frame: &mut Frame<'_>, root: Rect, overlay: &Overlay) {
-    let area = centered_rect(82, 74, root);
-    frame.render_widget(Clear, area);
     match overlay {
-        Overlay::Help => draw_help_modal(frame, area),
-        Overlay::Sessions(picker) | Overlay::Resume(picker) => {
-            draw_picker_modal(frame, area, picker);
+        Overlay::Help => {
+            let area = centered_rect(82, 74, root);
+            frame.render_widget(Clear, area);
+            draw_help_modal(frame, area);
         }
-        Overlay::Models(picker) => draw_picker_modal(frame, area, picker),
-        Overlay::Providers(picker) => draw_picker_modal(frame, area, picker),
-        Overlay::LocalSessions(picker) => draw_picker_modal(frame, area, picker),
-        Overlay::Repos(picker) => draw_picker_modal(frame, area, picker),
-        Overlay::Machines(picker) => draw_picker_modal(frame, area, picker),
+        Overlay::Sessions(picker) | Overlay::Resume(picker) => {
+            draw_picker_overlay(frame, root, picker);
+        }
+        Overlay::Models(picker) => draw_picker_overlay(frame, root, picker),
+        Overlay::Providers(picker) => draw_picker_overlay(frame, root, picker),
+        Overlay::LocalSessions(picker) => draw_picker_overlay(frame, root, picker),
+        Overlay::Repos(picker) => draw_picker_overlay(frame, root, picker),
+        Overlay::Machines(picker) => draw_picker_overlay(frame, root, picker),
     }
+}
+
+fn draw_picker_overlay<T>(frame: &mut Frame<'_>, root: Rect, picker: &Picker<T>) {
+    let area = picker_rect(root, picker.total_len());
+    frame.render_widget(Clear, area);
+    draw_picker_modal(frame, area, picker);
+}
+
+/// The floating area a picker occupies: a palette, not a page. Width is
+/// bounded so the screen behind stays present; height follows the item
+/// count — five models are a small box, forty sessions a taller one —
+/// rather than the terminal's. Anchored toward the top, where the eye
+/// already is, and sized by the unfiltered count so typing does not
+/// resize the frame under the user's hands.
+fn picker_rect(root: Rect, total_items: usize) -> Rect {
+    // Rows beyond the list itself: both borders, the filter line and its
+    // separator; the key hints live inside the bottom border.
+    const CHROME_ROWS: u16 = 4;
+    let rows = u16::try_from(total_items).unwrap_or(u16::MAX);
+    let wanted = rows.saturating_add(CHROME_ROWS).max(7);
+    let height = wanted
+        .min(root.height / 2)
+        .min(root.height.saturating_sub(2))
+        .max(5);
+    let width = (root.width * 3 / 5)
+        .clamp(44, 92)
+        .min(root.width.saturating_sub(2));
+    let x = root.x + root.width.saturating_sub(width) / 2;
+    let y = root.y + root.height / 8;
+    Rect::new(x, y, width, height)
 }
 
 #[expect(
