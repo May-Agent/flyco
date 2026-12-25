@@ -180,7 +180,18 @@ impl Failure {
 }
 
 /// The control plane's own root, when the environment does not override it.
-pub const DEFAULT_API_URL: &str = "https://flyco.dev";
+///
+/// Which deployment that is depends on who the binary is for. A binary
+/// someone compiled themselves talks to the dev deployment — the only
+/// control plane that exists today — because it is developers who build
+/// from source. A release-plz prebuilt is the binary end users install,
+/// and end users get production: the release build sets
+/// `FLYCO_RELEASE_API_URL` in its environment, and the constant becomes
+/// what the variable names.
+pub const DEFAULT_API_URL: &str = match option_env!("FLYCO_RELEASE_API_URL") {
+    Some(url) => url,
+    None => "https://dev.flyco.dev",
+};
 
 /// Environment variable that points the CLI at another control plane.
 pub const API_URL_ENV: &str = "FLYCO_API_URL";
