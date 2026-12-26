@@ -19,9 +19,9 @@ use crossterm::terminal::{
 use flyco_core::wire::{ApprovalDecision, ClientEvent};
 use flyco_core::{
     ApprovalId, ApprovalView, CreateSession, DecideApproval, HarnessAccountView, HarnessKind,
-    MachineCatalog, MachineCatalogEntry, MachineChoice, MachineDefault, ModelChoice, ModelOption,
-    RepoSelection, RepoSummary, RunShell, SendMessage, SessionDetail, SessionId, SessionState,
-    SessionSummary, UpdateSession, Usd,
+    MachineCatalog, MachineCatalogEntry, MachineChoice, MachineDefault, ModelAccountView,
+    ModelChoice, ModelOption, RepoSelection, RepoSummary, RunShell, SendMessage, SessionDetail,
+    SessionId, SessionState, SessionSummary, UpdateSession, Usd,
 };
 use futures_util::StreamExt as _;
 use ratatui::Terminal;
@@ -34,6 +34,7 @@ use crate::follow::{Follow, Item};
 use crate::local_sessions::{self, LocalSession, harness_label};
 use crate::tui::commands::{CommandSpec, SlashCommand, parse_slash};
 use crate::tui::input::Composer;
+use crate::tui::link::{self, LinkCapture, LinkTarget};
 use crate::tui::picker::{Picker, PickerEntry};
 use crate::tui::render;
 use crate::tui::transcript::{Entry, PendingApproval, SessionTranscript, format_model_choice};
@@ -110,6 +111,8 @@ pub enum Overlay {
     Repos(Picker<RepoSummary>),
     /// Machine selector (`/machine`).
     Machines(Picker<MachineCatalogEntry>),
+    /// Account link target selector (`/link`).
+    LinkAccounts(Picker<LinkTarget>),
 }
 
 /// Value returned by the model picker.
@@ -119,6 +122,9 @@ pub struct ModelSelection {
     pub model: String,
     /// Optional default effort level.
     pub effort: Option<String>,
+    /// The model account backing this pick — `None` for the harness's own
+    /// credential. A session's inference bills here when set.
+    pub account: Option<flyco_core::ModelAccountId>,
 }
 
 /// Complete mutable UI state rendered every frame.
@@ -130,6 +136,10 @@ pub struct AppState {
     pub lobby: LobbyConfig,
     /// Cached linked harness accounts from `GET /v1/harness-accounts`.
     pub harness_accounts: Vec<HarnessAccountView>,
+    /// Cached linked model accounts from `GET /v1/model-accounts`.
+    pub model_accounts: Vec<ModelAccountView>,
+    /// A `/link` flow waiting on the user's paste in the composer.
+    pub link_capture: Option<LinkCapture>,
     /// Current user R2 storage usage and effective quota.
     pub storage_usage: Option<flyco_core::StorageUsageView>,
     /// Composer text editor.
@@ -181,6 +191,8 @@ impl AppState {
             session: opts.initial_session.clone().map(SessionTranscript::new),
             lobby,
             harness_accounts: Vec::new(),
+            model_accounts: Vec::new(),
+            link_capture: None,
             storage_usage: None,
             composer: Composer::default(),
             palette_selected: 0,
@@ -255,9 +267,10 @@ impl AppState {
 }
 
 /// Completed background task delivered back to the main TUI event loop.
-enum BgResult {
+pub(crate) enum BgResult {
     Bootstrap {
         accounts: Option<Vec<HarnessAccountView>>,
+        model_accounts: Option<Vec<ModelAccountView>>,
         default_machine: Option<MachineDefault>,
         local_repo: Option<(String, String)>,
         storage_usage: Option<flyco_core::StorageUsageView>,
@@ -279,6 +292,23 @@ enum BgResult {
         query: String,
         result: Outcome<Vec<LocalSession>>,
     },
+    LinkDeviceStarted {
+        target: LinkTarget,
+        user_code: String,
+        verification_url: String,
+    },
+    LinkManualStarted {
+        target: LinkTarget,
+        result: Outcome<(String, LinkCapture)>,
+    },
+    LinkFinished {
+        target: LinkTarget,
+        result: Outcome<String>,
+    },
+    AccountsRefreshed {
+        harness_accounts: Outcome<Vec<HarnessAccountView>>,
+        model_accounts: Outcome<Vec<ModelAccountView>>,
+    },
     AttachReady {
         detail: SessionDetail,
         replayed: Vec<Item>,
@@ -286,6 +316,10 @@ enum BgResult {
         cursor: u64,
     },
     AttachFailed(Failure),
+    LaunchRefused {
+        reason: String,
+        prompt: String,
+    },
     ModelUpdated {
         session_id: SessionId,
         result: Outcome<SessionDetail>,
@@ -430,9 +464,14 @@ async fn poll_follow(active: &mut Option<(SessionId, Follow<'_>)>) -> (SessionId
 fn spawn_bootstrap(api: Api, tx: mpsc::UnboundedSender<BgResult>) {
     tokio::spawn(async move {
         let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-        let (accounts, default_machine, storage_usage, local_repo) = tokio::join!(
+        let (accounts, model_accounts, default_machine, storage_usage, local_repo) = tokio::join!(
             async {
                 api.get::<Vec<HarnessAccountView>>("/v1/harness-accounts")
+                    .await
+                    .ok()
+            },
+            async {
+                api.get::<Vec<ModelAccountView>>("/v1/model-accounts")
                     .await
                     .ok()
             },
@@ -450,6 +489,7 @@ fn spawn_bootstrap(api: Api, tx: mpsc::UnboundedSender<BgResult>) {
         );
         let _ = tx.send(BgResult::Bootstrap {
             accounts,
+            model_accounts,
             default_machine,
             local_repo,
             storage_usage,
@@ -526,10 +566,14 @@ async fn handle_bg_result<'a>(
     match bg {
         BgResult::Bootstrap {
             accounts,
+            model_accounts,
             default_machine,
             local_repo,
             storage_usage,
         } => {
+            if let Some(model_accounts) = model_accounts {
+                app.model_accounts = model_accounts;
+            }
             if storage_usage.is_some() {
                 app.storage_usage = storage_usage;
             }
@@ -608,6 +652,66 @@ async fn handle_bg_result<'a>(
                 Err(error) => app.push_error(error.text),
             }
         }
+        BgResult::LinkDeviceStarted {
+            target,
+            user_code,
+            verification_url,
+        } => {
+            app.busy_label = None;
+            app.push_notice(format!(
+                "linking {} — open {verification_url} and approve the code {user_code}",
+                target.label()
+            ));
+        }
+        BgResult::LinkManualStarted { target, result } => {
+            app.busy_label = None;
+            match result {
+                Ok((url, capture)) => {
+                    match &capture {
+                        LinkCapture::AntigravityKey => {
+                            app.push_notice(
+                                "paste your Gemini API key and press Enter — any /command cancels"
+                                    .to_owned(),
+                            );
+                        }
+                        LinkCapture::ClaudeCode { .. } | LinkCapture::DevinCode { .. } => {
+                            if open::that(&url).is_err() {
+                                app.push_notice(format!("open {url}"));
+                            } else {
+                                app.push_notice(format!("signing in in the browser — {url}"));
+                            }
+                            app.push_notice(
+                                "paste the code the page shows and press Enter — any /command cancels"
+                                    .to_owned(),
+                            );
+                        }
+                    }
+                    app.link_capture = Some(capture);
+                }
+                Err(error) => app.push_error(format!("could not start linking: {}", error.text)),
+            }
+            let _ = target;
+        }
+        BgResult::LinkFinished { target, result } => match result {
+            Ok(label) => {
+                app.push_notice(format!("{} linked as {label}", target.label()));
+                refresh_accounts(api, bg_tx);
+            }
+            Err(error) => {
+                app.push_error(format!("linking {} failed: {}", target.label(), error.text));
+            }
+        },
+        BgResult::AccountsRefreshed {
+            harness_accounts,
+            model_accounts,
+        } => {
+            if let Ok(accounts) = harness_accounts {
+                app.harness_accounts = accounts;
+            }
+            if let Ok(accounts) = model_accounts {
+                app.model_accounts = accounts;
+            }
+        }
         BgResult::ModelsLoaded {
             harness,
             query,
@@ -618,35 +722,48 @@ async fn handle_bg_result<'a>(
                 Ok(accounts) => {
                     app.harness_accounts = accounts;
                     let models = models_for_harness(&app.harness_accounts, harness);
+                    let mut entries = model_entries(&models, None, None);
+                    // Gateway picks: every model a linked ChatGPT/Grok account
+                    // offers this harness, billed to that subscription rather
+                    // than the harness's own credential.
+                    if let Some(gateway) = flyco_core::GatewayHarness::for_harness(harness) {
+                        for account in app
+                            .model_accounts
+                            .iter()
+                            .filter(|a| a.harnesses.contains(&gateway))
+                        {
+                            let product = match account.provider {
+                                flyco_core::ModelProvider::OpenAi => "CHATGPT",
+                                flyco_core::ModelProvider::Xai => "GROK",
+                            };
+                            entries.extend(
+                                model_entries(&account.models, Some(account.id), Some(product))
+                                    .into_iter()
+                                    .map(|mut entry| {
+                                        entry.search_extra =
+                                            format!("{} {}", entry.search_extra, account.label);
+                                        entry
+                                    }),
+                            );
+                        }
+                    }
+                    // A live session's backing is fixed at creation: on a
+                    // native credential only native picks can apply, on a
+                    // model account only that account's.
+                    if let Some(session) = &app.session {
+                        match session.model_account {
+                            Some(id) => entries.retain(|e| e.value.account == Some(id)),
+                            None => entries.retain(|e| e.value.account.is_none()),
+                        }
+                    }
                     if !query.is_empty()
-                        && let Some(exact) =
-                            models.iter().find(|m| m.id.eq_ignore_ascii_case(&query))
+                        && let Some(exact) = entries
+                            .iter()
+                            .find(|e| e.value.model.eq_ignore_ascii_case(&query))
                     {
-                        apply_model_selection(
-                            api,
-                            app,
-                            ModelSelection {
-                                model: exact.id.clone(),
-                                effort: exact.default_effort.clone(),
-                            },
-                            bg_tx,
-                        );
+                        apply_model_selection(api, app, exact.value.clone(), bg_tx);
                         return;
                     }
-                    let entries = models
-                        .into_iter()
-                        .map(|m| PickerEntry {
-                            value: ModelSelection {
-                                model: m.id.clone(),
-                                effort: m.default_effort.clone(),
-                            },
-                            badge: if m.is_default { "DEFAULT" } else { "MODEL" }.to_owned(),
-                            primary: m.id.clone(),
-                            secondary: m.label.clone(),
-                            trailing: m.default_effort.unwrap_or_default(),
-                            search_extra: format!("{} {}", m.id, m.label),
-                        })
-                        .collect();
                     app.overlay = Some(Overlay::Models(Picker::new(
                         format!("Models — {}", harness_label(harness)),
                         entries,
@@ -809,6 +926,11 @@ async fn handle_bg_result<'a>(
                     app.push_error(format!("stream connect failed: {}", error.text));
                 }
             }
+        }
+        BgResult::LaunchRefused { reason, prompt } => {
+            app.busy_label = None;
+            app.composer.set_text(prompt);
+            app.push_warning(reason);
         }
         BgResult::AttachFailed(error) => {
             app.busy_label = None;
@@ -1009,6 +1131,7 @@ fn with_overlay_picker_mut(app: &mut AppState, f: impl FnOnce(&mut dyn PickerCon
         Some(Overlay::LocalSessions(p)) => f(p),
         Some(Overlay::Repos(p)) => f(p),
         Some(Overlay::Machines(p)) => f(p),
+        Some(Overlay::LinkAccounts(p)) => f(p),
         Some(Overlay::Help) | None => {}
     }
 }
@@ -1106,6 +1229,12 @@ fn confirm_overlay_selection(
         Overlay::Providers(mut picker) => {
             if let Some(harness) = picker.take_selected() {
                 apply_provider_selection(app, active_follow, harness);
+            }
+        }
+        Overlay::LinkAccounts(mut picker) => {
+            if let Some(target) = picker.take_selected() {
+                app.busy_label = Some(format!("starting {} sign-in…", target.label()));
+                link::start(api, target, bg_tx.clone());
             }
         }
         Overlay::LocalSessions(mut picker) => {
@@ -1319,11 +1448,21 @@ fn submit_line(
     }
 
     if let Some((cmd, args)) = parse_slash(trimmed) {
+        if app.link_capture.take().is_some() {
+            app.push_notice("sign-in paste cancelled");
+        }
         execute_slash(api, app, active_follow, bg_tx, cmd, args);
         return;
     }
     if trimmed.starts_with('/') {
         app.push_warning(format!("unknown command `{trimmed}` — type /help"));
+        return;
+    }
+
+    // A `/link` flow waiting on a paste takes the line before anything else.
+    if let Some(capture) = app.link_capture.take() {
+        app.push_notice("redeeming…");
+        link::complete(api, capture, trimmed.to_owned(), bg_tx.clone());
         return;
     }
 
@@ -1411,6 +1550,7 @@ fn execute_slash(
         SlashCommand::Resume => trigger_resume_picker(api, app, bg_tx),
         SlashCommand::Model => trigger_model_picker(api, app, args, bg_tx),
         SlashCommand::Provider => trigger_provider_switch(app, active_follow, args),
+        SlashCommand::Link => trigger_link(api, app, args, bg_tx),
         SlashCommand::ResumeCodex => {
             trigger_local_resume(api, app, HarnessKind::Codex, args, bg_tx);
         }
@@ -1476,6 +1616,79 @@ fn execute_slash(
             app.should_quit = true;
         }
     }
+}
+
+/// `/link` — starts a sign-in directly, or opens the target picker.
+fn trigger_link(
+    api: &Api,
+    app: &mut AppState,
+    args: &str,
+    bg_tx: &mpsc::UnboundedSender<BgResult>,
+) {
+    if app.link_capture.is_some() {
+        app.push_warning(
+            "a sign-in is already waiting for a paste — finish it or cancel with any /command",
+        );
+        return;
+    }
+    if !args.trim().is_empty() {
+        match LinkTarget::parse(args) {
+            Some(target) => {
+                app.busy_label = Some(format!("starting {} sign-in…", target.label()));
+                link::start(api, target, bg_tx.clone());
+            }
+            None => app.push_warning(format!(
+                "unknown account `{args}` — one of: {}",
+                LinkTarget::ALL
+                    .iter()
+                    .map(|t| t.slug())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )),
+        }
+        return;
+    }
+    let entries = LinkTarget::ALL
+        .into_iter()
+        .map(|target| {
+            let linked = link::is_linked(target, &app.harness_accounts, &app.model_accounts);
+            PickerEntry {
+                value: target,
+                badge: if linked.is_some() {
+                    "LINKED"
+                } else {
+                    "UNLINKED"
+                }
+                .to_owned(),
+                primary: target.label().to_owned(),
+                secondary: linked.unwrap_or_else(|| "not linked".to_owned()),
+                trailing: target.slug().to_owned(),
+                search_extra: format!("{} {}", target.label(), target.slug()),
+            }
+        })
+        .collect();
+    app.overlay = Some(Overlay::LinkAccounts(Picker::new(
+        "Link an account",
+        entries,
+        args,
+        "nothing to link",
+    )));
+}
+
+/// Re-reads both account lists after a link changes them.
+fn refresh_accounts(api: &Api, bg_tx: &mpsc::UnboundedSender<BgResult>) {
+    let api = api.clone();
+    let tx = bg_tx.clone();
+    tokio::spawn(async move {
+        let (harness_accounts, model_accounts) = tokio::join!(
+            api.get::<Vec<HarnessAccountView>>("/v1/harness-accounts"),
+            api.get::<Vec<ModelAccountView>>("/v1/model-accounts"),
+        );
+        let _ = tx.send(BgResult::AccountsRefreshed {
+            harness_accounts,
+            model_accounts,
+        });
+    });
 }
 
 fn trigger_sessions_picker(api: &Api, app: &mut AppState, bg_tx: &mpsc::UnboundedSender<BgResult>) {
@@ -1550,9 +1763,7 @@ fn trigger_provider_switch(
         .into_iter()
         .map(|(harness, display)| {
             let linked = app.harness_accounts.iter().find(|a| a.harness == harness);
-            let badge = if harness == current {
-                "CURRENT".to_owned()
-            } else if linked.is_some() {
+            let badge = if linked.is_some() {
                 "LINKED".to_owned()
             } else {
                 "UNLINKED".to_owned()
@@ -1563,7 +1774,11 @@ fn trigger_provider_switch(
             );
             PickerEntry {
                 value: harness,
-                primary: display.to_owned(),
+                primary: if harness == current {
+                    format!("{display} (current)")
+                } else {
+                    display.to_owned()
+                },
                 secondary,
                 badge,
                 trailing: harness_label(harness).to_owned(),
@@ -1743,6 +1958,39 @@ fn create_session_from_lobby(
         harness_label(lobby.harness)
     ));
     tokio::spawn(async move {
+        // A launch whose inference has nothing to bill is a provisioning
+        // failure two minutes later: the harness's own credential, or a
+        // model account the pick named. Read live rather than trusted from
+        // the startup cache — an account linked in the web app since must
+        // count, and one unlinked since must not.
+        if lobby.model_account_id.is_none()
+            && let Ok(accounts) = api
+                .get::<Vec<HarnessAccountView>>("/v1/harness-accounts")
+                .await
+            && !accounts.iter().any(|a| a.harness == lobby.harness)
+        {
+            let label = harness_label(lobby.harness).to_owned();
+            let slug = match lobby.harness {
+                HarnessKind::ClaudeCode => "claude",
+                HarnessKind::Codex => "codex",
+                HarnessKind::Devin => "devin",
+                HarnessKind::Antigravity => "agy",
+                HarnessKind::Pi | HarnessKind::May => "",
+            };
+            let gateway_hint = match lobby.harness {
+                HarnessKind::ClaudeCode | HarnessKind::Codex => {
+                    ", or pick a ChatGPT/Grok model in /model"
+                }
+                _ => "",
+            };
+            let _ = tx.send(BgResult::LaunchRefused {
+                reason: format!(
+                    "{label} is not linked — link it with `/link {slug}`{gateway_hint}"
+                ),
+                prompt,
+            });
+            return;
+        }
         let request = CreateSession {
             prompt,
             harness: lobby.harness,
@@ -1814,7 +2062,13 @@ fn apply_model_selection(
     } else {
         let label = format_model_choice(&choice);
         app.lobby.model = Some(choice);
-        app.push_notice(format!("lobby model -> {label}"));
+        app.lobby.model_account_id = selection.account;
+        let backing = if selection.account.is_some() {
+            " (model account)"
+        } else {
+            ""
+        };
+        app.push_notice(format!("lobby model -> {label}{backing}"));
     }
 }
 
@@ -1825,8 +2079,23 @@ fn apply_provider_selection(
 ) {
     let was_attached_other = app.session.as_ref().is_some_and(|s| s.harness != harness);
     app.lobby.harness = harness;
+    // A model-account pick survives a harness switch only while the account
+    // can drive the harness it landed on.
+    if let Some(account_id) = app.lobby.model_account_id {
+        let compatible = flyco_core::GatewayHarness::for_harness(harness).is_some_and(|gateway| {
+            app.model_accounts
+                .iter()
+                .any(|a| a.id == account_id && a.harnesses.contains(&gateway))
+        });
+        if !compatible {
+            app.lobby.model_account_id = None;
+            app.lobby.model = None;
+        }
+    }
     let models = models_for_harness(&app.harness_accounts, harness);
-    app.lobby.model = (!models.is_empty()).then(|| ModelChoice::default_of(&models));
+    if app.lobby.model.is_none() {
+        app.lobby.model = (!models.is_empty()).then(|| ModelChoice::default_of(&models));
+    }
     if was_attached_other {
         *active_follow = None;
         app.session = None;
@@ -1979,6 +2248,33 @@ fn spawn_approval(
             result,
         });
     });
+}
+
+/// Native harness-model rows for the picker, in the harness account's own
+/// order.
+fn model_entries(
+    models: &[ModelOption],
+    account: Option<flyco_core::ModelAccountId>,
+    badge: Option<&str>,
+) -> Vec<PickerEntry<ModelSelection>> {
+    models
+        .iter()
+        .map(|m| PickerEntry {
+            value: ModelSelection {
+                model: m.id.clone(),
+                effort: m.default_effort.clone(),
+                account,
+            },
+            badge: badge.map_or_else(
+                || if m.is_default { "DEFAULT" } else { "MODEL" }.to_owned(),
+                str::to_owned,
+            ),
+            primary: m.id.clone(),
+            secondary: m.label.clone(),
+            trailing: m.default_effort.clone().unwrap_or_default(),
+            search_extra: format!("{} {}", m.id, m.label),
+        })
+        .collect()
 }
 
 fn models_for_harness(accounts: &[HarnessAccountView], harness: HarnessKind) -> Vec<ModelOption> {

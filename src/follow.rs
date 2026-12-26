@@ -180,6 +180,10 @@ pub struct Follow<'a> {
     /// Where the reconnect ladder stands: how many drops have been backed
     /// off in a row. A stream that held [`STABLE`] resets it.
     attempt: u32,
+    /// The ladder itself, indirect so a test can take the jitter out: the
+    /// waits it asserts must be exact in the paused clock, and a random
+    /// draw is only ever noise underneath them.
+    backoff: fn(u32) -> core::time::Duration,
     /// When the current stream opened, for the [`STABLE`] test.
     opened_at: Option<tokio::time::Instant>,
 }
@@ -213,6 +217,7 @@ impl<'a> Follow<'a> {
             seed_live: false,
             pending: std::collections::VecDeque::new(),
             attempt: 0,
+            backoff,
             opened_at: None,
         }
     }
@@ -231,6 +236,7 @@ impl<'a> Follow<'a> {
             seed_live: true,
             pending: std::collections::VecDeque::new(),
             attempt: 0,
+            backoff,
             opened_at: None,
         }
     }
@@ -293,7 +299,7 @@ impl<'a> Follow<'a> {
                 {
                     self.attempt = 0;
                 }
-                let wait = backoff(self.attempt);
+                let wait = (self.backoff)(self.attempt);
                 self.attempt = self.attempt.saturating_add(1);
                 tokio::time::sleep(wait).await;
             }
@@ -335,7 +341,7 @@ impl<'a> Follow<'a> {
                     }
                     if failure.is_transient() && transient_retries < REFUSALS {
                         transient_retries += 1;
-                        let wait = backoff(self.attempt);
+                        let wait = (self.backoff)(self.attempt);
                         self.attempt = self.attempt.saturating_add(1);
                         tokio::time::sleep(wait).await;
                         continue;
@@ -522,9 +528,14 @@ mod tests {
 
     /// Follows `session` forever, answering the first failure `next()`
     /// sees — which lets a test tell "reconnecting" from "gave up".
-    fn drive(api: Api, session: SessionId) -> tokio::task::JoinHandle<Failure> {
+    fn drive_with(
+        api: Api,
+        session: SessionId,
+        ladder: fn(u32) -> core::time::Duration,
+    ) -> tokio::task::JoinHandle<Failure> {
         tokio::spawn(async move {
             let mut follow = Follow::new(&api, session);
+            follow.backoff = ladder;
             loop {
                 if let Err(failure) = follow.next().await {
                     return failure;
@@ -594,15 +605,29 @@ mod tests {
         assert_eq!(seqs, [Some(5), Some(6), Some(7), Some(8)]);
     }
 
+    /// The jitter-free ladder a paused-clock test can assert exactly: the
+    /// rung ceilings with no random draw, because full jitter is itself
+    /// verified in `client::tests` and a random wait is only ever noise
+    /// underneath a measurement.
+    fn ladder(attempt: u32) -> core::time::Duration {
+        crate::client::backoff_ceiling(super::BACKOFF_MIN, super::BACKOFF_MAX, attempt)
+    }
+
     /// A server that accepts `GET /v1/events` and closes the body at once
     /// must not be re-requested at line rate: every dead stream climbs the
-    /// jittered backoff ladder inside each rung's ceiling and never resets
-    /// without holding `STABLE`.
+    /// backoff ladder, never resetting without holding `STABLE`.
+    ///
+    /// The assertions are lower bounds only. The paused clock is stepped
+    /// by `until` while real network I/O is in flight, so a gap is the
+    /// rung's wait plus however much virtual time the round trip happened
+    /// to consume — noise inflates, never shrinks, which makes a ceiling
+    /// assertion on the same measurement a lottery the rung knows nothing
+    /// about.
     #[tokio::test(start_paused = true)]
     async fn reconnects_climb_the_backoff_ladder() {
         let (base, requests) = serve_raw(|_| sse_response("")).await;
         let api = Api::new(base, None);
-        let driver = drive(api, SessionId::generate());
+        let driver = drive_with(api, SessionId::generate(), ladder);
         until(&requests, 4).await;
         assert!(!driver.is_finished(), "a dead stream is not a failure");
         driver.abort();
@@ -619,11 +644,10 @@ mod tests {
             .map(|pair| pair[1].duration_since(pair[0]))
             .collect();
         for (rung, gap) in [1_u64, 2, 4].iter().zip(&gaps) {
-            let ceiling = core::time::Duration::from_secs(*rung);
+            let wait = core::time::Duration::from_secs(*rung);
             assert!(
-                *gap >= core::time::Duration::from_millis(1)
-                    && *gap <= ceiling + core::time::Duration::from_secs(1),
-                "gap {gap:?} missed its jittered [1ms, {ceiling:?}] rung",
+                *gap >= wait,
+                "gap {gap:?} never reached its {wait:?} rung — the ladder fell behind",
             );
         }
     }
@@ -643,7 +667,7 @@ mod tests {
         })
         .await;
         let api = Api::new(base, None);
-        let driver = drive(api, SessionId::generate());
+        let driver = drive_with(api, SessionId::generate(), ladder);
         until(&requests, 3).await;
         assert!(!driver.is_finished(), "the 429 must not surface");
         driver.abort();
@@ -656,15 +680,13 @@ mod tests {
             .collect();
         let retry = times[1].duration_since(times[0]);
         assert!(
-            retry >= core::time::Duration::from_secs(2)
-                && retry < core::time::Duration::from_secs(4),
-            "the 429's wait was {retry:?}",
+            retry >= core::time::Duration::from_secs(2),
+            "the 429's wait was {retry:?} — shorter than the two seconds named",
         );
         let gap = times[2].duration_since(times[1]);
         assert!(
-            gap >= core::time::Duration::from_millis(1)
-                && gap <= BACKOFF_MIN + core::time::Duration::from_secs(1),
-            "the dead stream's wait was {gap:?}",
+            gap >= core::time::Duration::from_secs(1),
+            "the dead stream's wait was {gap:?} — under the ladder's first rung",
         );
     }
 

@@ -123,6 +123,9 @@ pub struct SessionTranscript {
     pub failure: Option<String>,
     /// Active model and effort.
     pub model: ModelChoice,
+    /// The model account the session's inference bills to — `None` on the
+    /// harness's own credential. Fixed at creation.
+    pub model_account: Option<flyco_core::ModelAccountId>,
     /// Active permission mode.
     pub permission_mode: PermissionMode,
     /// Whether the daemon relay is currently connected.
@@ -179,6 +182,7 @@ impl SessionTranscript {
             budget: detail.budget,
             failure: detail.failure,
             model: s.model,
+            model_account: s.model_account_id,
             permission_mode: s.permission_mode,
             machine_connected: None,
             turn_active: false,

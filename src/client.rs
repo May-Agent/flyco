@@ -43,12 +43,19 @@ pub const MAX_RETRY_AFTER: Duration = Duration::from_secs(120);
 /// Capped exponential backoff with full jitter (`daemon/src/control/wire.rs`).
 #[must_use]
 pub(crate) fn backoff(min: Duration, max: Duration, attempt: u32) -> Duration {
-    let ceiling = min.saturating_mul(1_u32 << attempt.min(6)).min(max);
+    let ceiling = backoff_ceiling(min, max, attempt);
     let max_ms = u64::try_from(ceiling.as_millis())
         .unwrap_or(u64::MAX)
         .max(1);
     let jittered = rand::rng().random_range(1..=max_ms);
     Duration::from_millis(jittered)
+}
+
+/// The rung `attempt` reaches before jitter: the ceiling a reconnect of
+/// that depth never outgrows.
+#[must_use]
+pub(crate) fn backoff_ceiling(min: Duration, max: Duration, attempt: u32) -> Duration {
+    min.saturating_mul(1_u32 << attempt.min(6)).min(max)
 }
 
 /// Whether an RFC 9457 problem body names a daily/row budget exhaustion that

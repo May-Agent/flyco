@@ -726,6 +726,7 @@ fn draw_overlay(frame: &mut Frame<'_>, root: Rect, overlay: &Overlay) {
         Overlay::LocalSessions(picker) => draw_picker_overlay(frame, root, picker),
         Overlay::Repos(picker) => draw_picker_overlay(frame, root, picker),
         Overlay::Machines(picker) => draw_picker_overlay(frame, root, picker),
+        Overlay::LinkAccounts(picker) => draw_picker_overlay(frame, root, picker),
     }
 }
 
