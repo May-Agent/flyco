@@ -1318,6 +1318,17 @@
                         "description": "When it was linked, seconds since the Unix epoch.",
                         "minimum": 0
                       },
+                      "model_account_id": {
+                        "oneOf": [
+                          {
+                            "type": "null"
+                          },
+                          {
+                            "$ref": "#/components/schemas/Uuid",
+                            "description": "The unified model account this row projects, when it is one.\n\nSet only on a Codex row that names a linked `ChatGPT` account rather\nthan carrying a credential of its own: the account's grant is the\nsession's credential, renewed centrally, and its linkage is managed\nunder Models, not here."
+                          }
+                        ]
+                      },
                       "models": {
                         "type": "array",
                         "items": {
@@ -1339,7 +1350,7 @@
       },
       "post": {
         "summary": "Links a harness credential, replacing the credential for that harness.",
-        "description": "Links a harness credential, replacing the credential for that harness.\n\nCost per call: 1 D1 write (`INSERT ... ON CONFLICT DO UPDATE`), 2 D1 reads\n(model list and stored credential for [`usage`]), 0 KV/DO/R2 ops, and 0–1\nvendor subrequests (1 for Devin `/v3/self` identity validation or Claude\nsubscription plan usage; 0 for API-key harnesses such as Antigravity).",
+        "description": "Links a harness credential, replacing the credential for that harness.\n\nCost per call: 1 D1 write (`INSERT ... ON CONFLICT DO UPDATE ... WHERE`,\nwhich carries the Codex guards), 2 D1 reads (model list and stored\ncredential for [`usage`]) plus up to 2 Codex-only reads on a refused\nwrite (the `native_only` probe and the live-session count), 0 KV/DO/R2\nops, and 0–1 vendor subrequests (1 for Devin `/v3/self` identity\nvalidation or Claude subscription plan usage; 0 for API-key harnesses\nsuch as Antigravity).",
         "operationId": "flyco_api::harness_accounts::link_harness_account",
         "requestBody": {
           "description": "Extractor arguments",
@@ -1412,6 +1423,17 @@
                       "format": "int64",
                       "description": "When it was linked, seconds since the Unix epoch.",
                       "minimum": 0
+                    },
+                    "model_account_id": {
+                      "oneOf": [
+                        {
+                          "type": "null"
+                        },
+                        {
+                          "$ref": "#/components/schemas/Uuid",
+                          "description": "The unified model account this row projects, when it is one.\n\nSet only on a Codex row that names a linked `ChatGPT` account rather\nthan carrying a credential of its own: the account's grant is the\nsession's credential, renewed centrally, and its linkage is managed\nunder Models, not here."
+                        }
+                      ]
                     },
                     "models": {
                       "type": "array",
@@ -1507,6 +1529,17 @@
                       "description": "When it was linked, seconds since the Unix epoch.",
                       "minimum": 0
                     },
+                    "model_account_id": {
+                      "oneOf": [
+                        {
+                          "type": "null"
+                        },
+                        {
+                          "$ref": "#/components/schemas/Uuid",
+                          "description": "The unified model account this row projects, when it is one.\n\nSet only on a Codex row that names a linked `ChatGPT` account rather\nthan carrying a credential of its own: the account's grant is the\nsession's credential, renewed centrally, and its linkage is managed\nunder Models, not here."
+                        }
+                      ]
+                    },
                     "models": {
                       "type": "array",
                       "items": {
@@ -1551,156 +1584,6 @@
                     "authorize_url": {
                       "type": "string",
                       "description": "Fully-formed `https://claude.ai/oauth/authorize` URL to open."
-                    }
-                  }
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/v1/harness-accounts/codex/oauth/start": {
-      "post": {
-        "summary": "`POST /v1/harness-accounts/codex/oauth/start` — begins a Codex sign-in.",
-        "description": "`POST /v1/harness-accounts/codex/oauth/start` — begins a Codex sign-in.",
-        "operationId": "flyco_api::codex_oauth::start",
-        "responses": {
-          "200": {
-            "description": "Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "object",
-                  "description": "Response of `POST /v1/harness-accounts/codex/oauth/start`.\n\nThe three things `codex login --device-auth` prints, plus the opaque\nattempt id the browser polls against. `OpenAI`'s `device_auth_id` is\ndeliberately not among them: it is the half that redeems the grant, so\nit stays in the control plane's key-value store beside the user who\nstarted the attempt.",
-                  "required": [
-                    "attempt_id",
-                    "user_code",
-                    "verification_url",
-                    "interval_seconds"
-                  ],
-                  "properties": {
-                    "attempt_id": {
-                      "$ref": "#/components/schemas/Uuid",
-                      "description": "Names the device authorization this sign-in is polled against."
-                    },
-                    "interval_seconds": {
-                      "type": "integer",
-                      "format": "int64",
-                      "description": "How long to wait between polls, as `OpenAI` states it.",
-                      "minimum": 0
-                    },
-                    "user_code": {
-                      "type": "string",
-                      "description": "The one-time code the user types at\n[`verification_url`](Self::verification_url)."
-                    },
-                    "verification_url": {
-                      "type": "string",
-                      "description": "Where the user approves the code, which is\n`https://auth.openai.com/codex/device`."
-                    }
-                  }
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/v1/harness-accounts/codex/oauth/{attempt_id}": {
-      "get": {
-        "summary": "`GET /v1/harness-accounts/codex/oauth/{attempt_id}` — polls it once.",
-        "description": "`GET /v1/harness-accounts/codex/oauth/{attempt_id}` — polls it once.",
-        "operationId": "flyco_api::codex_oauth::poll",
-        "parameters": [
-          {
-            "name": "attempt_id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Nobody has approved the code yet; ask again after `interval_seconds`.",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "oneOf": [
-                    {
-                      "type": "object",
-                      "required": [
-                        "state"
-                      ],
-                      "properties": {
-                        "state": {
-                          "type": "string",
-                          "enum": [
-                            "pending"
-                          ]
-                        }
-                      }
-                    }
-                  ],
-                  "description": "Body of a `GET /v1/harness-accounts/codex/oauth/{attempt_id}` that found\nthe sign-in still waiting.\n\nAn approved sign-in answers `201` with the linked\n[`HarnessAccountView`] instead, so the two outcomes are told apart by\nthe status code and never by a nullable field."
-                }
-              }
-            }
-          },
-          "201": {
-            "description": "The resource that was created.",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "object",
-                  "description": "A Claude or Codex account the user has linked, as `GET\n/v1/harness-accounts` lists it.\n\nNo representation of an account carries its credential; the sealed value\nleaves the control plane only when it is provisioned onto a session machine.",
-                  "required": [
-                    "id",
-                    "harness",
-                    "label",
-                    "linked_at_unix",
-                    "models",
-                    "usage"
-                  ],
-                  "properties": {
-                    "expires_at_unix": {
-                      "type": [
-                        "integer",
-                        "null"
-                      ],
-                      "format": "int64",
-                      "description": "When the stored credential expires, when the vendor states a\nlifetime.",
-                      "minimum": 0
-                    },
-                    "harness": {
-                      "$ref": "#/components/schemas/HarnessKind",
-                      "description": "Which harness this account drives."
-                    },
-                    "id": {
-                      "$ref": "#/components/schemas/Uuid",
-                      "description": "Identifier."
-                    },
-                    "label": {
-                      "type": "string",
-                      "description": "Account name as the vendor reports it, so the user can tell two\nlinked accounts apart."
-                    },
-                    "linked_at_unix": {
-                      "type": "integer",
-                      "format": "int64",
-                      "description": "When it was linked, seconds since the Unix epoch.",
-                      "minimum": 0
-                    },
-                    "models": {
-                      "type": "array",
-                      "items": {
-                        "$ref": "#/components/schemas/ModelOption"
-                      },
-                      "description": "The models a session on this account may run on.\n\nWhat the account's last session reported its harness offers, and\n[`builtin_models`] until one has. Carried on the account rather than\nasked for separately because the composer picks a model *while*\nchoosing which account to open the session on, and a second request\nper account would be a picker that renders after the form it belongs\nto."
-                    },
-                    "usage": {
-                      "$ref": "#/components/schemas/PlanUsage",
-                      "description": "How much of this account's plan is spent, read from the vendor\nwhile answering this request.\n\nCarried on the account for the same reason [`Self::models`] is —\nSettings reads the account and nothing else — and it is what the\nsettings row draws its bars from. Never a stored reading: a plan\nmoves whether or not flyco is watching, so anything but a live one\nis a number that was true once and is drawn as if it were true now."
                     }
                   }
                 }
@@ -1785,6 +1668,17 @@
                       "description": "When it was linked, seconds since the Unix epoch.",
                       "minimum": 0
                     },
+                    "model_account_id": {
+                      "oneOf": [
+                        {
+                          "type": "null"
+                        },
+                        {
+                          "$ref": "#/components/schemas/Uuid",
+                          "description": "The unified model account this row projects, when it is one.\n\nSet only on a Codex row that names a linked `ChatGPT` account rather\nthan carrying a credential of its own: the account's grant is the\nsession's credential, renewed centrally, and its linkage is managed\nunder Models, not here."
+                        }
+                      ]
+                    },
                     "models": {
                       "type": "array",
                       "items": {
@@ -1841,7 +1735,7 @@
     "/v1/harness-accounts/{id}": {
       "delete": {
         "summary": "Unlinks one account owned by the caller.",
-        "description": "Unlinks one account owned by the caller.\n\nRefused with `harness-account-in-use` while any session of the caller's\nstill runs on that harness: the account is what those sessions renew\ntheir grant against, so unlinking it would break them at whatever moment\nthe token happened to expire. The problem document carries the count as\nits `active_sessions` member.",
+        "description": "Unlinks one account owned by the caller.\n\nRefused with `harness-account-in-use` while any session of the caller's\nstill runs on that harness: the account is what those sessions renew\ntheir grant against, so unlinking it would break them at whatever moment\nthe token happened to expire. The problem document carries the count as\nits `active_sessions` member.\n\nCost per call: 1 D1 read for the row, 1 D1 live-session count, and 1 D1\nbatch for a Codex unlink (the compare-and-swap wipe plus the projection\nrepoint) or the guarded delete a projection resolves to; 0 KV/DO/R2 ops\nand 0 vendor subrequests.",
         "operationId": "flyco_api::harness_accounts::unlink_harness_account",
         "parameters": [
           {
@@ -4006,7 +3900,7 @@
     "/v1/model-accounts/{id}": {
       "delete": {
         "summary": "Unlinks one model account owned by the caller.",
-        "description": "Unlinks one model account owned by the caller.\n\nCost per call: one D1 delete guarded by a `NOT EXISTS` probe, plus one\nD1 count only when the guard refused — and no KV, Durable Object, R2,\nor vendor subrequest. There is no per-request write beyond the delete\nitself.",
+        "description": "Unlinks one model account owned by the caller.\n\nCost per call: one D1 read (provider and ownership), one D1 batch —\nthe guarded delete, the reference cleanup, and for `openai` the Codex\nrepoint — plus one D1 count only when the guard refused. No KV,\nDurable Object, R2, or vendor subrequest.",
         "operationId": "flyco_api::model_accounts::unlink_model_account",
         "parameters": [
           {
@@ -4501,7 +4395,7 @@
                       }
                     }
                   ],
-                  "description": "Answer of `GET /v1/providers/{azure|gcp}/oauth/{attempt_id}`.\n\nTwo states rather than one nullable body, for the reason\n[`CodexOauthPending`](crate::CodexOauthPending) is its own answer: a poll\nthat found nothing is a perfectly good `200` that says so, and the page\nasks again."
+                  "description": "Answer of `GET /v1/providers/{azure|gcp}/oauth/{attempt_id}`.\n\nTwo states rather than one nullable body, for the reason\n[`ModelOauthPending`](crate::ModelOauthPending) is its own answer: a poll\nthat found nothing is a perfectly good `200` that says so, and the page\nasks again."
                 }
               }
             }
@@ -4634,7 +4528,7 @@
                       }
                     }
                   ],
-                  "description": "Answer of `GET /v1/providers/{azure|gcp}/oauth/{attempt_id}`.\n\nTwo states rather than one nullable body, for the reason\n[`CodexOauthPending`](crate::CodexOauthPending) is its own answer: a poll\nthat found nothing is a perfectly good `200` that says so, and the page\nasks again."
+                  "description": "Answer of `GET /v1/providers/{azure|gcp}/oauth/{attempt_id}`.\n\nTwo states rather than one nullable body, for the reason\n[`ModelOauthPending`](crate::ModelOauthPending) is its own answer: a poll\nthat found nothing is a perfectly good `200` that says so, and the page\nasks again."
                 }
               }
             }
@@ -4995,7 +4889,7 @@
                       }
                     }
                   ],
-                  "description": "Answer of `GET /v1/providers/{azure|gcp}/oauth/{attempt_id}`.\n\nTwo states rather than one nullable body, for the reason\n[`CodexOauthPending`](crate::CodexOauthPending) is its own answer: a poll\nthat found nothing is a perfectly good `200` that says so, and the page\nasks again."
+                  "description": "Answer of `GET /v1/providers/{azure|gcp}/oauth/{attempt_id}`.\n\nTwo states rather than one nullable body, for the reason\n[`ModelOauthPending`](crate::ModelOauthPending) is its own answer: a poll\nthat found nothing is a perfectly good `200` that says so, and the page\nasks again."
                 }
               }
             }
@@ -5128,7 +5022,7 @@
                       }
                     }
                   ],
-                  "description": "Answer of `GET /v1/providers/{azure|gcp}/oauth/{attempt_id}`.\n\nTwo states rather than one nullable body, for the reason\n[`CodexOauthPending`](crate::CodexOauthPending) is its own answer: a poll\nthat found nothing is a perfectly good `200` that says so, and the page\nasks again."
+                  "description": "Answer of `GET /v1/providers/{azure|gcp}/oauth/{attempt_id}`.\n\nTwo states rather than one nullable body, for the reason\n[`ModelOauthPending`](crate::ModelOauthPending) is its own answer: a poll\nthat found nothing is a perfectly good `200` that says so, and the page\nasks again."
                 }
               }
             }
@@ -5417,7 +5311,7 @@
                       }
                     }
                   ],
-                  "description": "Answer of `GET /v1/providers/{azure|gcp}/oauth/{attempt_id}`.\n\nTwo states rather than one nullable body, for the reason\n[`CodexOauthPending`](crate::CodexOauthPending) is its own answer: a poll\nthat found nothing is a perfectly good `200` that says so, and the page\nasks again."
+                  "description": "Answer of `GET /v1/providers/{azure|gcp}/oauth/{attempt_id}`.\n\nTwo states rather than one nullable body, for the reason\n[`ModelOauthPending`](crate::ModelOauthPending) is its own answer: a poll\nthat found nothing is a perfectly good `200` that says so, and the page\nasks again."
                 }
               }
             }
@@ -5550,7 +5444,7 @@
                       }
                     }
                   ],
-                  "description": "Answer of `GET /v1/providers/{azure|gcp}/oauth/{attempt_id}`.\n\nTwo states rather than one nullable body, for the reason\n[`CodexOauthPending`](crate::CodexOauthPending) is its own answer: a poll\nthat found nothing is a perfectly good `200` that says so, and the page\nasks again."
+                  "description": "Answer of `GET /v1/providers/{azure|gcp}/oauth/{attempt_id}`.\n\nTwo states rather than one nullable body, for the reason\n[`ModelOauthPending`](crate::ModelOauthPending) is its own answer: a poll\nthat found nothing is a perfectly good `200` that says so, and the page\nasks again."
                 }
               }
             }
@@ -11062,55 +10956,6 @@
           }
         }
       },
-      "CodexOauthPending": {
-        "oneOf": [
-          {
-            "type": "object",
-            "required": [
-              "state"
-            ],
-            "properties": {
-              "state": {
-                "type": "string",
-                "enum": [
-                  "pending"
-                ]
-              }
-            }
-          }
-        ],
-        "description": "Body of a `GET /v1/harness-accounts/codex/oauth/{attempt_id}` that found\nthe sign-in still waiting.\n\nAn approved sign-in answers `201` with the linked\n[`HarnessAccountView`] instead, so the two outcomes are told apart by\nthe status code and never by a nullable field."
-      },
-      "CodexOauthStart": {
-        "type": "object",
-        "description": "Response of `POST /v1/harness-accounts/codex/oauth/start`.\n\nThe three things `codex login --device-auth` prints, plus the opaque\nattempt id the browser polls against. `OpenAI`'s `device_auth_id` is\ndeliberately not among them: it is the half that redeems the grant, so\nit stays in the control plane's key-value store beside the user who\nstarted the attempt.",
-        "required": [
-          "attempt_id",
-          "user_code",
-          "verification_url",
-          "interval_seconds"
-        ],
-        "properties": {
-          "attempt_id": {
-            "$ref": "#/components/schemas/Uuid",
-            "description": "Names the device authorization this sign-in is polled against."
-          },
-          "interval_seconds": {
-            "type": "integer",
-            "format": "int64",
-            "description": "How long to wait between polls, as `OpenAI` states it.",
-            "minimum": 0
-          },
-          "user_code": {
-            "type": "string",
-            "description": "The one-time code the user types at\n[`verification_url`](Self::verification_url)."
-          },
-          "verification_url": {
-            "type": "string",
-            "description": "Where the user approves the code, which is\n`https://auth.openai.com/codex/device`."
-          }
-        }
-      },
       "CommandEpoch": {
         "type": "object",
         "description": "Query of the daemon command stream.",
@@ -12935,6 +12780,17 @@
             "description": "When it was linked, seconds since the Unix epoch.",
             "minimum": 0
           },
+          "model_account_id": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/Uuid",
+                "description": "The unified model account this row projects, when it is one.\n\nSet only on a Codex row that names a linked `ChatGPT` account rather\nthan carrying a credential of its own: the account's grant is the\nsession's credential, renewed centrally, and its linkage is managed\nunder Models, not here."
+              }
+            ]
+          },
           "models": {
             "type": "array",
             "items": {
@@ -13064,48 +12920,6 @@
               "refresh_token": {
                 "type": "string",
                 "description": "Redeemed for a new pair once the access token is near its end."
-              }
-            }
-          },
-          {
-            "type": "object",
-            "description": "A `ChatGPT` subscription obtained through the Codex device-code flow.\n\nFour values rather than one, because Codex's own `auth.json` is four\nvalues: the id token names the account, the access token runs the\nagent, the refresh token keeps the link alive, and the account id is\nthe workspace every request is billed to.",
-            "required": [
-              "id_token",
-              "access_token",
-              "refresh_token",
-              "account_id",
-              "expires_at_unix",
-              "kind"
-            ],
-            "properties": {
-              "access_token": {
-                "type": "string",
-                "description": "The bearer token Codex runs under, until it expires."
-              },
-              "account_id": {
-                "type": "string",
-                "description": "`chatgpt_account_id`, the workspace the grant belongs to."
-              },
-              "expires_at_unix": {
-                "type": "integer",
-                "format": "int64",
-                "description": "When the access token stops working, seconds since the Unix\nepoch.",
-                "minimum": 0
-              },
-              "id_token": {
-                "type": "string",
-                "description": "The `ChatGPT` id token, a JWT naming the account."
-              },
-              "kind": {
-                "type": "string",
-                "enum": [
-                  "codex_oauth"
-                ]
-              },
-              "refresh_token": {
-                "type": "string",
-                "description": "Redeemed for a new set once the access token is near its end."
               }
             }
           },
@@ -15590,7 +15404,7 @@
             }
           }
         ],
-        "description": "Answer of `GET /v1/providers/{azure|gcp}/oauth/{attempt_id}`.\n\nTwo states rather than one nullable body, for the reason\n[`CodexOauthPending`](crate::CodexOauthPending) is its own answer: a poll\nthat found nothing is a perfectly good `200` that says so, and the page\nasks again."
+        "description": "Answer of `GET /v1/providers/{azure|gcp}/oauth/{attempt_id}`.\n\nTwo states rather than one nullable body, for the reason\n[`ModelOauthPending`](crate::ModelOauthPending) is its own answer: a poll\nthat found nothing is a perfectly good `200` that says so, and the page\nasks again."
       },
       "ProviderOauthStart": {
         "type": "object",

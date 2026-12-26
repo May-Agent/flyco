@@ -12,7 +12,7 @@
  */
 import { describe, expect, it, vi } from "vitest";
 import { fireEvent, waitFor } from "@solidjs/testing-library";
-import type { HarnessAccountView } from "../../../api/client";
+import type { HarnessAccountView, ModelAccountView } from "../../../api/client";
 import {
   expectEveryButtonNamed,
   json,
@@ -31,9 +31,31 @@ const DEVIN_AUTHORIZE_URL =
   "https://app.devin.ai/auth/cli/continue?state=the-state&prompt=select_account&code_challenge=the-challenge&code_challenge_method=S256&cli_pkce_marker=1";
 const DEVIN_ATTEMPT = "77777777-6666-4555-8444-333333333333";
 const DEVICE_URL = "https://auth.openai.com/codex/device";
-const CODEX_ATTEMPT = "99999999-8888-4777-8666-555555555555";
+const CHATGPT_ATTEMPT = "99999999-8888-4777-8666-555555555555";
 const SETTINGS_URL = "https://chatgpt.com/#settings/Security";
 const LIST = "Link the agents you use";
+
+const CHATGPT: ModelAccountView = {
+  id: "11111111-2222-4333-8444-555555555555",
+  provider: "openai",
+  label: "me@lexo.cool",
+  linked_at_unix: 1_787_000_000,
+  expires_at_unix: 1_787_003_600,
+  harnesses: ["claude_code", "codex", "pi", "may"],
+  models: [],
+};
+
+/** The codex row a linked ChatGPT account projects — the same grant. */
+const CODEX_PROJECTION: HarnessAccountView = {
+  id: "harness-3",
+  harness: "codex",
+  label: "me@lexo.cool",
+  linked_at_unix: 1_787_000_000,
+  expires_at_unix: 1_787_003_600,
+  model_account_id: CHATGPT.id,
+  models: [],
+  usage: { state: "unmetered" as const },
+};
 
 const CLAUDE: HarnessAccountView = {
   id: "harness-2",
@@ -45,11 +67,15 @@ const CLAUDE: HarnessAccountView = {
   usage: { state: "unmetered" as const },
 };
 
-/** Matches the poll of a Codex sign-in. */
-function isCodexPoll(path: string, method: string): boolean {
+/** Matches the poll of a ChatGPT device sign-in. */
+function isChatGptPoll(path: string, method: string): boolean {
+  return method === "GET" && path === `/v1/model-accounts/oauth/${CHATGPT_ATTEMPT}`;
+}
+
+/** Matches the start of a ChatGPT device sign-in. */
+function isChatGptStart(path: string, method: string): boolean {
   return (
-    method === "GET" &&
-    path === `/v1/harness-accounts/codex/oauth/${CODEX_ATTEMPT}`
+    method === "POST" && path === "/v1/model-accounts/openai/oauth/start"
   );
 }
 
@@ -149,14 +175,10 @@ describe("the agents list", () => {
 
   it("asks OpenAI for nothing while Codex is only listed", async () => {
     const start = vi.fn();
-    route(
-      (path, method) =>
-        method === "POST" && path === "/v1/harness-accounts/codex/oauth/start",
-      () => {
-        start();
-        return problem(500, "unexpected", "should not be asked");
-      },
-    );
+    route(isChatGptStart, () => {
+      start();
+      return problem(500, "unexpected", "should not be asked");
+    });
     const { findByRole, getByRole } = renderFlow(["agent"]);
     await findByRole("heading", { level: 1, name: LIST });
     fireEvent.click(getByRole("radio", { name: /^Codex/ }));
@@ -607,9 +629,7 @@ describe("Codex, opened for it alone", () => {
     expect(
       getByRole("link", { name: /Open auth.openai.com\/codex\/device/ }),
     ).toHaveAttribute("href", DEVICE_URL);
-    expect(
-      await findByText(/Waiting for you to approve in the browser/),
-    ).toBeInTheDocument();
+    expect(await findByText(/Waiting for approval/)).toBeInTheDocument();
     expect(getByRole("button", { name: /Copy code/ })).toBeInTheDocument();
     // Nothing opened a tab behind the user's back.
     expect(opened).not.toHaveBeenCalled();
@@ -624,17 +644,12 @@ describe("Codex, opened for it alone", () => {
   });
 
   it("finishes the stage by itself when a poll finds the code approved", async () => {
-    route(isCodexPoll, () =>
-      json(
-        {
-          id: "harness-3",
-          harness: "codex",
-          label: "me@lexo.cool",
-          linked_at_unix: 1_787_000_000,
-          expires_at_unix: 1_787_003_600,
-        },
-        201,
-      ),
+    route(isChatGptPoll, () => json(CHATGPT, 201));
+    // Readiness's refresh after the link finds the projection the backend
+    // laid down — the codex row naming the same grant.
+    route(
+      (path, method) => method === "GET" && path === "/v1/harness-accounts",
+      () => json([CODEX_PROJECTION]),
     );
     const { findByRole, onDone } = renderFlow(["agent"], { agents: ["codex"] });
     await findByRole("heading", { level: 1, name: "Link Codex" });
@@ -645,21 +660,18 @@ describe("Codex, opened for it alone", () => {
   });
 
   it("explains a switched-off device flow and makes the primary a retry", async () => {
-    route(
-      (path, method) =>
-        method === "POST" && path === "/v1/harness-accounts/codex/oauth/start",
-      () =>
-        problem(
-          409,
-          "codex-device-auth-disabled",
-          `Turn on device code authorization at ${SETTINGS_URL}`,
-        ),
+    route(isChatGptStart, () =>
+      problem(
+        409,
+        "model-oauth-device-auth-disabled",
+        `Turn on device code authorization at ${SETTINGS_URL}`,
+      ),
     );
     const { container, findByRole, findByText } = renderFlow(["agent"], {
       agents: ["codex"],
     });
 
-    expect(await findByText(/device code authorization/)).toBeInTheDocument();
+    expect(await findByText(/device sign-in is off/i)).toBeInTheDocument();
     expect(
       await findByRole("link", { name: /Open ChatGPT security settings/ }),
     ).toHaveAttribute("href", SETTINGS_URL);
@@ -668,10 +680,10 @@ describe("Codex, opened for it alone", () => {
   });
 
   it("turns an expired code into Get a new code", async () => {
-    route(isCodexPoll, () =>
+    route(isChatGptPoll, () =>
       problem(
         410,
-        "codex-oauth-attempt-expired",
+        "model-oauth-attempt-expired",
         "That code is no longer valid.",
       ),
     );
@@ -681,7 +693,7 @@ describe("Codex, opened for it alone", () => {
     await findByRole("heading", { level: 1, name: "Link Codex" });
 
     expect(
-      await findByText(/That code expired/, {}, { timeout: 4000 }),
+      await findByText(/Code FLYC-8QK2 expired/, {}, { timeout: 4000 }),
     ).toBeInTheDocument();
     expect(primary(container)).toHaveTextContent("Get a new code");
     expect(primary(container)).toBeEnabled();

@@ -2342,3 +2342,352 @@ async fn no_selected_effort_adds_no_reasoning_on_the_responses_path() {
         "no effort was chosen, so no reasoning field appears: {sent}"
     );
 }
+
+// ── Managed refresh: the one route a ChatGPT session's listener serves ──
+//
+// Codex's own renewer POSTs `{grant_type, refresh_token}` to
+// `CODEX_REFRESH_TOKEN_URL_OVERRIDE`; the listener's credential is the
+// capability `auth.json` carries, and its answer is the grant's next
+// bearer — never a vendor refresh token, never an inference route.
+
+use crate::config::ManagedChatGpt;
+
+fn managed_material() -> ManagedChatGpt {
+    ManagedChatGpt {
+        id_token: "id-token".to_owned(),
+        access_token: "access-v0".to_owned(),
+        account_id: "acct-1".to_owned(),
+        version: "v0".to_owned(),
+    }
+}
+
+/// Starts a refresh listener + control fake on loopback; the returned
+/// capability is the secret the session's `auth.json` would carry.
+async fn refresh_start(control: Arc<ControlAnswers>) -> (Gateway, Fake, String) {
+    let control_answers = control.clone();
+    let control_fake = fake(move |recorded| {
+        if recorded.method == "POST" && recorded.path.ends_with("/model-access") {
+            control_answers
+                .queue
+                .lock()
+                .expect("answers")
+                .pop_front()
+                .unwrap_or_else(|| Answer::json(200, grant("v1", future_expiry())))
+        } else {
+            Answer::json(404, Bytes::from_static(b"{}"))
+        }
+    })
+    .await;
+    let session = SessionId::generate();
+    let api = HttpControlApi::new(
+        Url::parse(&control_fake.url()).expect("control url"),
+        session,
+        "fd_test".to_owned(),
+    );
+    let capability = uuid::Uuid::new_v4().to_string();
+    let gateway = Gateway::managed(api, managed_material(), capability.clone())
+        .await
+        .expect("the refresh listener binds");
+    (gateway, control_fake, capability)
+}
+
+/// POSTs a Codex renewer's body — it presents no gateway key: the
+/// capability in the body is the credential.
+async fn post_refresh(
+    gateway: &Gateway,
+    body: serde_json::Value,
+) -> (u16, Vec<(String, String)>, Bytes) {
+    let response = zenwave::client()
+        .post(format!("{}/oauth/token", gateway.origin()))
+        .expect("post")
+        .header("content-type", "application/json")
+        .expect("content-type")
+        .bytes_body(body.to_string().into_bytes())
+        .await
+        .expect("response");
+    let status = response.status().as_u16();
+    let headers: Vec<(String, String)> = response
+        .headers()
+        .iter()
+        .map(|(key, value)| {
+            (
+                key.to_string(),
+                value.to_str().unwrap_or_default().to_owned(),
+            )
+        })
+        .collect();
+    let body = response.into_bytes().await.expect("body");
+    (status, headers, body)
+}
+
+fn refresh_body(capability: &str) -> serde_json::Value {
+    serde_json::json!({
+        "grant_type": "refresh_token",
+        "refresh_token": capability,
+        "client_id": "app_EMoamEEZ73f0CkXaXp7hrann",
+        "refresh_reason": "interval",
+    })
+}
+
+#[tokio::test]
+async fn the_refresh_route_rejects_anything_but_the_capability() {
+    let (gateway, control, capability) = refresh_start(ControlAnswers::single()).await;
+
+    let (status, _, _) = post_refresh(&gateway, refresh_body("not-the-capability")).await;
+    assert_eq!(status, 401);
+
+    let (status, _, _) = post_refresh(
+        &gateway,
+        serde_json::json!({
+            "grant_type": "authorization_code",
+            "refresh_token": capability,
+        }),
+    )
+    .await;
+    assert_eq!(status, 401);
+
+    let (status, _, _) = post_refresh(&gateway, serde_json::json!("junk")).await;
+    assert_eq!(status, 400);
+
+    // None of it reached the control plane.
+    assert_eq!(control.recorded().len(), 0);
+}
+
+#[tokio::test]
+async fn the_refresh_route_issues_the_rotated_bearer_and_nothing_else() {
+    let (gateway, control, capability) = refresh_start(ControlAnswers::single()).await;
+
+    let (status, headers, body) = post_refresh(&gateway, refresh_body(&capability)).await;
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    assert!(
+        headers
+            .iter()
+            .any(|(k, v)| k == "cache-control" && v == "no-store"),
+        "the answer is marked no-store"
+    );
+    let answer: serde_json::Value = serde_json::from_slice(&body).expect("JSON");
+    assert_eq!(answer["access_token"], "access-v1");
+    // The refresh token handed back is the session-local capability —
+    // the vendor's is never anywhere on the machine.
+    assert_eq!(answer["refresh_token"], serde_json::json!(capability));
+    let text = String::from_utf8_lossy(&body);
+    assert!(!text.contains("chatgpt-refresh"), "{text}");
+
+    // Exactly one control-plane call, and it named no vendor token.
+    let sent = control.recorded();
+    assert_eq!(sent.len(), 1);
+    assert!(sent[0].1.ends_with("/model-access"), "{}", sent[0].1);
+    let sent_body = String::from_utf8_lossy(&sent[0].2);
+    assert!(!sent_body.contains("refresh_token"), "{sent_body}");
+}
+
+#[tokio::test]
+async fn a_forced_re_ask_is_the_same_rotation_not_a_second_redemption() {
+    let (gateway, control, capability) = refresh_start(ControlAnswers::single()).await;
+
+    let (status, _, first) = post_refresh(&gateway, refresh_body(&capability)).await;
+    assert_eq!(status, 200);
+    let (status, _, second) = post_refresh(&gateway, refresh_body(&capability)).await;
+    assert_eq!(status, 200);
+    assert_eq!(first, second, "the same rotation is answered again");
+
+    // One upstream call for both asks.
+    assert_eq!(control.recorded().len(), 1);
+}
+
+#[tokio::test]
+async fn every_renewal_names_the_grant_it_was_issued_from() {
+    let answers = ControlAnswers::of(vec![
+        Answer::json(200, grant("v1", future_expiry())),
+        Answer::json(200, grant("v2", future_expiry())),
+        // The control plane answering the version it was just told about
+        // is a refusal, not a rotation.
+        Answer::json(200, grant("v2", future_expiry())),
+    ]);
+    let (gateway, control, capability) = refresh_start(answers).await;
+
+    // The first renewal names the version the session was provisioned at.
+    let (status, _, _) = post_refresh(&gateway, refresh_body(&capability)).await;
+    assert_eq!(status, 200);
+    let sent = control.recorded();
+    assert_eq!(sent.len(), 1);
+    let request: serde_json::Value = serde_json::from_slice(&sent[0].2).expect("JSON");
+    assert_eq!(request["rejected_version"], "v0");
+
+    // Past the dedup window the next renewal names the grant it just
+    // issued — never the stale bearer.
+    gateway.force_refresh_renewal().await;
+    let (status, _, body) = post_refresh(&gateway, refresh_body(&capability)).await;
+    assert_eq!(status, 200);
+    let answer: serde_json::Value = serde_json::from_slice(&body).expect("JSON");
+    assert_eq!(answer["access_token"], "access-v2");
+    let sent = control.recorded();
+    assert_eq!(sent.len(), 2);
+    let request: serde_json::Value = serde_json::from_slice(&sent[1].2).expect("JSON");
+    assert_eq!(request["rejected_version"], "v1");
+
+    // The version it already issued coming back is a refusal: nothing
+    // gets re-served, and the bearer the renewer holds stays dead.
+    gateway.force_refresh_renewal().await;
+    let (status, _, _) = post_refresh(&gateway, refresh_body(&capability)).await;
+    assert_eq!(status, 503);
+}
+
+#[tokio::test]
+async fn a_grant_that_moved_workspaces_is_not_renewed() {
+    let answers = ControlAnswers::of(vec![Answer::json(
+        200,
+        Bytes::from(
+            serde_json::json!({
+                "provider": "openai",
+                "model": MODEL,
+                "access_token": "access-other",
+                "account_id": "acct-2",
+                "expires_at_unix": future_expiry(),
+                "version": "v2",
+            })
+            .to_string(),
+        ),
+    )]);
+    let (gateway, _control, capability) = refresh_start(answers).await;
+
+    let (status, _, _) = post_refresh(&gateway, refresh_body(&capability)).await;
+    assert_eq!(status, 401);
+}
+
+#[tokio::test]
+async fn the_refresh_listener_serves_no_inference_route() {
+    let (gateway, control, _capability) = refresh_start(ControlAnswers::single()).await;
+
+    // Inference routes do not exist here — not even with the local key.
+    let (status, _, _) = post(
+        &gateway,
+        "/v1/responses",
+        serde_json::json!({"model": MODEL, "input": "hi"}).to_string(),
+    )
+    .await;
+    assert_eq!(status, 404);
+    let response = zenwave::client()
+        .get(format!("{}/v1/models", gateway.origin()))
+        .expect("get")
+        .bearer_auth(gateway.key())
+        .await
+        .expect("response");
+    assert_eq!(response.status().as_u16(), 404);
+    // Nor did anything reach the control plane.
+    assert_eq!(control.recorded().len(), 0);
+}
+
+/// A managed `ChatGPT` render: `[acp.managed_chatgpt]` and no `[gateway]`.
+fn managed_ready() -> DaemonConfig {
+    let bootstrap = bootstrap(flyco_provider::HarnessCredential::Codex(
+        flyco_provider::CodexCredential::ChatGpt {
+            id_token: "header.payload.signature".to_owned(),
+            access_token: "chatgpt-access".to_owned(),
+            account_id: "acc_01JD".to_owned(),
+            version: "ver_01JD".to_owned(),
+        },
+    ));
+    let rendered = flycod::render(&bootstrap).expect("the provisioner renders");
+    let config: DaemonConfig =
+        toml::from_str(&rendered).expect("the daemon's own loader accepts the render");
+    assert!(
+        config.gateway.is_none(),
+        "a managed session has no [gateway]"
+    );
+    // The managed table is the whole point — and it holds no refresh
+    // token: the vendor's never leaves the control plane.
+    assert!(rendered.contains("managed_chatgpt"));
+    assert!(
+        !rendered.contains("refresh_token"),
+        "the provisioned config carries no vendor refresh token"
+    );
+    config
+}
+
+#[tokio::test]
+async fn a_managed_chatgpt_session_opens_a_refresh_listener() {
+    let mut config = managed_ready();
+    let control_answers = ControlAnswers::of(vec![Answer::json(
+        200,
+        Bytes::from(
+            serde_json::json!({
+                "provider": "openai",
+                "model": MODEL,
+                "access_token": "access-v1",
+                "account_id": "acc_01JD",
+                "expires_at_unix": future_expiry(),
+                "version": "v1",
+            })
+            .to_string(),
+        ),
+    )]);
+    let answers = control_answers.clone();
+    let control = fake(move |recorded| {
+        if recorded.method == "POST" && recorded.path.ends_with("/model-access") {
+            answers
+                .queue
+                .lock()
+                .expect("answers")
+                .pop_front()
+                .unwrap_or_else(|| Answer::json(500, Bytes::from_static(b"{}")))
+        } else {
+            Answer::json(404, Bytes::from_static(b"{}"))
+        }
+    })
+    .await;
+    let api = HttpControlApi::new(
+        Url::parse(&control.url()).expect("control url"),
+        config.session,
+        "fd_test".to_owned(),
+    );
+    let gateway = super::start_for(&mut config, Some(&api))
+        .await
+        .expect("the listener launches")
+        .expect("a managed session gets a refresh listener");
+
+    // The agent-side binding: the renewer override on the agent's env and
+    // its TUI's alike, naming only this listener.
+    let acp = config.acp.as_ref().expect("acp");
+    let override_url = format!("{}/oauth/token", gateway.origin());
+    for env in [&acp.env, &acp.tui.as_ref().expect("a tui").env] {
+        assert_eq!(
+            env.get("CODEX_REFRESH_TOKEN_URL_OVERRIDE")
+                .map(String::as_str),
+            Some(override_url.as_str()),
+        );
+    }
+
+    // The auth.json carries the identity set and the session-local
+    // capability — and no vendor refresh token.
+    let auth = acp
+        .files
+        .iter()
+        .find(|file| file.path.ends_with("auth.json"))
+        .expect("a managed session writes auth.json");
+    let auth: serde_json::Value = serde_json::from_str(&auth.contents).expect("auth.json is JSON");
+    assert_eq!(auth["auth_mode"], "chatgpt");
+    assert_eq!(auth["tokens"]["id_token"], "header.payload.signature");
+    assert_eq!(auth["tokens"]["access_token"], "chatgpt-access");
+    assert_eq!(auth["tokens"]["account_id"], "acc_01JD");
+    let capability = auth["tokens"]["refresh_token"]
+        .as_str()
+        .expect("a session-local capability")
+        .to_owned();
+    assert!(!capability.contains("chatgpt-refresh"));
+    assert!(
+        !format!("{config:?}").contains("chatgpt-access"),
+        "Debug carries no bearer material"
+    );
+    assert!(
+        !format!("{config:?}").contains("acc_01JD"),
+        "Debug carries no account identity"
+    );
+
+    // And the listener redeems the capability — a real rotation served to
+    // the renewer's own request shape.
+    let (status, _, body) = post_refresh(&gateway, refresh_body(&capability)).await;
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    let answer: serde_json::Value = serde_json::from_slice(&body).expect("JSON");
+    assert_eq!(answer["access_token"], "access-v1");
+}

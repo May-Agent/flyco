@@ -13,6 +13,7 @@
 //! were rendered from the same choice, so a mismatch is a provisioning
 //! bug or a tampered file, never a reason to reach for a login.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use flyco_core::{DriverKind, GatewayHarness, ModelChoice, PermissionMode};
@@ -51,7 +52,9 @@ pub async fn start_for(
     api: Option<&HttpControlApi>,
 ) -> Result<Option<Gateway>, GatewayError> {
     let Some(selection) = config.gateway.clone() else {
-        return Ok(None);
+        // No `[gateway]` — a managed `ChatGPT` session still gets a
+        // listener: the refresh-only one its Codex renewer calls.
+        return managed(config, api).await;
     };
     let api =
         api.ok_or_else(|| config_error("a session on a model gateway requires a control plane"))?;
@@ -91,6 +94,69 @@ pub async fn start_for(
     )
     .await?;
     wire(config, &selection, &gateway, &model.model)?;
+    Ok(Some(gateway))
+}
+
+/// Binds a managed `ChatGPT` session's refresh listener and wires Codex's
+/// own renewer to it.
+///
+/// `[acp.managed_chatgpt]` carries the identity set and grant version;
+/// this writes the `auth.json` they belong in with a session-local
+/// capability standing in for the vendor's refresh token, and points
+/// `CODEX_REFRESH_TOKEN_URL_OVERRIDE` — on the agent's environment and
+/// its TUI's alike, so `codex` refreshes through the same route however
+/// it is driven — at the listener. The vendor's single-use refresh token
+/// stays in the control plane; the session never holds it.
+///
+/// # Errors
+///
+/// Returns [`GatewayError::Config`] when managed material lands on a
+/// driver that is not Codex or no control plane exists to renew through,
+/// and [`GatewayError::Bind`]/[`GatewayError::Address`] when the listener
+/// cannot start.
+async fn managed(
+    config: &mut DaemonConfig,
+    api: Option<&HttpControlApi>,
+) -> Result<Option<Gateway>, GatewayError> {
+    let Some(managed) = config
+        .acp
+        .as_ref()
+        .and_then(|acp| acp.managed_chatgpt.clone())
+    else {
+        return Ok(None);
+    };
+    let api =
+        api.ok_or_else(|| config_error("a managed ChatGPT session requires a control plane"))?;
+    let acp = config.acp.as_mut().expect("read above");
+    if acp.in_process != Some(InProcessAgent::Codex) {
+        return Err(config_error(
+            "managed ChatGPT material belongs to the codex driver",
+        ));
+    }
+
+    let capability = uuid::Uuid::new_v4().to_string();
+    let gateway = Gateway::managed(api.clone(), managed.clone(), capability.clone()).await?;
+    let override_url = format!("{}/oauth/token", gateway.origin());
+    acp.env.insert(
+        "CODEX_REFRESH_TOKEN_URL_OVERRIDE".to_owned(),
+        override_url.clone(),
+    );
+    if let Some(tui) = acp.tui.as_mut() {
+        tui.env
+            .insert("CODEX_REFRESH_TOKEN_URL_OVERRIDE".to_owned(), override_url);
+    }
+    acp.files.push(AcpFile {
+        path: PathBuf::from(flycod::CODEX_HOME).join("auth.json"),
+        contents: flycod::managed_codex_auth_json(
+            &flycod::ManagedChatGpt {
+                id_token: &managed.id_token,
+                access_token: &managed.access_token,
+                account_id: &managed.account_id,
+                version: &managed.version,
+            },
+            &capability,
+        ),
+    });
     Ok(Some(gateway))
 }
 
@@ -245,7 +311,7 @@ fn wire(
                 program: flyco_provider::flycod::PI_BIN.into(),
                 args: Vec::new(),
                 resume_args: vec!["--continue".to_owned()],
-                env: std::collections::BTreeMap::new(),
+                env: BTreeMap::new(),
             });
             acp.modes
                 .insert(PermissionMode::Default, AcpMode::default());

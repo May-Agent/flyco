@@ -153,7 +153,9 @@ pub async fn usage(db: &Db, user: UserId) -> Result<Vec<LlmUsageView>, ApiError>
     let accounts: Vec<AccountRow> = sql!(
         db,
         "SELECT id, harness, label FROM harness_accounts \
-         WHERE user_id = {user} ORDER BY harness"
+         WHERE user_id = {user} \
+         AND (credential_enc IS NOT NULL OR model_account_id IS NOT NULL) \
+         ORDER BY harness"
     )
     .fetch_all()
     .await?;

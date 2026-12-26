@@ -218,10 +218,21 @@ export type Page =
   | { readonly id: "meet" }
   | { readonly id: "agents" }
   | { readonly id: "models" }
-  | { readonly id: "model-sign-in"; readonly provider: ModelProvider }
+  | {
+      readonly id: "model-sign-in";
+      readonly provider: ModelProvider;
+      /**
+       * The agent this sign-in is linking, when it stands in for one.
+       *
+       * `ChatGPT` is Codex's sign-in — the one link covers the native
+       * driver and the gateways — so the codex agent's `sign-in` route is
+       * this page, not a flow of its own. Codex is the only agent whose
+       * sign-in a model flow stands in for.
+       */
+      readonly agent?: "codex";
+    }
   | { readonly id: "claude-sign-in" }
   | { readonly id: "claude-paste" }
-  | { readonly id: "codex-sign-in" }
   | { readonly id: "devin-sign-in" }
   | { readonly id: "devin-paste" }
   | { readonly id: "api-key"; readonly agent: NativeHarness }
@@ -254,14 +265,16 @@ export function stageOf(page: Page): Stage {
     case "agents":
     case "claude-sign-in":
     case "claude-paste":
-    case "codex-sign-in":
     case "devin-sign-in":
     case "devin-paste":
     case "api-key":
       return "agent";
     case "models":
-    case "model-sign-in":
       return "model";
+    case "model-sign-in":
+      // A `ChatGPT` sign-in standing in for Codex is the agent stage's
+      // page, not the model stage's.
+      return page.agent === undefined ? "model" : "agent";
     case "compute-choice":
     case "new-to-provider":
     case "student":
@@ -294,7 +307,7 @@ function agentPages(answers: FlowAnswers, agent: NativeHarness): Page[] {
       ? { id: "claude-sign-in" }
       : agent === "devin"
         ? { id: "devin-sign-in" }
-        : { id: "codex-sign-in" };
+        : { id: "model-sign-in", provider: "openai", agent };
   switch (answers.routes[agent]) {
     case "sign-in":
       if (agent === "claude_code" && answers.claudeAttempt !== null) {

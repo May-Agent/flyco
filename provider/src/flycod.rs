@@ -166,21 +166,26 @@ pub enum CodexCredential {
         /// Value written into `auth.json` as `OPENAI_API_KEY`.
         key: String,
     },
-    /// A `ChatGPT` subscription grant from the device-code flow.
+    /// A `ChatGPT` subscription grant, renewed by the control plane.
     ///
-    /// All four values, because Codex's own `auth.json` holds all four: the
-    /// access token alone authenticates nothing that outlives an hour, and
-    /// the account id is the workspace every request is billed to.
+    /// The vendor's single-use refresh token is deliberately *not* here —
+    /// it never reaches a session machine. Codex's built-in renewer drives
+    /// `CODEX_REFRESH_TOKEN_URL_OVERRIDE`, pointed at the session-local
+    /// listener the daemon answers with the grant's next bearer, and the
+    /// [`version`](Self::ChatGpt::version) names the grant this set was
+    /// issued from so a relinked account is refused rather than renewed
+    /// under the old workspace.
     #[serde(rename = "chatgpt")]
     ChatGpt {
         /// The id token, a JWT naming the account.
         id_token: String,
         /// The bearer token the agent runs under.
         access_token: String,
-        /// Redeemed by the control plane for the next set.
-        refresh_token: String,
         /// `chatgpt_account_id`, the workspace the grant belongs to.
         account_id: String,
+        /// Names the grant this credential was issued from — the token
+        /// hash the model-access lease returns it under.
+        version: String,
     },
 }
 
@@ -509,6 +514,11 @@ struct Acp<'a> {
     methods: AcpMethods,
     #[serde(skip_serializing_if = "Option::is_none")]
     tui: Option<AcpTui>,
+    /// The managed `ChatGPT` material the daemon turns into `auth.json`
+    /// and a session-local renewal — [`None`] unless Codex runs on a
+    /// `ChatGPT` grant this session manages.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    managed_chatgpt: Option<ManagedChatGpt<'a>>,
 }
 
 /// The `[may]` table — the session's model, effort, and permission mode
@@ -670,6 +680,64 @@ struct CodexTokens {
     account_id: String,
 }
 
+/// The managed `ChatGPT` material a session carries in
+/// `[acp.managed_chatgpt]`.
+///
+/// The identity set plus the grant version — everything the daemon needs
+/// to write `auth.json` and guard the session-local renewal it listens
+/// for. The vendor's refresh token is deliberately not here.
+#[derive(Clone, Serialize)]
+pub struct ManagedChatGpt<'a> {
+    /// The id token Codex sends as `OpenAI-Id-Token`.
+    pub id_token: &'a str,
+    /// The bearer token the managed renewal currently serves.
+    pub access_token: &'a str,
+    /// `chatgpt_account_id`, the workspace the grant belongs to.
+    pub account_id: &'a str,
+    /// Names the grant this set was issued from.
+    pub version: &'a str,
+}
+
+impl core::fmt::Debug for ManagedChatGpt<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        // Every field but the workspace is a credential; only the
+        // account id is safe to print.
+        f.debug_struct("ManagedChatGpt")
+            .field("account_id", &self.account_id)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The `auth.json` a managed `ChatGPT` session runs on.
+///
+/// Built at launch, when the session-local capability exists: the
+/// identity set Codex sends upstream, and `capability` in the refresh
+/// slot — the opaque per-session secret only the daemon's own listener
+/// redeems. The vendor's single-use refresh token never reaches the
+/// machine.
+///
+/// # Panics
+///
+/// `CodexAuthFile` is a plain serde struct; its serialization is
+/// infallible in practice, and the `expect` names it.
+#[must_use]
+pub fn managed_codex_auth_json(managed: &ManagedChatGpt<'_>, capability: &str) -> String {
+    let file = CodexAuthFile {
+        auth_mode: Some("chatgpt"),
+        openai_api_key: None,
+        tokens: Some(CodexTokens {
+            id_token: managed.id_token.to_owned(),
+            access_token: managed.access_token.to_owned(),
+            refresh_token: capability.to_owned(),
+            account_id: managed.account_id.to_owned(),
+        }),
+        // Codex reads this to decide how stale the grant is; the grant
+        // was minted or renewed at provision time, so "now" is the truth.
+        last_refresh: Some(now_rfc3339()),
+    };
+    serde_json::to_string_pretty(&file).expect("CodexAuthFile serializes")
+}
+
 /// `mcp_config.json`, as `devin` reads it at its `XDG_CONFIG_HOME`.
 ///
 /// One `mcpServers` map — the same key Claude's files use, because Devin's
@@ -818,32 +886,17 @@ fn codex_config_toml(mounts: &[McpServerMount]) -> String {
 /// when the session injects nothing and the image's own login stands.
 fn codex_auth_json(credential: &CodexCredential) -> Option<String> {
     let file = match credential {
-        CodexCredential::Inherit => return None,
         CodexCredential::ApiKey { key } => CodexAuthFile {
             auth_mode: None,
             openai_api_key: Some(key.clone()),
             tokens: None,
             last_refresh: None,
         },
-        CodexCredential::ChatGpt {
-            id_token,
-            access_token,
-            refresh_token,
-            account_id,
-        } => CodexAuthFile {
-            auth_mode: Some("chatgpt"),
-            openai_api_key: None,
-            tokens: Some(CodexTokens {
-                id_token: id_token.clone(),
-                access_token: access_token.clone(),
-                refresh_token: refresh_token.clone(),
-                account_id: account_id.clone(),
-            }),
-            // Codex reads this to decide how stale the grant is; the grant
-            // was minted or renewed at provision time, so "now" is the
-            // truth.
-            last_refresh: Some(now_rfc3339()),
-        },
+        // The managed grant's `auth.json` is written at launch by the
+        // daemon — `managed_codex_auth_json` — when the session-local
+        // capability it refreshes against exists; `Inherit` writes
+        // nothing either.
+        CodexCredential::Inherit | CodexCredential::ChatGpt { .. } => return None,
     };
     Some(serde_json::to_string_pretty(&file).expect("CodexAuthFile serializes"))
 }
@@ -1074,12 +1127,32 @@ fn pi_acp<'a>(model: &'a str, effort: Option<&'a str>, permission_mode: Permissi
         modes: BTreeMap::new(),
         methods: AcpMethods::default(),
         tui: None,
+        managed_chatgpt: None,
+    }
+}
+
+/// The managed material a `ChatGPT` credential carries into `[acp]` —
+/// [`None`] for every other Codex mode.
+fn managed_chatgpt(credential: &CodexCredential) -> Option<ManagedChatGpt<'_>> {
+    match credential {
+        CodexCredential::ChatGpt {
+            id_token,
+            access_token,
+            account_id,
+            version,
+        } => Some(ManagedChatGpt {
+            id_token,
+            access_token,
+            account_id,
+            version,
+        }),
+        CodexCredential::Inherit | CodexCredential::ApiKey { .. } => None,
     }
 }
 
 /// The `[acp]` table a Codex session is rendered into.
 fn codex_acp<'a>(
-    credential: &CodexCredential,
+    credential: &'a CodexCredential,
     model: &'a str,
     effort: Option<&'a str>,
     permission_mode: PermissionMode,
@@ -1119,6 +1192,7 @@ fn codex_acp<'a>(
             resume_args: vec!["resume", "{session}"],
             env: BTreeMap::from([("CODEX_HOME", CODEX_HOME)]),
         }),
+        managed_chatgpt: managed_chatgpt(credential),
     }
 }
 
@@ -1162,6 +1236,7 @@ fn devin_acp<'a>(
         // No extension methods are configured: Devin's vendor surface is
         // notifications, which the mount watch reads, not calls to make.
         methods: AcpMethods::default(),
+        managed_chatgpt: None,
         tui: Some(AcpTui {
             program: "devin",
             args: Vec::new(),
@@ -1241,6 +1316,7 @@ fn antigravity_acp<'a>(
             resume_args: vec!["--resume", "{session}"],
             env: BTreeMap::new(),
         }),
+        managed_chatgpt: None,
     }
 }
 
@@ -1477,13 +1553,15 @@ mod tests {
         bootstrap(HarnessCredential::Codex(credential))
     }
 
-    /// The grant the device-code flow hands over, as the daemon receives it.
+    /// The managed grant the `ChatGPT` link hands over, as the daemon
+    /// receives it — the identity set and version, never a vendor refresh
+    /// token.
     fn chatgpt() -> CodexCredential {
         CodexCredential::ChatGpt {
             id_token: "header.payload.signature".to_owned(),
             access_token: "chatgpt-access".to_owned(),
-            refresh_token: "chatgpt-refresh".to_owned(),
             account_id: "acc_01JD".to_owned(),
+            version: "ver_01JD".to_owned(),
         }
     }
 
@@ -1531,7 +1609,7 @@ mod tests {
             key: "sk-ant-secret".to_owned(),
         });
         assert!(!format!("{credential:?}").contains("sk-ant-secret"));
-        assert!(!format!("{:?}", HarnessCredential::Codex(chatgpt())).contains("chatgpt-refresh"));
+        assert!(!format!("{:?}", HarnessCredential::Codex(chatgpt())).contains("chatgpt-access"));
     }
 
     #[test]
@@ -1585,12 +1663,25 @@ mod tests {
     fn a_chatgpt_grant_carries_every_value_auth_json_needs() {
         let rendered = render(&codex(chatgpt())).expect("render");
 
-        assert!(rendered.contains("auth.json"));
-        assert!(rendered.contains(r#""auth_mode": "chatgpt""#), "{rendered}");
-        assert!(rendered.contains("header.payload.signature"), "{rendered}");
-        assert!(rendered.contains("chatgpt-access"), "{rendered}");
-        assert!(rendered.contains("chatgpt-refresh"), "{rendered}");
-        assert!(rendered.contains("acc_01JD"), "{rendered}");
+        // The auth.json itself is a launch-time detail; what the table
+        // must carry is the managed material the file is written from —
+        // the identity set and version, and no vendor refresh token.
+        assert!(rendered.contains("[acp.managed_chatgpt]"), "{rendered}");
+        assert!(
+            rendered.contains(r#"id_token = "header.payload.signature""#),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains(r#"access_token = "chatgpt-access""#),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains(r#"account_id = "acc_01JD""#),
+            "{rendered}"
+        );
+        assert!(rendered.contains(r#"version = "ver_01JD""#), "{rendered}");
+        assert!(!rendered.contains("refresh_token"), "{rendered}");
+        assert!(!rendered.contains("auth.json"), "{rendered}");
     }
 
     #[test]

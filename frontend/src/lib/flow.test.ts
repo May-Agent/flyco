@@ -97,8 +97,11 @@ describe("pagesFor", () => {
   it("covers one stage alone for a flow opened from settings, and one agent's pages when named", () => {
     expect(ids(startFlow({ stages: ["agent"] }))).toEqual(["agents"]);
     expect(ids(startFlow({ stages: ["agent"], agents: ["codex"] }))).toEqual([
-      "codex-sign-in",
+      "model-sign-in",
     ]);
+    expect(
+      currentPage(startFlow({ stages: ["agent"], agents: ["codex"] })),
+    ).toEqual({ id: "model-sign-in", provider: "openai", agent: "codex" });
     expect(
       ids(startFlow({ stages: ["agent"], agents: ["claude_code"] })),
     ).toEqual(["claude-sign-in"]);
@@ -150,7 +153,14 @@ describe("pagesFor", () => {
     expect(ids(claude)).toEqual(["agents", "claude-sign-in"]);
     expect(currentPage(claude).id).toBe("claude-sign-in");
     const codex = advance(list, { linking: "codex" });
-    expect(ids(codex)).toEqual(["agents", "codex-sign-in"]);
+    // `ChatGPT` is Codex's sign-in — the same page, marked with the agent
+    // it is linking.
+    expect(ids(codex)).toEqual(["agents", "model-sign-in"]);
+    expect(currentPage(codex)).toEqual({
+      id: "model-sign-in",
+      provider: "openai",
+      agent: "codex",
+    });
     expect(currentPage(back(codex)).id).toBe("agents");
   });
 
@@ -189,7 +199,7 @@ describe("pagesFor", () => {
         antigravity: "api-key",
       },
     });
-    expect(ids(codex)).toEqual(["codex-sign-in", "api-key"]);
+    expect(ids(codex)).toEqual(["model-sign-in", "api-key"]);
     expect(currentPage(codex)).toEqual({ id: "api-key", agent: "codex" });
   });
 
@@ -574,7 +584,9 @@ describe("progress", () => {
       advance(startFlow({ stages: ["meet", "agent", "compute"] })),
       { linking: "codex" },
     );
-    expect(currentPage(state).id).toBe("codex-sign-in");
+    // Codex's sign-in page is the `ChatGPT` one, counted as the agent
+    // stage's because it stands in for the agent.
+    expect(currentPage(state).id).toBe("model-sign-in");
     expect(progress(state)).toEqual([
       { stage: "meet", fill: 1, current: false },
       { stage: "agent", fill: 0.5, current: true },

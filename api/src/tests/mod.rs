@@ -9,7 +9,6 @@ mod catalog;
 mod claude_oauth;
 mod cli;
 mod codespaces;
-mod codex_oauth;
 mod contract;
 mod devin_oauth;
 mod gateway_sessions;

@@ -55,7 +55,10 @@ struct Cache {
 pub struct Access {
     api: HttpControlApi,
     provider: ModelProvider,
-    model: String,
+    /// `None` on a managed refresh listener: the grant is authorized for
+    /// the session, not for one model pairing — a native Codex may change
+    /// models freely under the same `ChatGPT` grant.
+    model: Option<String>,
     cache: Mutex<Cache>,
 }
 
@@ -64,7 +67,22 @@ impl Access {
         Self {
             api,
             provider,
-            model,
+            model: Some(model),
+            cache: Mutex::new(Cache {
+                grant: None,
+                denied: None,
+                wait_until: None,
+            }),
+        }
+    }
+
+    /// The `Access` of a managed `ChatGPT` session's refresh listener:
+    /// authorized for the session's grant, never a model pairing.
+    pub fn managed(api: HttpControlApi) -> Self {
+        Self {
+            api,
+            provider: ModelProvider::OpenAi,
+            model: None,
             cache: Mutex::new(Cache {
                 grant: None,
                 denied: None,
@@ -151,7 +169,10 @@ impl Access {
     /// sits outside the renewal window.
     fn usable(&self, grant: &ModelAccess) -> bool {
         grant.provider == self.provider
-            && grant.model == self.model
+            && self
+                .model
+                .as_ref()
+                .is_none_or(|model| grant.model == *model)
             && !grant.access_token.is_empty()
             && grant.expires_at_unix > now_unix() + RENEW_WITHIN_SECONDS
     }
@@ -215,10 +236,15 @@ impl Access {
         }
     }
 
-    /// The grant must name this session's provider and model, carry a
-    /// bearer, and not already be dead.
+    /// The grant must name this session's provider — and its model, when
+    /// the listener serves one — carry a bearer, and not already be dead.
     fn validate(&self, access: &ModelAccess) -> Result<(), Failure> {
-        if access.provider != self.provider || access.model != self.model {
+        if access.provider != self.provider
+            || self
+                .model
+                .as_ref()
+                .is_some_and(|model| access.model != *model)
+        {
             return Err(Failure::new(
                 StatusCode::BAD_GATEWAY,
                 "api_error",

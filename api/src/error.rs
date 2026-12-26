@@ -348,50 +348,11 @@ pub enum ApiError {
         reason: String,
     },
 
-    /// The Codex sign-in this poll names is unknown, already completed,
-    /// past its fifteen-minute lifetime, or another user's.
-    ///
-    /// One variant for all four, for the same reason
-    /// [`ClaudeOauthAttemptExpired`](Self::ClaudeOauthAttemptExpired) is
-    /// one: the attempt id is the only thing that names an attempt, and
-    /// telling a caller which of the four theirs is would be a free oracle
-    /// over somebody else's sign-in.
-    #[error(
-        "this Codex sign-in has expired or was already completed; start it again",
-        status = StatusCode::BAD_REQUEST
-    )]
-    CodexOauthAttemptExpired,
-
-    /// `OpenAI` will not start a device sign-in for this account.
-    ///
-    /// Device code authorization is off by default — it is more open to
-    /// social engineering than a browser redirect — and only the account's
-    /// owner, or a workspace admin, can switch it on. The detail names the
-    /// page where they do it, because that is the entire fix.
-    #[error(
-        "OpenAI will not start a device sign-in for this account. Turn on device code \
-         authorization in your ChatGPT security settings at {settings_url} — on a workspace \
-         account a workspace admin does it — and try again.",
-        status = StatusCode::CONFLICT
-    )]
-    CodexDeviceAuthDisabled {
-        /// Where the switch is, so the problem document carries the fix
-        /// rather than describing it.
-        settings_url: &'static str,
-    },
-
-    /// `OpenAI` refused the grant, and said why.
-    #[error("OpenAI refused this Codex sign-in: {reason}", status = StatusCode::UNPROCESSABLE_ENTITY)]
-    CodexOauthRejected {
-        /// `OpenAI`'s own error code and description.
-        reason: String,
-    },
-
     /// The model-account sign-in this poll names is unknown, already
     /// completed, past the device authorization's lifetime, or another user's.
     ///
     /// One variant for all four, for the same reason
-    /// [`CodexOauthAttemptExpired`](Self::CodexOauthAttemptExpired) is one:
+    /// [`ClaudeOauthAttemptExpired`](Self::ClaudeOauthAttemptExpired) is one:
     /// the attempt id is the only thing that names an attempt, and telling a
     /// caller which of the four theirs is would be a free oracle over
     /// somebody else's sign-in.
@@ -402,10 +363,6 @@ pub enum ApiError {
     ModelOauthAttemptExpired,
 
     /// `OpenAI` will not start a device sign-in for this `ChatGPT` account.
-    ///
-    /// Separate from [`CodexDeviceAuthDisabled`](Self::CodexDeviceAuthDisabled)
-    /// because the account being linked here is harness-independent; the fix
-    /// and status are the same.
     #[error(
         "OpenAI will not start a device sign-in for this ChatGPT account. Turn on device code \
          authorization in your ChatGPT security settings at {settings_url} — on a workspace \
@@ -475,7 +432,7 @@ pub enum ApiError {
     /// its ten-minute lifetime, another vendor's, or another user's.
     ///
     /// One variant for all five, for the reason
-    /// [`CodexOauthAttemptExpired`](Self::CodexOauthAttemptExpired) is one:
+    /// [`ClaudeOauthAttemptExpired`](Self::ClaudeOauthAttemptExpired) is one:
     /// the attempt id is the only thing that names an attempt, and telling a
     /// caller which of the five theirs is would be a free oracle over
     /// somebody else's sign-in.
@@ -1594,9 +1551,10 @@ pub enum ApiError {
     /// cannot interpret.
     ///
     /// A refusal is not one of these — those are
-    /// [`CodexOauthRejected`](Self::CodexOauthRejected) and
-    /// [`CodexDeviceAuthDisabled`](Self::CodexDeviceAuthDisabled), both of
-    /// which the caller can act on. See [`From<OpenAiError>`](Self::from).
+    /// [`ModelOauthRejected`](Self::ModelOauthRejected) and
+    /// [`ModelOauthDeviceAuthDisabled`](Self::ModelOauthDeviceAuthDisabled),
+    /// both of which the caller can act on. See
+    /// [`From<OpenAiError>`](Self::from).
     #[error("OpenAI call failed: {0}", status = StatusCode::BAD_GATEWAY)]
     OpenAi(OpenAiError),
 
@@ -1727,10 +1685,10 @@ impl From<crate::turnstile::TurnstileError> for ApiError {
 impl From<OpenAiError> for ApiError {
     fn from(error: OpenAiError) -> Self {
         match error {
-            OpenAiError::DeviceAuthDisabled => Self::CodexDeviceAuthDisabled {
+            OpenAiError::DeviceAuthDisabled => Self::ModelOauthDeviceAuthDisabled {
                 settings_url: DEVICE_AUTH_SETTINGS_URL,
             },
-            rejected @ OpenAiError::Rejected { .. } => Self::CodexOauthRejected {
+            rejected @ OpenAiError::Rejected { .. } => Self::ModelOauthRejected {
                 reason: rejected.to_string(),
             },
             unavailable => Self::OpenAi(unavailable),
@@ -1867,9 +1825,6 @@ impl ApiError {
             Self::ClaudeOauthStateMismatch => "claude-oauth-state-mismatch",
             Self::ClaudeOauthRejected { .. } => "claude-oauth-rejected",
             Self::Anthropic(_) => "anthropic-unavailable",
-            Self::CodexOauthAttemptExpired => "codex-oauth-attempt-expired",
-            Self::CodexDeviceAuthDisabled { .. } => "codex-device-auth-disabled",
-            Self::CodexOauthRejected { .. } => "codex-oauth-rejected",
             Self::OpenAi(_) => "openai-unavailable",
             Self::ModelOauthAttemptExpired => "model-oauth-attempt-expired",
             Self::ModelOauthDeviceAuthDisabled { .. } => "model-oauth-device-auth-disabled",

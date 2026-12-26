@@ -282,7 +282,7 @@ describe("the composer on model accounts", () => {
     // pick is invalid there, so the composer falls back to the account.
     (await ui.findByRole("button", { name: "Agent account" })).click();
     within(ui.getByRole("dialog", { name: "Agent account" }))
-      .getByRole("button", { name: "Agent account" })
+      .getByRole("button", { name: /Agent account/ })
       .click();
 
     (await ui.findByRole("button", { name: "Claude Code" })).click();
@@ -350,5 +350,79 @@ describe("the composer on model accounts", () => {
       name: /model account is gone/,
     })) as HTMLButtonElement;
     expect(sendButton.disabled).toBe(true);
+  });
+
+  it("offers a ChatGPT projection once — the native row, not a second gateway row", async () => {
+    // The codex row projects the shared grant: the source popover lists
+    // the grant once, as the "ChatGPT" native row — the same account
+    // never reappears as a gateway source.
+    readiness = fixture([{ ...codex(), model_account_id: "acct-gpt" }], [chatgpt()]);
+    const ui = mount();
+
+    const chip = await ui.findByRole("button", { name: "ChatGPT" });
+    chip.click();
+    const dialog = ui.getByRole("dialog", { name: "ChatGPT" });
+    const chatgptRows = within(dialog)
+      .getAllByRole("button")
+      .filter((button) => button.textContent?.includes("ChatGPT"));
+    expect(chatgptRows).toHaveLength(1);
+    expect(within(chatgptRows[0]!).getByText("codex-cli")).toBeInTheDocument();
+    // The shared account is filtered from the gateway rows — its label
+    // never appears under a second source.
+    expect(dialog.textContent).not.toContain("me@chatgpt");
+
+    const input = await send(ui);
+    expect(input.harness).toBe("codex");
+    expect("modelAccountId" in input).toBe(false);
+  });
+
+  it("lets the same ChatGPT subscription drive Claude as a gateway source", async () => {
+    // The grant Codex projects is still an ordinary model account —
+    // Claude's source popover offers it like any subscription.
+    readiness = fixture([claude(), { ...codex(), model_account_id: "acct-gpt" }], [chatgpt()]);
+    const ui = mount();
+
+    const chip = await ui.findByRole("button", { name: "Agent account" });
+    chip.click();
+    ui.getByRole("button", { name: /ChatGPT.*me@chatgpt/ }).click();
+
+    const input = await send(ui);
+    expect(input.harness).toBe("claude_code");
+    expect(input.modelAccountId).toBe("acct-gpt");
+  });
+
+  it("merges a projected catalog's extra models into the native pick, billed to the account", async () => {
+    // The shared account's catalog knows a model the native row does
+    // not: the native source offers it merged in, and choosing it
+    // attaches the account to the session.
+    const wider = {
+      ...chatgpt(),
+      models: [
+        ...OPENAI_MODELS,
+        {
+          id: "gpt-5.4-pro",
+          label: "GPT-5.4 Pro",
+          description: "GPT-5.4 Pro",
+          is_default: false,
+          efforts: [],
+          default_effort: null,
+        },
+      ],
+    };
+    readiness = fixture([{ ...codex(), model_account_id: "acct-gpt" }], [wider]);
+    const ui = mount();
+
+    // The extra is a row on the model chip under the native source —
+    // behind the effort step the chip opens on for an efforts-carrying
+    // default.
+    const chip = await ui.findByRole("button", { name: /GPT-5.3 Codex/ });
+    chip.click();
+    (await ui.findByRole("button", { name: "Choose a model" })).click();
+    (await ui.findByRole("option", { name: /GPT-5.4 Pro/ })).click();
+
+    const input = await send(ui);
+    expect(input.harness).toBe("codex");
+    expect(input.modelAccountId).toBe("acct-gpt");
+    expect(input.model?.model).toBe("gpt-5.4-pro");
   });
 });

@@ -317,8 +317,8 @@ fn a_provisioned_codex_configuration_is_one_this_daemon_accepts() {
     let config = parse(&codex(CodexCredential::ChatGpt {
         id_token: "header.payload.signature".to_owned(),
         access_token: "chatgpt-access".to_owned(),
-        refresh_token: "chatgpt-refresh".to_owned(),
         account_id: "acc_01JD".to_owned(),
+        version: "ver_01JD".to_owned(),
     }));
 
     assert_eq!(config.harness, DriverKind::Acp);
@@ -347,23 +347,20 @@ fn a_provisioned_codex_configuration_is_one_this_daemon_accepts() {
         "plan mode sets collaboration_mode = plan: {plan:?}"
     );
 
-    // The grant arrives as the `auth.json` the daemon writes under the
-    // isolated `CODEX_HOME`, carrying the same four values Codex's own
-    // file holds.
-    let auth = acp
-        .files
-        .iter()
-        .find(|file| file.path.ends_with("auth.json"))
-        .expect("a ChatGPT grant writes auth.json");
-    let auth: serde_json::Value = serde_json::from_str(&auth.contents).expect("auth.json is JSON");
-    assert_eq!(auth["auth_mode"], "chatgpt");
-    assert_eq!(auth["tokens"]["id_token"], "header.payload.signature");
-    assert_eq!(auth["tokens"]["access_token"], "chatgpt-access");
-    assert_eq!(auth["tokens"]["refresh_token"], "chatgpt-refresh");
-    assert_eq!(auth["tokens"]["account_id"], "acc_01JD");
+    // The grant arrives as `[acp.managed_chatgpt]`: the identity set and
+    // the version, which is everything the daemon writes `auth.json` from
+    // at launch — the vendor's refresh token never leaves the control
+    // plane, so the config carries none.
+    let managed = acp.managed_chatgpt.as_ref().expect("a managed grant");
+    assert_eq!(managed.id_token, "header.payload.signature");
+    assert_eq!(managed.access_token, "chatgpt-access");
+    assert_eq!(managed.account_id, "acc_01JD");
+    assert_eq!(managed.version, "ver_01JD");
     assert!(
-        auth["last_refresh"].is_string(),
-        "the grant's freshness stamp is written with it"
+        acp.files
+            .iter()
+            .all(|file| !file.path.ends_with("auth.json")),
+        "a managed grant's auth.json is written at launch, not provisioned"
     );
 
     // And the MCP registry lands as the root-owned `config.toml` beside it.

@@ -41,6 +41,7 @@
 mod access;
 mod launch;
 mod messages;
+mod refresh;
 mod responses;
 mod stream;
 
@@ -60,6 +61,7 @@ use serde_json::value::RawValue;
 use tokio::net::TcpListener;
 use tokio::task::JoinSet;
 
+use crate::config::ManagedChatGpt;
 use crate::control::rest::HttpControlApi;
 
 /// The fixed upstream for a ChatGPT-backed session.
@@ -86,6 +88,22 @@ pub struct Gateway {
     task: tokio::task::JoinHandle<()>,
     address: SocketAddr,
     key: String,
+    /// The listener's state — held only for tests, which reach the
+    /// refresh guards through it; the accept task's own `Arc` is what
+    /// keeps the state alive otherwise.
+    #[cfg(test)]
+    service: Arc<Service>,
+}
+
+#[cfg(test)]
+impl Gateway {
+    /// Ends the refresh listener's rotation dedup window, so a test's
+    /// next renewal redeems rather than replaying the last grant.
+    pub(crate) async fn force_refresh_renewal(&self) {
+        if let Service::Refresh(refresh) = &*self.service {
+            refresh.force_renewal().await;
+        }
+    }
 }
 
 impl core::fmt::Debug for Gateway {
@@ -165,16 +183,57 @@ impl Gateway {
         let address = listener.local_addr().map_err(GatewayError::Address)?;
         let key = uuid::Uuid::new_v4().to_string();
         let access = access::Access::new(api, provider, model.model.clone());
-        let core = Arc::new(Core {
+        let service = Arc::new(Service::Inference(Core {
             access,
             session,
             provider,
             model,
             upstream,
             key: key.clone(),
-        });
-        let task = tokio::spawn(accept_loop(listener, address, core));
-        Ok(Self { task, address, key })
+        }));
+        let task = tokio::spawn(accept_loop(listener, address, Arc::clone(&service)));
+        Ok(Self {
+            task,
+            address,
+            key,
+            #[cfg(test)]
+            service,
+        })
+    }
+
+    /// Binds a managed `ChatGPT` session's refresh listener on loopback:
+    /// `POST /oauth/token` alone — the one route Codex's built-in renewer
+    /// calls — and no inference surface at all. `capability` is the
+    /// per-session secret `auth.json` presents as its refresh token; it
+    /// is generated at launch, never leaves the machine, and is the only
+    /// credential the listener accepts.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GatewayError`] if the loopback listener cannot be bound.
+    pub async fn managed(
+        api: HttpControlApi,
+        managed: ManagedChatGpt,
+        capability: String,
+    ) -> Result<Self, GatewayError> {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .map_err(GatewayError::Bind)?;
+        let address = listener.local_addr().map_err(GatewayError::Address)?;
+        let service = Arc::new(Service::Refresh(refresh::Refresh::new(
+            access::Access::managed(api),
+            capability.clone(),
+            managed.account_id.clone(),
+            managed.version.clone(),
+        )));
+        let task = tokio::spawn(accept_loop(listener, address, Arc::clone(&service)));
+        Ok(Self {
+            task,
+            address,
+            key: capability,
+            #[cfg(test)]
+            service,
+        })
     }
 
     /// The `http://127.0.0.1:<port>` a harness is pointed at.
@@ -209,9 +268,18 @@ struct Core {
     key: String,
 }
 
+/// What a listener serves. A plain gateway is inference alone — the
+/// harness proxies through it — while a managed `ChatGPT` session's
+/// listener is renewal alone: no model, no upstream, and no gateway key,
+/// the session-local capability standing in for all three.
+enum Service {
+    Inference(Core),
+    Refresh(refresh::Refresh),
+}
+
 /// Accepts connections until the accept task is aborted; each is served
 /// in the `JoinSet`, whose drop aborts them all.
-async fn accept_loop(listener: TcpListener, address: SocketAddr, core: Arc<Core>) {
+async fn accept_loop(listener: TcpListener, address: SocketAddr, service: Arc<Service>) {
     let mut connections = JoinSet::new();
     loop {
         tokio::select! {
@@ -221,14 +289,14 @@ async fn accept_loop(listener: TcpListener, address: SocketAddr, core: Arc<Core>
                         if !peer.ip().is_loopback() {
                             continue;
                         }
-                        let core = core.clone();
+                        let service = Arc::clone(&service);
                         connections.spawn(async move {
                             let io = TokioIo::new(socket);
-                            let service = service_fn(move |request| {
-                                let core = core.clone();
+                            let handler = service_fn(move |request| {
+                                let service = Arc::clone(&service);
                                 async move {
                                     Ok::<_, core::convert::Infallible>(
-                                        respond(core, address, request).await,
+                                        respond(service, address, request).await,
                                     )
                                 }
                             });
@@ -237,7 +305,7 @@ async fn accept_loop(listener: TcpListener, address: SocketAddr, core: Arc<Core>
                             // nothing worth a log line carries a token.
                             drop(
                                 hyper::server::conn::http1::Builder::new()
-                                    .serve_connection(io, service)
+                                    .serve_connection(io, handler)
                                     .await,
                             );
                         });
@@ -254,7 +322,7 @@ async fn accept_loop(listener: TcpListener, address: SocketAddr, core: Arc<Core>
 
 /// The request entry point: guards first, routes second, bodies last.
 async fn respond(
-    core: Arc<Core>,
+    service: Arc<Service>,
     address: SocketAddr,
     request: Request<Incoming>,
 ) -> Response<Body> {
@@ -293,6 +361,15 @@ async fn respond(
             ),
         );
     }
+    // A managed session's listener answers exactly one route, and the
+    // Codex renewer that calls it presents no gateway key — the
+    // capability in the request body is its credential.
+    let core = match &*service {
+        Service::Inference(core) => core,
+        Service::Refresh(refresh) => {
+            return refresh::route(refresh, family, method, path, request).await;
+        }
+    };
     let keyed = request
         .headers()
         .get(hyper::header::AUTHORIZATION)
@@ -346,11 +423,11 @@ async fn respond(
     };
 
     let result = match handler {
-        Handler::Models => Ok(models(&core)),
-        Handler::Responses => responses::create(&core, body).await,
-        Handler::Compact => responses::compact(&core, body).await,
-        Handler::Messages => messages::create(&core, body).await,
-        Handler::CountTokens => messages::count_tokens(&core, body).await,
+        Handler::Models => Ok(models(core)),
+        Handler::Responses => responses::create(core, body).await,
+        Handler::Compact => responses::compact(core, body).await,
+        Handler::Messages => messages::create(core, body).await,
+        Handler::CountTokens => messages::count_tokens(core, body).await,
     };
     result.unwrap_or_else(|failure| failure_response(family, &failure))
 }

@@ -421,21 +421,28 @@ function mockFetch(input: string | URL | Request, init?: RequestInit): Promise<R
       ),
     );
   }
-  if (method === "POST" && path === "/v1/harness-accounts/codex/oauth/start") {
+  if (
+    method === "POST" &&
+    /^\/v1\/model-accounts\/(openai|xai)\/oauth\/start$/.test(path)
+  ) {
     return Promise.resolve(
       jsonResponse({
         attempt_id: "99999999-8888-4777-8666-555555555555",
         user_code: "FLYC-8QK2",
         verification_url: "https://auth.openai.com/codex/device",
+        verification_url_complete: null,
         interval_seconds: 1,
+        expires_at_unix: Math.floor(Date.now() / 1000) + 900,
       }),
     );
   }
   // The default is a sign-in nobody has approved yet, so a card that opens
   // and waits is the ordinary case; a test that wants the other outcomes
   // routes this path itself.
-  if (method === "GET" && /^\/v1\/harness-accounts\/codex\/oauth\/[^/]+$/.test(path)) {
-    return Promise.resolve(jsonResponse({ state: "pending" }));
+  if (method === "GET" && /^\/v1\/model-accounts\/oauth\/[^/]+$/.test(path)) {
+    return Promise.resolve(
+      jsonResponse({ state: "pending", interval_seconds: 1 }),
+    );
   }
   if (method === "GET" && path === "/v1/memory") {
     return Promise.resolve(jsonResponse([]));

@@ -37,7 +37,7 @@ use crate::xai::{self, XaiError, XaiOauth};
 
 /// The schema every database-backed test starts from, in the order
 /// `wrangler d1 migrations apply` would run it.
-pub const MIGRATIONS: [&str; 44] = [
+pub const MIGRATIONS: [&str; 45] = [
     include_str!("../../migrations/0001_init.sql"),
     include_str!("../../migrations/0002_sessions.sql"),
     include_str!("../../migrations/0003_daemon.sql"),
@@ -82,6 +82,7 @@ pub const MIGRATIONS: [&str; 44] = [
     include_str!("../../migrations/0043_model_accounts.sql"),
     include_str!("../../migrations/0044_session_model_access.sql"),
     include_str!("../../migrations/0045_gateway_harnesses.sql"),
+    include_str!("../../migrations/0046_one_chatgpt_link.sql"),
 ];
 
 /// Client id the test configuration presents to GitHub.
@@ -2366,26 +2367,49 @@ pub async fn seed_claude_oauth_account(
     .await
 }
 
-/// Links a Codex account holding a `ChatGPT` grant that expires at
-/// `expires_at_unix`, for the paths that refresh one before using it.
+/// Links an independent `ChatGPT` grant — a `native_only` model account —
+/// and the Codex row that references it: the dual-linked shape the
+/// one-link migration produces for a user who already had a `ChatGPT`
+/// account.
 pub async fn seed_codex_oauth_account(
     db: &Db,
     user: UserId,
     expires_at_unix: u64,
 ) -> HarnessAccountId {
-    seed_credential(
+    let credential = crate::model_accounts::StoredModelCredential::OpenAiOauth {
+        id_token: CODEX_ID_TOKEN.to_owned(),
+        access_token: CODEX_ACCESS_TOKEN.to_owned(),
+        refresh_token: CODEX_REFRESH_TOKEN.to_owned(),
+        account_id: CODEX_ACCOUNT_ID.to_owned(),
+        expires_at_unix,
+    };
+    let id = HarnessAccountId::generate();
+    let encoded = serde_json::to_string(&credential).expect("encode a model credential");
+    let sealed = test_config()
+        .token_cipher()
+        .seal(&encoded)
+        .expect("seal a model credential");
+    let label = "lexo@lexo.cool";
+    let linked_at = 1_787_000_000_u64;
+    sql!(
         db,
-        user,
-        HarnessKind::Codex,
-        &StoredCredential::CodexOauth {
-            id_token: CODEX_ID_TOKEN.to_owned(),
-            access_token: CODEX_ACCESS_TOKEN.to_owned(),
-            refresh_token: CODEX_REFRESH_TOKEN.to_owned(),
-            account_id: CODEX_ACCOUNT_ID.to_owned(),
-            expires_at_unix,
-        },
+        "INSERT INTO model_accounts \
+         (id, user_id, provider, label, credential_enc, linked_at_unix, expires_at_unix, native_only) \
+         VALUES ({id}, {user}, 'openai', {label}, {sealed}, {linked_at}, {expires_at_unix}, 1)"
     )
+    .execute()
     .await
+    .expect("link the native-only grant");
+    sql!(
+        db,
+        "INSERT INTO harness_accounts \
+         (id, user_id, harness, label, linked_at_unix, expires_at_unix, model_account_id) \
+         VALUES ({id}, {user}, 'codex', {label}, {linked_at}, {expires_at_unix}, {id})"
+    )
+    .execute()
+    .await
+    .expect("project the Codex account");
+    id
 }
 
 /// Writes one sealed credential as a linked account.
@@ -2409,10 +2433,14 @@ async fn seed_credential(
         db,
         "INSERT INTO harness_accounts \
          (id, user_id, harness, label, credential_enc, linked_at_unix, expires_at_unix) \
-         VALUES ({id}, {user}, {harness}, {label}, {sealed}, {linked_at}, {expires_at})"
+         VALUES ({id}, {user}, {harness}, {label}, {sealed}, {linked_at}, {expires_at}) \
+         ON CONFLICT (user_id, harness) DO UPDATE SET \
+         label = excluded.label, credential_enc = excluded.credential_enc, \
+         linked_at_unix = excluded.linked_at_unix, \
+         expires_at_unix = excluded.expires_at_unix, model_account_id = NULL \
+         RETURNING id"
     )
-    .execute()
+    .fetch_scalar()
     .await
-    .expect("link a harness account");
-    id
+    .expect("link a harness account")
 }

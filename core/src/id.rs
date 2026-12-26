@@ -174,9 +174,6 @@ pub struct HarnessObservationEntity(());
 /// Marker for in-flight Claude OAuth sign-in identifiers.
 #[derive(Debug)]
 pub struct ClaudeOauthAttemptEntity(());
-/// Marker for in-flight Codex device-code sign-in identifiers.
-#[derive(Debug)]
-pub struct CodexOauthAttemptEntity(());
 /// Marker for in-flight unified model account device-code sign-in identifiers.
 #[derive(Debug)]
 pub struct ModelOauthAttemptEntity(());
@@ -238,8 +235,6 @@ pub type PushSubscriptionId = Id<PushSubscriptionEntity>;
 pub type HarnessObservationId = Id<HarnessObservationEntity>;
 /// Identifies one browser's in-flight Claude OAuth sign-in.
 pub type ClaudeOauthAttemptId = Id<ClaudeOauthAttemptEntity>;
-/// Identifies one browser's in-flight Codex device-code sign-in.
-pub type CodexOauthAttemptId = Id<CodexOauthAttemptEntity>;
 /// Identifies one browser's in-flight `ChatGPT` or Grok device-code sign-in.
 pub type ModelOauthAttemptId = Id<ModelOauthAttemptEntity>;
 /// Identifies one browser's in-flight Devin OAuth sign-in.

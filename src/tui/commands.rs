@@ -14,7 +14,7 @@ pub enum SlashCommand {
     Model,
     /// Switch the active harness (`claude`, `codex`, `devin`, `antigravity`).
     Provider,
-    /// Link a harness or model account (`claude`, `codex`, `devin`, `antigravity`, `chatgpt`, `grok`).
+    /// Link a harness or model account (`claude`, `devin`, `antigravity`, `chatgpt`, `grok`).
     Link,
     /// Discover and natively resume a local Codex conversation on cloud Codex.
     ResumeCodex,

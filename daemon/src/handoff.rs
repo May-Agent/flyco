@@ -316,6 +316,7 @@ mod tests {
             modes: BTreeMap::new(),
             methods: AcpMethods::default(),
             tui: None,
+            managed_chatgpt: None,
         }
     }
 

@@ -25,7 +25,7 @@ import {
 } from "../../../lib/modelDevice";
 import type { PageComponent, Primary } from "../page";
 import { MODEL_PRODUCT } from "./models";
-import { ExternalLink, Waiting } from "./shared";
+import { ExternalLink, QuietLink, Waiting } from "./shared";
 import styles from "./pages.module.css";
 
 /** What an external approval URL is called on its link. */
@@ -41,6 +41,7 @@ function displayUrl(url: string): string {
 export const ModelSignInPage: PageComponent<{
   id: "model-sign-in";
   provider: "openai" | "xai";
+  agent?: "codex";
 }> = (props) => {
   const readiness = useReadiness();
   const [signIn, setSignIn] = createSignal<SignIn>(IDLE);
@@ -95,6 +96,34 @@ export const ModelSignInPage: PageComponent<{
         await readiness.refresh();
         if (closed) {
           return;
+        }
+        const agent = props.page.agent;
+        if (agent !== undefined) {
+          // The link answers both questions at once: the model
+          // subscription is recorded, and the agent it signs in — the
+          // projection the backend laid down over the same grant — is
+          // what `finishLink` marks linked.
+          props.record({
+            models: {
+              ...props.state().answers.models,
+              [props.page.provider]: outcome.account,
+            },
+          });
+          const projection = readiness
+            .harness()
+            .find(
+              (account) =>
+                account.harness === agent &&
+                account.model_account_id === outcome.account.id,
+            );
+          if (projection !== undefined) {
+            props.linked(agent, projection);
+            return;
+          }
+          // The row still holds a credential of its own — an API key, or
+          // a dual-linked grant the migration kept native-only — so this
+          // link did not sign the agent in. The subscription is still
+          // recorded; the link just isn't claimed for it.
         }
         props.linkedModel(props.page.provider, outcome.account);
         return;
@@ -208,7 +237,7 @@ export const ModelSignInPage: PageComponent<{
   };
 
   return {
-    title: `Link ${MODEL_PRODUCT[props.page.provider]}`,
+    title: `Link ${props.page.agent === "codex" ? "Codex" : MODEL_PRODUCT[props.page.provider]}`,
     body: (
       <>
         <Show when={waiting()}>
@@ -256,6 +285,18 @@ export const ModelSignInPage: PageComponent<{
 
         <Show when={failed()}>
           {(failure) => <ProblemNotice error={failure().error} />}
+        </Show>
+
+        <Show when={props.page.agent === "codex"}>
+          <QuietLink
+            onClick={() =>
+              props.advance({
+                routes: { ...props.state().answers.routes, codex: "api-key" },
+              })
+            }
+          >
+            Use an API key instead
+          </QuietLink>
         </Show>
       </>
     ),

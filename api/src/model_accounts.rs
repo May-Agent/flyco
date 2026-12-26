@@ -17,7 +17,7 @@ use skyzen::routing::{CreateRouteNode, Params, Route, RouteNode, Routes as _};
 use skyzen::sql;
 use skyzen::utils::{Json, State};
 use skyzen::{Request, Responder, Response, StatusCode};
-use skyzen_services::{Db, Kv};
+use skyzen_services::{BatchStatement, Db, Kv};
 
 use crate::clock::now_unix;
 use crate::config::ApiConfig;
@@ -118,7 +118,11 @@ fn attempt_key(id: ModelOauthAttemptId) -> String {
 #[serde(tag = "mode", rename_all = "snake_case")]
 pub enum StoredModelCredential {
     /// A `ChatGPT` subscription grant from `OpenAI`'s device-code flow.
-    #[serde(rename = "openai_oauth")]
+    ///
+    /// The `codex_oauth` alias reads rows sealed before the one-link
+    /// migration moved the Codex grant here under its own tag: the payload
+    /// fields are identical, only the mode name changed.
+    #[serde(rename = "openai_oauth", alias = "codex_oauth")]
     OpenAiOauth {
         /// The id token, which names the account and the workspace.
         id_token: String,
@@ -298,37 +302,91 @@ fn seal(config: &ApiConfig, credential: &StoredModelCredential) -> Result<String
     Ok(config.token_cipher().seal(&encoded)?)
 }
 
-/// Reads both the raw sealed ciphertext and decoded credential for one user's
-/// provider so renewal writes can compare-and-swap on the exact row that was
-/// read.
-async fn stored_row(
-    db: &Db,
-    config: &ApiConfig,
-    user: UserId,
-    provider: ModelProvider,
-) -> Result<Option<(String, StoredModelCredential)>, ApiError> {
-    let sealed: Option<String> = sql!(
-        db,
-        "SELECT credential_enc FROM model_accounts \
-         WHERE user_id = {user} AND provider = {provider}"
-    )
-    .fetch_scalar_optional()
-    .await?;
+/// The account row a renewal locks onto: its id, raw sealed ciphertext and
+/// decoded credential, so the compare-and-swap write names the exact row
+/// that was read.
+struct StoredRow {
+    id: ModelAccountId,
+    sealed: String,
+    credential: StoredModelCredential,
+}
 
-    let Some(sealed) = sealed else {
-        return Ok(None);
-    };
+/// Decodes one row selected by sealed value.
+fn decode_row(
+    config: &ApiConfig,
+    id: ModelAccountId,
+    provider: ModelProvider,
+    sealed: String,
+) -> Result<StoredRow, ApiError> {
     let encoded = config.token_cipher().open(&sealed)?;
     let credential: StoredModelCredential = serde_json::from_str(&encoded)
         .map_err(|_| ApiError::CorruptRecord("a model credential has an unknown encoding"))?;
 
     if credential.suits(provider) {
-        Ok(Some((sealed, credential)))
+        Ok(StoredRow {
+            id,
+            sealed,
+            credential,
+        })
     } else {
         Err(ApiError::CorruptRecord(
             "a model credential is incompatible with its account",
         ))
     }
+}
+
+/// Reads the ordinary — shared, `native_only = 0` — account row for one
+/// user's provider so renewal writes can compare-and-swap on the exact row
+/// that was read. A `native_only` record is an independent grant a session
+/// never reaches through the provider default.
+async fn stored_row(
+    db: &Db,
+    config: &ApiConfig,
+    user: UserId,
+    provider: ModelProvider,
+) -> Result<Option<StoredRow>, ApiError> {
+    #[derive(skyzen::FromRow)]
+    struct Row {
+        id: ModelAccountId,
+        credential_enc: String,
+    }
+    let row: Option<Row> = sql!(
+        db,
+        "SELECT id, credential_enc FROM model_accounts \
+         WHERE user_id = {user} AND provider = {provider} AND native_only = 0"
+    )
+    .fetch_optional()
+    .await?;
+
+    row.map(|row| decode_row(config, row.id, provider, row.credential_enc))
+        .transpose()
+}
+
+/// Reads one owned account row by id — the lookup a projected harness
+/// account's reference resolves through, which must not fall back to the
+/// provider default: the account it names may be a `native_only` grant that
+/// exists precisely because it is *not* the shared one.
+async fn stored_row_by_id(
+    db: &Db,
+    config: &ApiConfig,
+    user: UserId,
+    id: ModelAccountId,
+) -> Result<Option<StoredRow>, ApiError> {
+    #[derive(skyzen::FromRow)]
+    struct Row {
+        provider: ModelProvider,
+        credential_enc: String,
+    }
+    let row: Option<Row> = sql!(
+        db,
+        "SELECT provider, credential_enc FROM model_accounts \
+         WHERE id = {id} AND user_id = {user}"
+    )
+    .fetch_optional()
+    .await?;
+
+    row.map(|row| decode_row(config, id, row.provider, row.credential_enc))
+        .transpose()
 }
 
 /// Whether this credential is close enough to its end to renew first.
@@ -371,26 +429,26 @@ async fn rotate(
                     client_id: config.codex_oauth_client_id(),
                 })
                 .await
-                .map_err(openai_model_error)?;
+                .map_err(ApiError::from)?;
             // `rotated` keeps the old bearer when the answer omits one —
             // a renewal must mint a live one, or the dying token would be
             // quietly retained.
             if tokens.access_token.as_deref().is_none_or(str::is_empty) {
-                return Err(openai_model_error(OpenAiError::Malformed(
+                return Err(ApiError::from(OpenAiError::Malformed(
                     "the refresh response carries no access_token",
                 )));
             }
             // An omitted refresh token keeps the current one; an empty one
             // would unlink the account it just renewed.
             if tokens.refresh_token.as_deref().is_some_and(str::is_empty) {
-                return Err(openai_model_error(OpenAiError::Malformed(
+                return Err(ApiError::from(OpenAiError::Malformed(
                     "the refresh response carries an empty refresh_token",
                 )));
             }
             let rotated = tokens.rotated(&previous);
             let renewed = StoredModelCredential::from_openai_grant(&rotated)?;
             if renewed.expires_at_unix() <= now_unix() {
-                return Err(openai_model_error(OpenAiError::Malformed(
+                return Err(ApiError::from(OpenAiError::Malformed(
                     "the refresh response's access token is already expired",
                 )));
             }
@@ -434,7 +492,7 @@ async fn renewed(
     config: &ApiConfig,
     vendors: &Vendors,
     user: UserId,
-    provider: ModelProvider,
+    id: ModelAccountId,
     prev_sealed: &str,
     credential: &StoredModelCredential,
 ) -> Result<StoredModelCredential, ApiError> {
@@ -443,7 +501,7 @@ async fn renewed(
     let claimed = sql!(
         db,
         "UPDATE model_accounts SET refresh_until_unix = {until} \
-         WHERE user_id = {user} AND provider = {provider} \
+         WHERE id = {id} AND user_id = {user} \
          AND credential_enc = {prev_sealed} AND refresh_until_unix <= {now}"
     )
     .execute()
@@ -452,11 +510,11 @@ async fn renewed(
     if claimed == 0 {
         // Either the grant moved under us — a winner already wrote — or
         // another renewal is holding the lease right now.
-        let Some((current_sealed, current)) = stored_row(db, config, user, provider).await? else {
+        let Some(current) = stored_row_by_id(db, config, user, id).await? else {
             return Err(ApiError::ModelAccountNotFound);
         };
-        if current_sealed != prev_sealed {
-            return Ok(current);
+        if current.sealed != prev_sealed {
+            return Ok(current.credential);
         }
         return Err(ApiError::ModelRefreshBusy);
     }
@@ -483,15 +541,15 @@ async fn renewed(
             let released = sql!(
                 db,
                 "UPDATE model_accounts SET refresh_until_unix = 0 \
-                 WHERE user_id = {user} AND provider = {provider} \
+                 WHERE id = {id} AND user_id = {user} \
                  AND credential_enc = {prev_sealed} AND refresh_until_unix = {until}"
             )
             .execute()
             .await?
             .rows_written;
             if released == 0 {
-                return match stored_row(db, config, user, provider).await? {
-                    Some((_, current)) => Ok(current),
+                return match stored_row_by_id(db, config, user, id).await? {
+                    Some(current) => Ok(current.credential),
                     None => Err(ApiError::ModelAccountNotFound),
                 };
             }
@@ -506,15 +564,15 @@ async fn renewed(
         "UPDATE model_accounts \
          SET credential_enc = {sealed}, expires_at_unix = {expires_at_unix}, \
          refresh_until_unix = 0 \
-         WHERE user_id = {user} AND provider = {provider} \
+         WHERE id = {id} AND user_id = {user} \
          AND credential_enc = {prev_sealed} AND refresh_until_unix = {until}"
     )
     .execute()
     .await?
     .rows_written;
     if written == 0 {
-        if let Some((_, current)) = stored_row(db, config, user, provider).await? {
-            return Ok(current);
+        if let Some(current) = stored_row_by_id(db, config, user, id).await? {
+            return Ok(current.credential);
         }
         return Err(ApiError::ModelAccountNotFound);
     }
@@ -566,31 +624,111 @@ pub async fn credential_for(
     provider: ModelProvider,
     rejected_version: Option<&str>,
 ) -> Result<Option<StoredModelCredential>, ApiError> {
-    let Some((prev_sealed, credential)) = stored_row(db, config, user, provider).await? else {
+    let Some(row) = stored_row(db, config, user, provider).await? else {
         return Ok(None);
     };
+    credential_of_row(db, config, vendors, user, row, rejected_version)
+        .await
+        .map(Some)
+}
+
+/// The stored credential of the account `id` names, renewed when it is
+/// close enough to expiry — [`credential_for`] resolved through the exact
+/// account a projected harness row references, which may be a `native_only`
+/// grant the provider default would never find.
+///
+/// # Errors
+///
+/// Returns [`ApiError`] the same way [`credential_for`] does.
+pub(crate) async fn credential_for_id(
+    db: &Db,
+    config: &ApiConfig,
+    vendors: &Vendors,
+    user: UserId,
+    id: ModelAccountId,
+    rejected_version: Option<&str>,
+) -> Result<Option<StoredModelCredential>, ApiError> {
+    let Some(row) = stored_row_by_id(db, config, user, id).await? else {
+        return Ok(None);
+    };
+    credential_of_row(db, config, vendors, user, row, rejected_version)
+        .await
+        .map(Some)
+}
+
+/// The access and account ids one resolved row serves: the stored grant, or
+/// the rotation when the grant is dying or the vendor refused exactly the
+/// token the row holds.
+async fn credential_of_row(
+    db: &Db,
+    config: &ApiConfig,
+    vendors: &Vendors,
+    user: UserId,
+    row: StoredRow,
+    rejected_version: Option<&str>,
+) -> Result<StoredModelCredential, ApiError> {
     let refused = rejected_version
-        .is_some_and(|version| version == crate::crypto::token_hash(credential.access_token()));
-    if !expiring_soon(&credential) && !refused {
-        return Ok(Some(credential));
+        .is_some_and(|version| version == crate::crypto::token_hash(row.credential.access_token()));
+    if !expiring_soon(&row.credential) && !refused {
+        return Ok(row.credential);
     }
     renewed(
         db,
         config,
         vendors,
         user,
-        provider,
-        &prev_sealed,
-        &credential,
+        row.id,
+        &row.sealed,
+        &row.credential,
     )
     .await
-    .map(Some)
 }
 
-/// Seals a credential and writes it as the user's account for that provider.
+/// The Codex projection's write, as one batch statement.
 ///
-/// Relinking replaces the row through the `(user_id, provider)` uniqueness
-/// invariant rather than creating a second credential for the same vendor.
+/// `INSERT ... SELECT` reads the ordinary `ChatGPT` account that exists at
+/// the moment the batch runs, so a relinked store repoints the harness row
+/// at the account's kept id rather than a fresh one, and an unlink's
+/// repoint lands only on a grant that survives the delete. The
+/// `ON CONFLICT` guard writes nothing to a row holding an explicit
+/// credential (the API-key case) or one pointing at a different grant (the
+/// `native_only` case), and the trailing `AND` skips a row that is already
+/// identical — a repoint that changes nothing is no write.
+pub(crate) fn project_chatgpt(user: UserId) -> BatchStatement {
+    BatchStatement::new(
+        "INSERT INTO harness_accounts \
+         (id, user_id, harness, label, linked_at_unix, expires_at_unix, model_account_id) \
+         SELECT id,user_id,'codex',label,linked_at_unix,expires_at_unix,id \
+         FROM model_accounts WHERE user_id = ? AND provider = 'openai' AND native_only=0 \
+         ON CONFLICT (user_id, harness) DO UPDATE SET \
+         model_account_id=excluded.model_account_id, label=excluded.label, \
+         linked_at_unix=excluded.linked_at_unix, expires_at_unix=excluded.expires_at_unix \
+         WHERE harness_accounts.credential_enc IS NULL \
+         AND (harness_accounts.model_account_id IS NULL \
+              OR harness_accounts.model_account_id = excluded.model_account_id) \
+         AND (harness_accounts.model_account_id IS NULL \
+              OR harness_accounts.label != excluded.label \
+              OR harness_accounts.linked_at_unix != excluded.linked_at_unix \
+              OR harness_accounts.expires_at_unix IS NOT excluded.expires_at_unix)",
+    )
+    .bind(user)
+}
+
+/// Seals a credential and writes it as the user's ordinary account for that
+/// provider.
+///
+/// Relinking replaces the row through the `(user_id, provider, native_only)`
+/// uniqueness invariant rather than creating a second credential for the
+/// same vendor — the insert always names `native_only = 0`, so an
+/// independent `native_only` grant survives the relink beside it.
+///
+/// For `OpenAI` the write is one atomic batch with the Codex projection:
+/// every ordinary `ChatGPT` account is Codex's credential too, so the
+/// account and the harness row that references it exist — and repoint —
+/// together. The backfill refuses to touch a row holding an explicit
+/// credential (`credential_enc IS NOT NULL`, the API-key case) or one
+/// pointing at a different grant (the dual-linked `native_only` case);
+/// either way it keeps its models metadata when it is repointed.
 pub(crate) async fn store(
     db: &Db,
     config: &ApiConfig,
@@ -604,19 +742,39 @@ pub(crate) async fn store(
     let now = now_unix();
     let expires_at_unix = credential.expires_at_unix();
 
-    let stored_id: ModelAccountId = sql!(
-        db,
+    let upsert = BatchStatement::new(
         "INSERT INTO model_accounts \
          (id, user_id, provider, label, credential_enc, linked_at_unix, expires_at_unix) \
-         VALUES ({id}, {user}, {provider}, {label}, {sealed}, {now}, {expires_at_unix}) \
-         ON CONFLICT (user_id, provider) DO UPDATE SET \
+         VALUES (?, ?, ?, ?, ?, ?, ?) \
+         ON CONFLICT (user_id, provider, native_only) DO UPDATE SET \
          label = excluded.label, credential_enc = excluded.credential_enc, \
          linked_at_unix = excluded.linked_at_unix, \
          expires_at_unix = excluded.expires_at_unix, refresh_until_unix = 0 \
-         RETURNING id"
+         RETURNING id",
     )
-    .fetch_scalar()
-    .await?;
+    .bind(id)
+    .bind(user)
+    .bind(provider)
+    .bind(label)
+    .bind(sealed)
+    .bind(now)
+    .bind(expires_at_unix);
+
+    let results = if provider == ModelProvider::OpenAi {
+        db.execute_batch(vec![upsert, project_chatgpt(user)])
+            .await?
+    } else {
+        db.execute_batch(vec![upsert]).await?
+    };
+    let stored_id: ModelAccountId = results
+        .first()
+        .and_then(|result| result.rows.first())
+        .and_then(|row| row.get("id"))
+        .and_then(serde_json::Value::as_str)
+        .and_then(|id| id.parse().ok())
+        .ok_or(ApiError::CorruptRecord(
+            "a model-account write returned no id",
+        ))?;
 
     tracing::info!(?provider, account = %stored_id, "linked a model account");
     Ok(ModelAccountView {
@@ -660,7 +818,8 @@ pub(crate) async fn provider_for(
 ) -> Result<ModelProvider, ApiError> {
     sql!(
         db,
-        "SELECT provider FROM model_accounts WHERE id = {id} AND user_id = {user}"
+        "SELECT provider FROM model_accounts \
+         WHERE id = {id} AND user_id = {user} AND native_only = 0"
     )
     .fetch_scalar_optional()
     .await?
@@ -668,10 +827,13 @@ pub(crate) async fn provider_for(
 }
 
 async fn list(db: &Db, user: UserId) -> Result<Vec<ModelAccountView>, ApiError> {
+    // `native_only` grants are a Codex row's independent backing, not a
+    // second account — they surface under their harness link, never as a
+    // model account the picker could offer twice.
     let rows: Vec<ModelAccountRow> = sql!(
         db,
         "SELECT id, provider, label, linked_at_unix, expires_at_unix \
-         FROM model_accounts WHERE user_id = {user} ORDER BY provider"
+         FROM model_accounts WHERE user_id = {user} AND native_only = 0 ORDER BY provider"
     )
     .fetch_all()
     .await?;
@@ -680,10 +842,10 @@ async fn list(db: &Db, user: UserId) -> Result<Vec<ModelAccountView>, ApiError> 
 
 /// Unlinks one model account owned by the caller.
 ///
-/// Cost per call: one D1 delete guarded by a `NOT EXISTS` probe, plus one
-/// D1 count only when the guard refused — and no KV, Durable Object, R2,
-/// or vendor subrequest. There is no per-request write beyond the delete
-/// itself.
+/// Cost per call: one D1 read (provider and ownership), one D1 batch —
+/// the guarded delete, the reference cleanup, and for `openai` the Codex
+/// repoint — plus one D1 count only when the guard refused. No KV,
+/// Durable Object, R2, or vendor subrequest.
 #[skyzen::openapi]
 async fn unlink_model_account(
     State(user): State<CurrentUser>,
@@ -695,25 +857,94 @@ async fn unlink_model_account(
 
 async fn unlink(db: &Db, user: UserId, params: &Params) -> Result<NoContent, ApiError> {
     let id: ModelAccountId = path_id(params, "id")?;
+    unlink_account(db, user, id).await
+}
+
+/// The one guarded delete a model account's unlink resolves to, shared with
+/// [`crate::harness_accounts`]'s unlink of a projected Codex row.
+///
+/// The guard refuses while any live session could still draw on the grant:
+/// a gateway session bound to it (`s.model_account_id = {id}`) or a native
+/// Codex session whose harness row references it. One batch carries the
+/// delete and the reference cleanup — the row's `ON DELETE SET NULL` covers
+/// a backend that enforces it, and the guarded `UPDATE` does the same where
+/// it does not — so no projection is left pointing at a grant that is gone,
+/// and an unlink refused by the guard changes nothing.
+///
+/// After the account is gone, a dormant Codex row pointing at nothing is
+/// repointed at the ordinary `ChatGPT` account when one remains — the
+/// `native_only` case, where unlinking the independent grant restores the
+/// shared one rather than leaving Codex credential-less.
+pub(crate) async fn unlink_account(
+    db: &Db,
+    user: UserId,
+    id: ModelAccountId,
+) -> Result<NoContent, ApiError> {
     let archived = SessionState::Archived;
-    // The delete itself carries the guard, so unlinking while a session
-    // still runs on the account can never win a race against a session
-    // that bound it in between the check and the delete.
-    let deleted = sql!(
+    // The provider decides whether a Codex projection follows the grant —
+    // only `openai` carries one — and the read doubles as the ownership
+    // check: an id the caller does not own is a 404, not a guarded write
+    // that matches nothing.
+    let provider: Option<ModelProvider> = sql!(
         db,
-        "DELETE FROM model_accounts WHERE id = {id} AND user_id = {user} \
-         AND NOT EXISTS (SELECT 1 FROM sessions \
-         WHERE model_account_id = {id} AND user_id = {user} AND state != {archived})"
+        "SELECT provider FROM model_accounts WHERE id = {id} AND user_id = {user}"
     )
-    .execute()
+    .fetch_scalar_optional()
     .await?
-    .rows_written;
-    if deleted == 0 {
+    .flatten();
+    let Some(provider) = provider else {
+        return Err(ApiError::ModelAccountNotFound);
+    };
+
+    let mut statements = vec![
+        BatchStatement::new(
+            "DELETE FROM model_accounts WHERE id = ? AND user_id = ? \
+             AND NOT EXISTS (SELECT 1 FROM sessions s \
+             WHERE s.user_id = ? AND s.state != ? \
+             AND (s.model_account_id = ? \
+                  OR (s.harness = 'codex' AND s.model_account_id IS NULL \
+                      AND EXISTS (SELECT 1 FROM harness_accounts h \
+                                  WHERE h.user_id = s.user_id \
+                                  AND h.model_account_id = ?)))) \
+             RETURNING id",
+        )
+        .bind(id)
+        .bind(user)
+        .bind(user)
+        .bind(archived)
+        .bind(id)
+        .bind(id),
+        BatchStatement::new(
+            "UPDATE harness_accounts SET model_account_id = NULL \
+                 WHERE user_id = ? AND model_account_id = ? \
+                 AND NOT EXISTS (SELECT 1 FROM model_accounts WHERE id = ?)",
+        )
+        .bind(user)
+        .bind(id)
+        .bind(id),
+    ];
+    if provider == ModelProvider::OpenAi {
+        // With the reference cleared, a Codex row that backed a
+        // `native_only` grant is dormant — the same statement that
+        // projects a store repoints it at the ordinary account. A Grok
+        // account carries no projection, so nothing repoints for it.
+        statements.push(project_chatgpt(user));
+    }
+    let results = db.execute_batch(statements).await?;
+    // The delete's `RETURNING` is the verdict: a row back means the guard
+    // passed and the account is gone; none means the `NOT EXISTS` probe
+    // found a session that still draws on the grant — or a row that
+    // vanished between the read and the write.
+    if results.first().is_none_or(|result| result.rows.is_empty()) {
         let live: u32 = sql!(
             db,
             "SELECT COUNT(*) FROM sessions s \
-             JOIN model_accounts a ON a.id = s.model_account_id AND a.user_id = s.user_id \
-             WHERE a.id = {id} AND a.user_id = {user} AND s.state != {archived}"
+             WHERE s.user_id = {user} AND s.state != {archived} \
+             AND (s.model_account_id = {id} \
+                  OR (s.harness = 'codex' AND s.model_account_id IS NULL \
+                      AND EXISTS (SELECT 1 FROM harness_accounts h \
+                                  WHERE h.user_id = s.user_id \
+                                  AND h.model_account_id = {id})))"
         )
         .fetch_scalar()
         .await?;
@@ -725,21 +956,6 @@ async fn unlink(db: &Db, user: UserId, params: &Params) -> Result<NoContent, Api
 
     tracing::info!(account = %id, "unlinked a model account");
     Ok(NoContent)
-}
-
-/// Sorts an `OpenAI` failure in the unified-account flow into the problem a
-/// model-account caller can act on. This deliberately does not reuse the
-/// Codex wording: the account being linked is harness-independent.
-fn openai_model_error(error: OpenAiError) -> ApiError {
-    match error {
-        OpenAiError::DeviceAuthDisabled => ApiError::ModelOauthDeviceAuthDisabled {
-            settings_url: openai::DEVICE_AUTH_SETTINGS_URL,
-        },
-        rejected @ OpenAiError::Rejected { .. } => ApiError::ModelOauthRejected {
-            reason: rejected.to_string(),
-        },
-        unavailable => ApiError::OpenAi(unavailable),
-    }
 }
 
 /// Begins a model-account device sign-in.
@@ -783,7 +999,7 @@ async fn begin(
                 .codex
                 .request_user_code(config.codex_oauth_client_id())
                 .await
-                .map_err(openai_model_error)?;
+                .map_err(ApiError::from)?;
             let interval_seconds = device.interval_seconds();
             (
                 AttemptSecret::OpenAi {
@@ -1030,7 +1246,7 @@ async fn poll_openai(
             ) {
                 return Err(ApiError::ModelOauthAttemptExpired);
             }
-            return Err(openai_model_error(error));
+            return Err(ApiError::from(error));
         }
     };
     let OpenAiPoll::Approved(code) = progress else {
@@ -1051,9 +1267,9 @@ async fn poll_openai(
             code_verifier: &code.code_verifier,
         })
         .await
-        .map_err(openai_model_error)?
+        .map_err(ApiError::from)?
         .issued()
-        .map_err(openai_model_error)?;
+        .map_err(ApiError::from)?;
 
     let label = grant
         .email_address()
@@ -1144,10 +1360,11 @@ async fn poll_xai(
 }
 
 /// What a session's model selection joins to: who owns the account, which
-/// vendor it is, and the model the session runs on.
+/// account it is, which vendor it is, and the model the session runs on.
 #[derive(Debug, skyzen::FromRow)]
 struct SessionModel {
     user_id: UserId,
+    id: ModelAccountId,
     provider: ModelProvider,
     model: String,
 }
@@ -1190,11 +1407,21 @@ async fn model_access_for(
     let active = SessionState::Active;
     let provisioning = SessionState::Provisioning;
     // The join is the whole scope check: a session sees only the account
-    // bound to it, owned by the user who owns the session.
+    // bound to it, owned by the user who owns the session. The account is
+    // either the session's own model-account binding — a gateway session —
+    // or the one its Codex harness row projects, which is how a native
+    // Codex session on the shared `ChatGPT` grant renews it here. Both are
+    // `COALESCE`d into one join, and an unrelated account or a credential
+    // that is not a model account's joins to nothing.
     let bound: Option<SessionModel> = sql!(
         db,
-        "SELECT s.user_id, a.provider, s.model FROM sessions s \
-         JOIN model_accounts a ON a.id = s.model_account_id AND a.user_id = s.user_id \
+        "SELECT s.user_id, a.id, a.provider, s.model FROM sessions s \
+         LEFT JOIN harness_accounts h \
+           ON s.model_account_id IS NULL AND s.harness = 'codex' \
+          AND h.user_id = s.user_id AND h.harness = s.harness \
+         JOIN model_accounts a \
+           ON a.id = COALESCE(s.model_account_id, h.model_account_id) \
+          AND a.user_id = s.user_id \
          WHERE s.id = {session} AND s.state IN ({active}, {provisioning}) \
          AND s.model IS NOT NULL"
     )
@@ -1204,12 +1431,12 @@ async fn model_access_for(
         return Err(ApiError::ModelAccountNotFound);
     };
 
-    let credential = credential_for(
+    let credential = credential_for_id(
         db,
         config,
         vendors,
         bound.user_id,
-        bound.provider,
+        bound.id,
         input.rejected_version.as_deref(),
     )
     .await?
@@ -1316,7 +1543,7 @@ mod cas_tests {
         )
         .await
         .expect("store the initial grant");
-        let (stale_sealed, _) = stored_row(&db, &config, user.id, ModelProvider::OpenAi)
+        let stale = stored_row(&db, &config, user.id, ModelProvider::OpenAi)
             .await
             .expect("read the initial grant")
             .expect("the account is linked");
@@ -1341,8 +1568,8 @@ mod cas_tests {
             &config,
             &vendors,
             user.id,
-            ModelProvider::OpenAi,
-            &stale_sealed,
+            stale.id,
+            &stale.sealed,
             &initial,
         )
         .await
@@ -1358,15 +1585,15 @@ mod cas_tests {
             &config,
             &refusing,
             user.id,
-            ModelProvider::OpenAi,
-            &stale_sealed,
+            stale.id,
+            &stale.sealed,
             &initial,
         )
         .await
         .expect("a spent-token refusal after the row moved reloads it");
         assert_eq!(reloaded_after_refusal, winning);
 
-        let (current_sealed, _) = stored_row(&db, &config, user.id, ModelProvider::OpenAi)
+        let current = stored_row(&db, &config, user.id, ModelProvider::OpenAi)
             .await
             .expect("read the current grant")
             .expect("the account is linked");
@@ -1375,8 +1602,8 @@ mod cas_tests {
             &config,
             &refusing,
             user.id,
-            ModelProvider::OpenAi,
-            &current_sealed,
+            current.id,
+            &current.sealed,
             &winning,
         )
         .await;
@@ -1400,7 +1627,7 @@ mod cas_tests {
         store(&db, &config, user.id, "Grok", ModelProvider::Xai, &initial)
             .await
             .expect("store the initial grant");
-        let (stale_sealed, _) = stored_row(&db, &config, user.id, ModelProvider::Xai)
+        let stale = stored_row(&db, &config, user.id, ModelProvider::Xai)
             .await
             .expect("read the initial grant")
             .expect("the account is linked");
@@ -1418,8 +1645,8 @@ mod cas_tests {
             &config,
             &vendors,
             user.id,
-            ModelProvider::Xai,
-            &stale_sealed,
+            stale.id,
+            &stale.sealed,
             &initial,
         )
         .await
@@ -1433,15 +1660,15 @@ mod cas_tests {
             &config,
             &refusing,
             user.id,
-            ModelProvider::Xai,
-            &stale_sealed,
+            stale.id,
+            &stale.sealed,
             &initial,
         )
         .await
         .expect("a spent-token refusal after the row moved reloads it");
         assert_eq!(reloaded_after_refusal, winning);
 
-        let (current_sealed, _) = stored_row(&db, &config, user.id, ModelProvider::Xai)
+        let current = stored_row(&db, &config, user.id, ModelProvider::Xai)
             .await
             .expect("read the current grant")
             .expect("the account is linked");
@@ -1450,8 +1677,8 @@ mod cas_tests {
             &config,
             &refusing,
             user.id,
-            ModelProvider::Xai,
-            &current_sealed,
+            current.id,
+            &current.sealed,
             &winning,
         )
         .await;
