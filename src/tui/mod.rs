@@ -10,6 +10,7 @@
 pub mod app;
 pub mod commands;
 pub mod input;
+pub mod link;
 pub mod picker;
 pub mod render;
 pub mod transcript;

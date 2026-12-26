@@ -14,6 +14,8 @@ pub enum SlashCommand {
     Model,
     /// Switch the active harness (`claude`, `codex`, `devin`, `antigravity`).
     Provider,
+    /// Link a harness or model account (`claude`, `codex`, `devin`, `antigravity`, `chatgpt`, `grok`).
+    Link,
     /// Discover and natively resume a local Codex conversation on cloud Codex.
     ResumeCodex,
     /// Discover and natively resume a local Claude Code conversation on cloud Claude.
@@ -61,11 +63,12 @@ pub struct CommandSpec {
 
 impl SlashCommand {
     /// Ordered table of all TUI slash commands.
-    pub const ALL: [Self; 19] = [
+    pub const ALL: [Self; 20] = [
         Self::Sessions,
         Self::Resume,
         Self::Model,
         Self::Provider,
+        Self::Link,
         Self::ResumeCodex,
         Self::ResumeClaude,
         Self::ResumeAgy,
@@ -91,6 +94,7 @@ impl SlashCommand {
             Self::Resume => ("/resume", "", "Inactive cloud sessions"),
             Self::Model => ("/model", "[query]", "Switch model"),
             Self::Provider => ("/provider", "[harness]", "Switch harness"),
+            Self::Link => ("/link", "[account]", "Link an account"),
             Self::ResumeCodex => ("/resume-codex", "[query]", "Resume local Codex session"),
             Self::ResumeClaude => ("/resume-claude", "[query]", "Resume local Claude session"),
             Self::ResumeAgy => ("/resume-agy", "[query]", "Resume local Antigravity session"),
