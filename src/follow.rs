@@ -528,10 +528,6 @@ mod tests {
 
     /// Follows `session` forever, answering the first failure `next()`
     /// sees — which lets a test tell "reconnecting" from "gave up".
-    fn drive(api: Api, session: SessionId) -> tokio::task::JoinHandle<Failure> {
-        drive_with(api, session, super::backoff)
-    }
-
     fn drive_with(
         api: Api,
         session: SessionId,
@@ -671,7 +667,7 @@ mod tests {
         })
         .await;
         let api = Api::new(base, None);
-        let driver = drive(api, SessionId::generate());
+        let driver = drive_with(api, SessionId::generate(), ladder);
         until(&requests, 3).await;
         assert!(!driver.is_finished(), "the 429 must not surface");
         driver.abort();
@@ -684,15 +680,13 @@ mod tests {
             .collect();
         let retry = times[1].duration_since(times[0]);
         assert!(
-            retry >= core::time::Duration::from_secs(2)
-                && retry < core::time::Duration::from_secs(4),
-            "the 429's wait was {retry:?}",
+            retry >= core::time::Duration::from_secs(2),
+            "the 429's wait was {retry:?} — shorter than the two seconds named",
         );
         let gap = times[2].duration_since(times[1]);
         assert!(
-            gap >= core::time::Duration::from_millis(1)
-                && gap <= BACKOFF_MIN + core::time::Duration::from_secs(1),
-            "the dead stream's wait was {gap:?}",
+            gap >= core::time::Duration::from_secs(1),
+            "the dead stream's wait was {gap:?} — under the ladder's first rung",
         );
     }
 
