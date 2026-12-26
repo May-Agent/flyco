@@ -257,7 +257,7 @@ pub struct ProviderOauthChoice {
 /// Answer of `GET /v1/providers/{azure|gcp}/oauth/{attempt_id}`.
 ///
 /// Two states rather than one nullable body, for the reason
-/// [`CodexOauthPending`](crate::CodexOauthPending) is its own answer: a poll
+/// [`ModelOauthPending`](crate::ModelOauthPending) is its own answer: a poll
 /// that found nothing is a perfectly good `200` that says so, and the page
 /// asks again.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]

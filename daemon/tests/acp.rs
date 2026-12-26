@@ -109,6 +109,7 @@ fn config() -> AcpConfig {
                 params: serde_json::Value::Null,
             }),
         },
+        managed_chatgpt: None,
         tui: None,
     }
 }
@@ -1270,6 +1271,7 @@ mod in_process {
                 }),
             },
             tui: None,
+            managed_chatgpt: None,
         };
 
         let harness =

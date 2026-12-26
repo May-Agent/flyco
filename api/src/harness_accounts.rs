@@ -9,17 +9,20 @@
 //!
 //! # A credential that expires
 //!
-//! Two stored modes have a lifetime, one per vendor: the Claude
-//! subscription grant and the `ChatGPT` grant. Both are refreshed where
-//! they are *used* rather than on a schedule — [`credential`] is the one
-//! place a sealed credential is opened for a session, so a grant near its
-//! end is rotated there, persisted, and handed on. A cron pass would have
-//! to guess which accounts matter; this one refreshes exactly the accounts
-//! that are about to run something.
+//! The one expiring mode left here is the Claude subscription grant — the
+//! `ChatGPT` grant is a [`crate::model_accounts`] record now, and a Codex
+//! row that points at one is a *projection*: `model_account_id` set,
+//! `credential_enc` `NULL`. Projections are refreshed where they are used
+//! exactly like the modes below — [`credential`] is the one place a sealed
+//! credential is opened for a session — except the open resolves through
+//! the account the reference names. A cron pass would have to guess which
+//! accounts matter; this one refreshes exactly the accounts that are about
+//! to run something.
 
 use flyco_core::{
     CurrentUser, HarnessAccountId, HarnessAccountView, HarnessCredentialInput, HarnessKind,
-    LinkHarnessAccount, LlmUsageView, ModelOption, PlanUsage, UserId, builtin_models,
+    LinkHarnessAccount, LlmUsageView, ModelAccountId, ModelOption, PlanUsage, SessionState, UserId,
+    builtin_models,
 };
 use flyco_provider::{
     AntigravityCredential, ClaudeCredential, CodexCredential, DevinCredential, HarnessCredential,
@@ -28,7 +31,7 @@ use serde::{Deserialize, Serialize};
 use skyzen::routing::{CreateRouteNode, Params, Route, RouteNode, Routes as _};
 use skyzen::sql;
 use skyzen::utils::{Json, State};
-use skyzen_services::Db;
+use skyzen_services::{BatchStatement, Db};
 
 use crate::anthropic::{AnthropicError, ClaudeOauth as _, TokenRequest, TokenSet};
 use crate::clock::now_unix;
@@ -37,7 +40,6 @@ use crate::devin::DevinApi as _;
 use crate::error::ApiError;
 use crate::extract::path_id;
 use crate::observations;
-use crate::openai::{self, CodexOauth as _, Grant, OpenAiError};
 use crate::problem::Outcome;
 use crate::respond::{Created, NoContent};
 use crate::sessions;
@@ -84,33 +86,17 @@ pub enum StoredCredential {
         /// working, seconds since the Unix epoch.
         expires_at_unix: u64,
     },
-    /// A `ChatGPT` subscription grant from the Codex device-code flow.
-    ///
-    /// Four values rather than two, because Codex's own `auth.json` is four
-    /// values: the daemon writes all of them, and the control plane keeps
-    /// the refresh token that produces the next set.
-    CodexOauth {
-        /// The id token, which names the account and the workspace.
-        id_token: String,
-        /// The bearer token Codex runs under, until it expires.
-        access_token: String,
-        /// Redeemed for the next set.
-        refresh_token: String,
-        /// `chatgpt_account_id`, the workspace the grant belongs to.
-        account_id: String,
-        /// When [`access_token`](Self::CodexOauth::access_token) stops
-        /// working, seconds since the Unix epoch.
-        expires_at_unix: u64,
-    },
 }
 
+/// A `ChatGPT` grant is *not* a stored mode: it lives in
+/// [`crate::model_accounts`], and the Codex row that runs on it carries a
+/// `model_account_id` reference instead of ciphertext.
 impl core::fmt::Debug for StoredCredential {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         let mode = match self {
             Self::OauthToken { .. } => "oauth_token",
             Self::ApiKey { .. } => "api_key",
             Self::ClaudeOauth { .. } => "claude_oauth",
-            Self::CodexOauth { .. } => "codex_oauth",
         };
         f.debug_struct("StoredCredential")
             .field("mode", &mode)
@@ -129,49 +115,12 @@ impl StoredCredential {
         }
     }
 
-    /// The grant a Codex device sign-in or refresh just produced.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ApiError`] if the grant's tokens do not name the account
-    /// or the moment the access token stops working — flyco stores neither
-    /// a nameless account nor a grant it cannot schedule a renewal for.
-    pub fn from_grant(grant: &Grant) -> Result<Self, ApiError> {
-        Ok(Self::CodexOauth {
-            id_token: grant.id_token.clone(),
-            access_token: grant.access_token.clone(),
-            refresh_token: grant.refresh_token.clone(),
-            account_id: grant.account_id()?,
-            expires_at_unix: grant.expires_at_unix()?,
-        })
-    }
-
-    /// This credential's `ChatGPT` grant, when it is one.
-    fn grant(&self) -> Option<Grant> {
-        match self {
-            Self::OauthToken { .. } | Self::ApiKey { .. } | Self::ClaudeOauth { .. } => None,
-            Self::CodexOauth {
-                id_token,
-                access_token,
-                refresh_token,
-                ..
-            } => Some(Grant {
-                id_token: id_token.clone(),
-                access_token: access_token.clone(),
-                refresh_token: refresh_token.clone(),
-            }),
-        }
-    }
-
     /// When this credential stops working, if the vendor states a lifetime.
     #[must_use]
     pub const fn expires_at_unix(&self) -> Option<u64> {
         match self {
             Self::OauthToken { .. } | Self::ApiKey { .. } => None,
             Self::ClaudeOauth {
-                expires_at_unix, ..
-            }
-            | Self::CodexOauth {
                 expires_at_unix, ..
             } => Some(*expires_at_unix),
         }
@@ -195,18 +144,9 @@ impl StoredCredential {
                 | HarnessKind::Antigravity
                 | HarnessKind::Pi
                 | HarnessKind::May,
-            )
-            | (
-                Self::CodexOauth { .. },
-                HarnessKind::ClaudeCode
-                | HarnessKind::Devin
-                | HarnessKind::Antigravity
-                | HarnessKind::Pi
-                | HarnessKind::May,
             ) => false,
             (Self::ApiKey { .. }, _)
-            | (Self::OauthToken { .. } | Self::ClaudeOauth { .. }, HarnessKind::ClaudeCode)
-            | (Self::CodexOauth { .. }, HarnessKind::Codex) => true,
+            | (Self::OauthToken { .. } | Self::ClaudeOauth { .. }, HarnessKind::ClaudeCode) => true,
         }
     }
 
@@ -214,8 +154,7 @@ impl StoredCredential {
     ///
     /// A Claude OAuth grant becomes the bearer token the setup-token path
     /// already hands over, so the daemon has one Claude mode rather than
-    /// two. A `ChatGPT` grant travels whole, because Codex's `auth.json`
-    /// wants all of it.
+    /// two.
     ///
     /// `harness` decides only the API-key case, which is the one mode both
     /// harnesses share; every other mode names its own vendor, and
@@ -242,21 +181,6 @@ impl StoredCredential {
             (Self::ApiKey { key }, HarnessKind::Antigravity) => {
                 HarnessCredential::Antigravity(AntigravityCredential::ApiKey { key })
             }
-            (
-                Self::CodexOauth {
-                    id_token,
-                    access_token,
-                    refresh_token,
-                    account_id,
-                    ..
-                },
-                _,
-            ) => HarnessCredential::Codex(CodexCredential::ChatGpt {
-                id_token,
-                access_token,
-                refresh_token,
-                account_id,
-            }),
             (_, HarnessKind::Pi | HarnessKind::May) => {
                 // A gateway-only harness stores no credential — `suits`
                 // has already refused every pairing that could land here.
@@ -278,6 +202,9 @@ struct HarnessAccountRow {
     ///
     /// `NULL` until one has, which is what [`builtin_models`] answers for.
     models_json: Option<String>,
+    /// The model account this row projects, when it is a reference rather
+    /// than a credential of its own.
+    model_account_id: Option<ModelAccountId>,
 }
 
 impl HarnessAccountRow {
@@ -298,6 +225,7 @@ impl HarnessAccountRow {
             label: self.label,
             linked_at_unix: self.linked_at_unix,
             expires_at_unix: self.expires_at_unix,
+            model_account_id: self.model_account_id,
             models: parse_models(self.harness, self.models_json.as_deref())?,
             usage,
         })
@@ -369,6 +297,24 @@ pub async fn usage(
     user: UserId,
     harness: HarnessKind,
 ) -> Result<PlanUsage, ApiError> {
+    // A projection has no stored credential for `stored_row` to read —
+    // and nothing its own plan query could answer: the grant's plan is
+    // the model account's, drawn under Models. Answer unmetered without
+    // touching `stored_row` at all.
+    if harness == HarnessKind::Codex {
+        let projected: Option<ModelAccountId> = sql!(
+            db,
+            "SELECT model_account_id FROM harness_accounts \
+             WHERE user_id = {user} AND harness = {harness}"
+        )
+        .fetch_scalar_optional()
+        .await?
+        .flatten();
+        if projected.is_some() {
+            return Ok(PlanUsage::Unmetered);
+        }
+    }
+
     let Some((prev_sealed, credential)) = stored_row(db, config, user, harness).await? else {
         return Ok(PlanUsage::Unmetered);
     };
@@ -381,7 +327,7 @@ pub async fn usage(
     // must not be *touched* by a read: rotating a grant nobody is about to
     // spend is a write this request has no reason to make.
     match &credential {
-        StoredCredential::ApiKey { .. } | StoredCredential::CodexOauth { .. } => {
+        StoredCredential::ApiKey { .. } => {
             return Ok(PlanUsage::Unmetered);
         }
         StoredCredential::ClaudeOauth { .. } | StoredCredential::OauthToken { .. } => {}
@@ -421,7 +367,7 @@ pub async fn usage(
         StoredCredential::ClaudeOauth { access_token, .. } => access_token,
         StoredCredential::OauthToken { token } => token,
         // Refused above, and a renewal cannot change a grant's mode.
-        StoredCredential::ApiKey { .. } | StoredCredential::CodexOauth { .. } => {
+        StoredCredential::ApiKey { .. } => {
             return Ok(PlanUsage::Unmetered);
         }
     };
@@ -508,10 +454,21 @@ async fn list(
     vendors: &Vendors,
     user: UserId,
 ) -> Result<Vec<HarnessAccountView>, ApiError> {
+    // A projection reads its label and expiry off the grant it names —
+    // the account the user actually linked — not the dormant row fields
+    // left over from whatever ran Codex before. `credential_enc NULL`
+    // and `model_account_id NULL` together is dormant metadata from an
+    // earlier unlink, kept for a relink but not a linked account.
     let rows: Vec<HarnessAccountRow> = sql!(
         db,
-        "SELECT id, harness, label, linked_at_unix, expires_at_unix, models_json \
-         FROM harness_accounts WHERE user_id = {user} ORDER BY harness"
+        "SELECT h.id, h.harness, COALESCE(m.label, h.label) AS label, \
+         h.linked_at_unix, COALESCE(m.expires_at_unix, h.expires_at_unix) AS expires_at_unix, \
+         h.models_json, h.model_account_id \
+         FROM harness_accounts h \
+         LEFT JOIN model_accounts m ON m.id = h.model_account_id AND m.user_id = h.user_id \
+         WHERE h.user_id = {user} \
+         AND (h.credential_enc IS NOT NULL OR h.model_account_id IS NOT NULL) \
+         ORDER BY h.harness"
     )
     .fetch_all()
     .await?;
@@ -529,10 +486,13 @@ async fn list(
 
 /// Links a harness credential, replacing the credential for that harness.
 ///
-/// Cost per call: 1 D1 write (`INSERT ... ON CONFLICT DO UPDATE`), 2 D1 reads
-/// (model list and stored credential for [`usage`]), 0 KV/DO/R2 ops, and 0–1
-/// vendor subrequests (1 for Devin `/v3/self` identity validation or Claude
-/// subscription plan usage; 0 for API-key harnesses such as Antigravity).
+/// Cost per call: 1 D1 write (`INSERT ... ON CONFLICT DO UPDATE ... WHERE`,
+/// which carries the Codex guards), 2 D1 reads (model list and stored
+/// credential for [`usage`]) plus up to 2 Codex-only reads on a refused
+/// write (the `native_only` probe and the live-session count), 0 KV/DO/R2
+/// ops, and 0–1 vendor subrequests (1 for Devin `/v3/self` identity
+/// validation or Claude subscription plan usage; 0 for API-key harnesses
+/// such as Antigravity).
 #[skyzen::openapi]
 async fn link_harness_account(
     State(user): State<CurrentUser>,
@@ -587,31 +547,6 @@ fn validated(
                 expires_at_unix,
             }
         }
-        HarnessCredentialInput::CodexOauth {
-            id_token,
-            access_token,
-            refresh_token,
-            account_id,
-            expires_at_unix,
-        } => {
-            if refresh_token.trim().is_empty() {
-                return Err(ApiError::InvalidHarnessCredential(
-                    "an OAuth grant must carry the refresh token that renews it",
-                ));
-            }
-            if account_id.trim().is_empty() {
-                return Err(ApiError::InvalidHarnessCredential(
-                    "a ChatGPT grant must name the workspace it belongs to",
-                ));
-            }
-            StoredCredential::CodexOauth {
-                id_token: id_token.trim().to_owned(),
-                access_token: access_token.trim().to_owned(),
-                refresh_token: refresh_token.trim().to_owned(),
-                account_id: account_id.trim().to_owned(),
-                expires_at_unix,
-            }
-        }
     };
     Ok((label, harness, credential))
 }
@@ -640,19 +575,87 @@ pub async fn store(
     let now = now_unix();
     let expires_at_unix = credential.expires_at_unix();
 
-    let stored_id: HarnessAccountId = sql!(
-        db,
-        "INSERT INTO harness_accounts \
-         (id, user_id, harness, label, credential_enc, linked_at_unix, expires_at_unix) \
-         VALUES ({id}, {user}, {harness}, {label}, {sealed}, {now}, {expires_at_unix}) \
-         ON CONFLICT (user_id, harness) DO UPDATE SET \
-         label = excluded.label, credential_enc = excluded.credential_enc, \
-         linked_at_unix = excluded.linked_at_unix, \
-         expires_at_unix = excluded.expires_at_unix \
-         RETURNING id"
-    )
-    .fetch_scalar()
-    .await?;
+    let stored_id: HarnessAccountId = if harness == HarnessKind::Codex {
+        // The two link refusals — a `native_only` grant's reference and a
+        // live native session — are written into the upsert's `WHERE` so a
+        // check and the write it allows cannot be separated by a race: a
+        // relink landing in between, a session starting on the grant, a
+        // grant going `native_only`. `RETURNING` empty is the refusal's
+        // signal; the probes run again to name it.
+        let archived = SessionState::Archived;
+        let results = db
+            .execute_batch(vec![
+                BatchStatement::new(
+                    "INSERT INTO harness_accounts \
+                 (id, user_id, harness, label, credential_enc, linked_at_unix, expires_at_unix) \
+                 VALUES (?, ?, ?, ?, ?, ?, ?) \
+                 ON CONFLICT (user_id, harness) DO UPDATE SET \
+                 label = excluded.label, credential_enc = excluded.credential_enc, \
+                 linked_at_unix = excluded.linked_at_unix, \
+                 expires_at_unix = excluded.expires_at_unix, model_account_id = NULL \
+                 WHERE NOT EXISTS (SELECT 1 FROM model_accounts m \
+                                   WHERE m.id = harness_accounts.model_account_id \
+                                   AND m.native_only = 1) \
+                 AND NOT EXISTS (SELECT 1 FROM sessions s \
+                                 WHERE s.user_id = harness_accounts.user_id \
+                                 AND s.harness = 'codex' \
+                                 AND s.model_account_id IS NULL AND s.state != ?) \
+                 RETURNING id",
+                )
+                .bind(id)
+                .bind(user)
+                .bind(harness)
+                .bind(label)
+                .bind(sealed)
+                .bind(now)
+                .bind(expires_at_unix)
+                .bind(archived),
+            ])
+            .await?;
+        let Some(id) = results
+            .first()
+            .and_then(|result| result.rows.first())
+            .and_then(|row| row.get("id"))
+            .and_then(serde_json::Value::as_str)
+            .and_then(|id| id.parse().ok())
+        else {
+            let native_only: Option<i64> = sql!(
+                db,
+                "SELECT m.native_only FROM harness_accounts h \
+                 JOIN model_accounts m ON m.id = h.model_account_id \
+                 WHERE h.user_id = {user} AND h.harness = {harness}"
+            )
+            .fetch_scalar_optional()
+            .await?;
+            if native_only == Some(1) {
+                return Err(ApiError::InvalidHarnessCredential(
+                    "an independent ChatGPT grant is linked to Codex — unlink it first",
+                ));
+            }
+            let running = sessions::live_on_harness(db, user, harness).await?;
+            if running > 0 {
+                return Err(ApiError::HarnessAccountInUse { sessions: running });
+            }
+            return Err(ApiError::CorruptRecord(
+                "the Codex account write was refused",
+            ));
+        };
+        id
+    } else {
+        sql!(
+            db,
+            "INSERT INTO harness_accounts \
+             (id, user_id, harness, label, credential_enc, linked_at_unix, expires_at_unix) \
+             VALUES ({id}, {user}, {harness}, {label}, {sealed}, {now}, {expires_at_unix}) \
+             ON CONFLICT (user_id, harness) DO UPDATE SET \
+             label = excluded.label, credential_enc = excluded.credential_enc, \
+             linked_at_unix = excluded.linked_at_unix, \
+             expires_at_unix = excluded.expires_at_unix, model_account_id = NULL \
+             RETURNING id"
+        )
+        .fetch_scalar()
+        .await?
+    };
 
     tracing::info!(?harness, account = %stored_id, "linked a harness account");
     Ok(HarnessAccountView {
@@ -661,6 +664,7 @@ pub async fn store(
         label: label.to_owned(),
         linked_at_unix: now,
         expires_at_unix,
+        model_account_id: None,
         // Linking again replaces the credential and keeps the row, so a
         // relinked account keeps whatever its sessions have reported; a
         // fresh one has reported nothing and offers the built-in list.
@@ -689,6 +693,12 @@ async fn link(
     request: LinkHarnessAccount,
 ) -> Result<HarnessAccountView, ApiError> {
     let (label, harness, credential) = validated(request)?;
+
+    // Codex's row may be a projection rather than a credential: two cases
+    // a link must never quietly overwrite — a `native_only` grant's
+    // reference, which unlink alone releases, and the credential a running
+    // native session renews against. `store` writes both guards into the
+    // upsert itself and names whichever refused afterwards.
     // A Devin key opens its principal at `/v3/self`, so the account is
     // labelled with Devin's own name for it — like the OAuth flows beside
     // it, where the label is the vendor's answer rather than the caller's.
@@ -718,7 +728,10 @@ async fn stored_row(
     user: UserId,
     harness: HarnessKind,
 ) -> Result<Option<(String, StoredCredential)>, ApiError> {
-    let sealed: Option<String> = sql!(
+    // `credential_enc` is `NULL` on a projection (the grant lives in
+    // `model_accounts`) and on a dormant row — both answer "no stored
+    // credential" rather than erroring on the missing value.
+    let sealed: Option<Option<String>> = sql!(
         db,
         "SELECT credential_enc FROM harness_accounts \
          WHERE user_id = {user} AND harness = {harness}"
@@ -726,7 +739,7 @@ async fn stored_row(
     .fetch_scalar_optional()
     .await?;
 
-    let Some(sealed) = sealed else {
+    let Some(Some(sealed)) = sealed else {
         return Ok(None);
     };
     let encoded = config.token_cipher().open(&sealed)?;
@@ -784,6 +797,22 @@ pub async fn credential(
     user: UserId,
     harness: HarnessKind,
 ) -> Result<HarnessCredential, ApiError> {
+    // The projection lookup is Codex's alone — only it can carry a
+    // model-account reference — so no other harness pays the extra read.
+    if harness == HarnessKind::Codex {
+        let model_account_id: Option<ModelAccountId> = sql!(
+            db,
+            "SELECT model_account_id FROM harness_accounts \
+             WHERE user_id = {user} AND harness = {harness}"
+        )
+        .fetch_scalar_optional()
+        .await?
+        .flatten();
+        if let Some(account) = model_account_id {
+            return managed_projection(db, config, vendors, user, harness, account).await;
+        }
+    }
+
     let Some((prev_sealed, credential)) = stored_row(db, config, user, harness).await? else {
         // Pi and May never reach this lookup for real — a gateway session
         // is provisioned off its model account, not a native credential —
@@ -809,6 +838,52 @@ pub async fn credential(
         credential
     };
     Ok(credential.into_daemon_credential(harness))
+}
+
+/// The daemon credential a projected Codex row delegates to.
+///
+/// The grant lives in `model_accounts` — opened and renewed there through
+/// the same lease-and-CAS path a gateway session's inference uses — and the
+/// daemon is handed a *managed* `ChatGPT` credential: identity, bearer and
+/// workspace, plus the version of the grant it was issued at, but never
+/// the vendor's single-use refresh token. Renewal reaches the machine as a
+/// session-local listener instead.
+async fn managed_projection(
+    db: &Db,
+    config: &ApiConfig,
+    vendors: &Vendors,
+    user: UserId,
+    harness: HarnessKind,
+    account: ModelAccountId,
+) -> Result<HarnessCredential, ApiError> {
+    if harness != HarnessKind::Codex {
+        return Err(ApiError::CorruptRecord(
+            "only Codex carries a model-account reference",
+        ));
+    }
+    let credential =
+        crate::model_accounts::credential_for_id(db, config, vendors, user, account, None)
+            .await?
+            .ok_or(ApiError::HarnessAccountNotFound)?;
+    match credential {
+        crate::model_accounts::StoredModelCredential::OpenAiOauth {
+            id_token,
+            access_token,
+            account_id,
+            ..
+        } => {
+            let version = crate::crypto::token_hash(&access_token);
+            Ok(HarnessCredential::Codex(CodexCredential::ChatGpt {
+                id_token,
+                access_token,
+                account_id,
+                version,
+            }))
+        }
+        crate::model_accounts::StoredModelCredential::XaiOauth { .. } => Err(
+            ApiError::CorruptRecord("a Codex projection points at a Grok account"),
+        ),
+    }
 }
 
 /// Whether this credential is close enough to its end to renew first.
@@ -858,33 +933,6 @@ async fn renewed(
             tracing::info!("refreshed a Claude OAuth grant before using it");
             StoredCredential::from_tokens(&tokens, now_unix())
         }
-        StoredCredential::CodexOauth { refresh_token, .. } => {
-            let previous = credential
-                .grant()
-                .ok_or(ApiError::CorruptRecord("a ChatGPT grant lost its tokens"))?;
-            let rotated = match vendors
-                .codex
-                .exchange(openai::TokenRequest::RefreshToken {
-                    refresh_token,
-                    client_id: config.codex_oauth_client_id(),
-                })
-                .await
-            {
-                Ok(tokens) => tokens.rotated(&previous),
-                Err(error @ OpenAiError::Rejected { .. }) => {
-                    if let Some((current_sealed, current)) =
-                        stored_row(db, config, user, harness).await?
-                        && current_sealed != prev_sealed
-                    {
-                        return Ok(current);
-                    }
-                    return Err(ApiError::from(error));
-                }
-                Err(error) => return Err(ApiError::from(error)),
-            };
-            tracing::info!("refreshed a ChatGPT grant before using it");
-            StoredCredential::from_grant(&rotated)?
-        }
         // Only a grant has an end, and only a grant reaches here.
         StoredCredential::OauthToken { .. } | StoredCredential::ApiKey { .. } => {
             return Err(ApiError::CorruptRecord(
@@ -924,6 +972,11 @@ async fn renewed(
 /// their grant against, so unlinking it would break them at whatever moment
 /// the token happened to expire. The problem document carries the count as
 /// its `active_sessions` member.
+///
+/// Cost per call: 1 D1 read for the row, 1 D1 live-session count, and 1 D1
+/// batch for a Codex unlink (the compare-and-swap wipe plus the projection
+/// repoint) or the guarded delete a projection resolves to; 0 KV/DO/R2 ops
+/// and 0 vendor subrequests.
 #[skyzen::openapi]
 async fn unlink_harness_account(
     State(user): State<CurrentUser>,
@@ -933,38 +986,108 @@ async fn unlink_harness_account(
     unlink(&db, user.id, &params).await.into()
 }
 
+/// The row's shape, read before deciding what an unlink of it means.
+#[derive(Debug, skyzen::FromRow)]
+struct UnlinkRow {
+    harness: HarnessKind,
+    /// `Some` marks a projection: the grant lives in `model_accounts` and
+    /// the shared unlink guard decides, not this table's own rules.
+    model_account_id: Option<ModelAccountId>,
+    /// `NULL` together with `model_account_id` is dormant metadata — a row
+    /// kept for relinking, which is not an account to unlink.
+    credential_enc: Option<String>,
+}
+
 async fn unlink(db: &Db, user: UserId, params: &Params) -> Result<NoContent, ApiError> {
     let id: HarnessAccountId = path_id(params, "id")?;
-    // Read before deleting: an account that is not the caller's has to be a
-    // 404 rather than a `DELETE` that quietly writes nothing, and the
-    // refusal below has to count sessions on the harness *this* account
-    // drives rather than on every harness the user has linked.
-    let harness: HarnessKind = sql!(
+    // Read before deciding: an account that is not the caller's has to be a
+    // 404 rather than a `DELETE` that quietly writes nothing.
+    let row: Option<UnlinkRow> = sql!(
         db,
-        "SELECT harness FROM harness_accounts WHERE id = {id} AND user_id = {user}"
+        "SELECT harness, model_account_id, credential_enc FROM harness_accounts \
+         WHERE id = {id} AND user_id = {user}"
     )
-    .fetch_scalar_optional()
-    .await?
-    .ok_or(ApiError::HarnessAccountNotFound)?;
+    .fetch_optional()
+    .await?;
+    let Some(row) = row else {
+        return Err(ApiError::HarnessAccountNotFound);
+    };
+
+    // A projection unlinks through the grant it names: the shared guard
+    // counts every session that could still draw on it — gateway-bound or
+    // native — clears this row's reference, and repoints it at the
+    // ordinary `ChatGPT` account when the deleted grant was `native_only`.
+    if let Some(account) = row.model_account_id {
+        return crate::model_accounts::unlink_account(db, user, account)
+            .await
+            .map(|_| NoContent);
+    }
+    if row.credential_enc.is_none() {
+        return Err(ApiError::HarnessAccountNotFound);
+    }
 
     // The credential is what a running session's grant is renewed against,
     // and it is renewed where it is used. Unlinking under a live session
     // therefore breaks it at a moment nobody chose — whenever the token
     // happens to expire — so it is refused while any session could still
     // ask for one.
-    let running = sessions::live_on_harness(db, user, harness).await?;
+    let running = sessions::live_on_harness(db, user, row.harness).await?;
     if running > 0 {
         return Err(ApiError::HarnessAccountInUse { sessions: running });
     }
 
-    sql!(
-        db,
-        "DELETE FROM harness_accounts WHERE id = {id} AND user_id = {user}"
-    )
-    .execute()
-    .await?;
+    if row.harness == HarnessKind::Codex {
+        // Codex keeps its row: deleting it would orphan the observations
+        // attributed to it and drop the models a relink reuses. The wipe
+        // is compare-and-swap on the credential that was read — a relink
+        // that landed since is a different account, not this unlink's to
+        // remove — and it cannot fire while a live native session could
+        // still renew against it, the same guard the `NOT EXISTS` probe
+        // carried a moment ago. `RETURNING` empty is the race's signal;
+        // a guard that found nothing is not an unlink to report. The row
+        // then repoints at the ordinary `ChatGPT` account when one is
+        // linked — the same projection statement a store runs — while a
+        // `native_only` reference it still holds is left alone.
+        let archived = SessionState::Archived;
+        let results = db
+            .execute_batch(vec![
+                BatchStatement::new(
+                    "UPDATE harness_accounts \
+                     SET credential_enc = NULL, expires_at_unix = NULL \
+                     WHERE id = ? AND user_id = ? AND credential_enc = ? \
+                     AND NOT EXISTS (SELECT 1 FROM sessions s \
+                                     WHERE s.user_id = ? AND s.harness = 'codex' \
+                                     AND s.model_account_id IS NULL AND s.state != ?) \
+                     RETURNING id",
+                )
+                .bind(id)
+                .bind(user)
+                .bind(row.credential_enc.clone().expect("checked above"))
+                .bind(user)
+                .bind(archived),
+                crate::model_accounts::project_chatgpt(user),
+            ])
+            .await?;
+        if results.first().is_none_or(|result| result.rows.is_empty()) {
+            let running = sessions::live_on_harness(db, user, row.harness).await?;
+            if running > 0 {
+                return Err(ApiError::HarnessAccountInUse { sessions: running });
+            }
+            // The credential the caller unlinked is already gone — a
+            // relink won the race and replaced the row. Nothing was
+            // removed; the grant they meant to drop no longer exists.
+            return Ok(NoContent);
+        }
+    } else {
+        sql!(
+            db,
+            "DELETE FROM harness_accounts WHERE id = {id} AND user_id = {user}"
+        )
+        .execute()
+        .await?;
+    }
 
-    tracing::info!(account = %id, ?harness, "unlinked a harness account");
+    tracing::info!(account = %id, harness = ?row.harness, "unlinked a harness account");
     Ok(NoContent)
 }
 
@@ -992,14 +1115,10 @@ mod cas_tests {
     use skyzen_services::Db;
 
     use crate::clock::now_unix;
-    use crate::harness_accounts::{StoredCredential, renewed, seal, store, stored_row};
+    use crate::harness_accounts::{StoredCredential, renewed, store, stored_row};
     use crate::testing::{
-        CLAUDE_ACCESS_TOKEN, CLAUDE_REFRESH_TOKEN, CODEX_ACCOUNT_ID, CODEX_ID_TOKEN,
-        CODEX_REFRESH_TOKEN, CODEX_RENEWED_ACCESS_TOKEN, CODEX_RENEWED_REFRESH_TOKEN,
-        CODEX_RENEWED_TOKEN_EXPIRY, CodexBehaviour, TestCodex, migrate, seed_user, test_config,
-        test_vendors,
+        CLAUDE_ACCESS_TOKEN, CLAUDE_REFRESH_TOKEN, migrate, seed_user, test_config, test_vendors,
     };
-    use crate::vendors::Vendors;
 
     #[skyzen::test]
     async fn claude_refresh_cas_and_reload_never_overwrite_a_racing_rotation(db: Db) {
@@ -1103,87 +1222,5 @@ mod cas_tests {
             revoked.is_err(),
             "a vendor refusal on an unchanged row must surface as an error"
         );
-    }
-
-    #[skyzen::test]
-    async fn codex_refresh_cas_and_reload_handle_racing_rotations(db: Db) {
-        migrate(&db).await;
-        let user = seed_user(&db).await;
-        let config = test_config();
-        let vendors = test_vendors();
-
-        let initial = StoredCredential::CodexOauth {
-            id_token: CODEX_ID_TOKEN.to_owned(),
-            access_token: crate::testing::CODEX_ACCESS_TOKEN.to_owned(),
-            refresh_token: CODEX_REFRESH_TOKEN.to_owned(),
-            account_id: CODEX_ACCOUNT_ID.to_owned(),
-            expires_at_unix: now_unix().saturating_sub(10),
-        };
-        store(
-            &db,
-            &config,
-            &vendors,
-            user.id,
-            "Codex",
-            HarnessKind::Codex,
-            &initial,
-        )
-        .await
-        .expect("store initial codex grant");
-        let stale_sealed = seal(&config, &initial).expect("seal stale");
-
-        // Racing worker stores a newer rotated grant.
-        let winning = StoredCredential::CodexOauth {
-            id_token: CODEX_ID_TOKEN.to_owned(),
-            access_token: CODEX_RENEWED_ACCESS_TOKEN.to_owned(),
-            refresh_token: CODEX_RENEWED_REFRESH_TOKEN.to_owned(),
-            account_id: CODEX_ACCOUNT_ID.to_owned(),
-            expires_at_unix: CODEX_RENEWED_TOKEN_EXPIRY,
-        };
-        store(
-            &db,
-            &config,
-            &vendors,
-            user.id,
-            "Codex",
-            HarnessKind::Codex,
-            &winning,
-        )
-        .await
-        .expect("store winning codex grant");
-
-        // CAS miss reloads winning row.
-        let cas_result = renewed(
-            &db,
-            &config,
-            &vendors,
-            user.id,
-            HarnessKind::Codex,
-            &stale_sealed,
-            &initial,
-        )
-        .await
-        .expect("codex CAS miss reloads winning grant");
-        assert_eq!(cas_result, winning);
-
-        // Vendor refusal after row moved reloads winning row.
-        let refusing_vendors = Vendors {
-            codex: crate::openai::CodexClient::Fake(TestCodex {
-                behaviour: CodexBehaviour::Refused,
-            }),
-            ..test_vendors()
-        };
-        let reload_result = renewed(
-            &db,
-            &config,
-            &refusing_vendors,
-            user.id,
-            HarnessKind::Codex,
-            &stale_sealed,
-            &initial,
-        )
-        .await
-        .expect("codex refusal after row moved reloads winning grant");
-        assert_eq!(reload_result, winning);
     }
 }

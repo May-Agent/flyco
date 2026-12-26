@@ -557,6 +557,7 @@ fn claude_acp_driver_config(claude: &ClaudeConfig) -> AcpConfig {
         model_option: "model".to_owned(),
         effort_option: Some("reasoning_effort".to_owned()),
         permission_mode: claude.permission_mode,
+        managed_chatgpt: None,
         modes,
         methods: AcpMethods {
             compact: None,

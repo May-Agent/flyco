@@ -13,7 +13,6 @@ import { AzureCommand, AzurePaste, AzureSubscription } from "./azure";
 import { Credit, NewToProvider, Student } from "./bonus";
 import { ClaudePaste, ClaudeSignIn } from "./claude";
 import { CloudChoice, CloudSignIn } from "./cloud";
-import { CodexSignIn } from "./codex";
 import { ComputeChoice } from "./computeChoice";
 import { DevinPaste, DevinSignIn } from "./devin";
 import { GcpCommands, GcpKeyFile } from "./gcp";
@@ -29,7 +28,6 @@ export const PAGES: PageRegistry = {
   "model-sign-in": ModelSignInPage,
   "claude-sign-in": ClaudeSignIn,
   "claude-paste": ClaudePaste,
-  "codex-sign-in": CodexSignIn,
   "devin-sign-in": DevinSignIn,
   "devin-paste": DevinPaste,
   "api-key": ApiKey,

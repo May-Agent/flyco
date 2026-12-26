@@ -475,10 +475,13 @@ export interface paths {
          * Links a harness credential, replacing the credential for that harness.
          * @description Links a harness credential, replacing the credential for that harness.
          *
-         *     Cost per call: 1 D1 write (`INSERT ... ON CONFLICT DO UPDATE`), 2 D1 reads
-         *     (model list and stored credential for [`usage`]), 0 KV/DO/R2 ops, and 0–1
-         *     vendor subrequests (1 for Devin `/v3/self` identity validation or Claude
-         *     subscription plan usage; 0 for API-key harnesses such as Antigravity).
+         *     Cost per call: 1 D1 write (`INSERT ... ON CONFLICT DO UPDATE ... WHERE`,
+         *     which carries the Codex guards), 2 D1 reads (model list and stored
+         *     credential for [`usage`]) plus up to 2 Codex-only reads on a refused
+         *     write (the `native_only` probe and the live-session count), 0 KV/DO/R2
+         *     ops, and 0–1 vendor subrequests (1 for Devin `/v3/self` identity
+         *     validation or Claude subscription plan usage; 0 for API-key harnesses
+         *     such as Antigravity).
          */
         post: operations["flyco_api::harness_accounts::link_harness_account"];
         delete?: never;
@@ -521,46 +524,6 @@ export interface paths {
          * @description `POST /v1/harness-accounts/claude/oauth/start` — begins a Claude sign-in.
          */
         post: operations["flyco_api::claude_oauth::start"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/v1/harness-accounts/codex/oauth/start": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /**
-         * `POST /v1/harness-accounts/codex/oauth/start` — begins a Codex sign-in.
-         * @description `POST /v1/harness-accounts/codex/oauth/start` — begins a Codex sign-in.
-         */
-        post: operations["flyco_api::codex_oauth::start"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/v1/harness-accounts/codex/oauth/{attempt_id}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * `GET /v1/harness-accounts/codex/oauth/{attempt_id}` — polls it once.
-         * @description `GET /v1/harness-accounts/codex/oauth/{attempt_id}` — polls it once.
-         */
-        get: operations["flyco_api::codex_oauth::poll"];
-        put?: never;
-        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -626,6 +589,11 @@ export interface paths {
          *     their grant against, so unlinking it would break them at whatever moment
          *     the token happened to expire. The problem document carries the count as
          *     its `active_sessions` member.
+         *
+         *     Cost per call: 1 D1 read for the row, 1 D1 live-session count, and 1 D1
+         *     batch for a Codex unlink (the compare-and-swap wipe plus the projection
+         *     repoint) or the guarded delete a projection resolves to; 0 KV/DO/R2 ops
+         *     and 0 vendor subrequests.
          */
         delete: operations["flyco_api::harness_accounts::unlink_harness_account"];
         options?: never;
@@ -1180,10 +1148,10 @@ export interface paths {
          * Unlinks one model account owned by the caller.
          * @description Unlinks one model account owned by the caller.
          *
-         *     Cost per call: one D1 delete guarded by a `NOT EXISTS` probe, plus one
-         *     D1 count only when the guard refused — and no KV, Durable Object, R2,
-         *     or vendor subrequest. There is no per-request write beyond the delete
-         *     itself.
+         *     Cost per call: one D1 read (provider and ownership), one D1 batch —
+         *     the guarded delete, the reference cleanup, and for `openai` the Codex
+         *     repoint — plus one D1 count only when the guard refused. No KV,
+         *     Durable Object, R2, or vendor subrequest.
          */
         delete: operations["flyco_api::model_accounts::unlink_model_account"];
         options?: never;
@@ -3893,46 +3861,6 @@ export interface components {
              */
             codespace_name: string;
         };
-        /**
-         * @description Body of a `GET /v1/harness-accounts/codex/oauth/{attempt_id}` that found
-         *     the sign-in still waiting.
-         *
-         *     An approved sign-in answers `201` with the linked
-         *     [`HarnessAccountView`] instead, so the two outcomes are told apart by
-         *     the status code and never by a nullable field.
-         */
-        CodexOauthPending: {
-            /** @enum {string} */
-            state: "pending";
-        };
-        /**
-         * @description Response of `POST /v1/harness-accounts/codex/oauth/start`.
-         *
-         *     The three things `codex login --device-auth` prints, plus the opaque
-         *     attempt id the browser polls against. `OpenAI`'s `device_auth_id` is
-         *     deliberately not among them: it is the half that redeems the grant, so
-         *     it stays in the control plane's key-value store beside the user who
-         *     started the attempt.
-         */
-        CodexOauthStart: {
-            /** @description Names the device authorization this sign-in is polled against. */
-            attempt_id: components["schemas"]["Uuid"];
-            /**
-             * Format: int64
-             * @description How long to wait between polls, as `OpenAI` states it.
-             */
-            interval_seconds: number;
-            /**
-             * @description The one-time code the user types at
-             *     [`verification_url`](Self::verification_url).
-             */
-            user_code: string;
-            /**
-             * @description Where the user approves the code, which is
-             *     `https://auth.openai.com/codex/device`.
-             */
-            verification_url: string;
-        };
         /** @description Query of the daemon command stream. */
         CommandEpoch: {
             /**
@@ -4914,6 +4842,7 @@ export interface components {
              * @description When it was linked, seconds since the Unix epoch.
              */
             linked_at_unix: number;
+            model_account_id?: null | components["schemas"]["Uuid"];
             /**
              * @description The models a session on this account may run on.
              *
@@ -5002,23 +4931,6 @@ export interface components {
             /** @enum {string} */
             kind: "claude_oauth";
             /** @description Redeemed for a new pair once the access token is near its end. */
-            refresh_token: string;
-        } | {
-            /** @description The bearer token Codex runs under, until it expires. */
-            access_token: string;
-            /** @description `chatgpt_account_id`, the workspace the grant belongs to. */
-            account_id: string;
-            /**
-             * Format: int64
-             * @description When the access token stops working, seconds since the Unix
-             *     epoch.
-             */
-            expires_at_unix: number;
-            /** @description The `ChatGPT` id token, a JWT naming the account. */
-            id_token: string;
-            /** @enum {string} */
-            kind: "codex_oauth";
-            /** @description Redeemed for a new set once the access token is near its end. */
             refresh_token: string;
         } | {
             /**
@@ -6468,7 +6380,7 @@ export interface components {
          * @description Answer of `GET /v1/providers/{azure|gcp}/oauth/{attempt_id}`.
          *
          *     Two states rather than one nullable body, for the reason
-         *     [`CodexOauthPending`](crate::CodexOauthPending) is its own answer: a poll
+         *     [`ModelOauthPending`](crate::ModelOauthPending) is its own answer: a poll
          *     that found nothing is a perfectly good `200` that says so, and the page
          *     asks again.
          */
@@ -8582,6 +8494,7 @@ export interface operations {
                          * @description When it was linked, seconds since the Unix epoch.
                          */
                         linked_at_unix: number;
+                        model_account_id?: null | components["schemas"]["Uuid"];
                         /**
                          * @description The models a session on this account may run on.
                          *
@@ -8664,6 +8577,7 @@ export interface operations {
                          * @description When it was linked, seconds since the Unix epoch.
                          */
                         linked_at_unix: number;
+                        model_account_id?: null | components["schemas"]["Uuid"];
                         /**
                          * @description The models a session on this account may run on.
                          *
@@ -8741,6 +8655,7 @@ export interface operations {
                          * @description When it was linked, seconds since the Unix epoch.
                          */
                         linked_at_unix: number;
+                        model_account_id?: null | components["schemas"]["Uuid"];
                         /**
                          * @description The models a session on this account may run on.
                          *
@@ -8796,121 +8711,6 @@ export interface operations {
             };
         };
     };
-    "flyco_api::codex_oauth::start": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        /** @description Names the device authorization this sign-in is polled against. */
-                        attempt_id: components["schemas"]["Uuid"];
-                        /**
-                         * Format: int64
-                         * @description How long to wait between polls, as `OpenAI` states it.
-                         */
-                        interval_seconds: number;
-                        /**
-                         * @description The one-time code the user types at
-                         *     [`verification_url`](Self::verification_url).
-                         */
-                        user_code: string;
-                        /**
-                         * @description Where the user approves the code, which is
-                         *     `https://auth.openai.com/codex/device`.
-                         */
-                        verification_url: string;
-                    };
-                };
-            };
-        };
-    };
-    "flyco_api::codex_oauth::poll": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                attempt_id: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Nobody has approved the code yet; ask again after `interval_seconds`. */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        /** @enum {string} */
-                        state: "pending";
-                    };
-                };
-            };
-            /** @description The resource that was created. */
-            201: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        /**
-                         * Format: int64
-                         * @description When the stored credential expires, when the vendor states a
-                         *     lifetime.
-                         */
-                        expires_at_unix?: number | null;
-                        /** @description Which harness this account drives. */
-                        harness: components["schemas"]["HarnessKind"];
-                        /** @description Identifier. */
-                        id: components["schemas"]["Uuid"];
-                        /**
-                         * @description Account name as the vendor reports it, so the user can tell two
-                         *     linked accounts apart.
-                         */
-                        label: string;
-                        /**
-                         * Format: int64
-                         * @description When it was linked, seconds since the Unix epoch.
-                         */
-                        linked_at_unix: number;
-                        /**
-                         * @description The models a session on this account may run on.
-                         *
-                         *     What the account's last session reported its harness offers, and
-                         *     [`builtin_models`] until one has. Carried on the account rather than
-                         *     asked for separately because the composer picks a model *while*
-                         *     choosing which account to open the session on, and a second request
-                         *     per account would be a picker that renders after the form it belongs
-                         *     to.
-                         */
-                        models: components["schemas"]["ModelOption"][];
-                        /**
-                         * @description How much of this account's plan is spent, read from the vendor
-                         *     while answering this request.
-                         *
-                         *     Carried on the account for the same reason [`Self::models`] is —
-                         *     Settings reads the account and nothing else — and it is what the
-                         *     settings row draws its bars from. Never a stored reading: a plan
-                         *     moves whether or not flyco is watching, so anything but a live one
-                         *     is a number that was true once and is drawn as if it were true now.
-                         */
-                        usage: components["schemas"]["PlanUsage"];
-                    };
-                };
-            };
-        };
-    };
     "flyco_api::devin_oauth::complete": {
         parameters: {
             query?: never;
@@ -8960,6 +8760,7 @@ export interface operations {
                          * @description When it was linked, seconds since the Unix epoch.
                          */
                         linked_at_unix: number;
+                        model_account_id?: null | components["schemas"]["Uuid"];
                         /**
                          * @description The models a session on this account may run on.
                          *

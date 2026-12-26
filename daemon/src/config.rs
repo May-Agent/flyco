@@ -418,6 +418,40 @@ pub struct AcpConfig {
     /// bridge to.
     #[serde(default)]
     pub tui: Option<AcpTui>,
+    /// The managed `ChatGPT` material the daemon writes `auth.json` from
+    /// and guards its session-local renewal with. `Some` only when Codex
+    /// runs on a `ChatGPT` grant the control plane renews — the vendor's
+    /// refresh token never appears here, only the identity set and the
+    /// grant version.
+    #[serde(default)]
+    pub managed_chatgpt: Option<ManagedChatGpt>,
+}
+
+/// The `[acp.managed_chatgpt]` table: the identity set and grant version a
+/// managed `ChatGPT` session is provisioned with, as the provider renders
+/// it. See [`flyco_provider::flycod::ManagedChatGpt`].
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ManagedChatGpt {
+    /// The id token Codex sends as `OpenAI-Id-Token`.
+    pub id_token: String,
+    /// The bearer token the managed renewal currently serves.
+    pub access_token: String,
+    /// `chatgpt_account_id`, the workspace the grant belongs to.
+    pub account_id: String,
+    /// Names the grant this set was issued from — the token hash the
+    /// model-access lease returns it under.
+    pub version: String,
+}
+
+impl core::fmt::Debug for ManagedChatGpt {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        // Every field but the workspace is a credential; only the
+        // account id is safe to print.
+        f.debug_struct("ManagedChatGpt")
+            .field("account_id", &self.account_id)
+            .finish_non_exhaustive()
+    }
 }
 
 impl core::fmt::Debug for AcpConfig {
@@ -446,6 +480,7 @@ impl core::fmt::Debug for AcpConfig {
             .field("modes", &self.modes)
             .field("methods", &self.methods)
             .field("tui", &self.tui.is_some())
+            .field("managed_chatgpt", &self.managed_chatgpt.is_some())
             .finish()
     }
 }

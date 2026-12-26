@@ -12,7 +12,7 @@
  * All of it lives here rather than in the component, so it can be asserted
  * without a timer: the component owns the `setTimeout` and the fetch, and
  * asks this module what state it is in and how long to wait. This mirrors
- * `src/lib/codexDevice.ts`, which is the same shape of problem.
+ * `src/lib/modelDevice.ts`, which is the same shape of problem.
  */
 import type { EnrollmentToken, HostView } from "../api/client";
 import { ApiProblem, type Problem } from "../api/problem";

@@ -49,12 +49,11 @@ use crate::rooms::{HostRooms, Rooms, UserStreams};
 use crate::turnstile::TurnstileClient;
 use crate::vendors::Vendors;
 use crate::{
-    agents_md, api_keys, approvals, claude_oauth, cli, codespaces, codex_oauth, daemon_tokens,
-    devin_oauth, env, handoffs, harness_accounts, hosts, idempotency, machines, marketplaces, mcp,
-    mcp_catalog, memory, model_accounts, oauth, observations, problem, provider_accounts,
-    provider_oauth, provisioning, push, relay, releases, repos, responses, session_repos, sessions,
-    skill_catalog, skills, storage_quota, transcripts, turns, usage_limits, users, webhooks,
-    workdirs,
+    agents_md, api_keys, approvals, claude_oauth, cli, codespaces, daemon_tokens, devin_oauth, env,
+    handoffs, harness_accounts, hosts, idempotency, machines, marketplaces, mcp, mcp_catalog,
+    memory, model_accounts, oauth, observations, problem, provider_accounts, provider_oauth,
+    provisioning, push, relay, releases, repos, responses, session_repos, sessions, skill_catalog,
+    skills, storage_quota, transcripts, turns, usage_limits, users, webhooks, workdirs,
 };
 use flyco_core::wire::EventPage;
 
@@ -4058,7 +4057,6 @@ fn authenticated_routes() -> Vec<RouteNode> {
     nodes.extend(agents_md::routes());
     nodes.extend(claude_oauth::routes());
     nodes.extend(cli::routes());
-    nodes.extend(codex_oauth::routes());
     nodes.extend(devin_oauth::routes());
     nodes.extend(harness_accounts::routes());
     nodes.extend(hosts::routes());

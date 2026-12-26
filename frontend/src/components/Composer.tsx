@@ -316,14 +316,21 @@ export default function Composer(props: ComposerProps) {
       undefined,
   );
 
-  /** The model subscriptions that can drive the chosen agent. */
+  /**
+   * The model subscriptions that can drive the chosen agent — minus the
+   * one the agent's own row already projects. A projected Codex row *is*
+   * its ChatGPT account: listing the account again as a separate source
+   * would offer the same grant twice, and the native pick keeps the
+   * direct path.
+   */
   const compatibleAccounts = createMemo(() =>
     readiness
       .models()
       .filter(
         (account) =>
           account.models.length > 0 &&
-          account.harnesses.some((kind) => kind === harness()),
+          account.harnesses.some((kind) => kind === harness()) &&
+          account.id !== nativeAccount()?.model_account_id,
       ),
   );
 
@@ -349,11 +356,30 @@ export default function Composer(props: ComposerProps) {
     return compatibleAccounts().find((account) => account.id === picked) ?? "missing";
   });
 
-  /** The models the chosen source offers — the account's catalog only. */
+  /**
+   * The shared subscription a projected native row references — its
+   * catalog can know models the agent's own list has not caught up to.
+   */
+  const projected = createMemo(() =>
+    readiness
+      .models()
+      .find((account) => account.id === nativeAccount()?.model_account_id),
+  );
+
+  /**
+   * The models the chosen source offers — the account's catalog, or for
+   * a native source the agent's list plus whatever only the projected
+   * ChatGPT catalog knows. Extras join non-default so the native list's
+   * own default keeps its place.
+   */
   const models = createMemo(() => {
     const where = resolved();
     if (where === "native") {
-      return nativeAccount()?.models ?? [];
+      const native = nativeAccount()?.models ?? [];
+      const extras = (projected()?.models ?? [])
+        .filter((extra) => !native.some((model) => model.id === extra.id))
+        .map((extra) => ({ ...extra, is_default: false }));
+      return [...native, ...extras];
     }
     return typeof where === "object" ? where.models : [];
   });
@@ -507,12 +533,20 @@ export default function Composer(props: ComposerProps) {
       const entry = chosen();
       const account = entry?.account;
       const chosenModel = model();
+      // A native pick on a model only the projected catalog knows is a
+      // gateway pick in disguise — the session bills the subscription.
+      const billing =
+        where === "native" &&
+        chosenModel !== null &&
+        !(nativeAccount()?.models ?? []).some((model) => model.id === chosenModel.model)
+          ? projected()
+          : where;
       await props.onSend({
         prompt: prompt().trim(),
         repos: picked,
         ...(chosenModel === null ? {} : { model: chosenModel }),
         harness: harness(),
-        ...(typeof where === "object" ? { modelAccountId: where.id } : {}),
+        ...(typeof billing === "object" ? { modelAccountId: billing.id } : {}),
         budgetLimitDollars: budget(),
         // An explicit machine is only sent when the user picked one: that
         // is what makes the session's `machine_origin` say `user`.
@@ -714,10 +748,11 @@ function HarnessChip(props: {
  * Where the agent's credential comes from — native, or a model account.
  *
  * One compact chip beside the agent: its label is the account's vendor
- * when a subscription is bound and `Agent account` for the native
- * credential, and the popover rows are native (only when the agent is
- * linked), then every compatible subscription. A gateway agent has no
- * native row at all — there is nothing native to point at.
+ * when a subscription is bound, `ChatGPT` when the native credential is a
+ * ChatGPT grant projected over the agent, and `Agent account` for a
+ * credential of the agent's own. The popover rows are native (only when
+ * the agent is linked), then every compatible subscription. A gateway
+ * agent has no native row at all — there is nothing native to point at.
  */
 function SourceChip(props: {
   harness: HarnessKind;
@@ -726,10 +761,12 @@ function SourceChip(props: {
   compatible: ModelAccountView[];
   onChoose: (source: string | null | undefined) => void;
 }) {
+  const nativeLabel = () =>
+    props.native?.model_account_id != null ? "ChatGPT" : "Agent account";
   const label = () => {
     const where = props.where;
     if (where === "native") {
-      return "Agent account";
+      return nativeLabel();
     }
     if (where === "missing" || where === "none") {
       return "Model account";
@@ -769,7 +806,8 @@ function SourceChip(props: {
                   }}
                 >
                   <Logomark mark={HARNESS_MARK[props.harness]} size={13} />
-                  Agent account
+                  <span>{nativeLabel()}</span>
+                  <span class={styles.optionMeta}>{props.native?.label}</span>
                   <Show when={props.where === "native"}>
                     <Check size={13} aria-hidden="true" />
                   </Show>

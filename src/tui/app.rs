@@ -279,8 +279,12 @@ pub(crate) enum BgResult {
     InactiveSessions(Outcome<Vec<SessionSummary>>),
     ModelsLoaded {
         harness: HarnessKind,
+        /// The session the request was made for — an answer that arrives
+        /// after a switch is stale and is dropped, not applied.
+        session: Option<SessionId>,
         query: String,
-        result: Outcome<Vec<HarnessAccountView>>,
+        harness_accounts: Outcome<Vec<HarnessAccountView>>,
+        model_accounts: Outcome<Vec<ModelAccountView>>,
     },
     ReposLoaded {
         query: String,
@@ -714,65 +718,83 @@ async fn handle_bg_result<'a>(
         }
         BgResult::ModelsLoaded {
             harness,
+            session,
             query,
-            result,
+            harness_accounts,
+            model_accounts,
         } => {
             app.busy_label = None;
-            match result {
-                Ok(accounts) => {
-                    app.harness_accounts = accounts;
-                    let models = models_for_harness(&app.harness_accounts, harness);
-                    let mut entries = model_entries(&models, None, None);
-                    // Gateway picks: every model a linked ChatGPT/Grok account
-                    // offers this harness, billed to that subscription rather
-                    // than the harness's own credential.
-                    if let Some(gateway) = flyco_core::GatewayHarness::for_harness(harness) {
-                        for account in app
-                            .model_accounts
-                            .iter()
-                            .filter(|a| a.harnesses.contains(&gateway))
-                        {
-                            let product = match account.provider {
-                                flyco_core::ModelProvider::OpenAi => "CHATGPT",
-                                flyco_core::ModelProvider::Xai => "GROK",
-                            };
-                            entries.extend(
-                                model_entries(&account.models, Some(account.id), Some(product))
-                                    .into_iter()
-                                    .map(|mut entry| {
-                                        entry.search_extra =
-                                            format!("{} {}", entry.search_extra, account.label);
-                                        entry
-                                    }),
-                            );
-                        }
-                    }
-                    // A live session's backing is fixed at creation: on a
-                    // native credential only native picks can apply, on a
-                    // model account only that account's.
-                    if let Some(session) = &app.session {
-                        match session.model_account {
-                            Some(id) => entries.retain(|e| e.value.account == Some(id)),
-                            None => entries.retain(|e| e.value.account.is_none()),
-                        }
-                    }
-                    if !query.is_empty()
-                        && let Some(exact) = entries
-                            .iter()
-                            .find(|e| e.value.model.eq_ignore_ascii_case(&query))
-                    {
-                        apply_model_selection(api, app, exact.value.clone(), bg_tx);
-                        return;
-                    }
-                    app.overlay = Some(Overlay::Models(Picker::new(
-                        format!("Models — {}", harness_label(harness)),
-                        entries,
-                        &query,
-                        "No models advertised for this harness",
-                    )));
-                }
-                Err(error) => app.push_error(error.text),
+            // The answer belongs to what was on screen when it was
+            // asked — a switch since makes it stale, never applied.
+            if app.session.as_ref().map(|s| s.id) != session || app.active_harness() != harness {
+                return;
             }
+            // Either list failing is a failed load: applying one side
+            // would pick against the other's stale cache.
+            let (harness_accounts, model_accounts) = match (harness_accounts, model_accounts) {
+                (Ok(harness_accounts), Ok(model_accounts)) => (harness_accounts, model_accounts),
+                (Err(error), _) | (_, Err(error)) => {
+                    app.push_error(error.text);
+                    return;
+                }
+            };
+            app.harness_accounts = harness_accounts;
+            app.model_accounts = model_accounts;
+            let mut entries =
+                model_picker_entries(&app.harness_accounts, &app.model_accounts, harness);
+            // A live session's backing is fixed at creation: on a native
+            // credential only native picks can apply, on a model account
+            // only that account's.
+            if let Some(session) = &app.session {
+                match session.model_account {
+                    Some(id) => entries.retain(|e| e.value.account == Some(id)),
+                    None => entries.retain(|e| e.value.account.is_none()),
+                }
+            }
+            // A model two credentials serve names which is which — the
+            // credential reads first, ahead of the model's own line, so
+            // dual ChatGPT grants and a native projection are told apart
+            // at a glance.
+            let mut counts = std::collections::HashMap::<String, usize>::new();
+            for entry in &entries {
+                *counts.entry(entry.primary.clone()).or_insert(0) += 1;
+            }
+            for entry in &mut entries {
+                if counts.get(&entry.primary).is_some_and(|count| *count > 1) {
+                    let via = if let Some(id) = entry.value.account {
+                        app.model_accounts.iter().find(|a| a.id == id).map_or_else(
+                            || "gateway".to_owned(),
+                            |a| format!("gateway: {}", a.label),
+                        )
+                    } else {
+                        let label = app
+                            .harness_accounts
+                            .iter()
+                            .find(|a| a.harness == harness)
+                            .map_or_default(|a| a.label.as_str());
+                        format!("native: {label}")
+                    };
+                    entry.secondary = format!("{via} — {}", entry.secondary);
+                }
+            }
+            // An exact match applies itself, one match alone — two
+            // credentials serving the model is a pick to show, not a
+            // guess to take.
+            if !query.is_empty() {
+                let mut matches = entries
+                    .iter()
+                    .filter(|e| e.value.model.eq_ignore_ascii_case(&query));
+                if let (Some(exact), None) = (matches.next(), matches.next()) {
+                    apply_model_selection(api, app, exact.value.clone(), bg_tx);
+                    return;
+                }
+            }
+            app.overlay = Some(Overlay::Models(Picker::new(
+                format!("Models — {}", harness_label(harness)),
+                entries,
+                &query,
+                "No models advertised for this harness",
+            )));
         }
         BgResult::ReposLoaded { query, result } => {
             app.busy_label = None;
@@ -929,7 +951,11 @@ async fn handle_bg_result<'a>(
         }
         BgResult::LaunchRefused { reason, prompt } => {
             app.busy_label = None;
-            app.composer.set_text(prompt);
+            // Whatever is in the composer now is a newer draft than the
+            // refused prompt — never restore over it.
+            if app.composer.is_empty() {
+                app.composer.set_text(prompt);
+            }
             app.push_warning(reason);
         }
         BgResult::AttachFailed(error) => {
@@ -1717,19 +1743,36 @@ fn trigger_model_picker(
     query: &str,
     bg_tx: &mpsc::UnboundedSender<BgResult>,
 ) {
+    // A session running on a model account is fixed at creation — the
+    // API refuses the PATCH, so warn rather than offer a pick it will
+    // reject.
+    if app
+        .session
+        .as_ref()
+        .is_some_and(|s| s.model_account.is_some())
+    {
+        app.push_warning("This session's model is fixed. Use /new to choose another model.");
+        return;
+    }
     let harness = app.active_harness();
+    let session = app.session.as_ref().map(|s| s.id);
     app.busy_label = Some("loading models…".to_owned());
     let api = api.clone();
     let tx = bg_tx.clone();
     let query = query.trim().to_owned();
     tokio::spawn(async move {
-        let result = api
-            .get::<Vec<HarnessAccountView>>("/v1/harness-accounts")
-            .await;
+        // Both lists, fresh — a link finished since the startup cache
+        // fills either side of the picker.
+        let (harness_accounts, model_accounts) = tokio::join!(
+            api.get::<Vec<HarnessAccountView>>("/v1/harness-accounts"),
+            api.get::<Vec<ModelAccountView>>("/v1/model-accounts"),
+        );
         let _ = tx.send(BgResult::ModelsLoaded {
             harness,
+            session,
             query,
-            result,
+            harness_accounts,
+            model_accounts,
         });
     });
 }
@@ -1763,7 +1806,9 @@ fn trigger_provider_switch(
         .into_iter()
         .map(|(harness, display)| {
             let linked = app.harness_accounts.iter().find(|a| a.harness == harness);
-            let badge = if linked.is_some() {
+            let badge = if linked.is_some_and(|a| a.model_account_id.is_some()) {
+                "CHATGPT".to_owned()
+            } else if linked.is_some() {
                 "LINKED".to_owned()
             } else {
                 "UNLINKED".to_owned()
@@ -1958,38 +2003,32 @@ fn create_session_from_lobby(
         harness_label(lobby.harness)
     ));
     tokio::spawn(async move {
-        // A launch whose inference has nothing to bill is a provisioning
-        // failure two minutes later: the harness's own credential, or a
-        // model account the pick named. Read live rather than trusted from
-        // the startup cache — an account linked in the web app since must
-        // count, and one unlinked since must not.
-        if lobby.model_account_id.is_none()
-            && let Ok(accounts) = api
+        // Native credentials may have changed in the web app since startup.
+        // A gateway selection is validated against its own account on create.
+        if lobby.model_account_id.is_none() {
+            let accounts = api
                 .get::<Vec<HarnessAccountView>>("/v1/harness-accounts")
-                .await
-            && !accounts.iter().any(|a| a.harness == lobby.harness)
-        {
-            let label = harness_label(lobby.harness).to_owned();
-            let slug = match lobby.harness {
-                HarnessKind::ClaudeCode => "claude",
-                HarnessKind::Codex => "codex",
-                HarnessKind::Devin => "devin",
-                HarnessKind::Antigravity => "agy",
-                HarnessKind::Pi | HarnessKind::May => "",
-            };
-            let gateway_hint = match lobby.harness {
-                HarnessKind::ClaudeCode | HarnessKind::Codex => {
-                    ", or pick a ChatGPT/Grok model in /model"
+                .await;
+            let refusal = match accounts {
+                Err(error) => Some(error.text),
+                Ok(rows) if rows.iter().any(|row| row.harness == lobby.harness) => None,
+                Ok(_) => {
+                    let action = match lobby.harness {
+                        HarnessKind::ClaudeCode => "use /link claude or choose a model in /model",
+                        HarnessKind::Codex => "use /link chatgpt or choose a model in /model",
+                        HarnessKind::Devin => "use /link devin",
+                        HarnessKind::Antigravity => "use /link agy",
+                        HarnessKind::Pi | HarnessKind::May => {
+                            "choose a ChatGPT or Grok model in /model"
+                        }
+                    };
+                    Some(format!("{}: {action}", harness_label(lobby.harness)))
                 }
-                _ => "",
             };
-            let _ = tx.send(BgResult::LaunchRefused {
-                reason: format!(
-                    "{label} is not linked — link it with `/link {slug}`{gateway_hint}"
-                ),
-                prompt,
-            });
-            return;
+            if let Some(reason) = refusal {
+                let _ = tx.send(BgResult::LaunchRefused { reason, prompt });
+                return;
+            }
         }
         let request = CreateSession {
             prompt,
@@ -2093,6 +2132,40 @@ fn apply_provider_selection(
         }
     }
     let models = models_for_harness(&app.harness_accounts, harness);
+    // A `ChatGPT` pick that names the account Codex's own row projects
+    // is the same grant either way — switching to Codex normalizes it to
+    // the native pick, as long as the model the pick carried is one the
+    // native catalog also serves.
+    if harness == HarnessKind::Codex
+        && let Some(account_id) = app.lobby.model_account_id
+    {
+        let projected = app
+            .harness_accounts
+            .iter()
+            .find(|a| a.harness == harness)
+            .and_then(|a| a.model_account_id);
+        if projected == Some(account_id)
+            && app
+                .lobby
+                .model
+                .as_ref()
+                .is_none_or(|choice| models.iter().any(|m| m.id == choice.model))
+        {
+            app.lobby.model_account_id = None;
+        }
+    }
+    // A native pick belongs to the harness it was made for: switching
+    // leaves a model the new harness cannot run behind rather than
+    // carrying it.
+    if app.lobby.model_account_id.is_none()
+        && app
+            .lobby
+            .model
+            .as_ref()
+            .is_some_and(|choice| !models.iter().any(|m| m.id == choice.model))
+    {
+        app.lobby.model = None;
+    }
     if app.lobby.model.is_none() {
         app.lobby.model = (!models.is_empty()).then(|| ModelChoice::default_of(&models));
     }
@@ -2277,6 +2350,54 @@ fn model_entries(
         .collect()
 }
 
+/// The `/model` entries for `harness`: its own credential's models first,
+/// then every compatible model account's — minus the account the harness
+/// row already projects. A projected Codex row *is* that model account:
+/// listing it again under the gateway section would offer the same grant
+/// twice, and the native pick keeps the direct path.
+fn model_picker_entries(
+    harness_accounts: &[HarnessAccountView],
+    model_accounts: &[ModelAccountView],
+    harness: HarnessKind,
+) -> Vec<PickerEntry<ModelSelection>> {
+    let projected = harness_accounts
+        .iter()
+        .find(|a| a.harness == harness)
+        .and_then(|a| a.model_account_id);
+    let models = models_for_harness(harness_accounts, harness);
+    let mut entries = model_entries(&models, None, projected.map(|_| "CHATGPT"));
+    // Gateway picks: every model a linked ChatGPT/Grok account offers this
+    // harness, billed to that subscription rather than the harness's own
+    // credential. The projected account's rows are filtered per model, not
+    // per account: a model only its catalog knows — newer than the
+    // native row's — is still a pick; a model both offer is the native
+    // row alone, the same grant never listed twice.
+    if let Some(gateway) = flyco_core::GatewayHarness::for_harness(harness) {
+        for account in model_accounts
+            .iter()
+            .filter(|a| a.harnesses.contains(&gateway))
+        {
+            let product = match account.provider {
+                flyco_core::ModelProvider::OpenAi => "CHATGPT",
+                flyco_core::ModelProvider::Xai => "GROK",
+            };
+            entries.extend(
+                model_entries(&account.models, Some(account.id), Some(product))
+                    .into_iter()
+                    .filter(|entry| {
+                        Some(account.id) != projected
+                            || !models.iter().any(|m| m.id == entry.value.model)
+                    })
+                    .map(|mut entry| {
+                        entry.search_extra = format!("{} {}", entry.search_extra, account.label);
+                        entry
+                    }),
+            );
+        }
+    }
+    entries
+}
+
 fn models_for_harness(accounts: &[HarnessAccountView], harness: HarnessKind) -> Vec<ModelOption> {
     if let Some(account) = accounts.iter().find(|a| a.harness == harness)
         && !account.models.is_empty()
@@ -2337,5 +2458,137 @@ fn format_secs_age(secs: u64) -> String {
         format!("{}h ago", secs / 3600)
     } else {
         format!("{}d ago", secs / 86_400)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use flyco_core::{GatewayHarness, ModelAccountId, ModelProvider, PlanUsage};
+
+    use super::*;
+
+    fn option(id: &str) -> ModelOption {
+        ModelOption {
+            id: id.to_owned(),
+            label: id.to_owned(),
+            description: String::new(),
+            is_default: false,
+            efforts: Vec::new(),
+            default_effort: None,
+        }
+    }
+
+    fn codex_account(model_account_id: Option<ModelAccountId>) -> HarnessAccountView {
+        HarnessAccountView {
+            id: flyco_core::HarnessAccountId::generate(),
+            harness: HarnessKind::Codex,
+            label: "codex".to_owned(),
+            linked_at_unix: 1,
+            expires_at_unix: None,
+            model_account_id,
+            models: vec![option("gpt-5.3-codex")],
+            usage: PlanUsage::Unmetered,
+        }
+    }
+
+    fn model_account(provider: ModelProvider, models: Vec<ModelOption>) -> ModelAccountView {
+        ModelAccountView {
+            id: ModelAccountId::generate(),
+            provider,
+            label: "account".to_owned(),
+            linked_at_unix: 1,
+            expires_at_unix: 9,
+            models,
+            harnesses: GatewayHarness::ALL.to_vec(),
+        }
+    }
+
+    #[test]
+    fn one_chatgpt_target_is_the_whole_codex_sign_in() {
+        // The picker offers `ChatGPT` once: no `codex` target, and the
+        // argument does not alias one back in.
+        assert_eq!(
+            LinkTarget::ALL
+                .iter()
+                .filter(|target| **target == LinkTarget::ChatGpt)
+                .count(),
+            1
+        );
+        assert!(
+            !LinkTarget::ALL
+                .iter()
+                .any(|target| target.slug() == "codex")
+        );
+        assert_eq!(LinkTarget::parse("chatgpt"), Some(LinkTarget::ChatGpt));
+        assert_eq!(LinkTarget::parse("codex"), None);
+    }
+
+    #[test]
+    fn a_projected_account_adds_only_the_models_its_catalog_alone_has() {
+        // The projected grant's catalog knows a model the native row does
+        // not: the gateway-only model is still a pick, billed to the
+        // account, while the model both offer stays the native row alone.
+        let grant = model_account(
+            ModelProvider::OpenAi,
+            vec![option("gpt-5.3-codex"), option("gpt-5.4-pro")],
+        );
+        let grant_id = grant.id;
+        let entries = model_picker_entries(
+            &[codex_account(Some(grant.id))],
+            &[grant],
+            HarnessKind::Codex,
+        );
+
+        let shared: Vec<_> = entries
+            .iter()
+            .filter(|entry| entry.primary == "gpt-5.3-codex")
+            .collect();
+        assert_eq!(shared.len(), 1);
+        assert_eq!(shared[0].value.account, None);
+
+        let extra: Vec<_> = entries
+            .iter()
+            .filter(|entry| entry.primary == "gpt-5.4-pro")
+            .collect();
+        assert_eq!(extra.len(), 1);
+        assert_eq!(extra[0].value.account, Some(grant_id));
+    }
+
+    #[test]
+    fn a_projected_codex_row_is_not_offered_twice() {
+        let grant = model_account(ModelProvider::OpenAi, vec![option("gpt-5.3-codex")]);
+        let entries = model_picker_entries(
+            &[codex_account(Some(grant.id))],
+            &[grant],
+            HarnessKind::Codex,
+        );
+        // One entry for the grant: the native pick, badged CHATGPT — the
+        // gateway section does not list the same account again.
+        let chatgpt: Vec<_> = entries
+            .iter()
+            .filter(|entry| entry.primary == "gpt-5.3-codex")
+            .collect();
+        assert_eq!(chatgpt.len(), 1);
+        assert_eq!(chatgpt[0].badge, "CHATGPT");
+        assert_eq!(chatgpt[0].value.account, None);
+    }
+
+    #[test]
+    fn an_explicit_key_plus_a_grant_keeps_both_picks() {
+        // A Codex row holding its own API key projects nothing, so the
+        // grant still appears under the gateway picks.
+        let grant = model_account(ModelProvider::OpenAi, vec![option("gpt-5.3-codex")]);
+        let entries = model_picker_entries(&[codex_account(None)], &[grant], HarnessKind::Codex);
+        assert_eq!(entries.len(), 2);
+        assert!(
+            entries
+                .iter()
+                .any(|entry| entry.value.account.is_none() && entry.badge != "CHATGPT")
+        );
+        assert!(
+            entries
+                .iter()
+                .any(|entry| entry.value.account.is_some() && entry.badge == "CHATGPT")
+        );
     }
 }
