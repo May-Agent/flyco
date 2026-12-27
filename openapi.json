@@ -15826,7 +15826,7 @@
       },
       "MayClone": {
         "type": "object",
-        "description": "A repository clone in the session's registry — its `source` is the\nremote with credentials stripped (userinfo, query and fragment are\nnever carried); a source that cannot be represented safely is\nwithheld rather than exposed.",
+        "description": "A repository clone in the session's registry.\n\nIts `source` is the remote with credentials stripped — userinfo,\nquery and fragment are never carried; a source that cannot be\nrepresented safely is withheld rather than exposed.",
         "required": [
           "source",
           "path",
@@ -16051,7 +16051,7 @@
       },
       "MayJobTarget": {
         "type": "object",
-        "description": "A job a client may read or stop: the pid plus the identity the daemon\nminted for the row it showed — `SHA-256` hex of the row's immutable\nfields bound to the session and the open that listed it. A target\nminted by another session, another open, or a row that changed since\nnever passes, so a stale row can neither be read nor killed.",
+        "description": "A job a client may read or stop: the pid plus the row's identity.\n\nThe identity is the `SHA-256` hex of the row's immutable fields bound\nto the session and the open that listed it. A target minted by\nanother session, another open, or a row that changed since never\npasses, so a stale row can neither be read nor killed.",
         "required": [
           "pid",
           "identity"

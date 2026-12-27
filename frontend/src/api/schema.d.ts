@@ -5980,10 +5980,11 @@ export interface components {
          */
         MayCacheMissCause: "tools_changed" | "compaction" | "expired" | "agent_rebuilt" | "prefix_changed" | "model_switched" | "provider_dropped";
         /**
-         * @description A repository clone in the session's registry — its `source` is the
-         *     remote with credentials stripped (userinfo, query and fragment are
-         *     never carried); a source that cannot be represented safely is
-         *     withheld rather than exposed.
+         * @description A repository clone in the session's registry.
+         *
+         *     Its `source` is the remote with credentials stripped — userinfo,
+         *     query and fragment are never carried; a source that cannot be
+         *     represented safely is withheld rather than exposed.
          */
         MayClone: {
             /** @description Whether it is local to the machine rather than remote-tracked. */
@@ -6072,11 +6073,12 @@ export interface components {
             state: "killed";
         };
         /**
-         * @description A job a client may read or stop: the pid plus the identity the daemon
-         *     minted for the row it showed — `SHA-256` hex of the row's immutable
-         *     fields bound to the session and the open that listed it. A target
-         *     minted by another session, another open, or a row that changed since
-         *     never passes, so a stale row can neither be read nor killed.
+         * @description A job a client may read or stop: the pid plus the row's identity.
+         *
+         *     The identity is the `SHA-256` hex of the row's immutable fields bound
+         *     to the session and the open that listed it. A target minted by
+         *     another session, another open, or a row that changed since never
+         *     passes, so a stale row can neither be read nor killed.
          */
         MayJobTarget: {
             /** @description The row's bound identity, `SHA-256` hex — opaque to clients. */
