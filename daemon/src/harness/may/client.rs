@@ -10,6 +10,10 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use eventsource_stream::Eventsource as _;
+use flyco_core::may::{
+    MayCacheMiss, MayCacheMissCause, MayMissCause, MayModelUsage, MayUsage, MayWallSplit,
+};
+use flyco_core::money::Usd;
 use futures_util::StreamExt as _;
 use futures_util::stream::{Stream, TryStreamExt as _};
 use http_body_util::BodyExt as _;
@@ -27,8 +31,18 @@ use super::MayError;
 /// hold an unbounded buffer.
 const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 
+/// The bound on a context dump's text — the reply carrying it must fit
+/// the relay's 1 MiB frame, so the read stops well short of it.
+const MAX_DUMP_TEXT_BYTES: usize = 768 * 1024;
+
 /// One request's whole budget, connect included.
 const REQUEST_BUDGET: Duration = Duration::from_secs(15);
+
+/// The budget of a call that runs a generation on the session's model —
+/// `btw`, `progress`, `compact`. May bounds that work at 60s; the call
+/// gets the generation plus transport, and the room holding the user's
+/// request gives up first if this runs any longer.
+const GENERATION_BUDGET: Duration = Duration::from_secs(65);
 
 /// The host header the unix-socket router answers — it serves a loopback
 /// `Host` only.
@@ -56,8 +70,23 @@ impl MayClient {
     }
 
     /// One request/response pair: a fresh unix connection and `http1`
-    /// handshake per call.
+    /// handshake per call, under [`REQUEST_BUDGET`].
     async fn request(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<Bytes>,
+    ) -> Result<Response<hyper::body::Incoming>, MayError> {
+        tokio::time::timeout(REQUEST_BUDGET, self.request_open(method, path, body))
+            .await
+            .map_err(|_| MayError::TimedOut {
+                context: "the request",
+            })?
+    }
+
+    /// The request half of a call, with no deadline of its own — callers
+    /// set the clock (`request` for the default, `call` for the actions).
+    async fn request_open(
         &self,
         method: &str,
         path: &str,
@@ -102,12 +131,32 @@ impl MayClient {
                     source: std::io::Error::other(source),
                 })
         };
-        tokio::time::timeout(REQUEST_BUDGET, call)
-            .await
-            .map_err(|_| MayError::Daemon {
-                context: "the session's daemon took too long to answer",
-                source: std::io::Error::from(std::io::ErrorKind::TimedOut),
-            })?
+        call.await
+    }
+
+    /// One typed call under a single absolute deadline: connect, headers
+    /// and body share `budget`, so the room's own wait is the only clock
+    /// that bounds a generation.
+    async fn call<T: DeserializeOwned>(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<Bytes>,
+        budget: Duration,
+        context: &'static str,
+    ) -> Result<T, MayError> {
+        tokio::time::timeout(budget, async {
+            let response = self.request_open(method, path, body).await?;
+            let body =
+                bounded_body_inner(required(response, context)?, context, MAX_RESPONSE_BYTES)
+                    .await?;
+            serde_json::from_slice(&body).map_err(|source| MayError::Malformed {
+                context: "the daemon's answer did not parse",
+                source,
+            })
+        })
+        .await
+        .map_err(|_| MayError::TimedOut { context })?
     }
 
     /// `response` must be a success; the body is never read otherwise —
@@ -227,17 +276,14 @@ impl MayClient {
         Ok(())
     }
 
-    /// `POST /api/sessions/{id}/actions/compact`.
+    /// `POST /api/sessions/{id}/actions/compact` — no focus: the
+    /// focused call with `None` steers nothing.
     ///
     /// # Errors
     ///
     /// Returns [`MayError`] when the daemon refuses the compact.
     pub async fn compact(&self, id: &str) -> Result<(), MayError> {
-        let path = format!("/api/sessions/{id}/actions/compact");
-        let response = self
-            .request("POST", &path, Some(Bytes::from_static(b"{}")))
-            .await?;
-        let _ = bounded_body(required(response, "compact")?, "compact").await?;
+        self.compact_with_focus(id, None).await?;
         Ok(())
     }
 
@@ -249,9 +295,149 @@ impl MayClient {
     /// unparseably.
     pub async fn context_report(&self, id: &str) -> Result<ContextReport, MayError> {
         let path = format!("/api/sessions/{id}/context-report");
-        let response = self.request("GET", &path, None).await?;
-        self.json(required(response, "context report")?, "context report")
+        self.call("GET", &path, None, REQUEST_BUDGET, "context report")
             .await
+    }
+
+    /// `GET /api/sessions/{id}/outputs/preview?path=…` — the session's
+    /// `outputs/` file as text. The dump is a Markdown transcript, so the
+    /// answer is raw bytes rather than JSON; the bound keeps the relay
+    /// frame the reply must fit.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MayError`] when the daemon refuses, the file is not
+    /// text, or it outgrows [`MAX_DUMP_TEXT_BYTES`].
+    pub async fn output_preview(&self, id: &str, path: &str) -> Result<String, MayError> {
+        let encoded: String = url::form_urlencoded::byte_serialize(path.as_bytes()).collect();
+        let path = format!("/api/sessions/{id}/outputs/preview?path={encoded}");
+        tokio::time::timeout(REQUEST_BUDGET, async {
+            let response = self.request_open("GET", &path, None).await?;
+            let bytes = bounded_body_inner(
+                required(response, "output preview")?,
+                "output preview",
+                MAX_DUMP_TEXT_BYTES,
+            )
+            .await?;
+            String::from_utf8(bytes.to_vec())
+                .map_err(|_| MayError::Protocol("the context dump was not UTF-8 text".to_owned()))
+        })
+        .await
+        .map_err(|_| MayError::TimedOut {
+            context: "output preview",
+        })?
+    }
+
+    /// `GET /api/sessions/{id}/usage` — the provider-usage report, no
+    /// agent needed so it answers fast.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MayError`] when the daemon refuses or answers
+    /// unparseably.
+    pub async fn usage(&self, id: &str) -> Result<UsageReportResponse, MayError> {
+        let path = format!("/api/sessions/{id}/usage");
+        self.call("GET", &path, None, REQUEST_BUDGET, "usage").await
+    }
+
+    /// `POST /api/sessions/{id}/actions/btw` — the side question runs a
+    /// generation, so it gets [`GENERATION_BUDGET`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MayError`] when the daemon refuses or answers
+    /// unparseably.
+    pub async fn btw(&self, id: &str, question: &str) -> Result<BtwResponse, MayError> {
+        let body = serde_json::to_vec(&serde_json::json!({
+            "messages": [{"role": "user", "content": question}],
+        }))
+        .map_err(|error| MayError::Internal(error.to_string()))?;
+        let path = format!("/api/sessions/{id}/actions/btw");
+        self.call("POST", &path, Some(body.into()), GENERATION_BUDGET, "btw")
+            .await
+    }
+
+    /// `POST /api/sessions/{id}/actions/progress` — a generation under
+    /// [`GENERATION_BUDGET`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MayError`] when the daemon refuses or answers
+    /// unparseably.
+    pub async fn progress(&self, id: &str) -> Result<ProgressResponse, MayError> {
+        let path = format!("/api/sessions/{id}/actions/progress");
+        self.call(
+            "POST",
+            &path,
+            Some(Bytes::from_static(b"{}")),
+            GENERATION_BUDGET,
+            "progress",
+        )
+        .await
+    }
+
+    /// `POST /api/sessions/{id}/actions/recap` — only *starts* the
+    /// generation; the card itself arrives as a `session_recap` frame
+    /// on the event stream.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MayError`] when the daemon refuses (a turn is running)
+    /// or answers unparseably.
+    pub async fn recap(&self, id: &str) -> Result<RecapResponse, MayError> {
+        let path = format!("/api/sessions/{id}/actions/recap");
+        self.call(
+            "POST",
+            &path,
+            Some(Bytes::from_static(b"{}")),
+            REQUEST_BUDGET,
+            "recap",
+        )
+        .await
+    }
+
+    /// `POST /api/sessions/{id}/actions/context-dump` — writes the
+    /// assembled context to the session's outputs dir.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MayError`] when the daemon refuses or answers
+    /// unparseably.
+    pub async fn context_dump(&self, id: &str) -> Result<ContextDumpResponse, MayError> {
+        let path = format!("/api/sessions/{id}/actions/context-dump");
+        self.call(
+            "POST",
+            &path,
+            Some(Bytes::from_static(b"{}")),
+            REQUEST_BUDGET,
+            "context dump",
+        )
+        .await
+    }
+
+    /// `POST /api/sessions/{id}/actions/compact` with an optional focus —
+    /// waits on the agent's compaction, so [`GENERATION_BUDGET`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MayError`] when the daemon refuses (busy agent) or
+    /// answers unparseably.
+    pub async fn compact_with_focus(
+        &self,
+        id: &str,
+        focus: Option<&str>,
+    ) -> Result<CompactActionResponse, MayError> {
+        let body = serde_json::to_vec(&serde_json::json!({ "focus": focus }))
+            .map_err(|error| MayError::Internal(error.to_string()))?;
+        let path = format!("/api/sessions/{id}/actions/compact");
+        self.call(
+            "POST",
+            &path,
+            Some(body.into()),
+            GENERATION_BUDGET,
+            "compact",
+        )
+        .await
     }
 
     /// `POST /api/interactions/{id}` — the pending request's id and its
@@ -345,6 +531,256 @@ pub struct CreatedSession {
     pub id: String,
 }
 
+// ── The side-action answers (`/api/sessions/{id}/actions/*`, `usage`) ──
+//
+// camelCase, exactly as the May daemon serializes them; the wire form
+// the control plane carries is the snake_case `flyco_core::may` type
+// each maps to.
+
+/// `POST .../actions/btw` — the side answer.
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BtwResponse {
+    /// The answer.
+    pub answer: String,
+}
+
+/// `POST .../actions/progress` — May's `ProgressReport`.
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProgressResponse {
+    /// Items finished.
+    pub done: u32,
+    /// Items in all.
+    pub total: u32,
+    /// Finished work waiting only to land.
+    pub waiting_to_land: Vec<String>,
+    /// Work blocked on something other than the user.
+    pub waiting_on_other: Vec<String>,
+    /// Work nobody has started.
+    pub not_started: Vec<String>,
+    /// Work blocked on the user.
+    pub waiting_on_user: Vec<String>,
+}
+
+/// `POST .../actions/recap` — whether the generation started.
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecapResponse {
+    /// `false` on an empty session — nothing to recap.
+    pub started: bool,
+}
+
+/// `POST .../actions/context-dump` — where it was written.
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContextDumpResponse {
+    /// The file the dump landed in.
+    pub path: String,
+    /// Messages it holds.
+    pub message_count: u64,
+}
+
+/// `POST .../actions/compact` — the compaction's outcome.
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CompactActionResponse {
+    /// Whether anything was compacted.
+    pub compacted: bool,
+    /// Messages folded into the summary.
+    pub messages_compacted: u64,
+    /// Messages kept verbatim.
+    pub messages_remaining: u64,
+    /// The summary, when one was produced.
+    pub summary: Option<String>,
+}
+
+/// `GET .../usage` — May's `SessionUsageReport`, floats and all; the wire
+/// form converts costs to exact microdollars.
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageReportResponse {
+    /// Session the report covers.
+    pub session_id: String,
+    /// Sum of provider request wall times, milliseconds.
+    pub api_ms: u64,
+    /// Session age, milliseconds.
+    pub wall_ms: u64,
+    /// Where the wall clock went.
+    pub split: WallSplitResponse,
+    /// Total known cost in USD.
+    pub total_cost_usd: Option<f64>,
+    /// Per-model breakdown.
+    pub models: Vec<ModelUsageResponse>,
+    /// Cache misses by cause.
+    pub cache_miss_causes: Vec<MissCauseResponse>,
+    /// The newest misses.
+    pub recent_cache_misses: Vec<MissRowResponse>,
+}
+
+/// May's `WallClockSplit`.
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[expect(
+    clippy::struct_field_names,
+    reason = "the fields' names are May's own — the unit suffix is the API's"
+)]
+pub struct WallSplitResponse {
+    /// Provider requests in flight.
+    pub api_ms: u64,
+    /// Tool calls running.
+    pub tools_ms: u64,
+    /// Waiting on the user.
+    pub user_wait_ms: u64,
+    /// None of the above.
+    pub idle_ms: u64,
+}
+
+/// May's `ModelUsageRow`.
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelUsageResponse {
+    /// Model id as the provider reported it.
+    pub model: String,
+    /// Requests made.
+    pub requests: u64,
+    /// Input tokens.
+    pub prompt_tokens: u64,
+    /// Completion tokens.
+    pub completion_tokens: u64,
+    /// Input served from the provider cache.
+    pub cache_read_tokens: u64,
+    /// Written to the provider cache.
+    pub cache_write_tokens: u64,
+    /// Provider wall time, milliseconds.
+    pub api_ms: u64,
+    /// Requests that read less cache than the previous left.
+    pub cache_misses: u64,
+    /// Cached tokens those requests did not read.
+    pub cache_miss_tokens: u64,
+    /// Cost when the model's pricing is known.
+    pub cost_usd: Option<f64>,
+    /// Cache-refresh requests.
+    #[serde(default)]
+    pub keep_warm_requests: u64,
+}
+
+/// May's `CacheMissCauseRow`.
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MissCauseResponse {
+    /// The cause — the wire's own vocabulary already matches May's.
+    pub cause: MayCacheMissCause,
+    /// How many requests missed for it.
+    pub misses: u64,
+    /// Cached tokens they did not read.
+    pub missed_tokens: u64,
+}
+
+/// May's `CacheMissRow`.
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MissRowResponse {
+    /// When the request's usage arrived (ISO 8601).
+    pub timestamp: String,
+    /// Model targeted.
+    pub model: String,
+    /// The cause.
+    pub cause: MayCacheMissCause,
+    /// Cached tokens not read.
+    pub missed_tokens: u64,
+    /// Time since the previous request on its route, ms.
+    pub gap_ms: u64,
+    /// Kind of the first prefix block changed.
+    pub diverged_kind: Option<String>,
+    /// Its message index.
+    pub diverged_index: Option<u64>,
+}
+
+// ── The daemon's answers → the wire's core types ──
+
+/// float dollars → exact microdollars. A negative or NaN cost is a
+/// protocol fault — reported, never silently dropped.
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "guarded: only finite non-negative costs reach the saturating cast"
+)]
+#[expect(
+    clippy::cast_sign_loss,
+    reason = "guarded: only finite non-negative costs reach the cast"
+)]
+fn usd_of(usd: Option<f64>) -> Result<Option<Usd>, MayError> {
+    match usd {
+        None => Ok(None),
+        Some(value) if value.is_finite() && value >= 0.0 => {
+            Ok(Some(Usd::from_micros((value * 1_000_000.0).round() as u64)))
+        }
+        Some(_) => Err(MayError::Protocol(
+            "the session's daemon reported an invalid cost".to_owned(),
+        )),
+    }
+}
+
+impl TryFrom<UsageReportResponse> for MayUsage {
+    type Error = MayError;
+
+    fn try_from(r: UsageReportResponse) -> Result<Self, Self::Error> {
+        Ok(Self {
+            session_id: r.session_id,
+            api_ms: r.api_ms,
+            wall_ms: r.wall_ms,
+            split: MayWallSplit {
+                api_ms: r.split.api_ms,
+                tools_ms: r.split.tools_ms,
+                user_wait_ms: r.split.user_wait_ms,
+                idle_ms: r.split.idle_ms,
+            },
+            total_cost: usd_of(r.total_cost_usd)?,
+            models: r
+                .models
+                .into_iter()
+                .map(|m| {
+                    Ok(MayModelUsage {
+                        model: m.model,
+                        requests: m.requests,
+                        prompt_tokens: m.prompt_tokens,
+                        completion_tokens: m.completion_tokens,
+                        cache_read_tokens: m.cache_read_tokens,
+                        cache_write_tokens: m.cache_write_tokens,
+                        api_ms: m.api_ms,
+                        cache_misses: m.cache_misses,
+                        cache_miss_tokens: m.cache_miss_tokens,
+                        cost: usd_of(m.cost_usd)?,
+                        keep_warm_requests: m.keep_warm_requests,
+                    })
+                })
+                .collect::<Result<Vec<_>, MayError>>()?,
+            cache_miss_causes: r
+                .cache_miss_causes
+                .into_iter()
+                .map(|c| MayMissCause {
+                    cause: c.cause,
+                    misses: c.misses,
+                    missed_tokens: c.missed_tokens,
+                })
+                .collect(),
+            recent_cache_misses: r
+                .recent_cache_misses
+                .into_iter()
+                .map(|m| MayCacheMiss {
+                    timestamp: m.timestamp,
+                    model: m.model,
+                    cause: m.cause,
+                    missed_tokens: m.missed_tokens,
+                    gap_ms: m.gap_ms,
+                    diverged_kind: m.diverged_kind,
+                    diverged_index: m.diverged_index,
+                })
+                .collect(),
+        })
+    }
+}
+
 /// `GET /api/sessions/{id}` — the pieces the driver reads: the `?after=`
 /// cursor, the model for a sanity check, and the flat runtime snapshot
 /// pending waits live in.
@@ -410,19 +846,40 @@ fn required(
 
 /// Reads `response`'s body with [`MAX_RESPONSE_BYTES`] the whole way —
 /// a stream that outgrows it is a malformed answer, not a reason to hold
-/// an unbounded buffer.
+/// an unbounded buffer. The read itself carries no clock: the caller's
+/// own deadline bounds it (`request`/`call` for the callers that take a
+/// full response, this wrapper's [`REQUEST_BUDGET`] for the rest).
 async fn bounded_body(
     response: Response<hyper::body::Incoming>,
     context: &'static str,
 ) -> Result<Bytes, MayError> {
-    let limited = http_body_util::Limited::new(response.into_body(), MAX_RESPONSE_BYTES);
-    match tokio::time::timeout(REQUEST_BUDGET, limited.collect()).await {
-        Ok(Ok(collected)) => Ok(collected.to_bytes()),
-        Ok(Err(error)) => Err(MayError::Stream(format!(
-            "{context}: the daemon's answer could not be read ({error})"
-        ))),
-        Err(_) => Err(MayError::Stream(format!(
+    tokio::time::timeout(
+        REQUEST_BUDGET,
+        bounded_body_inner(response, context, MAX_RESPONSE_BYTES),
+    )
+    .await
+    .map_err(|_| {
+        MayError::Stream(format!(
             "{context}: the daemon's answer took too long to read"
-        ))),
-    }
+        ))
+    })?
+}
+
+/// [`bounded_body`] without a clock — inside an outer deadline like
+/// `call`'s, or bounded to `max` bytes rather than the full allowance.
+async fn bounded_body_inner(
+    response: Response<hyper::body::Incoming>,
+    context: &'static str,
+    max: usize,
+) -> Result<Bytes, MayError> {
+    let limited = http_body_util::Limited::new(response.into_body(), max);
+    limited
+        .collect()
+        .await
+        .map(http_body_util::Collected::to_bytes)
+        .map_err(|error| {
+            MayError::Stream(format!(
+                "{context}: the daemon's answer could not be read ({error})"
+            ))
+        })
 }

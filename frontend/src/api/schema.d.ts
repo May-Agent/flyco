@@ -2523,6 +2523,42 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/sessions/{id}/may": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Runs one typed May side action on the session.
+         * @description Runs one typed May side action on the session.
+         *
+         *     The verbs of May's own daemon — a side question (`btw`), the
+         *     remaining-work report (`progress`), the catch-up card (`recap`), the
+         *     provider usage report (`usage`), the context window's spend, a
+         *     context dump and a compaction — carried typed end to end rather than
+         *     proxied as raw JSON. The reply is addressed to this request alone: it
+         *     never enters the transcript, the event stream or any history — the
+         *     same addressed-request shape as the checkout's `workdir` route — and
+         *     `NoStore` keeps a bearer-authenticated answer out of any cache.
+         *
+         *     Cost per call: 1 D1 read (a two-column row, not the session's whole
+         *     detail), then 1 Durable Object call held open until the daemon
+         *     answers or the room's May deadline (~70 s, covering the model
+         *     generation May bounds at 60 s) passes; the object writes the command
+         *     and reply rows the queue carries. No KV, no R2, no outbound
+         *     subrequests.
+         */
+        post: operations["flyco_api::app::may_action"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/sessions/{id}/messages": {
         parameters: {
             query?: never;
@@ -4255,6 +4291,13 @@ export interface components {
             /** @enum {string} */
             type: "workdir_reply";
         } | {
+            /** @description The request this answers. */
+            id: components["schemas"]["Uuid"];
+            /** @description The action's result or its refusal. */
+            reply: components["schemas"]["MayReply"];
+            /** @enum {string} */
+            type: "may_reply";
+        } | {
             /** @description The sentence a panel shows beside it, when there is one. */
             detail?: string | null;
             /** @description The lifecycle state. */
@@ -5764,6 +5807,277 @@ export interface components {
             id?: null | components["schemas"]["Uuid"];
             /** @description The GitHub repository, `owner/name`. */
             repo: string;
+        };
+        /** @description One action a user runs on a May session, outside the conversation. */
+        MayAction: {
+            /** @enum {string} */
+            action: "btw";
+            /** @description The question, in the session's language. */
+            question: string;
+        } | {
+            /** @enum {string} */
+            action: "progress";
+        } | {
+            /** @enum {string} */
+            action: "recap";
+        } | {
+            /** @enum {string} */
+            action: "usage";
+        } | {
+            /** @enum {string} */
+            action: "context";
+        } | {
+            /** @enum {string} */
+            action: "context_dump";
+        } | {
+            /** @enum {string} */
+            action: "compact";
+            /** @description What the summary should keep in focus. */
+            focus?: string | null;
+        };
+        /** @description One recorded cache miss. */
+        MayCacheMiss: {
+            /** @description Why it missed. */
+            cause: components["schemas"]["MayCacheMissCause"];
+            /**
+             * Format: int64
+             * @description Message index of that block.
+             */
+            diverged_index?: number | null;
+            /**
+             * @description Kind of the first prefix block it changed — `tools` or a message
+             *     role.
+             */
+            diverged_kind?: string | null;
+            /**
+             * Format: int64
+             * @description Time since the previous request on its route, milliseconds.
+             */
+            gap_ms: number;
+            /**
+             * Format: int64
+             * @description Cached tokens it did not read.
+             */
+            missed_tokens: number;
+            /** @description Model the request targeted. */
+            model: string;
+            /** @description When the request's usage arrived (ISO 8601). */
+            timestamp: string;
+        };
+        /**
+         * @description Why a request read less from the prompt cache than its route had
+         *     cached — May's own cause vocabulary, snake-cased on its API.
+         * @enum {string}
+         */
+        MayCacheMissCause: "tools_changed" | "compaction" | "expired" | "agent_rebuilt" | "prefix_changed" | "model_switched" | "provider_dropped";
+        /** @description The cache misses of one cause inside a session. */
+        MayMissCause: {
+            /** @description Why those requests missed. */
+            cause: components["schemas"]["MayCacheMissCause"];
+            /**
+             * Format: int64
+             * @description Cached tokens they did not read.
+             */
+            missed_tokens: number;
+            /**
+             * Format: int64
+             * @description How many requests missed for it.
+             */
+            misses: number;
+        };
+        /** @description One model's aggregated usage inside a session. */
+        MayModelUsage: {
+            /**
+             * Format: int64
+             * @description Provider wall time across the requests, milliseconds.
+             */
+            api_ms: number;
+            /**
+             * Format: int64
+             * @description Cached tokens those requests did not read.
+             */
+            cache_miss_tokens: number;
+            /**
+             * Format: int64
+             * @description Requests that read less from the prompt cache than the model's
+             *     previous request had cached.
+             */
+            cache_misses: number;
+            /**
+             * Format: int64
+             * @description Input tokens served from the provider cache.
+             */
+            cache_read_tokens: number;
+            /**
+             * Format: int64
+             * @description Tokens written to the provider cache.
+             */
+            cache_write_tokens: number;
+            /**
+             * Format: int64
+             * @description Completion tokens.
+             */
+            completion_tokens: number;
+            cost?: null | components["schemas"]["Usd"];
+            /**
+             * Format: int64
+             * @description Requests that only refreshed the prompt cache while a background
+             *     command ran; their cost is part of the row's totals.
+             */
+            keep_warm_requests: number;
+            /** @description Model id as the provider reported it. */
+            model: string;
+            /**
+             * Format: int64
+             * @description Input tokens, cached ones included.
+             */
+            prompt_tokens: number;
+            /**
+             * Format: int64
+             * @description Requests made to the model.
+             */
+            requests: number;
+        };
+        /**
+         * @description The answer to a [`MayAction`].
+         *
+         *     One flat enum like [`crate::workdir::WorkdirReply`]: a refusal is a
+         *     `kind` of its own rather than a transport error, so the control plane
+         *     can carry it to the waiting request without inventing a status.
+         */
+        MayReply: {
+            /** @description The answer. */
+            answer: string;
+            /** @enum {string} */
+            kind: "btw";
+        } | {
+            /**
+             * Format: int32
+             * @description Items finished.
+             */
+            done: number;
+            /** @enum {string} */
+            kind: "progress";
+            /** @description Work nobody has started. */
+            not_started: string[];
+            /**
+             * Format: int32
+             * @description Items in all — `done` counts inside this.
+             */
+            total: number;
+            /** @description Work blocked on something other than the user. */
+            waiting_on_other: string[];
+            /** @description Work blocked on an answer or action from the user. */
+            waiting_on_user: string[];
+            /** @description Finished work waiting only to land. */
+            waiting_to_land: string[];
+        } | {
+            /** @enum {string} */
+            kind: "recap";
+            /** @description `false` when the session has nothing to recap yet. */
+            started: boolean;
+        } | {
+            /** @enum {string} */
+            kind: "usage";
+            /** @description The report. */
+            report: components["schemas"]["MayUsage"];
+        } | {
+            /** @enum {string} */
+            kind: "context";
+            /** @description The breakdown. */
+            usage: components["schemas"]["ContextUsage"];
+        } | {
+            /** @enum {string} */
+            kind: "context_dump";
+            /**
+             * Format: int64
+             * @description Messages it holds.
+             */
+            message_count: number;
+            /** @description Where it was written, on the session's machine. */
+            path: string;
+            /**
+             * @description The dump itself — a browser cannot read a machine path, so the
+             *     text travels with the answer, bounded by the relay's frame.
+             */
+            text: string;
+        } | {
+            /** @description Whether anything was compacted. */
+            compacted: boolean;
+            /** @enum {string} */
+            kind: "compact";
+            /**
+             * Format: int64
+             * @description Messages folded into the summary.
+             */
+            messages_compacted: number;
+            /**
+             * Format: int64
+             * @description Messages kept verbatim.
+             */
+            messages_remaining: number;
+            /** @description The summary, when one was produced. */
+            summary?: string | null;
+        } | {
+            /** @enum {string} */
+            kind: "refused";
+            /** @description Why it was refused. */
+            message: string;
+        };
+        /**
+         * @description A session's aggregated provider usage — the answer of May's
+         *     `/api/sessions/{id}/usage`, re-typed so costs are exact integer
+         *     microdollars.
+         */
+        MayUsage: {
+            /**
+             * Format: int64
+             * @description Sum of provider request wall times, milliseconds.
+             */
+            api_ms: number;
+            /** @description Cache misses by cause, most missed tokens first. */
+            cache_miss_causes: components["schemas"]["MayMissCause"][];
+            /** @description Per-model breakdown, most input first. */
+            models: components["schemas"]["MayModelUsage"][];
+            /** @description The newest cache misses, newest first. */
+            recent_cache_misses: components["schemas"]["MayCacheMiss"][];
+            /** @description Session the report covers. */
+            session_id: string;
+            /** @description Where the wall clock went; the parts sum to `wall_ms`. */
+            split: components["schemas"]["MayWallSplit"];
+            total_cost?: null | components["schemas"]["Usd"];
+            /**
+             * Format: int64
+             * @description Session age, milliseconds since it was created.
+             */
+            wall_ms: number;
+        };
+        /**
+         * @description Where a session's wall clock went, in milliseconds. The four parts sum
+         *     to the wall clock.
+         */
+        MayWallSplit: {
+            /**
+             * Format: int64
+             * @description A provider request was in flight.
+             */
+            api_ms: number;
+            /**
+             * Format: int64
+             * @description None of the above.
+             */
+            idle_ms: number;
+            /**
+             * Format: int64
+             * @description A tool call was running with no request in flight and no wait on
+             *     the user.
+             */
+            tools_ms: number;
+            /**
+             * Format: int64
+             * @description The session waited on the user and no request was in flight.
+             */
+            user_wait_ms: number;
         };
         /** @description One page of `GET /v1/catalog/mcp-servers`. */
         McpCatalogPage: {
@@ -12513,6 +12827,136 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+        };
+    };
+    "flyco_api::app::may_action": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        /** @description Extractor arguments */
+        requestBody: {
+            content: {
+                "application/json": {
+                    /** @enum {string} */
+                    action: "btw";
+                    /** @description The question, in the session's language. */
+                    question: string;
+                } | {
+                    /** @enum {string} */
+                    action: "progress";
+                } | {
+                    /** @enum {string} */
+                    action: "recap";
+                } | {
+                    /** @enum {string} */
+                    action: "usage";
+                } | {
+                    /** @enum {string} */
+                    action: "context";
+                } | {
+                    /** @enum {string} */
+                    action: "context_dump";
+                } | {
+                    /** @enum {string} */
+                    action: "compact";
+                    /** @description What the summary should keep in focus. */
+                    focus?: string | null;
+                };
+            };
+        };
+        responses: {
+            /** @description Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        /** @description The answer. */
+                        answer: string;
+                        /** @enum {string} */
+                        kind: "btw";
+                    } | {
+                        /**
+                         * Format: int32
+                         * @description Items finished.
+                         */
+                        done: number;
+                        /** @enum {string} */
+                        kind: "progress";
+                        /** @description Work nobody has started. */
+                        not_started: string[];
+                        /**
+                         * Format: int32
+                         * @description Items in all — `done` counts inside this.
+                         */
+                        total: number;
+                        /** @description Work blocked on something other than the user. */
+                        waiting_on_other: string[];
+                        /** @description Work blocked on an answer or action from the user. */
+                        waiting_on_user: string[];
+                        /** @description Finished work waiting only to land. */
+                        waiting_to_land: string[];
+                    } | {
+                        /** @enum {string} */
+                        kind: "recap";
+                        /** @description `false` when the session has nothing to recap yet. */
+                        started: boolean;
+                    } | {
+                        /** @enum {string} */
+                        kind: "usage";
+                        /** @description The report. */
+                        report: components["schemas"]["MayUsage"];
+                    } | {
+                        /** @enum {string} */
+                        kind: "context";
+                        /** @description The breakdown. */
+                        usage: components["schemas"]["ContextUsage"];
+                    } | {
+                        /** @enum {string} */
+                        kind: "context_dump";
+                        /**
+                         * Format: int64
+                         * @description Messages it holds.
+                         */
+                        message_count: number;
+                        /** @description Where it was written, on the session's machine. */
+                        path: string;
+                        /**
+                         * @description The dump itself — a browser cannot read a machine path, so the
+                         *     text travels with the answer, bounded by the relay's frame.
+                         */
+                        text: string;
+                    } | {
+                        /** @description Whether anything was compacted. */
+                        compacted: boolean;
+                        /** @enum {string} */
+                        kind: "compact";
+                        /**
+                         * Format: int64
+                         * @description Messages folded into the summary.
+                         */
+                        messages_compacted: number;
+                        /**
+                         * Format: int64
+                         * @description Messages kept verbatim.
+                         */
+                        messages_remaining: number;
+                        /** @description The summary, when one was produced. */
+                        summary?: string | null;
+                    } | {
+                        /** @enum {string} */
+                        kind: "refused";
+                        /** @description Why it was refused. */
+                        message: string;
+                    };
+                };
             };
         };
     };

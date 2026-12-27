@@ -298,6 +298,8 @@ struct CommandRow {
     /// The command, as a JSON document. Untyped on the way out for the
     /// same reason an event is: the room hands the daemon what it was
     /// given, including a variant this build of the room does not know.
+    /// A May action carries a `may_epoch` key inside the document — the
+    /// attach it is live for, an at-rest mark never sent on the wire.
     #[row(json)]
     json: serde_json::Value,
 }
@@ -683,12 +685,73 @@ async fn command_feed_step(feed: &mut CommandFeed) -> crate::sse::Poll {
             after: Some(Duration::from_secs(refresh_in)),
         };
     }
-    feed.cursor = rows.last().map_or(feed.cursor, |row| row.seq);
-    emitted.extend(
-        rows.iter()
-            .map(|row| command_event(Some(row.seq), &row.json)),
-    );
+    for row in rows {
+        // A May action is claimed — atomically — before it is emitted:
+        // the delete is the whole delivery guarantee, so a stream
+        // reopened on the same epoch or a re-attach's replay can never
+        // hand the command over twice. The claim runs only while this
+        // feed's attach still owns the room, so a stale stream eats
+        // nothing; a claimed row is emitted only while its tag names
+        // this attach and its deadline has not passed — expiry is a
+        // feed-side decision, so it works even for a closed browser.
+        if let Some(tag) = row
+            .json
+            .get("may_epoch")
+            .and_then(serde_json::Value::as_u64)
+        {
+            match claim_may_command(db, feed.epoch, row.seq).await {
+                Ok(Some(at_unix)) if tag == feed.epoch && at_unix + MAY_DEADLINE_SECONDS > now => {
+                    let mut json = row.json;
+                    if let Some(object) = json.as_object_mut() {
+                        object.remove("may_epoch");
+                    }
+                    emitted.push(command_event(Some(row.seq), &json));
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    tracing::warn!(%error, seq = row.seq, "a May command could not be claimed");
+                    return retry_or_emit(&feed.signal, seen, emitted);
+                }
+            }
+        } else {
+            emitted.push(command_event(Some(row.seq), &row.json));
+        }
+        feed.cursor = row.seq;
+    }
+    if emitted.is_empty() {
+        // Rows were consumed — claimed-and-dropped May actions — but
+        // nothing is owed to the wire: the feed waits like an idle one.
+        let refresh_in = PRESENCE_REFRESH_SECONDS
+            .saturating_sub(now.saturating_sub(feed.last_touch))
+            .max(1);
+        return crate::sse::Poll::Wait {
+            signal: Some((feed.signal.clone(), seen)),
+            after: Some(Duration::from_secs(refresh_in)),
+        };
+    }
     crate::sse::Poll::Emit(emitted)
+}
+
+/// Claims a queued May action for the feed's attach, deleting its row.
+///
+/// The `EXISTS` half is what stops a stream that outlived its attach —
+/// presence has already moved to a newer epoch, so the delete affects
+/// no row and the command survives for the stream that is live. The
+/// `RETURNING` half hands back the queue instant for the deadline the
+/// caller checks.
+async fn claim_may_command(
+    db: &DurableDb,
+    epoch: u64,
+    seq: u64,
+) -> Result<Option<u64>, skyzen_services::DurableDbError> {
+    sql!(
+        db,
+        "DELETE FROM daemon_commands WHERE seq = {seq} \
+         AND EXISTS (SELECT 1 FROM daemon_presence WHERE id = 0 AND epoch = {epoch}) \
+         RETURNING at_unix"
+    )
+    .fetch_scalar_optional()
+    .await
 }
 
 /// Reads the desktop lease table against what the daemon was last told,
@@ -974,6 +1037,10 @@ enum FrameSideEffect<'a> {
         id: WorkdirRequestId,
         reply: &'a WorkdirReply,
     },
+    MayReply {
+        id: WorkdirRequestId,
+        reply: &'a flyco_core::may::MayReply,
+    },
     DesktopChunk {
         keyframe: bool,
         data: &'a [u8],
@@ -1045,6 +1112,17 @@ fn prepare_daemon_frame(
             event_json: None,
             turn: TurnOp::default(),
             side_effect: FrameSideEffect::WorkdirReply { id: *id, reply },
+            emitted: None,
+        });
+    }
+    if let DaemonToControl::MayReply { id, reply } = frame {
+        // Same addressed path as a workdir reply: stored under `id`,
+        // collected by the held request, never an event.
+        return Ok(PreparedFrame {
+            frame_seq,
+            event_json: None,
+            turn: TurnOp::default(),
+            side_effect: FrameSideEffect::MayReply { id: *id, reply },
             emitted: None,
         });
     }
@@ -1126,6 +1204,28 @@ async fn apply_frame_side_effects(
         match &item.side_effect {
             FrameSideEffect::None => {}
             FrameSideEffect::WorkdirReply { id, reply } => {
+                store_workdir_reply(db, cache, *id, reply, &signals.workdir)
+                    .await
+                    .map_err(|error| room_failed(&error))?;
+            }
+            FrameSideEffect::MayReply { id, reply } => {
+                // The reply crossed the relay inside one frame — an
+                // answer that could not fit is refused short rather than
+                // stored past the frame a later build will refuse.
+                let fits = serde_json::to_string(reply)
+                    .is_ok_and(|json| json.len() <= MAY_REPLY_BYTES_MAX);
+                if !fits {
+                    tracing::warn!(%id, "a May reply outgrew the relay frame");
+                }
+                let stored_reply;
+                let reply = if fits {
+                    *reply
+                } else {
+                    stored_reply = flyco_core::may::MayReply::refused(
+                        "the session's answer was too large to carry back",
+                    );
+                    &stored_reply
+                };
                 store_workdir_reply(db, cache, *id, reply, &signals.workdir)
                     .await
                     .map_err(|error| room_failed(&error))?;
@@ -1480,18 +1580,30 @@ async fn queue_command(
     command: &ControlToDaemon,
     commands: &Signal,
 ) -> Result<u64, DurableObjectError> {
-    let json = serde_json::to_string(command)
+    queue_command_tagged(db, command, commands, None).await
+}
+
+/// [`queue_command`] with `may_epoch` naming the attach a May action is
+/// live for — `None` on every ordinary command. The tag lives inside
+/// the stored JSON document, an at-rest mark the claim strips before
+/// the command goes on the wire.
+async fn queue_command_tagged(
+    db: &DurableDb,
+    command: &ControlToDaemon,
+    commands: &Signal,
+    may_epoch: Option<u64>,
+) -> Result<u64, DurableObjectError> {
+    let mut value = command_value(command)?;
+    if let Some(epoch) = may_epoch
+        && let Some(object) = value.as_object_mut()
+    {
+        object.insert("may_epoch".to_owned(), epoch.into());
+    }
+    let json = serde_json::to_string(&value)
         .map_err(|error| DurableObjectError::Serialization(error.to_string()))?;
-    sql!(
-        db,
-        "INSERT INTO daemon_commands (json, at_unix) VALUES ({json}, {now_unix()})"
-    )
-    .execute()
-    .await
-    .map_err(|error| stored(&error))?;
     let seq = sql!(
         db,
-        "SELECT seq FROM daemon_commands ORDER BY seq DESC LIMIT 1"
+        "INSERT INTO daemon_commands (json, at_unix) VALUES ({json}, {now_unix()}) RETURNING seq"
     )
     .fetch_scalar()
     .await
@@ -2334,6 +2446,19 @@ const WORKDIR_REPLY_TTL_SECONDS: u64 = 120;
 /// because the browser is holding a request open behind it.
 const WORKDIR_DEADLINE_SECONDS: u64 = 12;
 
+/// How long a held May action waits for its answer.
+///
+/// `/progress` and `/btw` run a generation on the session's model — May
+/// itself bounds that work at 60s — so the room's deadline covers the
+/// generation plus the transport there and back.
+const MAY_DEADLINE_SECONDS: u64 = 70;
+
+/// The largest `MayReply` body the room stores — shared with the
+/// daemon, which refuses past the same bound before the wire ever sees
+/// the reply. A body that still outgrows it is replaced by a refusal
+/// that always fits.
+const MAY_REPLY_BYTES_MAX: usize = flyco_core::may::MAY_REPLY_BYTES_MAX;
+
 /// The terminal event of a held workdir question that carries the answer.
 pub(crate) const WORKDIR_REPLY_EVENT: &str = "reply";
 
@@ -2341,11 +2466,15 @@ pub(crate) const WORKDIR_REPLY_EVENT: &str = "reply";
 pub(crate) const WORKDIR_TIMEOUT_EVENT: &str = "timeout";
 
 /// Keeps one answer until the Worker that asked comes back for it.
+///
+/// Generic over the reply type — a workdir answer and a May reply are
+/// the same shape at rest: JSON keyed by the request id, expiring on
+/// the table's TTL.
 async fn store_workdir_reply(
     db: &DurableDb,
     cache: &Cache,
     id: WorkdirRequestId,
-    reply: &WorkdirReply,
+    reply: &impl serde::Serialize,
     workdir_signal: &Signal,
 ) -> Result<(), DurableObjectError> {
     let json = serde_json::to_string(reply)
@@ -2400,27 +2529,48 @@ async fn ask(
     signals: &RoomSignals,
 ) -> Result<Sse, ApiError> {
     internal(headers)?;
-    let ControlToDaemon::InspectWorkdir { id, .. } = command else {
-        return Err(ApiError::Room(
-            "the workdir route was given something other than a question about the checkout"
-                .to_owned(),
-        ));
+    // The two addressed questions a Worker may hold open — a workdir
+    // read and a May action — and the deadline each deserves.
+    let (id, deadline_seconds) = match command {
+        ControlToDaemon::InspectWorkdir { id, .. } => (*id, WORKDIR_DEADLINE_SECONDS),
+        ControlToDaemon::MayAction { id, .. } => (*id, MAY_DEADLINE_SECONDS),
+        _ => {
+            return Err(ApiError::Room(
+                "the ask route was given something other than an addressed question".to_owned(),
+            ));
+        }
     };
     ensure_schema(db, cache)
         .await
         .map_err(|error| room_failed(&error))?;
-    if !daemon_live(db).await.map_err(|error| room_failed(&error))? {
+    let presence = read_presence(db)
+        .await
+        .map_err(|error| room_failed(&error))?;
+    let live = presence
+        .as_ref()
+        .is_some_and(|row| row.live_until >= now_unix());
+    if !live {
         return Err(ApiError::SessionDaemonOffline);
     }
-    queue_command(db, command, &signals.commands)
+    // A May action binds to the attach it is queued under: `may_epoch`
+    // marks the row so delivery is a one-time claim — a re-attached
+    // daemon inherits nothing, and the deadline below deletes a row the
+    // daemon never picked up.
+    let may_epoch = if matches!(command, ControlToDaemon::MayAction { .. }) {
+        presence.map(|row| row.epoch)
+    } else {
+        None
+    };
+    let seq = queue_command_tagged(db, command, &signals.commands, may_epoch)
         .await
         .map_err(|error| room_failed(&error))?;
     Ok(crate::sse::serve(
         WorkdirFeed {
             db: db.clone(),
             signal: signals.workdir.clone(),
-            request: *id,
-            deadline: now_unix().saturating_add(WORKDIR_DEADLINE_SECONDS),
+            request: id,
+            may_seq: may_epoch.map(|_| seq),
+            deadline: now_unix().saturating_add(deadline_seconds),
             terminal_sent: false,
         },
         poll_workdir_reply,
@@ -2435,6 +2585,10 @@ struct WorkdirFeed {
     signal: Signal,
     /// The question this wait is for.
     request: WorkdirRequestId,
+    /// The queued May command's row, when the question was one — removed
+    /// when the wait expires so a daemon re-attaching after the deadline
+    /// never runs it.
+    may_seq: Option<u64>,
     /// The unix second the wait gives up at.
     deadline: u64,
     /// Whether the terminal event has been emitted — the next step ends
@@ -2463,7 +2617,16 @@ fn poll_workdir_reply(feed: &mut WorkdirFeed) -> crate::sse::PollFn<'_> {
         let remaining = Duration::from_secs(feed.deadline.saturating_sub(now).max(1));
         let terminal = match take_workdir_reply(&feed.db, feed.request).await {
             Ok(Some(json)) => Event::data(json).event(WORKDIR_REPLY_EVENT),
-            Ok(None) if expired => Event::data("timed out").event(WORKDIR_TIMEOUT_EVENT),
+            Ok(None) if expired => {
+                // An undelivered May command expires with its wait —
+                // the deadline is the action's whole chance to run.
+                if let Some(seq) = feed.may_seq
+                    && let Err(error) = sweep_may_command(&feed.db, seq).await
+                {
+                    tracing::warn!(%error, seq, "an expired May command could not be swept");
+                }
+                Event::data("timed out").event(WORKDIR_TIMEOUT_EVENT)
+            }
             Ok(None) => {
                 return crate::sse::Poll::Wait {
                     signal: Some((feed.signal.clone(), seen)),
@@ -2484,6 +2647,21 @@ fn poll_workdir_reply(feed: &mut WorkdirFeed) -> crate::sse::PollFn<'_> {
         feed.terminal_sent = true;
         crate::sse::Poll::Emit(vec![terminal])
     })
+}
+
+/// Removes one May action row — the sweep after its epoch ends or its
+/// deadline fires, scoped to May rows so no ordinary command is ever
+/// caught by a caller's `seq`.
+async fn sweep_may_command(db: &DurableDb, seq: u64) -> Result<(), DurableObjectError> {
+    sql!(
+        db,
+        "DELETE FROM daemon_commands WHERE seq = {seq} \
+         AND json_extract(json, '$.may_epoch') IS NOT NULL"
+    )
+    .execute()
+    .await
+    .map_err(|error| stored(&error))?;
+    Ok(())
 }
 
 /// Takes the stored answer to one question, if it has landed.

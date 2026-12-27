@@ -8267,6 +8267,401 @@
         }
       }
     },
+    "/v1/sessions/{id}/may": {
+      "post": {
+        "summary": "Runs one typed May side action on the session.",
+        "description": "Runs one typed May side action on the session.\n\nThe verbs of May's own daemon — a side question (`btw`), the\nremaining-work report (`progress`), the catch-up card (`recap`), the\nprovider usage report (`usage`), the context window's spend, a\ncontext dump and a compaction — carried typed end to end rather than\nproxied as raw JSON. The reply is addressed to this request alone: it\nnever enters the transcript, the event stream or any history — the\nsame addressed-request shape as the checkout's `workdir` route — and\n`NoStore` keeps a bearer-authenticated answer out of any cache.\n\nCost per call: 1 D1 read (a two-column row, not the session's whole\ndetail), then 1 Durable Object call held open until the daemon\nanswers or the room's May deadline (~70 s, covering the model\ngeneration May bounds at 60 s) passes; the object writes the command\nand reply rows the queue carries. No KV, no R2, no outbound\nsubrequests.",
+        "operationId": "flyco_api::app::may_action",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "description": "Extractor arguments",
+          "content": {
+            "application/json": {
+              "schema": {
+                "oneOf": [
+                  {
+                    "type": "object",
+                    "description": "A side question answered with the session's context, outside the\nchat: the model's take on the work so far without the question\nentering the transcript.",
+                    "required": [
+                      "question",
+                      "action"
+                    ],
+                    "properties": {
+                      "action": {
+                        "type": "string",
+                        "enum": [
+                          "btw"
+                        ]
+                      },
+                      "question": {
+                        "type": "string",
+                        "description": "The question, in the session's language."
+                      }
+                    }
+                  },
+                  {
+                    "type": "object",
+                    "description": "What remains to be done, grouped by what blocks it.",
+                    "required": [
+                      "action"
+                    ],
+                    "properties": {
+                      "action": {
+                        "type": "string",
+                        "enum": [
+                          "progress"
+                        ]
+                      }
+                    }
+                  },
+                  {
+                    "type": "object",
+                    "description": "The catch-up card — where the work stands and the agreed next step.\nThe request only *starts* generation; the card itself arrives on\nthe session's event stream when it is ready.",
+                    "required": [
+                      "action"
+                    ],
+                    "properties": {
+                      "action": {
+                        "type": "string",
+                        "enum": [
+                          "recap"
+                        ]
+                      }
+                    }
+                  },
+                  {
+                    "type": "object",
+                    "description": "The session's provider usage: API and wall times, per-model tokens\nand cost, prompt-cache misses.",
+                    "required": [
+                      "action"
+                    ],
+                    "properties": {
+                      "action": {
+                        "type": "string",
+                        "enum": [
+                          "usage"
+                        ]
+                      }
+                    }
+                  },
+                  {
+                    "type": "object",
+                    "description": "The context window's spend — model, totals, compaction threshold\nand categories — the answer `/context` shows.",
+                    "required": [
+                      "action"
+                    ],
+                    "properties": {
+                      "action": {
+                        "type": "string",
+                        "enum": [
+                          "context"
+                        ]
+                      }
+                    }
+                  },
+                  {
+                    "type": "object",
+                    "description": "Writes the assembled context to a file on the session's machine\nand carries its text back for the one who asked.",
+                    "required": [
+                      "action"
+                    ],
+                    "properties": {
+                      "action": {
+                        "type": "string",
+                        "enum": [
+                          "context_dump"
+                        ]
+                      }
+                    }
+                  },
+                  {
+                    "type": "object",
+                    "description": "Compacts the conversation, optionally steering what the summary\nshould keep in focus.",
+                    "required": [
+                      "action"
+                    ],
+                    "properties": {
+                      "action": {
+                        "type": "string",
+                        "enum": [
+                          "compact"
+                        ]
+                      },
+                      "focus": {
+                        "type": [
+                          "string",
+                          "null"
+                        ],
+                        "description": "What the summary should keep in focus."
+                      }
+                    }
+                  }
+                ],
+                "description": "One action a user runs on a May session, outside the conversation."
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "oneOf": [
+                    {
+                      "type": "object",
+                      "description": "The side question's answer.",
+                      "required": [
+                        "answer",
+                        "kind"
+                      ],
+                      "properties": {
+                        "answer": {
+                          "type": "string",
+                          "description": "The answer."
+                        },
+                        "kind": {
+                          "type": "string",
+                          "enum": [
+                            "btw"
+                          ]
+                        }
+                      }
+                    },
+                    {
+                      "type": "object",
+                      "description": "The remaining-work report.",
+                      "required": [
+                        "done",
+                        "total",
+                        "waiting_to_land",
+                        "waiting_on_other",
+                        "not_started",
+                        "waiting_on_user",
+                        "kind"
+                      ],
+                      "properties": {
+                        "done": {
+                          "type": "integer",
+                          "format": "int32",
+                          "description": "Items finished.",
+                          "minimum": 0
+                        },
+                        "kind": {
+                          "type": "string",
+                          "enum": [
+                            "progress"
+                          ]
+                        },
+                        "not_started": {
+                          "type": "array",
+                          "items": {
+                            "type": "string"
+                          },
+                          "description": "Work nobody has started."
+                        },
+                        "total": {
+                          "type": "integer",
+                          "format": "int32",
+                          "description": "Items in all — `done` counts inside this.",
+                          "minimum": 0
+                        },
+                        "waiting_on_other": {
+                          "type": "array",
+                          "items": {
+                            "type": "string"
+                          },
+                          "description": "Work blocked on something other than the user."
+                        },
+                        "waiting_on_user": {
+                          "type": "array",
+                          "items": {
+                            "type": "string"
+                          },
+                          "description": "Work blocked on an answer or action from the user."
+                        },
+                        "waiting_to_land": {
+                          "type": "array",
+                          "items": {
+                            "type": "string"
+                          },
+                          "description": "Finished work waiting only to land."
+                        }
+                      }
+                    },
+                    {
+                      "type": "object",
+                      "description": "Whether a recap generation was started; the card follows on the\nsession's event stream.",
+                      "required": [
+                        "started",
+                        "kind"
+                      ],
+                      "properties": {
+                        "kind": {
+                          "type": "string",
+                          "enum": [
+                            "recap"
+                          ]
+                        },
+                        "started": {
+                          "type": "boolean",
+                          "description": "`false` when the session has nothing to recap yet."
+                        }
+                      }
+                    },
+                    {
+                      "type": "object",
+                      "description": "The provider usage report.",
+                      "required": [
+                        "report",
+                        "kind"
+                      ],
+                      "properties": {
+                        "kind": {
+                          "type": "string",
+                          "enum": [
+                            "usage"
+                          ]
+                        },
+                        "report": {
+                          "$ref": "#/components/schemas/MayUsage",
+                          "description": "The report."
+                        }
+                      }
+                    },
+                    {
+                      "type": "object",
+                      "description": "The context window's spend — the same [`ContextUsage`] a harness\nreports when asked for its breakdown.",
+                      "required": [
+                        "usage",
+                        "kind"
+                      ],
+                      "properties": {
+                        "kind": {
+                          "type": "string",
+                          "enum": [
+                            "context"
+                          ]
+                        },
+                        "usage": {
+                          "$ref": "#/components/schemas/ContextUsage",
+                          "description": "The breakdown."
+                        }
+                      }
+                    },
+                    {
+                      "type": "object",
+                      "description": "The context dump was written.",
+                      "required": [
+                        "path",
+                        "message_count",
+                        "text",
+                        "kind"
+                      ],
+                      "properties": {
+                        "kind": {
+                          "type": "string",
+                          "enum": [
+                            "context_dump"
+                          ]
+                        },
+                        "message_count": {
+                          "type": "integer",
+                          "format": "int64",
+                          "description": "Messages it holds.",
+                          "minimum": 0
+                        },
+                        "path": {
+                          "type": "string",
+                          "description": "Where it was written, on the session's machine."
+                        },
+                        "text": {
+                          "type": "string",
+                          "description": "The dump itself — a browser cannot read a machine path, so the\ntext travels with the answer, bounded by the relay's frame."
+                        }
+                      }
+                    },
+                    {
+                      "type": "object",
+                      "description": "The compaction's outcome.",
+                      "required": [
+                        "compacted",
+                        "messages_compacted",
+                        "messages_remaining",
+                        "kind"
+                      ],
+                      "properties": {
+                        "compacted": {
+                          "type": "boolean",
+                          "description": "Whether anything was compacted."
+                        },
+                        "kind": {
+                          "type": "string",
+                          "enum": [
+                            "compact"
+                          ]
+                        },
+                        "messages_compacted": {
+                          "type": "integer",
+                          "format": "int64",
+                          "description": "Messages folded into the summary.",
+                          "minimum": 0
+                        },
+                        "messages_remaining": {
+                          "type": "integer",
+                          "format": "int64",
+                          "description": "Messages kept verbatim.",
+                          "minimum": 0
+                        },
+                        "summary": {
+                          "type": [
+                            "string",
+                            "null"
+                          ],
+                          "description": "The summary, when one was produced."
+                        }
+                      }
+                    },
+                    {
+                      "type": "object",
+                      "description": "The daemon would not run the action — paused session, unsupported\nharness, upstream refusal. `message` is the sanitized sentence a\nuser can read, never a raw upstream error.",
+                      "required": [
+                        "message",
+                        "kind"
+                      ],
+                      "properties": {
+                        "kind": {
+                          "type": "string",
+                          "enum": [
+                            "refused"
+                          ]
+                        },
+                        "message": {
+                          "type": "string",
+                          "description": "Why it was refused."
+                        }
+                      }
+                    }
+                  ],
+                  "description": "The answer to a [`MayAction`].\n\nOne flat enum like [`crate::workdir::WorkdirReply`]: a refusal is a\n`kind` of its own rather than a transport error, so the control plane\ncan carry it to the waiting request without inventing a status."
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/sessions/{id}/messages": {
       "post": {
         "summary": "Sends a message to a session's agent.",
@@ -11749,6 +12144,31 @@
           },
           {
             "type": "object",
+            "description": "The answer to one [`MayAction`](ControlToDaemon::MayAction).\n\nAddressed like [`Self::WorkdirReply`]: no browser sees it on the\nevent stream, because the browser that asked is waiting on the\nheld HTTP request, and the room collects it under `id`. Never\nhistory, never broadcast — a May action is private to who asked.",
+            "required": [
+              "id",
+              "reply",
+              "type"
+            ],
+            "properties": {
+              "id": {
+                "$ref": "#/components/schemas/Uuid",
+                "description": "The request this answers."
+              },
+              "reply": {
+                "$ref": "#/components/schemas/MayReply",
+                "description": "The action's result or its refusal."
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "may_reply"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
             "description": "Where the session's desktop is: coming up, ready, in use, or failed.\n\nReported on change only — a daemon that reports nothing yet has a\nscreen nobody can watch, and the newest report is the whole story.\n`detail` carries the failure's sentence when `status` is\n[`DesktopStatus::Failed`], and the reason a desktop is taking its\ntime when it is [`DesktopStatus::Starting`].",
             "required": [
               "status",
@@ -14358,6 +14778,650 @@
           "repo": {
             "type": "string",
             "description": "The GitHub repository, `owner/name`."
+          }
+        }
+      },
+      "MayAction": {
+        "oneOf": [
+          {
+            "type": "object",
+            "description": "A side question answered with the session's context, outside the\nchat: the model's take on the work so far without the question\nentering the transcript.",
+            "required": [
+              "question",
+              "action"
+            ],
+            "properties": {
+              "action": {
+                "type": "string",
+                "enum": [
+                  "btw"
+                ]
+              },
+              "question": {
+                "type": "string",
+                "description": "The question, in the session's language."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "What remains to be done, grouped by what blocks it.",
+            "required": [
+              "action"
+            ],
+            "properties": {
+              "action": {
+                "type": "string",
+                "enum": [
+                  "progress"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "The catch-up card — where the work stands and the agreed next step.\nThe request only *starts* generation; the card itself arrives on\nthe session's event stream when it is ready.",
+            "required": [
+              "action"
+            ],
+            "properties": {
+              "action": {
+                "type": "string",
+                "enum": [
+                  "recap"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "The session's provider usage: API and wall times, per-model tokens\nand cost, prompt-cache misses.",
+            "required": [
+              "action"
+            ],
+            "properties": {
+              "action": {
+                "type": "string",
+                "enum": [
+                  "usage"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "The context window's spend — model, totals, compaction threshold\nand categories — the answer `/context` shows.",
+            "required": [
+              "action"
+            ],
+            "properties": {
+              "action": {
+                "type": "string",
+                "enum": [
+                  "context"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Writes the assembled context to a file on the session's machine\nand carries its text back for the one who asked.",
+            "required": [
+              "action"
+            ],
+            "properties": {
+              "action": {
+                "type": "string",
+                "enum": [
+                  "context_dump"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Compacts the conversation, optionally steering what the summary\nshould keep in focus.",
+            "required": [
+              "action"
+            ],
+            "properties": {
+              "action": {
+                "type": "string",
+                "enum": [
+                  "compact"
+                ]
+              },
+              "focus": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "What the summary should keep in focus."
+              }
+            }
+          }
+        ],
+        "description": "One action a user runs on a May session, outside the conversation."
+      },
+      "MayCacheMiss": {
+        "type": "object",
+        "description": "One recorded cache miss.",
+        "required": [
+          "timestamp",
+          "model",
+          "cause",
+          "missed_tokens",
+          "gap_ms"
+        ],
+        "properties": {
+          "cause": {
+            "$ref": "#/components/schemas/MayCacheMissCause",
+            "description": "Why it missed."
+          },
+          "diverged_index": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Message index of that block.",
+            "minimum": 0
+          },
+          "diverged_kind": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Kind of the first prefix block it changed — `tools` or a message\nrole."
+          },
+          "gap_ms": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Time since the previous request on its route, milliseconds.",
+            "minimum": 0
+          },
+          "missed_tokens": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Cached tokens it did not read.",
+            "minimum": 0
+          },
+          "model": {
+            "type": "string",
+            "description": "Model the request targeted."
+          },
+          "timestamp": {
+            "type": "string",
+            "description": "When the request's usage arrived (ISO 8601)."
+          }
+        }
+      },
+      "MayCacheMissCause": {
+        "type": "string",
+        "description": "Why a request read less from the prompt cache than its route had\ncached — May's own cause vocabulary, snake-cased on its API.",
+        "enum": [
+          "tools_changed",
+          "compaction",
+          "expired",
+          "agent_rebuilt",
+          "prefix_changed",
+          "model_switched",
+          "provider_dropped"
+        ]
+      },
+      "MayMissCause": {
+        "type": "object",
+        "description": "The cache misses of one cause inside a session.",
+        "required": [
+          "cause",
+          "misses",
+          "missed_tokens"
+        ],
+        "properties": {
+          "cause": {
+            "$ref": "#/components/schemas/MayCacheMissCause",
+            "description": "Why those requests missed."
+          },
+          "missed_tokens": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Cached tokens they did not read.",
+            "minimum": 0
+          },
+          "misses": {
+            "type": "integer",
+            "format": "int64",
+            "description": "How many requests missed for it.",
+            "minimum": 0
+          }
+        }
+      },
+      "MayModelUsage": {
+        "type": "object",
+        "description": "One model's aggregated usage inside a session.",
+        "required": [
+          "model",
+          "requests",
+          "prompt_tokens",
+          "completion_tokens",
+          "cache_read_tokens",
+          "cache_write_tokens",
+          "api_ms",
+          "cache_misses",
+          "cache_miss_tokens",
+          "keep_warm_requests"
+        ],
+        "properties": {
+          "api_ms": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Provider wall time across the requests, milliseconds.",
+            "minimum": 0
+          },
+          "cache_miss_tokens": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Cached tokens those requests did not read.",
+            "minimum": 0
+          },
+          "cache_misses": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Requests that read less from the prompt cache than the model's\nprevious request had cached.",
+            "minimum": 0
+          },
+          "cache_read_tokens": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Input tokens served from the provider cache.",
+            "minimum": 0
+          },
+          "cache_write_tokens": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Tokens written to the provider cache.",
+            "minimum": 0
+          },
+          "completion_tokens": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Completion tokens.",
+            "minimum": 0
+          },
+          "cost": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/Usd",
+                "description": "Cost when the model's pricing is known."
+              }
+            ]
+          },
+          "keep_warm_requests": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Requests that only refreshed the prompt cache while a background\ncommand ran; their cost is part of the row's totals.",
+            "minimum": 0
+          },
+          "model": {
+            "type": "string",
+            "description": "Model id as the provider reported it."
+          },
+          "prompt_tokens": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Input tokens, cached ones included.",
+            "minimum": 0
+          },
+          "requests": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Requests made to the model.",
+            "minimum": 0
+          }
+        }
+      },
+      "MayReply": {
+        "oneOf": [
+          {
+            "type": "object",
+            "description": "The side question's answer.",
+            "required": [
+              "answer",
+              "kind"
+            ],
+            "properties": {
+              "answer": {
+                "type": "string",
+                "description": "The answer."
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "btw"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "The remaining-work report.",
+            "required": [
+              "done",
+              "total",
+              "waiting_to_land",
+              "waiting_on_other",
+              "not_started",
+              "waiting_on_user",
+              "kind"
+            ],
+            "properties": {
+              "done": {
+                "type": "integer",
+                "format": "int32",
+                "description": "Items finished.",
+                "minimum": 0
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "progress"
+                ]
+              },
+              "not_started": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "description": "Work nobody has started."
+              },
+              "total": {
+                "type": "integer",
+                "format": "int32",
+                "description": "Items in all — `done` counts inside this.",
+                "minimum": 0
+              },
+              "waiting_on_other": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "description": "Work blocked on something other than the user."
+              },
+              "waiting_on_user": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "description": "Work blocked on an answer or action from the user."
+              },
+              "waiting_to_land": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "description": "Finished work waiting only to land."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Whether a recap generation was started; the card follows on the\nsession's event stream.",
+            "required": [
+              "started",
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "recap"
+                ]
+              },
+              "started": {
+                "type": "boolean",
+                "description": "`false` when the session has nothing to recap yet."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "The provider usage report.",
+            "required": [
+              "report",
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "usage"
+                ]
+              },
+              "report": {
+                "$ref": "#/components/schemas/MayUsage",
+                "description": "The report."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "The context window's spend — the same [`ContextUsage`] a harness\nreports when asked for its breakdown.",
+            "required": [
+              "usage",
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "context"
+                ]
+              },
+              "usage": {
+                "$ref": "#/components/schemas/ContextUsage",
+                "description": "The breakdown."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "The context dump was written.",
+            "required": [
+              "path",
+              "message_count",
+              "text",
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "context_dump"
+                ]
+              },
+              "message_count": {
+                "type": "integer",
+                "format": "int64",
+                "description": "Messages it holds.",
+                "minimum": 0
+              },
+              "path": {
+                "type": "string",
+                "description": "Where it was written, on the session's machine."
+              },
+              "text": {
+                "type": "string",
+                "description": "The dump itself — a browser cannot read a machine path, so the\ntext travels with the answer, bounded by the relay's frame."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "The compaction's outcome.",
+            "required": [
+              "compacted",
+              "messages_compacted",
+              "messages_remaining",
+              "kind"
+            ],
+            "properties": {
+              "compacted": {
+                "type": "boolean",
+                "description": "Whether anything was compacted."
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "compact"
+                ]
+              },
+              "messages_compacted": {
+                "type": "integer",
+                "format": "int64",
+                "description": "Messages folded into the summary.",
+                "minimum": 0
+              },
+              "messages_remaining": {
+                "type": "integer",
+                "format": "int64",
+                "description": "Messages kept verbatim.",
+                "minimum": 0
+              },
+              "summary": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "The summary, when one was produced."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "The daemon would not run the action — paused session, unsupported\nharness, upstream refusal. `message` is the sanitized sentence a\nuser can read, never a raw upstream error.",
+            "required": [
+              "message",
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "refused"
+                ]
+              },
+              "message": {
+                "type": "string",
+                "description": "Why it was refused."
+              }
+            }
+          }
+        ],
+        "description": "The answer to a [`MayAction`].\n\nOne flat enum like [`crate::workdir::WorkdirReply`]: a refusal is a\n`kind` of its own rather than a transport error, so the control plane\ncan carry it to the waiting request without inventing a status."
+      },
+      "MayUsage": {
+        "type": "object",
+        "description": "A session's aggregated provider usage — the answer of May's\n`/api/sessions/{id}/usage`, re-typed so costs are exact integer\nmicrodollars.",
+        "required": [
+          "session_id",
+          "api_ms",
+          "wall_ms",
+          "split",
+          "models",
+          "cache_miss_causes",
+          "recent_cache_misses"
+        ],
+        "properties": {
+          "api_ms": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Sum of provider request wall times, milliseconds.",
+            "minimum": 0
+          },
+          "cache_miss_causes": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/MayMissCause"
+            },
+            "description": "Cache misses by cause, most missed tokens first."
+          },
+          "models": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/MayModelUsage"
+            },
+            "description": "Per-model breakdown, most input first."
+          },
+          "recent_cache_misses": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/MayCacheMiss"
+            },
+            "description": "The newest cache misses, newest first."
+          },
+          "session_id": {
+            "type": "string",
+            "description": "Session the report covers."
+          },
+          "split": {
+            "$ref": "#/components/schemas/MayWallSplit",
+            "description": "Where the wall clock went; the parts sum to `wall_ms`."
+          },
+          "total_cost": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/Usd",
+                "description": "Total known cost — `None` when no model's pricing is known."
+              }
+            ]
+          },
+          "wall_ms": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Session age, milliseconds since it was created.",
+            "minimum": 0
+          }
+        }
+      },
+      "MayWallSplit": {
+        "type": "object",
+        "description": "Where a session's wall clock went, in milliseconds. The four parts sum\nto the wall clock.",
+        "required": [
+          "api_ms",
+          "tools_ms",
+          "user_wait_ms",
+          "idle_ms"
+        ],
+        "properties": {
+          "api_ms": {
+            "type": "integer",
+            "format": "int64",
+            "description": "A provider request was in flight.",
+            "minimum": 0
+          },
+          "idle_ms": {
+            "type": "integer",
+            "format": "int64",
+            "description": "None of the above.",
+            "minimum": 0
+          },
+          "tools_ms": {
+            "type": "integer",
+            "format": "int64",
+            "description": "A tool call was running with no request in flight and no wait on\nthe user.",
+            "minimum": 0
+          },
+          "user_wait_ms": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The session waited on the user and no request was in flight.",
+            "minimum": 0
           }
         }
       },

@@ -40,6 +40,7 @@ import {
 import ApprovalPrompt from "../components/ApprovalPrompt";
 import { BudgetRaise } from "../components/BudgetPicker";
 import ConfirmDialog from "../components/ConfirmDialog";
+import MayActions from "../components/MayActions";
 import ModelChip from "../components/ModelChip";
 import ModeChip from "../components/ModeChip";
 import ProblemNotice from "../components/ProblemNotice";
@@ -1274,6 +1275,12 @@ function SessionView(props: { id: string }) {
                 }
                 trailing={
                   <>
+                    <Show when={session()?.harness === "may"}>
+                      <MayActions
+                        sessionId={props.id}
+                        disabled={session()?.state !== "active" || !machineUp()}
+                      />
+                    </Show>
                     <Show when={session()}>
                       {(current) => (
                         <Show

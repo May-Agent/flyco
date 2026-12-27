@@ -46,6 +46,7 @@ use core::time::Duration;
 use std::collections::{BTreeMap, VecDeque};
 
 use askama::Template as _;
+use flyco_core::may::{MayAction, MayReply};
 use flyco_core::wire::{ApprovalPayload, DaemonCommand, DaemonFrames};
 use flyco_core::workdir::WorkdirRequest;
 use flyco_core::{
@@ -60,6 +61,7 @@ use tokio::sync::mpsc;
 use crate::config::{GithubAccess, RepoConfig, valid_repo_dir};
 use crate::control::rest::{CommandStream, ControlApi, ControlApiError, RelayTransport};
 use crate::git::{GitError, WorkingSet};
+use crate::harness::may::MayError;
 use crate::harness::{HarnessSession, SessionOutput, ToolApproval};
 use crate::notice::{
     ApprovalAfterSuspend, BudgetRaised, MachineChanged, MachineLine, OpeningMessage,
@@ -378,7 +380,10 @@ enum Outbound {
     /// A frame for the room, paired with the harness's own id when the
     /// frame is an approval request the harness is waiting on.
     Frame {
-        frame: DaemonToControl,
+        // A `DaemonToControl` is heavy — a May reply carries a typed
+        // report — so the variant holds it boxed and `Preapproved` stays
+        // slim.
+        frame: Box<DaemonToControl>,
         harness_approval: Option<ApprovalId>,
     },
     /// A tool call the user already approved — before a suspension took
@@ -522,7 +527,7 @@ async fn collect<A: ControlApi>(
         enqueue(
             &queue,
             Outbound::Frame {
-                frame,
+                frame: Box::new(frame),
                 harness_approval,
             },
         )?;
@@ -1199,7 +1204,7 @@ impl<
             }
         };
         if let Some(harness_id) = harness_approval {
-            let DaemonToControl::ApprovalRequest { id, .. } = &frame else {
+            let DaemonToControl::ApprovalRequest { id, .. } = &*frame else {
                 return Err(WireError::Harness(
                     "an approval pairing was attached to a non-approval frame".to_owned(),
                 ));
@@ -1208,12 +1213,12 @@ impl<
         }
         self.remember(&frame);
         let completed_dirty = matches!(
-            &frame,
+            &*frame,
             DaemonToControl::Harness {
                 event: HarnessEvent::TurnCompleted { .. },
             }
         );
-        pending.push_back(frame);
+        pending.push_back(*frame);
         if completed_dirty {
             self.nudge_if_dirty().await?;
         }
@@ -1384,7 +1389,7 @@ impl<
                 continue;
             };
             self.remember(&frame);
-            pending.push_back(frame);
+            pending.push_back(*frame);
         }
         if !self.flush(attach, pending, applied).await {
             tracing::warn!("the last frame batch did not reach the room before reclamation");
@@ -1599,6 +1604,7 @@ impl<
             | ControlToDaemon::DesktopTakeover { .. }
             | ControlToDaemon::DesktopInput { .. } => self.desktop_command(command).await?,
             ControlToDaemon::InspectWorkdir { id, request } => self.answer_workdir(id, request),
+            ControlToDaemon::MayAction { id, action } => self.answer_may(id, action),
             ControlToDaemon::AddRepo { slug, branch, dir } => {
                 self.add_repo(slug, branch, dir).await?;
             }
@@ -1900,6 +1906,54 @@ impl<
         });
     }
 
+    /// Runs one May side action off the pump and answers addressed.
+    ///
+    /// Same shape as [`Self::answer_workdir`] — a `btw` or `progress`
+    /// can wait on a model generation, and the stream has harness output
+    /// to carry meanwhile. One spawn, one send, whether the action ran
+    /// or was refused: the control plane is holding a request open for
+    /// it, so a refusal that never arrives would only time the request
+    /// out — that is a sanitized sentence, never the raw upstream error
+    /// and never a disconnect.
+    fn answer_may(&self, id: WorkdirRequestId, action: MayAction) {
+        let actions = if self.paused || self.reclaiming {
+            Err(MayReply::refused(
+                "the session is paused; the action runs when it is running again",
+            ))
+        } else {
+            self.session
+                .may_actions()
+                .ok_or_else(|| MayReply::refused("this session's harness has no May actions"))
+        };
+        let replies = self.reply_out.clone();
+        tokio::spawn(async move {
+            let reply = match actions {
+                Err(reply) => reply,
+                Ok(actions) => actions.perform(&action).await.unwrap_or_else(|error| {
+                    tracing::warn!(%id, kind = %may_error_kind(&error), "a May action failed");
+                    may_refusal(&error)
+                }),
+            };
+            // A reply the relay frame cannot carry is refused before it
+            // is sent — the room enforces the same bound, but a frame
+            // too large is dropped, not delivered.
+            let reply = match serde_json::to_vec(&reply) {
+                Ok(json) if json.len() > flyco_core::may::MAY_REPLY_BYTES_MAX => {
+                    tracing::warn!(%id, "a May reply outgrew the relay frame");
+                    MayReply::refused("the session's answer was too large to carry back")
+                }
+                _ => reply,
+            };
+            if replies
+                .send(DaemonToControl::MayReply { id, reply })
+                .await
+                .is_err()
+            {
+                tracing::warn!(%id, "a May reply outlived the connection that asked for it");
+            }
+        });
+    }
+
     /// Puts a flyco notice into the conversation.
     ///
     /// A user message is the only channel a harness offers for "something
@@ -2102,6 +2156,49 @@ impl<
         }
         self.reclaiming
     }
+}
+
+/// The failure's shape for the log — the error's kind, never its text:
+/// a [`MayError`]'s `Display` can repeat what the session's daemon said,
+/// and that text is untrusted.
+const fn may_error_kind(error: &MayError) -> &'static str {
+    match error {
+        MayError::Daemon { .. } => "daemon",
+        MayError::Upstream { .. } => "upstream",
+        MayError::TimedOut { .. } => "timed out",
+        MayError::Malformed { .. } => "malformed",
+        MayError::Protocol(_) => "protocol",
+        MayError::Stream(_) => "stream",
+        MayError::Config(_) => "config",
+        MayError::Unsupported(_) => "unsupported",
+        MayError::Control(_) => "control",
+        MayError::Stopped => "stopped",
+        MayError::Internal(_) => "internal",
+    }
+}
+
+/// The sanitized sentence a refused May action carries — the failure's
+/// shape, not its text: statuses that say something actionable are
+/// named, everything else is one honest sentence.
+fn may_refusal(error: &MayError) -> MayReply {
+    let message = match error {
+        MayError::Upstream { status, .. } if *status == hyper::StatusCode::CONFLICT => {
+            "Session busy. Try again after the turn finishes."
+        }
+        MayError::Upstream { status, .. } if *status == hyper::StatusCode::NOT_FOUND => {
+            "the session's daemon does not know this action"
+        }
+        MayError::Upstream { .. } => "the session's daemon refused the action",
+        MayError::TimedOut { .. } => {
+            "the action took too long to answer — the session may still finish it"
+        }
+        MayError::Daemon { .. } => "the session's daemon is unreachable",
+        // `Protocol` messages are authored constants of this crate —
+        // the one untrusted string worth showing because it is ours.
+        MayError::Protocol(message) => message.as_str(),
+        _ => "the session's daemon could not run the action",
+    };
+    MayReply::refused(message)
 }
 
 fn harness(error: impl core::fmt::Display) -> WireError {

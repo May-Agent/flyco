@@ -20,6 +20,7 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use flyco_core::id::ApprovalId;
+use flyco_core::may::{MayAction, MayReply};
 use flyco_core::{HarnessEvent, ModelChoice, PermissionMode};
 use futures_util::StreamExt as _;
 use serde::Serialize;
@@ -74,6 +75,14 @@ pub enum MayError {
         context: &'static str,
         /// The status it gave.
         status: hyper::StatusCode,
+    },
+    /// The call outlived its whole budget — connect, headers and body
+    /// share one deadline, so the room's own wait is what bounds a
+    /// generation.
+    #[error("{context}: the session's daemon took too long to answer")]
+    TimedOut {
+        /// Which call ran out.
+        context: &'static str,
     },
     /// A body or frame did not parse.
     #[error("{context}: {source}")]
@@ -220,7 +229,11 @@ impl crate::harness::Harness for MayHarness {
         Ok(Started {
             session: MaySession {
                 commands,
-                daemon_session: session_id,
+                daemon_session: session_id.clone(),
+                actions: MayActions {
+                    client,
+                    session: session_id,
+                },
             },
             outputs: output_rx,
         })
@@ -236,6 +249,115 @@ pub struct MaySession {
     /// id. What `config.resume_session_id` and the TUI's `may resume`
     /// should carry.
     daemon_session: String,
+    /// The side-channel actions bound to the opened session.
+    actions: MayActions,
+}
+
+/// The session's side actions — `btw`/`progress`/`recap`/`usage`/
+/// `context-dump`/`compact` — bound to the session the driver opened.
+///
+/// These go straight to the daemon's REST API rather than through the
+/// driver's command channel: they answer an HTTP request the control
+/// plane is holding open, not work the session must serialize with.
+#[derive(Debug, Clone)]
+pub struct MayActions {
+    /// The session-local daemon client.
+    client: MayClient,
+    /// The daemon's own session id.
+    session: String,
+}
+
+impl MayActions {
+    /// Runs one [`MayAction`] against the session's daemon.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MayError`] when the daemon refuses or fails the call.
+    pub async fn perform(&self, action: &MayAction) -> Result<MayReply, MayError> {
+        Ok(match action {
+            MayAction::Btw { question } => MayReply::Btw {
+                answer: self.client.btw(&self.session, question).await?.answer,
+            },
+            MayAction::Progress => {
+                let r = self.client.progress(&self.session).await?;
+                MayReply::Progress {
+                    done: r.done,
+                    total: r.total,
+                    waiting_to_land: r.waiting_to_land,
+                    waiting_on_other: r.waiting_on_other,
+                    not_started: r.not_started,
+                    waiting_on_user: r.waiting_on_user,
+                }
+            }
+            MayAction::Recap => MayReply::Recap {
+                started: self.client.recap(&self.session).await?.started,
+            },
+            MayAction::Usage => {
+                let report = self.client.usage(&self.session).await?;
+                // A report naming another session means the daemon's own
+                // routing slipped — refuse it, never report it.
+                if report.session_id != self.session {
+                    return Err(MayError::Protocol(
+                        "the session's daemon reported usage for a different session".to_owned(),
+                    ));
+                }
+                MayReply::Usage {
+                    report: report.try_into()?,
+                }
+            }
+            MayAction::Context => {
+                let report = self.client.context_report(&self.session).await?;
+                MayReply::Context {
+                    usage: events::context_usage(&report),
+                }
+            }
+            MayAction::ContextDump => {
+                let r = self.client.context_dump(&self.session).await?;
+                // The daemon writes the dump under the session's
+                // `outputs/` — read it back through the preview route,
+                // which serves exactly that prefix and nothing else.
+                let relative = dump_relative(&r.path).ok_or_else(|| {
+                    MayError::Protocol(format!(
+                        "the context dump was written outside the session's outputs ({})",
+                        r.path
+                    ))
+                })?;
+                let text = self.client.output_preview(&self.session, &relative).await?;
+                MayReply::ContextDump {
+                    path: r.path,
+                    message_count: r.message_count,
+                    text,
+                }
+            }
+            MayAction::Compact { focus } => {
+                let r = self
+                    .client
+                    .compact_with_focus(&self.session, focus.as_deref())
+                    .await?;
+                MayReply::Compact {
+                    compacted: r.compacted,
+                    messages_compacted: r.messages_compacted,
+                    messages_remaining: r.messages_remaining,
+                    summary: r.summary,
+                }
+            }
+        })
+    }
+}
+
+/// The `outputs/…` path a dump's location names — the only shape the
+/// preview route will serve, so a path outside it is refused, never
+/// requested.
+fn dump_relative(path: &str) -> Option<String> {
+    let tail = if let Some(tail) = path.strip_prefix("outputs/") {
+        tail
+    } else {
+        path.rsplit_once("/outputs/")?.1
+    };
+    if tail.is_empty() || tail.split('/').any(|part| part == "..") {
+        return None;
+    }
+    Some(format!("outputs/{tail}"))
 }
 
 impl MaySession {
@@ -280,6 +402,10 @@ impl crate::harness::HarnessSession for MaySession {
 
     async fn context_usage(&self) -> Result<(), MayError> {
         self.ask(|ack| Command::ContextUsage { ack }).await
+    }
+
+    fn may_actions(&self) -> Option<MayActions> {
+        Some(self.actions.clone())
     }
 
     async fn set_model(&self, model: ModelChoice) -> Result<(), MayError> {
@@ -510,7 +636,9 @@ impl Driver {
                     emit(
                         &self.outputs,
                         SessionOutput::Event {
-                            event: events::context_usage(&report),
+                            event: HarnessEvent::ContextUsage {
+                                usage: events::context_usage(&report),
+                            },
                         },
                     )
                     .await;

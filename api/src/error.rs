@@ -1316,6 +1316,42 @@ pub enum ApiError {
     )]
     EmptyMessage,
 
+    /// The `/may` route was used on a session not driven by May.
+    #[error(
+        "May actions exist only on May sessions",
+        status = StatusCode::BAD_REQUEST
+    )]
+    NotAMaySession,
+
+    /// A `btw` question is empty.
+    #[error(
+        "a btw question must be non-empty",
+        status = StatusCode::UNPROCESSABLE_ENTITY
+    )]
+    InvalidMayQuestion,
+
+    /// A May action's serialized command exceeds the relay's frame.
+    #[error(
+        "a May action must serialize under {max} bytes, envelope included",
+        status = StatusCode::PAYLOAD_TOO_LARGE
+    )]
+    MayCommandTooLarge {
+        /// The bound the serialized command must fit.
+        max: usize,
+    },
+
+    /// The daemon did not answer a May action in time.
+    ///
+    /// Distinct from [`WorkdirTimeout`](Self::WorkdirTimeout): a May
+    /// action may still be running on the daemon after the held request
+    /// gave up — a `btw` generation completes anyway — so the problem
+    /// names that possibility rather than implying nothing happened.
+    #[error(
+        "the session's daemon did not answer the May action in time",
+        status = StatusCode::GATEWAY_TIMEOUT
+    )]
+    MayTimeout,
+
     /// A pagination cursor was not one this API issued.
     #[error("`{0}` is not a page cursor from this API", status = StatusCode::BAD_REQUEST)]
     InvalidCursor(String),
@@ -1917,6 +1953,10 @@ impl ApiError {
             Self::EmptyUpdate => "empty-update",
             Self::InvalidSessionCap { .. } => "invalid-session-cap",
             Self::EmptyMessage => "empty-message",
+            Self::NotAMaySession => "not-a-may-session",
+            Self::InvalidMayQuestion => "invalid-may-question",
+            Self::MayCommandTooLarge { .. } => "may-command-too-large",
+            Self::MayTimeout => "may-timeout",
             Self::EmptyObservation => "empty-observation",
             Self::InvalidCursor(_) => "invalid-cursor",
             Self::MalformedId(_) => "malformed-id",
@@ -1983,6 +2023,7 @@ impl ApiError {
                 | Self::GithubStatus(_)
                 | Self::SessionDaemonOffline
                 | Self::WorkdirTimeout
+                | Self::MayTimeout
         ) && skyzen::HttpError::status(self).is_server_error()
     }
 

@@ -291,6 +291,18 @@ pub trait HarnessSession: Send + Sync {
         approval: ToolApproval,
     ) -> impl Future<Output = Result<(), Self::Error>> + Send;
 
+    /// The harness's side actions, when it offers any.
+    ///
+    /// Only May has one: the `btw`/`progress`/`recap`/`usage`/
+    /// `context-dump`/`compact` verbs of its own daemon, answered
+    /// off-pump straight against the session-local API rather than
+    /// through this session's serialized command channel. `None` means
+    /// the harness has no side channel — a `MayAction` addressed to it
+    /// is a refusal, not an error.
+    fn may_actions(&self) -> Option<may::MayActions> {
+        None
+    }
+
     /// Stops the harness cleanly and waits for its process to exit.
     ///
     /// # Errors

@@ -853,6 +853,43 @@ pub async fn require_active(db: &Db, user: UserId, id: SessionId) -> Result<(), 
     }
 }
 
+/// Refuses unless the session is a running May session.
+///
+/// The narrow read a May action is owed: [`find`] joins the session's
+/// repos and folds its budget for a check that needs only two columns.
+/// One keyed lookup — no scan, no write.
+///
+/// # Errors
+///
+/// Returns [`ApiError::SessionNotFound`] if the session does not exist or
+/// belongs to somebody else, [`ApiError::NotAMaySession`] if it is not a
+/// May session, or [`ApiError::SessionNotActive`] if it is not
+/// [`SessionState::Active`].
+pub async fn require_active_may(db: &Db, user: UserId, id: SessionId) -> Result<(), ApiError> {
+    #[derive(skyzen::FromRow)]
+    struct HarnessState {
+        harness: HarnessKind,
+        state: SessionState,
+    }
+
+    let row: Option<HarnessState> = sql!(
+        db,
+        "SELECT harness, state FROM sessions WHERE id = {id} AND user_id = {user}"
+    )
+    .fetch_optional()
+    .await?;
+    let Some(row) = row else {
+        return Err(ApiError::SessionNotFound);
+    };
+    if row.harness != HarnessKind::May {
+        return Err(ApiError::NotAMaySession);
+    }
+    if row.state != SessionState::Active {
+        return Err(ApiError::SessionNotActive { state: row.state });
+    }
+    Ok(())
+}
+
 async fn load(db: &Db, user: UserId, id: SessionId) -> Result<SessionRow, ApiError> {
     let statement = format!(
         "SELECT s.id, s.title, s.harness, {REPOS_JSON}, s.state, s.activity, \

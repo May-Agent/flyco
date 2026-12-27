@@ -17,6 +17,7 @@ mod handoffs;
 mod harness_accounts;
 mod host_room;
 mod hosts;
+mod may;
 mod mcp;
 mod mcp_catalog;
 mod memory;

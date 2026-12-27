@@ -1,5 +1,6 @@
 //! Router assembly and the handlers that are not part of the OAuth flow.
 
+use flyco_core::may::{MayAction, MayReply};
 use flyco_core::workdir::{
     DirectoryListing, FileContent, WorkdirDiff, WorkdirReply, WorkdirRequest,
 };
@@ -44,7 +45,7 @@ use crate::middleware::{
 use crate::problem::Outcome;
 use crate::provisioning_queue::{self, ProvisioningJob};
 use crate::request_budget;
-use crate::respond::{Accepted, Created, NoContent};
+use crate::respond::{Accepted, Created, NoContent, NoStore};
 use crate::rooms::{HostRooms, Rooms, UserStreams};
 use crate::turnstile::TurnstileClient;
 use crate::vendors::Vendors;
@@ -1884,6 +1885,103 @@ async fn context_session(
         .await
         .map(|_| Accepted)
         .into()
+}
+
+/// The largest May action command the control plane forwards — the
+/// relay's 1 MiB frame, envelope included. A side question or a compact
+/// focus is prose, so anything near this is abuse rather than a request.
+pub(crate) const MAY_COMMAND_BYTES_MAX: usize = 1024 * 1024;
+
+/// Runs one typed May side action on the session.
+///
+/// The verbs of May's own daemon — a side question (`btw`), the
+/// remaining-work report (`progress`), the catch-up card (`recap`), the
+/// provider usage report (`usage`), the context window's spend, a
+/// context dump and a compaction — carried typed end to end rather than
+/// proxied as raw JSON. The reply is addressed to this request alone: it
+/// never enters the transcript, the event stream or any history — the
+/// same addressed-request shape as the checkout's `workdir` route — and
+/// `NoStore` keeps a bearer-authenticated answer out of any cache.
+///
+/// Cost per call: 1 D1 read (a two-column row, not the session's whole
+/// detail), then 1 Durable Object call held open until the daemon
+/// answers or the room's May deadline (~70 s, covering the model
+/// generation May bounds at 60 s) passes; the object writes the command
+/// and reply rows the queue carries. No KV, no R2, no outbound
+/// subrequests.
+#[skyzen::openapi]
+async fn may_action(
+    State(user): State<CurrentUser>,
+    params: Params,
+    Json(action): Json<MayAction>,
+    rooms: Rooms,
+    db: Db,
+) -> Outcome<NoStore<Json<MayReply>>> {
+    run_may_action(&user, &params, action, &rooms, &db)
+        .await
+        .map(|reply| NoStore(Json(reply)))
+        .into()
+}
+
+async fn run_may_action(
+    user: &CurrentUser,
+    params: &Params,
+    action: MayAction,
+    rooms: &Rooms,
+    db: &Db,
+) -> Result<MayReply, ApiError> {
+    let id = path_id::<SessionId>(params, "id")?;
+    sessions::require_active_may(db, user.id, id).await?;
+    if let MayAction::Btw { question } = &action
+        && question.trim().is_empty()
+    {
+        return Err(ApiError::InvalidMayQuestion);
+    }
+    let request_id = flyco_core::WorkdirRequestId::generate();
+    let command = ControlToDaemon::MayAction {
+        id: request_id,
+        action,
+    };
+    // The command rides the daemon's relay queue as one frame — bound
+    // what is actually sent, question and focus included, rather than a
+    // character guess at what prose costs.
+    let size = serde_json::to_vec(&command)
+        .map_err(|_| ApiError::CorruptRecord("a May action failed to encode"))?
+        .len();
+    if size > MAY_COMMAND_BYTES_MAX {
+        return Err(ApiError::MayCommandTooLarge {
+            max: MAY_COMMAND_BYTES_MAX,
+        });
+    }
+    let reply = rooms
+        .ask::<MayReply>(id, request_id, command.clone())
+        .await?;
+    if !may_reply_matches(&command, &reply) {
+        return Err(ApiError::Room(
+            "the session's daemon answered a different May action than asked".to_owned(),
+        ));
+    }
+    Ok(reply)
+}
+
+/// Whether the reply is the action's own kind — a daemon that answers
+/// the wrong variant is a protocol fault, never a reply to hand back.
+const fn may_reply_matches(command: &ControlToDaemon, reply: &MayReply) -> bool {
+    let ControlToDaemon::MayAction { action, .. } = command else {
+        return false;
+    };
+    match (action, reply) {
+        // A refusal carries no variant obligation — any action may be one.
+        (_, MayReply::Refused { .. })
+        | (MayAction::Btw { .. }, MayReply::Btw { .. })
+        | (MayAction::Progress, MayReply::Progress { .. })
+        | (MayAction::Recap, MayReply::Recap { .. })
+        | (MayAction::Usage, MayReply::Usage { .. })
+        | (MayAction::Context, MayReply::Context { .. })
+        | (MayAction::ContextDump, MayReply::ContextDump { .. })
+        | (MayAction::Compact { .. }, MayReply::Compact { .. }) => true,
+        _ => false,
+    }
 }
 
 /// Runs a shell command on a session's machine.
@@ -4029,6 +4127,7 @@ fn driving_routes() -> Vec<RouteNode> {
         "/v1/sessions/{id}/interrupt".post(interrupt_session),
         "/v1/sessions/{id}/compact".post(compact_session),
         "/v1/sessions/{id}/context".post(context_session),
+        "/v1/sessions/{id}/may".post(may_action),
         "/v1/sessions/{id}/desktop/stream".at(desktop_stream),
         "/v1/sessions/{id}/desktop/takeover".post(desktop_takeover),
         "/v1/sessions/{id}/desktop/input".post(desktop_input),

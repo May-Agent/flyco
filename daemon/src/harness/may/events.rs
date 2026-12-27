@@ -217,6 +217,19 @@ struct CompactionFrame {
     phase: String,
 }
 
+/// `session_recap` — the catch-up card a `/recap` action finishes with:
+/// `ready` carries the summary, `error` means the generation failed.
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RecapFrame {
+    session_id: String,
+    state: String,
+    #[serde(default)]
+    summary: Option<String>,
+    #[serde(default)]
+    next_action: Option<String>,
+}
+
 /// What one SSE frame means to the driver.
 #[derive(Debug)]
 pub enum Frame {
@@ -277,6 +290,37 @@ pub fn translate(session: &str, event: &Event) -> Result<Frame, MayError> {
                     error: "the session's own compaction failed".to_owned(),
                 })),
                 _ => Ok(Frame::Ignored),
+            }
+        }
+        "session_recap" => {
+            let frame: RecapFrame = parse(&event.data, "session_recap")?;
+            if frame.session_id != session {
+                return Err(MayError::Protocol(
+                    "a `session_recap` frame named another session".to_owned(),
+                ));
+            }
+            match frame.state.as_str() {
+                "ready" => {
+                    let summary = frame
+                        .summary
+                        .filter(|text| !text.trim().is_empty())
+                        .ok_or_else(|| {
+                            MayError::Protocol(
+                                "a `session_recap` frame was ready with no summary".to_owned(),
+                            )
+                        })?;
+                    let card = match frame.next_action.filter(|text| !text.trim().is_empty()) {
+                        Some(next) => format!("{summary}\nNext: {next}"),
+                        None => summary,
+                    };
+                    Ok(Frame::Notice(card))
+                }
+                "error" => Ok(Frame::Notice(
+                    "the recap could not be generated; try again in a moment".to_owned(),
+                )),
+                other => Err(MayError::Protocol(format!(
+                    "a `session_recap` frame arrived in an unknown state ({other})"
+                ))),
             }
         }
         "reset" => Ok(Frame::Reset),
@@ -386,32 +430,32 @@ fn translate_turn(session: &str, event: &Event) -> Result<Frame, MayError> {
     Ok(Frame::Event(event))
 }
 
-/// A `/context-report` answer as a [`HarnessEvent::ContextUsage`].
+/// A `/context-report` answer as the wire's [`ContextUsage`] — what
+/// `/context` renders, whoever asked it (the event on a turn's end and
+/// the reply to an explicit action).
 #[must_use]
-pub fn context_usage(report: &ContextReport) -> HarnessEvent {
-    HarnessEvent::ContextUsage {
-        usage: ContextUsage {
-            model: Some(report.model_id.clone()),
-            window: (report.window_tokens > 0).then_some(ContextWindow {
-                used_tokens: report.used_tokens as u64,
-                size_tokens: report.window_tokens as u64,
-            }),
-            auto_compact: (report.compact_start_tokens > 0)
-                .then_some(report.compact_start_tokens as u64),
-            categories: report
-                .categories
-                .iter()
-                .map(|row| ContextCost {
-                    name: row.kind.clone(),
-                    tokens: row.tokens as u64,
-                    deferred: false,
-                })
-                .collect(),
-            mcp_tools: Vec::new(),
-            memory_files: Vec::new(),
-            agents: Vec::new(),
-            skills: Vec::new(),
-        },
+pub fn context_usage(report: &ContextReport) -> ContextUsage {
+    ContextUsage {
+        model: Some(report.model_id.clone()),
+        window: (report.window_tokens > 0).then_some(ContextWindow {
+            used_tokens: report.used_tokens as u64,
+            size_tokens: report.window_tokens as u64,
+        }),
+        auto_compact: (report.compact_start_tokens > 0)
+            .then_some(report.compact_start_tokens as u64),
+        categories: report
+            .categories
+            .iter()
+            .map(|row| ContextCost {
+                name: row.kind.clone(),
+                tokens: row.tokens as u64,
+                deferred: false,
+            })
+            .collect(),
+        mcp_tools: Vec::new(),
+        memory_files: Vec::new(),
+        agents: Vec::new(),
+        skills: Vec::new(),
     }
 }
 

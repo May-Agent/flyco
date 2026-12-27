@@ -346,7 +346,16 @@ pub const fn availability(harness: HarnessKind, feature: Feature) -> Availabilit
             | Feature::Compact
             | Feature::AutoContinueAtUsageLimit,
         )
-        | (_, Feature::BackgroundTasks | Feature::AutoMode) => Availability::Supported,
+        | (_, Feature::BackgroundTasks | Feature::AutoMode)
+        // May's own daemon verbs — `/btw`, `/progress`, `/usage`,
+        // `context-report`, `compact` — ride the typed May side channel.
+        | (
+            HarnessKind::May,
+            Feature::SideChat
+            | Feature::UsageDisplay
+            | Feature::ContextWindowDisplay
+            | Feature::Compact,
+        ) => Availability::Supported,
         (
             HarnessKind::Devin | HarnessKind::Antigravity | HarnessKind::Pi | HarnessKind::May,
             Feature::UsageDisplay
@@ -1155,14 +1164,29 @@ mod tests {
                 Availability::NotApplicable
             );
             assert_eq!(
-                availability(gateway_harness, Feature::Compact),
-                Availability::Planned
-            );
-            assert_eq!(
                 availability(gateway_harness, Feature::Mcp),
                 Availability::Takeover
             );
         }
+        // May's side channel makes its daemon's verbs real: the side
+        // question, the usage report, the window breakdown and
+        // compaction are shipped, not promised.
+        for feature in [
+            Feature::SideChat,
+            Feature::UsageDisplay,
+            Feature::ContextWindowDisplay,
+            Feature::Compact,
+        ] {
+            assert_eq!(
+                availability(HarnessKind::May, feature),
+                Availability::Supported,
+                "{feature:?}"
+            );
+        }
+        assert_eq!(
+            availability(HarnessKind::Pi, Feature::Compact),
+            Availability::Planned
+        );
     }
 
     #[test]
