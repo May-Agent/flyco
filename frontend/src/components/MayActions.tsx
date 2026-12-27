@@ -22,6 +22,10 @@ import {
   type MayModes,
   type MayOutputTarget,
   type MayQuestionSet,
+  type MayDelivery,
+  type MayAttachmentInput,
+  type MayQueuedEntry,
+  type MayHistoryEntry,
   type MayPlan,
   type MayPr,
   type MayReply,
@@ -47,6 +51,7 @@ import {
   stageStatusLabel,
 } from "./MayWork";
 import MayQuestions from "./MayQuestions";
+import MayTurns from "./MayTurns";
 
 export interface MayActionsProps {
   /** The May session the actions run on. */
@@ -400,7 +405,16 @@ export default function MayActions(props: MayActionsProps) {
     props.modes ?? undefined,
   );
   const [view, setView] = createSignal<
-    "main" | "modes" | "jobs" | "tasks" | "repos" | "swarm" | "output" | "questions"
+    | "main"
+    | "modes"
+    | "jobs"
+    | "tasks"
+    | "repos"
+    | "swarm"
+    | "output"
+    | "questions"
+    | "queue"
+    | "history"
   >("main");
   // The work views' data — each reply writes its own view's state.
   const [workData, setWorkData] = createSignal<MayBackground>();
@@ -413,6 +427,10 @@ export default function MayActions(props: MayActionsProps) {
   // The questions surface — the last `questions` reply, refreshed by
   // `may_questions_changed` events while its view is open.
   const [questionsData, setQuestionsData] = createSignal<MayQuestionSet[]>();
+  // The turns surface — the last `queue` reply and the paged history.
+  const [queueData, setQueueData] = createSignal<MayQueuedEntry[]>();
+  const [historyData, setHistoryData] = createSignal<MayHistoryEntry[]>();
+  const [historyBefore, setHistoryBefore] = createSignal<string>();
   // The request a submit is in flight for — its `answered` drops the set.
   let answeringRequest: string | undefined;
   const [questionsNotice, setQuestionsNotice] = createSignal<string>();
@@ -440,6 +458,9 @@ export default function MayActions(props: MayActionsProps) {
   );
   // An event refresh while a request was in flight — at most one.
   let refreshQueued = false;
+  // The user paged into older history — event-driven (and queued)
+  // refresh pauses until an explicit latest read.
+  let historyPagedBack = false;
   // A failed refresh ends event-driven refreshes until the user asks.
   let autosBlocked = false;
   // A `429` names its seconds — no read fires until they pass.
@@ -504,6 +525,10 @@ export default function MayActions(props: MayActionsProps) {
         setQuestionsData(undefined);
         setQuestionsNotice(undefined);
         answeringRequest = undefined;
+        setQueueData(undefined);
+        setHistoryData(undefined);
+        setHistoryBefore(undefined);
+        historyPagedBack = false;
         setTasksState(undefined);
         setDraft("");
         setSaveNotice(undefined);
@@ -646,6 +671,17 @@ export default function MayActions(props: MayActionsProps) {
               current?.filter((set) => set.request !== done),
             );
           }
+        } else if (r.kind === "queue") {
+          // A send's or removal's reply IS the fresh queue.
+          setQueueData(r.entries);
+        } else if (r.kind === "history") {
+          // An older page prepends; the newest refresh replaces.
+          if (action.action === "history" && action.before != null) {
+            setHistoryData((current) => [...r.entries, ...(current ?? [])]);
+          } else {
+            setHistoryData(r.entries);
+          }
+          setHistoryBefore(r.before ?? undefined);
         } else {
           setReply(r);
         }
@@ -687,7 +723,11 @@ export default function MayActions(props: MayActionsProps) {
             return;
           }
           const which = sectionView("all");
-          if (which !== undefined && Date.now() >= retryCooldownUntil) {
+          if (
+            which !== undefined &&
+            Date.now() >= retryCooldownUntil &&
+            !(which === "history" && historyPagedBack)
+          ) {
             void refreshView(which);
           }
         }
@@ -695,7 +735,9 @@ export default function MayActions(props: MayActionsProps) {
   };
 
   /** The action a work view refreshes with. */
-  function viewAction(which: "jobs" | "tasks" | "repos" | "swarm"): MayAction {
+  function viewAction(
+    which: "jobs" | "tasks" | "repos" | "swarm" | "queue" | "history",
+  ): MayAction {
     switch (which) {
       case "jobs":
         return { action: "background" };
@@ -705,12 +747,89 @@ export default function MayActions(props: MayActionsProps) {
         return { action: "repositories" };
       case "swarm":
         return { action: "swarm" };
+      case "queue":
+        return { action: "queue" };
+      case "history":
+        return { action: "history" };
     }
   }
 
   /** One work view's refresh — the panel's only automatic read. */
-  function refreshView(which: "jobs" | "tasks" | "repos" | "swarm") {
+  function refreshView(
+    which: "jobs" | "tasks" | "repos" | "swarm" | "queue" | "history",
+  ) {
     return run("Refresh", viewAction(which));
+  }
+
+  /** Opens a turns view with its first read. */
+  function openTurns(which: "queue" | "history") {
+    setConfirming(undefined);
+    setPager(undefined);
+    decoder = undefined;
+    // A fresh open shows nothing cached — a failed first read must not
+    // leave another session's rows behind.
+    if (which === "queue") {
+      setQueueData(undefined);
+    } else {
+      setHistoryData(undefined);
+      setHistoryBefore(undefined);
+      historyPagedBack = false;
+    }
+    setView(which);
+    setWorkOpen(true);
+    autosBlocked = false;
+    void refreshView(which);
+  }
+
+  /** The draft's send — one `send_turn`, the reply writes the queue.
+   * `onSent` fires on the send's success alone — a refused or failed
+   * send keeps the draft. */
+  function sendTurn(
+    mode: MayDelivery,
+    content: string,
+    attachments: MayAttachmentInput[],
+    onSent: () => void,
+  ) {
+    void run(
+      "Sending",
+      {
+        action: "send_turn",
+        mode,
+        content,
+        attachments,
+      },
+      (reply) => {
+        if (reply.kind === "queue") {
+          onSent();
+        }
+      },
+    );
+  }
+
+  /** A confirmed queue removal. */
+  function removeQueued(target: string) {
+    void run("Removing", { action: "remove_queued", target });
+  }
+
+  /** The next older history page — `before` the last reply's cursor.
+   * Paging back pauses the event-driven latest refresh until an
+   * explicit Refresh. */
+  function olderHistory() {
+
+    const before = historyBefore();
+    if (before === undefined) {
+      return;
+    }
+    historyPagedBack = true;
+    void run("Older", { action: "history", before });
+  }
+
+  /** The latest read the Refresh button asks for — ends a paged-back
+   * pause. */
+  function latestTurns(which: "queue" | "history") {
+    autosBlocked = false;
+    historyPagedBack = false;
+    void refreshView(which);
   }
 
   /** Opens a work view with its first read. */
@@ -834,10 +953,19 @@ export default function MayActions(props: MayActionsProps) {
   /** A `may_work` section → the view it concerns — `all` the open one. */
   function sectionView(
     section: MayWorkSection,
-  ): "jobs" | "tasks" | "repos" | "swarm" | undefined {
+  ): "jobs" | "tasks" | "repos" | "swarm" | "queue" | "history" | undefined {
     if (section === "all") {
       const v = view();
-      return v === "output" ? "jobs" : v === "jobs" || v === "tasks" || v === "repos" || v === "swarm" ? v : undefined;
+      return v === "output"
+        ? "jobs"
+        : v === "jobs" ||
+            v === "tasks" ||
+            v === "repos" ||
+            v === "swarm" ||
+            v === "queue" ||
+            v === "history"
+          ? v
+          : undefined;
     }
     const which =
       section === "background"
@@ -846,7 +974,11 @@ export default function MayActions(props: MayActionsProps) {
           ? "tasks"
           : section === "repositories"
             ? "repos"
-            : "swarm";
+            : section === "queue"
+              ? "queue"
+              : section === "history"
+                ? "history"
+                : "swarm";
     // Only the open relevant panel refreshes.
     return view() === which || (view() === "output" && which === "jobs") ? which : undefined;
   }
@@ -861,6 +993,11 @@ export default function MayActions(props: MayActionsProps) {
         }
         const which = sectionView(latest.section);
         if (which === undefined) {
+          return;
+        }
+        // Older pages on screen hold the latest read — an event or a
+        // queued invalidation waits for an explicit Refresh.
+        if (which === "history" && historyPagedBack) {
           return;
         }
         // A dirty draft holds only the tasks view — jobs, repos and the
@@ -921,6 +1058,7 @@ export default function MayActions(props: MayActionsProps) {
         which !== undefined &&
         !autosBlocked &&
         !(which === "tasks" && dirty()) &&
+        !(which === "history" && historyPagedBack) &&
         pending() === undefined &&
         Date.now() >= retryCooldownUntil
       ) {
@@ -1051,6 +1189,10 @@ export default function MayActions(props: MayActionsProps) {
           decoder = undefined;
           generation += 1;
           refreshQueued = false;
+          setQueueData(undefined);
+          setHistoryData(undefined);
+          setHistoryBefore(undefined);
+          historyPagedBack = false;
           // A dismissed form drops its half-typed answers — secrets
           // included; the sets re-read on the next open.
           setQuestionsData(undefined);
@@ -1179,6 +1321,22 @@ export default function MayActions(props: MayActionsProps) {
               onClick={() => openWork("swarm")}
             >
               Swarm
+            </button>
+            <button
+              type="button"
+              class={styles.action}
+              disabled={pending() !== undefined}
+              onClick={() => openTurns("queue")}
+            >
+              Queue
+            </button>
+            <button
+              type="button"
+              class={styles.action}
+              disabled={pending() !== undefined}
+              onClick={() => openTurns("history")}
+            >
+              History
             </button>
             <input
               class={styles.input}
@@ -1530,6 +1688,25 @@ export default function MayActions(props: MayActionsProps) {
           </Show>
           <Show when={error()}>
             {(message) => <p class={styles.refused}>{message()}</p>}
+          </Show>
+          <Show when={view() === "queue" || view() === "history"}>
+            <MayTurns
+              which={view() as "queue" | "history"}
+              sessionId={props.sessionId}
+              entries={queueData()}
+              history={historyData()}
+              historyBefore={historyBefore()}
+              pending={pending()}
+              notice={questionsNotice()}
+              onBack={() => {
+                setConfirming(undefined);
+                setView("main");
+              }}
+              onRefresh={() => latestTurns(view() as "queue" | "history")}
+              onOlder={olderHistory}
+              onSend={sendTurn}
+              onRemove={removeQueued}
+            />
           </Show>
           <Show when={view() === "questions"}>
             <MayQuestions

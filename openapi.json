@@ -8715,6 +8715,96 @@
                         "description": "The request as it was listed."
                       }
                     }
+                  },
+                  {
+                    "type": "object",
+                    "description": "Read the session's pending-message queue — what `steer` would\ninterrupt and what `queue` would wait behind.",
+                    "required": [
+                      "action"
+                    ],
+                    "properties": {
+                      "action": {
+                        "type": "string",
+                        "enum": [
+                          "queue"
+                        ]
+                      }
+                    }
+                  },
+                  {
+                    "type": "object",
+                    "description": "Send one user message — `start` runs it now, `steer` interrupts\nthe running turn, `queue` runs it after. Private like `Btw`: an\nupload's bytes never land in the persisted command stream.",
+                    "required": [
+                      "mode",
+                      "content",
+                      "attachments",
+                      "action"
+                    ],
+                    "properties": {
+                      "action": {
+                        "type": "string",
+                        "enum": [
+                          "send_turn"
+                        ]
+                      },
+                      "attachments": {
+                        "type": "array",
+                        "items": {
+                          "$ref": "#/components/schemas/MayAttachmentInput"
+                        },
+                        "description": "The message's attachments — uploaded bytes or workspace\nmentions."
+                      },
+                      "content": {
+                        "type": "string",
+                        "description": "The message text — may be empty when attachments carry it."
+                      },
+                      "mode": {
+                        "$ref": "#/components/schemas/MayDelivery",
+                        "description": "How the message delivers."
+                      }
+                    }
+                  },
+                  {
+                    "type": "object",
+                    "description": "Remove one pending queue entry — the opaque target a `Queue`\nreply minted.",
+                    "required": [
+                      "target",
+                      "action"
+                    ],
+                    "properties": {
+                      "action": {
+                        "type": "string",
+                        "enum": [
+                          "remove_queued"
+                        ]
+                      },
+                      "target": {
+                        "type": "string",
+                        "description": "The entry's opaque identity."
+                      }
+                    }
+                  },
+                  {
+                    "type": "object",
+                    "description": "Read the session's stored conversation — the newest entries, or\nthe page older than `before`.",
+                    "required": [
+                      "action"
+                    ],
+                    "properties": {
+                      "action": {
+                        "type": "string",
+                        "enum": [
+                          "history"
+                        ]
+                      },
+                      "before": {
+                        "type": [
+                          "string",
+                          "null"
+                        ],
+                        "description": "The oldest entry id already shown — pages walk back from it."
+                      }
+                    }
                   }
                 ],
                 "description": "One action a user runs on a May session, outside the conversation."
@@ -9168,6 +9258,59 @@
                             "$ref": "#/components/schemas/MayQuestionSet"
                           },
                           "description": "Requests outstanding."
+                        }
+                      }
+                    },
+                    {
+                      "type": "object",
+                      "description": "The session's pending-message queue — immediate first, then\nqueued oldest-first.",
+                      "required": [
+                        "entries",
+                        "kind"
+                      ],
+                      "properties": {
+                        "entries": {
+                          "type": "array",
+                          "items": {
+                            "$ref": "#/components/schemas/MayQueuedEntry"
+                          },
+                          "description": "The entries."
+                        },
+                        "kind": {
+                          "type": "string",
+                          "enum": [
+                            "queue"
+                          ]
+                        }
+                      }
+                    },
+                    {
+                      "type": "object",
+                      "description": "One page of the session's stored conversation — the entries in\ntranscript order, `before` the page's oldest entry id when more\nremain.",
+                      "required": [
+                        "entries",
+                        "kind"
+                      ],
+                      "properties": {
+                        "before": {
+                          "type": [
+                            "string",
+                            "null"
+                          ],
+                          "description": "The cursor for the next older page — `None` at the start."
+                        },
+                        "entries": {
+                          "type": "array",
+                          "items": {
+                            "$ref": "#/components/schemas/MayHistoryEntry"
+                          },
+                          "description": "The entries."
+                        },
+                        "kind": {
+                          "type": "string",
+                          "enum": [
+                            "history"
+                          ]
                         }
                       }
                     },
@@ -15825,6 +15968,96 @@
                 "description": "The request as it was listed."
               }
             }
+          },
+          {
+            "type": "object",
+            "description": "Read the session's pending-message queue — what `steer` would\ninterrupt and what `queue` would wait behind.",
+            "required": [
+              "action"
+            ],
+            "properties": {
+              "action": {
+                "type": "string",
+                "enum": [
+                  "queue"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Send one user message — `start` runs it now, `steer` interrupts\nthe running turn, `queue` runs it after. Private like `Btw`: an\nupload's bytes never land in the persisted command stream.",
+            "required": [
+              "mode",
+              "content",
+              "attachments",
+              "action"
+            ],
+            "properties": {
+              "action": {
+                "type": "string",
+                "enum": [
+                  "send_turn"
+                ]
+              },
+              "attachments": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/MayAttachmentInput"
+                },
+                "description": "The message's attachments — uploaded bytes or workspace\nmentions."
+              },
+              "content": {
+                "type": "string",
+                "description": "The message text — may be empty when attachments carry it."
+              },
+              "mode": {
+                "$ref": "#/components/schemas/MayDelivery",
+                "description": "How the message delivers."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Remove one pending queue entry — the opaque target a `Queue`\nreply minted.",
+            "required": [
+              "target",
+              "action"
+            ],
+            "properties": {
+              "action": {
+                "type": "string",
+                "enum": [
+                  "remove_queued"
+                ]
+              },
+              "target": {
+                "type": "string",
+                "description": "The entry's opaque identity."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Read the session's stored conversation — the newest entries, or\nthe page older than `before`.",
+            "required": [
+              "action"
+            ],
+            "properties": {
+              "action": {
+                "type": "string",
+                "enum": [
+                  "history"
+                ]
+              },
+              "before": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "The oldest entry id already shown — pages walk back from it."
+              }
+            }
           }
         ],
         "description": "One action a user runs on a May session, outside the conversation."
@@ -15891,6 +16124,61 @@
           }
         ],
         "description": "One answer, by kind — `answers` in\n[`MayAction::AnswerQuestions`](super::MayAction::AnswerQuestions)\nposition themselves against the set's own question order.\n\nThe `Debug` impl never prints a value: a typed answer or a supplied\nsecret is sensitive the moment it exists."
+      },
+      "MayAttachmentInput": {
+        "oneOf": [
+          {
+            "type": "object",
+            "description": "A file the client uploads — `bytes` is standard base64.",
+            "required": [
+              "name",
+              "media_type",
+              "bytes",
+              "kind"
+            ],
+            "properties": {
+              "bytes": {
+                "type": "string",
+                "description": "The file's bytes, base64."
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "upload"
+                ]
+              },
+              "media_type": {
+                "type": "string",
+                "description": "The file's MIME type, sent as the upload's content type."
+              },
+              "name": {
+                "type": "string",
+                "description": "The display name — a simple basename, never a path."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "A file inside the session's workspace, by relative path — the\ndaemon reads it and sends it as inline text.",
+            "required": [
+              "path",
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "mention"
+                ]
+              },
+              "path": {
+                "type": "string",
+                "description": "The workspace-relative path."
+              }
+            }
+          }
+        ],
+        "description": "One attachment the client sends — freshly uploaded bytes, or a file\nalready in the session's workspace named by path.\n\n`Debug` never prints `bytes` — an upload's contents are the user's\nfile, not a log line."
       },
       "MayBackground": {
         "type": "object",
@@ -16056,6 +16344,15 @@
           }
         }
       },
+      "MayDelivery": {
+        "type": "string",
+        "description": "How a turn is delivered — the same modes the session's own `/turns`\nendpoint takes.",
+        "enum": [
+          "start",
+          "steer",
+          "queue"
+        ]
+      },
       "MayExecution": {
         "oneOf": [
           {
@@ -16110,6 +16407,143 @@
           }
         ],
         "description": "A session's execution mode — May's own `ExecutionMode`, serialized the\nsame way (`{\"mode\": \"fusion\", \"sidekickModel\": \"…\"}`)."
+      },
+      "MayHistoryEntry": {
+        "oneOf": [
+          {
+            "type": "object",
+            "description": "A message the user sent — accepted prompts included.",
+            "required": [
+              "id",
+              "text",
+              "attachments",
+              "kind"
+            ],
+            "properties": {
+              "attachments": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "description": "The attachments' display names."
+              },
+              "id": {
+                "type": "string",
+                "description": "The native row id — decimal text, stable."
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "user"
+                ]
+              },
+              "text": {
+                "type": "string",
+                "description": "The message text."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "A message the assistant sent.",
+            "required": [
+              "id",
+              "text",
+              "kind"
+            ],
+            "properties": {
+              "id": {
+                "type": "string",
+                "description": "The native row id."
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "assistant"
+                ]
+              },
+              "text": {
+                "type": "string",
+                "description": "The message text."
+              },
+              "thinking": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "The reasoning the assistant recorded, when it did."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "A tool call the turn ran — name, arguments and result as the\ntranscript records them; `ask_user` calls never reach this\nvariant.",
+            "required": [
+              "id",
+              "name",
+              "arguments",
+              "status",
+              "kind"
+            ],
+            "properties": {
+              "arguments": {
+                "type": "string",
+                "description": "The call's arguments, as stored."
+              },
+              "id": {
+                "type": "string",
+                "description": "The native row id."
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "tool"
+                ]
+              },
+              "name": {
+                "type": "string",
+                "description": "The tool's name."
+              },
+              "result": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "The call's recorded result, when it is not redacted."
+              },
+              "status": {
+                "type": "string",
+                "description": "The call's status."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "A recap of compacted history.",
+            "required": [
+              "id",
+              "content",
+              "kind"
+            ],
+            "properties": {
+              "content": {
+                "type": "string",
+                "description": "The recap's content."
+              },
+              "id": {
+                "type": "string",
+                "description": "The native row id."
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "recap"
+                ]
+              }
+            }
+          }
+        ],
+        "description": "One row of the session's stored conversation.\n\nEntries are the transcript's user, assistant, tool and recap rows —\nthe server-side `hiddenContext`, `interactionRequest`,\n`interactionResponse`, `system` and `turnEnd` rows and every unknown\nkind are withheld. A tool call whose card or name is `ask_user` is\nwithheld with it — structured answers never surface here."
       },
       "MayIssue": {
         "type": "object",
@@ -16809,6 +17243,57 @@
         },
         "additionalProperties": false
       },
+      "MayQueueState": {
+        "type": "string",
+        "description": "A queued message's lifecycle, as the native queue reports it —\n`committed` never reaches a client: a committed entry already left\nthe queue.",
+        "enum": [
+          "pending",
+          "claimed",
+          "failed"
+        ]
+      },
+      "MayQueuedEntry": {
+        "type": "object",
+        "description": "One entry of the session's queue — its opaque `target` is the only\nremoval identity.",
+        "required": [
+          "target",
+          "mode",
+          "content",
+          "attachments",
+          "state",
+          "created_at"
+        ],
+        "properties": {
+          "attachments": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The attachments' display names — names only, never contents."
+          },
+          "content": {
+            "type": "string",
+            "description": "The message text."
+          },
+          "created_at": {
+            "type": "string",
+            "description": "When the entry was created, as the native queue reports it."
+          },
+          "mode": {
+            "$ref": "#/components/schemas/MayDelivery",
+            "description": "How the entry delivers."
+          },
+          "state": {
+            "$ref": "#/components/schemas/MayQueueState",
+            "description": "The entry's lifecycle state."
+          },
+          "target": {
+            "type": "string",
+            "description": "The opaque removal target — bound to this open, this session and\nthe entry's own immutable content."
+          }
+        },
+        "additionalProperties": false
+      },
       "MayReply": {
         "oneOf": [
           {
@@ -17249,6 +17734,59 @@
                   "$ref": "#/components/schemas/MayQuestionSet"
                 },
                 "description": "Requests outstanding."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "The session's pending-message queue — immediate first, then\nqueued oldest-first.",
+            "required": [
+              "entries",
+              "kind"
+            ],
+            "properties": {
+              "entries": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/MayQueuedEntry"
+                },
+                "description": "The entries."
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "queue"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "One page of the session's stored conversation — the entries in\ntranscript order, `before` the page's oldest entry id when more\nremain.",
+            "required": [
+              "entries",
+              "kind"
+            ],
+            "properties": {
+              "before": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "The cursor for the next older page — `None` at the start."
+              },
+              "entries": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/MayHistoryEntry"
+                },
+                "description": "The entries."
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "history"
+                ]
               }
             }
           },
@@ -17733,6 +18271,8 @@
           "tasks",
           "repositories",
           "swarm",
+          "queue",
+          "history",
           "all"
         ]
       },

@@ -13,6 +13,7 @@
 mod checkpoint;
 mod client;
 mod events;
+mod turns;
 mod work;
 
 use std::collections::{BTreeMap, HashMap};
@@ -233,6 +234,8 @@ impl crate::harness::Harness for MayHarness {
             approvals: HashMap::new(),
             seen_interactions: HashMap::new(),
             questions_sig: None,
+            queue_sig: None,
+            last_runtime_state: None,
             models: gateway.provider.models(),
             last_modes: None,
             checkpoint_seq: None,
@@ -331,11 +334,34 @@ impl MayActions {
     /// # Errors
     ///
     /// Returns [`MayError`] when the daemon refuses or fails the call.
+    pub async fn perform(&self, action: &MayAction) -> Result<MayReply, MayError> {
+        self.perform_inner(action, None).await
+    }
+
+    /// [`perform`](Self::perform) plus the session's workspace — the
+    /// caller hands the workspace it already owns so a `SendTurn`'s
+    /// `@` mention reads only what it would read.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MayError`] when the daemon refuses or fails the call.
+    pub async fn perform_with_workspace(
+        &self,
+        action: &MayAction,
+        workspace: crate::workdir::Workspace,
+    ) -> Result<MayReply, MayError> {
+        self.perform_inner(action, Some(workspace)).await
+    }
+
     #[expect(
         clippy::too_many_lines,
         reason = "dispatches every MayAction variant's call in one match"
     )]
-    pub async fn perform(&self, action: &MayAction) -> Result<MayReply, MayError> {
+    async fn perform_inner(
+        &self,
+        action: &MayAction,
+        workspace: Option<crate::workdir::Workspace>,
+    ) -> Result<MayReply, MayError> {
         Ok(match action {
             MayAction::Btw { question } => MayReply::Btw {
                 answer: self.client.btw(&self.session, question).await?.answer,
@@ -479,6 +505,18 @@ impl MayActions {
             | MayAction::Swarm
             | MayAction::Questions
             | MayAction::AnswerQuestions { .. } => work::perform(&self.work(), action).await?,
+            MayAction::Queue => turns::queue(&self.work()).await?,
+            MayAction::SendTurn {
+                mode,
+                content,
+                attachments,
+            } => turns::send_turn(&self.work(), *mode, content, attachments, workspace).await?,
+            MayAction::RemoveQueued { target } => {
+                turns::remove_queued(&self.work(), target).await?
+            }
+            MayAction::History { before } => {
+                turns::history(&self.work(), before.as_deref()).await?
+            }
         })
     }
 
@@ -744,6 +782,12 @@ struct Driver {
     /// The question sets the last runtime snapshot named — ids and
     /// contents hashed; a change emits one `MayQuestionsChanged`.
     questions_sig: Option<String>,
+    /// The queue signature the last snapshot showed — a change
+    /// invalidates the clients' queue panels.
+    queue_sig: Option<String>,
+    /// The last runtime state seen — a turn ending (`done`/`failed`
+    /// alike) is when history grows.
+    last_runtime_state: Option<String>,
     /// The models the bound account may run — the catalog `set_model`
     /// and the companion roles validate against, frozen at launch.
     models: Vec<ModelOption>,
@@ -1042,6 +1086,10 @@ impl Driver {
     /// A `runtime.changed` diff: raise approvals for fresh waits, drop
     /// the ones that resolved, and open the ask-user state machine when
     /// a question lands.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "every wait and signature the runtime read may carry stays in the one table"
+    )]
     async fn runtime_changed(&mut self, changed: &events::RuntimeChanged) -> Result<(), MayError> {
         let mut live = std::collections::HashSet::new();
         if let Some(wait) = &changed.runtime.waiting_permission
@@ -1113,6 +1161,56 @@ impl Driver {
                 .await;
             }
         }
+
+        // The pending-message queue is state too — the visible entries
+        // signed, a move invalidates the clients' queue panels. And a
+        // turn ending — idle from anything — is when the stored
+        // conversation grew: one `History` invalidation, never per
+        // chunk.
+        let queue_sig = serde_json::to_string(
+            &turns::queue_entries(&changed.runtime)
+                .iter()
+                .map(|entry| {
+                    serde_json::json!([
+                        entry.id,
+                        entry.state,
+                        entry.content,
+                        entry.delivery_mode,
+                        entry.created_at,
+                        entry
+                            .attachments
+                            .iter()
+                            .map(|a| &a.name)
+                            .collect::<Vec<_>>(),
+                    ])
+                })
+                .collect::<Vec<_>>(),
+        )
+        .unwrap_or_default();
+        // Like the questions surface: the first snapshot is the
+        // baseline — an empty queue on open invalidates nothing; a
+        // move under a prior baseline does.
+        if self.queue_sig.as_deref() != Some(queue_sig.as_str()) {
+            let was = self.queue_sig.replace(queue_sig);
+            if was.is_some() || !turns::queue_entries(&changed.runtime).is_empty() {
+                self.work_dirty |= events::sections::QUEUE;
+                self.work_dirty_at
+                    .get_or_insert_with(|| tokio::time::Instant::now() + WORK_DEBOUNCE);
+            }
+        }
+        // A turn ending is non-idle → idle — the baseline's idle on
+        // open is not a completion.
+        if changed.runtime.state == "idle"
+            && self
+                .last_runtime_state
+                .as_deref()
+                .is_some_and(|state| state != "idle")
+        {
+            self.work_dirty |= events::sections::HISTORY;
+            self.work_dirty_at
+                .get_or_insert_with(|| tokio::time::Instant::now() + WORK_DEBOUNCE);
+        }
+        self.last_runtime_state = Some(changed.runtime.state.clone());
 
         // Modes are state, not conversation: a changed snapshot is one
         // `MayModes` event, and a checkpoint owes the next dump the new
@@ -1238,8 +1336,12 @@ impl Driver {
                 emit(&self.outputs, SessionOutput::Event { event }).await;
                 // The checkpoint follows the turn's real ending, not the
                 // flush — a machine reclaimed mid-idle otherwise carries
-                // nothing.
+                // nothing. The conversation grew too: done or failed,
+                // history owes a refresh.
                 if completed {
+                    self.work_dirty |= events::sections::HISTORY;
+                    self.work_dirty_at
+                        .get_or_insert_with(|| tokio::time::Instant::now() + WORK_DEBOUNCE);
                     self.checkpoint_dirty = true;
                     self.checkpoint_if_dirty().await?;
                 }
@@ -1271,8 +1373,13 @@ impl Driver {
                 self.checkpoint_if_dirty().await?;
             }
             Frame::End { turn_id, outcome } => {
-                // A turn's close can move PRs and the board.
-                self.work_dirty |= events::sections::REPOSITORIES | events::sections::SWARM;
+                // A turn's close can move PRs and the board — and it
+                // grew the stored conversation. Back-to-back queued
+                // turns may never show idle, so the frame itself
+                // invalidates history.
+                self.work_dirty |= events::sections::REPOSITORIES
+                    | events::sections::SWARM
+                    | events::sections::HISTORY;
                 self.work_dirty_at
                     .get_or_insert_with(|| tokio::time::Instant::now() + WORK_DEBOUNCE);
                 // `end` is the daemon's own close — a turn that already

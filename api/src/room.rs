@@ -1583,7 +1583,8 @@ async fn dispatch_command(
         ControlToDaemon::MayAction {
             action:
                 flyco_core::may::MayAction::AnswerQuestions { .. }
-                | flyco_core::may::MayAction::Btw { .. },
+                | flyco_core::may::MayAction::Btw { .. }
+                | flyco_core::may::MayAction::SendTurn { .. },
             ..
         } => {
             return Err(ApiError::RoomRefused(Box::new(Problem::of_type(
@@ -2700,7 +2701,8 @@ async fn ask(
         ControlToDaemon::MayAction {
             action:
                 flyco_core::may::MayAction::AnswerQuestions { .. }
-                | flyco_core::may::MayAction::Btw { .. },
+                | flyco_core::may::MayAction::Btw { .. }
+                | flyco_core::may::MayAction::SendTurn { .. },
             ..
         } => {
             if !signals.private.register(id, command.clone()) {

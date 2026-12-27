@@ -14,9 +14,11 @@
 use serde::{Deserialize, Serialize};
 
 pub mod questions;
+pub mod turns;
 pub mod work;
 
 pub use questions::{MayAnswer, MayQuestion, MayQuestionSet, MaySecretRequest, MaySecretScope};
+pub use turns::{MayAttachmentInput, MayDelivery, MayHistoryEntry, MayQueueState, MayQueuedEntry};
 pub use work::{
     MayBackground, MayBoard, MayClone, MayIssue, MayJob, MayJobStatus, MayJobTarget,
     MayOutputTarget, MayPipeline, MayPipelineStage, MayPr, MayPrChecks, MayPrTransition,
@@ -220,6 +222,33 @@ pub enum MayAction {
         /// One answer per question, in the set's own order.
         answers: Vec<MayAnswer>,
     },
+    /// Read the session's pending-message queue — what `steer` would
+    /// interrupt and what `queue` would wait behind.
+    Queue,
+    /// Send one user message — `start` runs it now, `steer` interrupts
+    /// the running turn, `queue` runs it after. Private like `Btw`: an
+    /// upload's bytes never land in the persisted command stream.
+    SendTurn {
+        /// How the message delivers.
+        mode: MayDelivery,
+        /// The message text — may be empty when attachments carry it.
+        content: String,
+        /// The message's attachments — uploaded bytes or workspace
+        /// mentions.
+        attachments: Vec<MayAttachmentInput>,
+    },
+    /// Remove one pending queue entry — the opaque target a `Queue`
+    /// reply minted.
+    RemoveQueued {
+        /// The entry's opaque identity.
+        target: String,
+    },
+    /// Read the session's stored conversation — the newest entries, or
+    /// the page older than `before`.
+    History {
+        /// The oldest entry id already shown — pages walk back from it.
+        before: Option<String>,
+    },
 }
 
 /// The answer to a [`MayAction`].
@@ -355,6 +384,21 @@ pub enum MayReply {
     Questions {
         /// Requests outstanding.
         requests: Vec<MayQuestionSet>,
+    },
+    /// The session's pending-message queue — immediate first, then
+    /// queued oldest-first.
+    Queue {
+        /// The entries.
+        entries: Vec<MayQueuedEntry>,
+    },
+    /// One page of the session's stored conversation — the entries in
+    /// transcript order, `before` the page's oldest entry id when more
+    /// remain.
+    History {
+        /// The entries.
+        entries: Vec<MayHistoryEntry>,
+        /// The cursor for the next older page — `None` at the start.
+        before: Option<String>,
     },
     /// The answers were delivered — the answer to
     /// [`MayAction::AnswerQuestions`]. Carries nothing: the daemon's

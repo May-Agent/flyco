@@ -670,7 +670,7 @@ impl MayClient {
 
 /// `SHA-256` hex of `fields` serialized as a JSON tuple — the binding
 /// between a listed row and the target that may act on it.
-fn identity_of(parts: &serde_json::Value) -> String {
+pub(super) fn identity_of(parts: &serde_json::Value) -> String {
     use sha2::Digest as _;
     let bytes = serde_json::to_vec(parts).expect("a tuple serializes");
     format!("{:x}", sha2::Sha256::digest(&bytes))

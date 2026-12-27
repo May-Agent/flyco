@@ -75,7 +75,86 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
+function queueReply(content: string, target: string) {
+  return {
+    kind: "queue",
+    entries: [
+      {
+        target,
+        mode: "queue",
+        content,
+        attachments: [],
+        state: "pending",
+        created_at: "2026-03-08T12:00:00Z",
+      },
+    ],
+  };
+}
+
 describe("MayActions", () => {
+  it("clears the queue view's rows on a session switch's failed read", async () => {
+    const base = vi.mocked(fetch).getMockImplementation();
+    vi.mocked(fetch).mockImplementation((input, init) => {
+      const url = String(input instanceof Request ? input.url : input);
+      if (url.endsWith(`/v1/sessions/${SESSION}/may`)) {
+        return Promise.resolve(ok(queueReply("the old session's row", "t-old")));
+      }
+      if (url.endsWith(`/v1/sessions/${OTHER}/may`)) {
+        return Promise.resolve(ok({ kind: "refused", message: "the daemon is offline" }));
+      }
+      return base!(input, init);
+    });
+
+    const [sessionId, setSessionId] = createSignal(SESSION);
+    const { getByRole, findByText, queryByText } = mount(() => sessionId());
+    fireEvent.click(getByRole("button", { name: "May" }));
+    fireEvent.click(getByRole("button", { name: "Queue" }));
+    expect(await findByText("the old session's row")).toBeInTheDocument();
+
+    // The switch drops the view to the menu inside the still-open
+    // popover — a Queue read on the new session fails, and the old
+    // session's row must not be left showing.
+    setSessionId(OTHER);
+    fireEvent.click(getByRole("button", { name: "Queue" }));
+    await findByText(/the daemon is offline/);
+    expect(queryByText("the old session's row")).toBeNull();
+  });
+
+  it("pages history older on the cursor, and the pause holds refreshes", async () => {
+    const calls: unknown[] = [];
+    const base = vi.mocked(fetch).getMockImplementation();
+    vi.mocked(fetch).mockImplementation((input, init) => {
+      const url = String(input instanceof Request ? input.url : input);
+      if (url.endsWith(`/v1/sessions/${SESSION}/may`)) {
+        calls.push(JSON.parse(String(init?.body ?? "null")));
+        return Promise.resolve(
+          ok({
+            kind: "history",
+            entries: [
+              { kind: "user", id: "40", text: "earlier 中文 日本語 한국어", attachments: [] },
+            ],
+            before: "40",
+          }),
+        );
+      }
+      return base!(input, init);
+    });
+
+    const { getByRole, findByText } = mount();
+    fireEvent.click(getByRole("button", { name: "May" }));
+    fireEvent.click(getByRole("button", { name: "History" }));
+    expect(await findByText(/earlier 中文 日本語 한국어/)).toBeInTheDocument();
+    // The open's read clears before the page asks — a pending request
+    // holds the button.
+    await waitFor(() =>
+      expect(getByRole("button", { name: "Older" })).not.toBeDisabled(),
+    );
+    fireEvent.click(getByRole("button", { name: "Older" }));
+    await waitFor(() =>
+      expect(calls).toContainEqual({ action: "history", before: "40" }),
+    );
+  });
+
   it("posts the typed action and shows the reply privately", async () => {
     const base = vi.mocked(fetch).getMockImplementation();
     vi.mocked(fetch).mockImplementation((input, init) => {

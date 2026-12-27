@@ -169,6 +169,12 @@ pub struct RuntimeSnapshot {
     /// they wait for answers.
     #[serde(default)]
     pub open_questions: Vec<AskUserWait>,
+    /// The message running next — the queue's head.
+    #[serde(default)]
+    pub pending_immediate: Option<super::turns::WirePending>,
+    /// The messages queued behind it.
+    #[serde(default)]
+    pub queued_messages: Vec<super::turns::WirePending>,
 }
 
 impl RuntimeSnapshot {
@@ -314,6 +320,12 @@ pub mod sections {
     pub const REPOSITORIES: u8 = 4;
     /// The swarm board.
     pub const SWARM: u8 = 8;
+
+    /// The pending-message queue bit.
+    pub const QUEUE: u8 = 16;
+
+    /// The stored-conversation bit.
+    pub const HISTORY: u8 = 32;
 }
 
 /// One work-surface event: the sections it dirties and, for a row the
@@ -338,6 +350,8 @@ pub const fn work_section(bits: u8) -> MayWorkSection {
         sections::TASKS => MayWorkSection::Tasks,
         sections::REPOSITORIES => MayWorkSection::Repositories,
         sections::SWARM => MayWorkSection::Swarm,
+        sections::QUEUE => MayWorkSection::Queue,
+        sections::HISTORY => MayWorkSection::History,
         _ => MayWorkSection::All,
     }
 }

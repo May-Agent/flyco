@@ -72,6 +72,12 @@ pub enum SlashCommand {
     Swarm,
     /// The May session's outstanding questions (`/questions`).
     Questions,
+    /// The May session's queued messages and turn sends (`/queue [text]`).
+    Queue,
+    /// Queue a message that interrupts the running turn (`/steer <text>`).
+    Steer,
+    /// The May session's stored conversation (`/history`).
+    History,
     /// Print detailed session, machine, budget, and swarm status.
     Status,
     /// Detach from the current session back to the lobby.
@@ -97,7 +103,7 @@ pub struct CommandSpec {
 
 impl SlashCommand {
     /// Ordered table of all TUI slash commands.
-    pub const ALL: [Self; 37] = [
+    pub const ALL: [Self; 40] = [
         Self::Sessions,
         Self::Resume,
         Self::Model,
@@ -131,6 +137,9 @@ impl SlashCommand {
         Self::Repositories,
         Self::Swarm,
         Self::Questions,
+        Self::Queue,
+        Self::Steer,
+        Self::History,
         Self::Status,
         Self::Detach,
         Self::Help,
@@ -174,6 +183,9 @@ impl SlashCommand {
             Self::Repositories => ("/repos", "", "Issues, PRs & clones"),
             Self::Swarm => ("/swarm", "", "Swarm board"),
             Self::Questions => ("/questions", "", "Answer May's questions"),
+            Self::Queue => ("/queue", "[text]", "Queued messages & sends"),
+            Self::Steer => ("/steer", "<text>", "Interrupt the turn with a message"),
+            Self::History => ("/history", "", "The stored conversation"),
             Self::Status => ("/status", "", "Session & swarm status"),
             Self::Detach => ("/detach", "", "Detach to lobby"),
             Self::Help => ("/help", "", "Commands & keybindings"),
@@ -221,6 +233,9 @@ impl SlashCommand {
                 | Self::Tasks
                 | Self::Repositories
                 | Self::Swarm
+                | Self::Queue
+                | Self::Steer
+                | Self::History
                 | Self::Questions
         )
     }
@@ -369,6 +384,9 @@ mod tests {
             ("/repos", SlashCommand::Repositories),
             ("/swarm", SlashCommand::Swarm),
             ("/questions", SlashCommand::Questions),
+            ("/queue", SlashCommand::Queue),
+            ("/steer", SlashCommand::Steer),
+            ("/history", SlashCommand::History),
         ] {
             assert_eq!(parse_slash(name), Some((command, "")), "{name} parses");
             assert!(command.may_only(), "{name} is May-only");

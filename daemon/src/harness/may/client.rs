@@ -93,6 +93,18 @@ impl MayClient {
         path: &str,
         body: Option<Bytes>,
     ) -> Result<Response<hyper::body::Incoming>, MayError> {
+        self.request_open_typed(method, path, body, None).await
+    }
+
+    /// [`request_open`](Self::request_open) with a body content type —
+    /// a raw upload is not JSON; every other caller keeps `None`.
+    async fn request_open_typed(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<Bytes>,
+        content_type: Option<hyper::header::HeaderValue>,
+    ) -> Result<Response<hyper::body::Incoming>, MayError> {
         let call = async {
             let stream =
                 UnixStream::connect(&self.socket)
@@ -115,8 +127,14 @@ impl MayClient {
                 .method(method)
                 .uri(path)
                 .header("host", DAEMON_HOST);
-            if body.is_some() {
-                builder = builder.header("content-type", "application/json");
+            match (body.is_some(), content_type) {
+                (true, Some(mime)) => {
+                    builder = builder.header("content-type", mime);
+                }
+                (true, None) => {
+                    builder = builder.header("content-type", "application/json");
+                }
+                (false, _) => {}
             }
             let request = builder
                 .body(http_body_util::Full::new(body.unwrap_or_default()))
@@ -358,6 +376,110 @@ impl MayClient {
     pub async fn runtime(&self, id: &str) -> Result<super::events::RuntimeSnapshot, MayError> {
         let path = format!("/api/sessions/{id}/runtime");
         self.call("GET", &path, None, REQUEST_BUDGET, "runtime")
+            .await
+    }
+
+    /// `GET /api/sessions/{id}/queue` — the session's pending user
+    /// messages, immediate first then queued.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MayError`] when the daemon refuses or answers
+    /// unparseably.
+    pub async fn queue(&self, id: &str) -> Result<super::turns::WireQueuePage, MayError> {
+        let path = format!("/api/sessions/{id}/queue");
+        self.call("GET", &path, None, REQUEST_BUDGET, "queue").await
+    }
+
+    /// `POST /api/sessions/{id}/turns` — one message, delivered the way
+    /// `body.mode` says. The response's runtime carries the new queue.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MayError`] when the daemon refuses or answers
+    /// unparseably.
+    pub async fn send_turn(
+        &self,
+        id: &str,
+        body: &super::turns::WireTurnBody<'_>,
+    ) -> Result<super::turns::WireRuntimeQueues, MayError> {
+        let body =
+            serde_json::to_vec(body).map_err(|error| MayError::Internal(error.to_string()))?;
+        let path = format!("/api/sessions/{id}/turns");
+        self.call(
+            "POST",
+            &path,
+            Some(body.into()),
+            REQUEST_BUDGET,
+            "send turn",
+        )
+        .await
+    }
+
+    /// `DELETE /api/sessions/{id}/queue/{entry}` — drop one pending
+    /// entry by its native id. The response's runtime is the authority
+    /// the removal is verified against.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MayError`] when the daemon refuses or answers
+    /// unparseably.
+    pub async fn remove_queue_entry(
+        &self,
+        id: &str,
+        entry_id: i64,
+    ) -> Result<super::turns::WireRuntimeQueues, MayError> {
+        let path = format!("/api/sessions/{id}/queue/{entry_id}");
+        self.call("DELETE", &path, None, REQUEST_BUDGET, "remove queued")
+            .await
+    }
+
+    /// `POST /api/sessions/{id}/attachments` — the raw bytes under the
+    /// declared MIME, never JSON. Returns the attachment record clients
+    /// send with a message.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MayError`] when the daemon refuses or answers
+    /// unparseably.
+    pub async fn upload_attachment(
+        &self,
+        id: &str,
+        name: &str,
+        media_type: &hyper::header::HeaderValue,
+        bytes: Bytes,
+    ) -> Result<super::turns::WireAttachment, MayError> {
+        let name = url::form_urlencoded::byte_serialize(name.as_bytes()).collect::<String>();
+        let path = format!("/api/sessions/{id}/attachments?name={name}");
+        let context = "upload attachment";
+        tokio::time::timeout(REQUEST_BUDGET, async {
+            let response = self
+                .request_open_typed("POST", &path, Some(bytes), Some(media_type.clone()))
+                .await?;
+            let body =
+                bounded_body_inner(required(response, context)?, context, MAX_RESPONSE_BYTES)
+                    .await?;
+            serde_json::from_slice(&body).map_err(|source| MayError::Malformed { context, source })
+        })
+        .await
+        .map_err(|_| MayError::TimedOut { context })?
+    }
+
+    /// `GET /api/sessions/{id}/transcript` — one page of the stored
+    /// conversation, optionally older than `before`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MayError`] when the daemon refuses or answers
+    /// unparseably.
+    pub async fn transcript(
+        &self,
+        id: &str,
+        before: Option<i64>,
+    ) -> Result<super::turns::WireTranscriptPage, MayError> {
+        let before = before.map_or_else(String::new, |row| format!("&before={row}"));
+        let path = format!("/api/sessions/{id}/transcript?limit=30{before}");
+        self.call("GET", &path, None, REQUEST_BUDGET, "transcript")
             .await
     }
 

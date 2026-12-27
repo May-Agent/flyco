@@ -173,9 +173,11 @@ pub fn reply_lines(reply: &MayReply) -> Vec<String> {
         }
         MayReply::Modes { state } => modes_lines(state),
         MayReply::Refused { message } => vec![message.clone()],
-        // Work replies land on the work overlay (`/jobs` &co), not on
+        // Work and turns replies land on their own overlays, not on
         // this modal — a stray one here means the reply outlived it.
         MayReply::Background { .. }
+        | MayReply::Queue { .. }
+        | MayReply::History { .. }
         | MayReply::Output { .. }
         | MayReply::Stopped
         | MayReply::Questions { .. }

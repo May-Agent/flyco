@@ -29,6 +29,9 @@ use crate::mount::{FlycoServer, Mount};
 struct Recorded {
     method: String,
     path: String,
+    /// The request's `content-type`, when it carried a body — a raw
+    /// upload rides its declared MIME, never JSON.
+    content_type: Option<String>,
     body: Vec<u8>,
 }
 
@@ -76,6 +79,17 @@ struct MockMay {
     /// The `GET /background` snapshot — its `sessionId` is patched to
     /// the session the URL asked for, unless `foreign_session` is set.
     background: Mutex<serde_json::Value>,
+    /// The `GET /queue` entries — `POST /turns` appends and `DELETE
+    /// /queue/{id}` removes from this list.
+    queues: Mutex<Vec<serde_json::Value>>,
+    /// The `GET /transcript` rows — oldest first; `limit`/`before`
+    /// page over them.
+    transcript: Mutex<Vec<serde_json::Value>>,
+    /// The next attachment id `POST /attachments` mints.
+    next_attachment: Mutex<u64>,
+    /// The raw request headers the upload route saw — MIME checks
+    /// read these.
+    upload_content_types: Mutex<Vec<String>>,
     /// Set to a literal `sessionId` the snapshot must echo — the
     /// wrong-session answer the caller must refuse.
     background_session: Mutex<Option<String>>,
@@ -131,6 +145,10 @@ impl MockMay {
             background: Mutex::new(serde_json::json!({
                 "jobs": [], "subagents": [], "pipelines": [], "resuming": false,
             })),
+            queues: Mutex::new(Vec::new()),
+            transcript: Mutex::new(Vec::new()),
+            next_attachment: Mutex::new(1),
+            upload_content_types: Mutex::new(Vec::new()),
             background_session: Mutex::new(None),
             delta: Mutex::new(serde_json::json!({
                 "cursor": 5,
@@ -373,6 +391,11 @@ async fn route(
     let method = request.method().as_str().to_owned();
     let path = request.uri().path().to_owned();
     let query = request.uri().query().unwrap_or("").to_owned();
+    let mime = request
+        .headers()
+        .get("content-type")
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
     let body = request
         .into_body()
         .collect()
@@ -389,6 +412,7 @@ async fn route(
             } else {
                 format!("{path}?{query}")
             },
+            content_type: mime.clone(),
             body: body.clone(),
         });
         drop(recorded);
@@ -467,7 +491,108 @@ async fn route(
         ("POST", _, Some(_), "turns") => {
             // The mode is recorded in the request itself: the body's
             // `mode` is read back from the recorded bytes, no second row.
-            json(serde_json::json!({"accepted": true}))
+            let turn: serde_json::Value =
+                serde_json::from_slice(&body).unwrap_or_else(|_| serde_json::json!({}));
+            let (first, rest) = {
+                let mut queues = mock.queues.lock().expect("queues lock");
+                let id = queues
+                    .iter()
+                    .filter_map(|e| e["id"].as_i64())
+                    .max()
+                    .unwrap_or(0)
+                    + 1;
+                queues.push(serde_json::json!({
+                    "id": id,
+                    "state": "pending",
+                    "content": turn["content"],
+                    "attachments": turn["attachments"],
+                    "createdAt": "2026-03-08T12:00:00Z",
+                    "deliveryMode": turn["mode"],
+                }));
+                queues
+                    .split_first()
+                    .map_or((serde_json::Value::Null, Vec::new()), |(first, rest)| {
+                        (first.clone(), rest.to_vec())
+                    })
+            };
+            json(serde_json::json!({
+                "pendingImmediate": first,
+                "queuedMessages": rest,
+            }))
+        }
+        ("GET", _, Some(_), "queue") => {
+            let entries = mock.queues.lock().expect("queues lock").clone();
+            json(serde_json::json!({"entries": entries}))
+        }
+        ("DELETE", _, Some(_), "queue") => {
+            let entry = segments.get(4).and_then(|raw| raw.parse::<i64>().ok());
+            let (first, rest) = {
+                let mut queues = mock.queues.lock().expect("queues lock");
+                if let Some(entry) = entry {
+                    queues.retain(|queued| queued["id"].as_i64() != Some(entry));
+                }
+                queues
+                    .split_first()
+                    .map_or((serde_json::Value::Null, Vec::new()), |(first, rest)| {
+                        (first.clone(), rest.to_vec())
+                    })
+            };
+            json(serde_json::json!({
+                "pendingImmediate": first,
+                "queuedMessages": rest,
+            }))
+        }
+        ("POST", _, Some(id), "attachments") => {
+            let n = {
+                let mut next = mock.next_attachment.lock().expect("attachment lock");
+                let n = *next;
+                *next += 1;
+                n
+            };
+            let name = query
+                .split('&')
+                .find_map(|pair| pair.strip_prefix("name="))
+                .unwrap_or_default();
+            let name = url::form_urlencoded::parse(name.as_bytes())
+                .next()
+                .map_or_else(String::new, |(key, _)| key.into_owned());
+            mock.upload_content_types
+                .lock()
+                .expect("upload types lock")
+                .push(mime.clone().unwrap_or_default());
+            json(serde_json::json!({
+                "id": format!("a-{n}"),
+                "name": name,
+                "type": "file",
+                "url": format!("/api/sessions/{id}/files/{name}"),
+            }))
+        }
+        ("GET", _, Some(_), "transcript") => {
+            let rows = mock.transcript.lock().expect("transcript lock").clone();
+            let limit = query
+                .split('&')
+                .find_map(|pair| pair.strip_prefix("limit="))
+                .and_then(|raw| raw.parse::<usize>().ok())
+                .unwrap_or(30);
+            let before = query
+                .split('&')
+                .find_map(|pair| pair.strip_prefix("before="))
+                .and_then(|raw| raw.parse::<i64>().ok());
+            // The newest `limit` rows under `before`, in row order.
+            let mut page: Vec<serde_json::Value> = rows
+                .iter()
+                .filter(|row| {
+                    let id = row["id"].as_str().and_then(|id| id.parse::<i64>().ok());
+                    before.is_none_or(|b| id.is_some_and(|i| i < b))
+                })
+                .cloned()
+                .collect();
+            let has_more = page.len() > limit;
+            page = page.split_off(page.len().saturating_sub(limit));
+            json(serde_json::json!({
+                "entries": page,
+                "hasMore": has_more,
+            }))
         }
         ("DELETE", _, Some(_), "turns/current" | "turns") => json(serde_json::json!({})),
         ("POST", _, Some(_), "actions") if segments.get(4) == Some(&"compact") => {
@@ -3930,4 +4055,514 @@ async fn may_restored_dump_rewrites_the_task_list() {
     let _ = started;
     let _ = listener;
     let _ = control;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn may_queue_lists_only_user_visible_entries() {
+    let dir = ScratchDir::new();
+    let (mock, started, _listener) = started(&dir).await;
+    let session = started.session;
+    let mut outputs = started.outputs;
+
+    wait_for(&mut outputs, |output| match output {
+        SessionOutput::Started { .. } => Some(()),
+        _ => None,
+    })
+    .await;
+
+    // Two visible entries — one an uploaded steer with an attachment —
+    // beside the rows the surface must hide: a hidden-context reminder,
+    // a blank body, a committed row and an id-less one.
+    *mock.queues.lock().expect("queues lock") = vec![
+        serde_json::json!({
+            "id": 7, "state": "pending", "content": "now 中文 日本語 한국어",
+            "attachments": [{"id": "a-1", "name": "plan.md"}],
+            "createdAt": "2026-03-08T12:00:00Z", "deliveryMode": "steer",
+        }),
+        serde_json::json!({
+            "id": 8, "state": "pending", "content": "later",
+            "attachments": [], "createdAt": "2026-03-08T12:01:00Z",
+            "deliveryMode": "queue",
+        }),
+        serde_json::json!({
+            "id": 9, "state": "pending", "content": "reminder",
+            "attachments": [], "hiddenContextXml": {"tag": "reminder"},
+            "createdAt": "2026-03-08T12:02:00Z", "deliveryMode": "queue",
+        }),
+        serde_json::json!({
+            "id": 10, "state": "pending", "content": "   ",
+            "attachments": [], "createdAt": "2026-03-08T12:03:00Z",
+            "deliveryMode": "queue",
+        }),
+        serde_json::json!({
+            "id": 11, "state": "committed", "content": "ran",
+            "attachments": [], "createdAt": "2026-03-08T12:04:00Z",
+            "deliveryMode": "queue",
+        }),
+        serde_json::json!({
+            "id": null, "state": "pending", "content": "unstored",
+            "attachments": [], "createdAt": "2026-03-08T12:05:00Z",
+            "deliveryMode": "queue",
+        }),
+    ];
+
+    let actions = session.may_actions().expect("a May session offers actions");
+    let reply = actions
+        .perform(&MayAction::Queue)
+        .await
+        .expect("queue answers");
+    let MayReply::Queue { entries } = &reply else {
+        panic!("queue answered: {reply:?}");
+    };
+    assert_eq!(entries.len(), 2, "visible only: {entries:?}");
+    assert_eq!(entries[0].content, "now 中文 日本語 한국어");
+    assert_eq!(entries[0].mode, flyco_core::may::MayDelivery::Steer);
+    assert_eq!(entries[0].attachments, vec!["plan.md".to_owned()]);
+    assert_eq!(entries[1].target.len(), 64, "an opaque target");
+    assert_ne!(entries[0].target, entries[1].target);
+    session.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn may_turn_send_uploads_raw_and_posts_the_turn() {
+    let dir = ScratchDir::new();
+    let (mock, started, _listener) = started(&dir).await;
+    let session = started.session;
+    let mut outputs = started.outputs;
+
+    wait_for(&mut outputs, |output| match output {
+        SessionOutput::Started { .. } => Some(()),
+        _ => None,
+    })
+    .await;
+
+    let actions = session.may_actions().expect("a May session offers actions");
+    let bytes = base64::Engine::encode(
+        &base64::engine::general_purpose::STANDARD,
+        "raw file bytes 中文 日本語 한국어".as_bytes(),
+    );
+    let reply = actions
+        .perform(&MayAction::SendTurn {
+            mode: flyco_core::may::MayDelivery::Queue,
+            content: "with a file".to_owned(),
+            attachments: vec![flyco_core::may::MayAttachmentInput::Upload {
+                name: "notes.txt".to_owned(),
+                media_type: "text/plain".to_owned(),
+                bytes,
+            }],
+        })
+        .await
+        .expect("the send answers");
+
+    // The upload ran raw — its declared MIME, the file's bytes, never
+    // JSON — then the turn carried the minted record back.
+    let uploads = mock.requests_to("POST", "/api/sessions/mock-session-1/attachments");
+    assert_eq!(uploads.len(), 1, "one upload: {uploads:?}");
+    assert_eq!(
+        uploads[0].content_type.as_deref(),
+        Some("text/plain"),
+        "the upload rode its declared MIME"
+    );
+    assert_eq!(
+        uploads[0].body,
+        "raw file bytes 中文 日本語 한국어".as_bytes().to_vec(),
+        "the upload's body was the raw bytes"
+    );
+    let turns = mock.requests_to("POST", "/api/sessions/mock-session-1/turns");
+    assert_eq!(turns.len(), 1, "one turn: {turns:?}");
+    let turn: serde_json::Value = serde_json::from_slice(&turns[0].body).expect("turn body");
+    assert_eq!(turn["mode"], "queue");
+    assert_eq!(turn["content"], "with a file");
+    assert_eq!(turn["attachments"][0]["name"], "notes.txt");
+    // The reply is the queue — the new entry's own row.
+    let MayReply::Queue { entries } = &reply else {
+        panic!("send answered: {reply:?}");
+    };
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].content, "with a file");
+    session.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn may_turn_mentions_a_workspace_file_as_inline_text() {
+    let dir = ScratchDir::new();
+    let (mock, started, _listener) = started(&dir).await;
+    let session = started.session;
+    let mut outputs = started.outputs;
+
+    wait_for(&mut outputs, |output| match output {
+        SessionOutput::Started { .. } => Some(()),
+        _ => None,
+    })
+    .await;
+
+    // A file in the session's workspace — the mention reads it through
+    // `Workspace::inspect`, never the client.
+    let file = dir.path().join("work").join("notes.txt");
+    tokio::fs::create_dir_all(dir.path().join("work"))
+        .await
+        .expect("the workspace makes");
+    tokio::fs::write(&file, "the file's text 中文 日本語 한국어")
+        .await
+        .expect("the workspace file writes");
+    let workspace = crate::workdir::Workspace::new(dir.path().join("work"), None);
+
+    let actions = session.may_actions().expect("a May session offers actions");
+    let reply = actions
+        .perform_with_workspace(
+            &MayAction::SendTurn {
+                mode: flyco_core::may::MayDelivery::Steer,
+                content: "see this".to_owned(),
+                attachments: vec![flyco_core::may::MayAttachmentInput::Mention {
+                    path: "notes.txt".to_owned(),
+                }],
+            },
+            workspace,
+        )
+        .await
+        .expect("the send answers");
+
+    // The turn carried the file's text inline — no path, no URL.
+    let turns = mock.requests_to("POST", "/api/sessions/mock-session-1/turns");
+    assert_eq!(turns.len(), 1, "one turn: {turns:?}");
+    let turn: serde_json::Value = serde_json::from_slice(&turns[0].body).expect("turn body");
+    assert_eq!(turn["mode"], "steer");
+    assert_eq!(
+        turn["attachments"][0]["textContent"],
+        "the file's text 中文 日本語 한국어"
+    );
+    assert!(
+        !mock
+            .upload_content_types
+            .lock()
+            .expect("upload types lock")
+            .iter()
+            .any(|mime| !mime.is_empty()),
+        "a mention uploads nothing"
+    );
+    let MayReply::Queue { entries } = &reply else {
+        panic!("send answered: {reply:?}");
+    };
+    assert_eq!(entries.len(), 1);
+    session.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn may_queued_removes_one_unique_pending_and_refuses_the_rest() {
+    let dir = ScratchDir::new();
+    let (mock, started, _listener) = started(&dir).await;
+    let session = started.session;
+    let mut outputs = started.outputs;
+
+    wait_for(&mut outputs, |output| match output {
+        SessionOutput::Started { .. } => Some(()),
+        _ => None,
+    })
+    .await;
+
+    // Two identical contents under different native ids — removal keys
+    // on the opaque target, never the text.
+    *mock.queues.lock().expect("queues lock") = vec![
+        serde_json::json!({
+            "id": 20, "state": "pending", "content": "same",
+            "attachments": [], "createdAt": "2026-03-08T12:00:00Z",
+            "deliveryMode": "queue",
+        }),
+        serde_json::json!({
+            "id": 21, "state": "pending", "content": "same",
+            "attachments": [], "createdAt": "2026-03-08T12:00:30Z",
+            "deliveryMode": "queue",
+        }),
+    ];
+
+    let actions = session.may_actions().expect("a May session offers actions");
+    let MayReply::Queue { entries } = actions
+        .perform(&MayAction::Queue)
+        .await
+        .expect("queue answers")
+    else {
+        panic!("queue answered");
+    };
+    let target = entries[1].target.clone();
+
+    let reply = actions
+        .perform(&MayAction::RemoveQueued {
+            target: target.clone(),
+        })
+        .await
+        .expect("the removal answers");
+    let MayReply::Queue { entries } = &reply else {
+        panic!("remove answered: {reply:?}");
+    };
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].content, "same");
+    assert_eq!(
+        mock.queues.lock().expect("queues lock").len(),
+        1,
+        "the mock's list lost id 21"
+    );
+
+    // A stale target is refused — the entry is gone.
+    let err = actions
+        .perform(&MayAction::RemoveQueued { target })
+        .await
+        .expect_err("a removed target refuses");
+    assert!(matches!(err, MayError::Protocol(_)), "{err:?}");
+    session.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn may_history_pages_and_redacts_interactions() {
+    let dir = ScratchDir::new();
+    let (mock, started, _listener) = started(&dir).await;
+    let session = started.session;
+    let mut outputs = started.outputs;
+
+    wait_for(&mut outputs, |output| match output {
+        SessionOutput::Started { .. } => Some(()),
+        _ => None,
+    })
+    .await;
+
+    *mock.transcript.lock().expect("transcript lock") = vec![
+        serde_json::json!({"kind": "user", "id": "1", "text": "first", "attachments": [{"id":"a","name":"f.txt"}]}),
+        serde_json::json!({"kind": "assistant", "id": "2", "text": "reply", "thinking": "reasoning 中文 日本語 한국어"}),
+        serde_json::json!({"kind": "hiddenContext", "id": "3", "hiddenContextXml": {"tag": "x"}}),
+        serde_json::json!({"kind": "interactionRequest", "id": "4", "request": {"kind": "askUser"}}),
+        serde_json::json!({"kind": "interactionResponse", "id": "5", "response": {"kind": "answer"}}),
+        serde_json::json!({"kind": "toolCall", "id": "6", "name": "ask_user", "arguments": "{}", "status": "done", "result": {"secret": "never"}}),
+        serde_json::json!({"kind": "toolCall", "id": "7", "name": "terminal", "arguments": "ls", "status": "done", "result": "ok"}),
+        serde_json::json!({"kind": "recap", "id": "8", "content": "the story so far"}),
+        serde_json::json!({"kind": "turnEnd", "id": "9", "result": "done"}),
+        serde_json::json!({"kind": "system", "id": "10", "text": "sys"}),
+        serde_json::json!({"kind": "user", "id": "11", "text": "last", "attachments": []}),
+        serde_json::json!({"kind": "assistant", "id": "12", "text": "the end"}),
+        serde_json::json!({"kind": "toolCall", "id": "13", "name": "terminal", "arguments": "may ask_user --answer", "status": "done", "result": {"answer": "x"}}),
+        serde_json::json!({"kind": "toolCall", "id": "14", "name": "terminal", "arguments": "ls", "status": "done", "result": "ok", "card": {"kind": "askUser"}}),
+    ];
+
+    let actions = session.may_actions().expect("a May session offers actions");
+    let reply = actions
+        .perform(&MayAction::History { before: None })
+        .await
+        .expect("history answers");
+    let MayReply::History { entries, before } = &reply else {
+        panic!("history answered: {reply:?}");
+    };
+    // ids 1,2,7,8,11,12 survive — hidden, interactions, the ask_user
+    // tool, turnEnd and system never surface.
+    let ids: Vec<&str> = entries
+        .iter()
+        .map(flyco_core::may::MayHistoryEntry::id)
+        .collect();
+    assert_eq!(ids, ["1", "2", "7", "8", "11", "12"], "filtered: {ids:?}");
+    let kinds: Vec<&'static str> = entries
+        .iter()
+        .map(|e| match e {
+            flyco_core::may::MayHistoryEntry::User { .. } => "user",
+            flyco_core::may::MayHistoryEntry::Assistant { .. } => "assistant",
+            flyco_core::may::MayHistoryEntry::Tool { .. } => "tool",
+            flyco_core::may::MayHistoryEntry::Recap { .. } => "recap",
+        })
+        .collect();
+    assert_eq!(
+        kinds,
+        ["user", "assistant", "tool", "recap", "user", "assistant"]
+    );
+    assert_eq!(*before, None, "one page holds them all");
+
+    // The older page — `before` a nondecimal is refused, the boundary
+    // rows sit strictly under it.
+    let err = actions
+        .perform(&MayAction::History {
+            before: Some("abc".to_owned()),
+        })
+        .await
+        .expect_err("a nonnumeric before refuses");
+    assert!(matches!(err, MayError::Protocol(_)), "{err:?}");
+    let err = actions
+        .perform(&MayAction::History {
+            before: Some("0".to_owned()),
+        })
+        .await
+        .expect_err("a zero before refuses");
+    assert!(matches!(err, MayError::Protocol(_)), "{err:?}");
+
+    let reply = actions
+        .perform(&MayAction::History {
+            before: Some("2".to_owned()),
+        })
+        .await
+        .expect("the older page answers");
+    let MayReply::History { entries, .. } = &reply else {
+        panic!("the older page answered: {reply:?}");
+    };
+    let ids: Vec<&str> = entries
+        .iter()
+        .map(flyco_core::may::MayHistoryEntry::id)
+        .collect();
+    assert_eq!(ids, ["1"], "strictly under the boundary: {ids:?}");
+    session.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn may_history_an_all_hidden_page_still_advances() {
+    let dir = ScratchDir::new();
+    let (mock, started, _listener) = started(&dir).await;
+    let session = started.session;
+    let mut outputs = started.outputs;
+
+    wait_for(&mut outputs, |output| match output {
+        SessionOutput::Started { .. } => Some(()),
+        _ => None,
+    })
+    .await;
+
+    // >30 rows: the newest page is ids 3..=32 — 29 withheld rows plus
+    // one visible user — and the cursor must name the page's first raw
+    // row, never "".
+    let mut rows: Vec<serde_json::Value> = vec![
+        serde_json::json!({"kind": "user", "id": "1", "text": "oldest", "attachments": []}),
+        serde_json::json!({"kind": "user", "id": "2", "text": "second", "attachments": []}),
+    ];
+    for id in 3..=31u32 {
+        rows.push(serde_json::json!({
+            "kind": "hiddenContext", "id": id.to_string(),
+            "hiddenContextXml": {"tag": "r"},
+        }));
+    }
+    rows.push(serde_json::json!({"kind": "user", "id": "32", "text": "newest", "attachments": []}));
+    *mock.transcript.lock().expect("transcript lock") = rows;
+
+    let actions = session.may_actions().expect("a May session offers actions");
+    let MayReply::History { entries, before } = actions
+        .perform(&MayAction::History { before: None })
+        .await
+        .expect("page one answers")
+    else {
+        panic!("page one answered");
+    };
+    let ids: Vec<&str> = entries
+        .iter()
+        .map(flyco_core::may::MayHistoryEntry::id)
+        .collect();
+    assert_eq!(ids, ["32"], "the withheld rows stay: {ids:?}");
+    assert_eq!(
+        before.as_deref(),
+        Some("3"),
+        "the cursor is the page's first raw row"
+    );
+
+    // The older page reads strictly under it.
+    let MayReply::History { entries, before } = actions
+        .perform(&MayAction::History {
+            before: Some("3".to_owned()),
+        })
+        .await
+        .expect("page two answers")
+    else {
+        panic!("page two answered");
+    };
+    let ids: Vec<&str> = entries
+        .iter()
+        .map(flyco_core::may::MayHistoryEntry::id)
+        .collect();
+    assert_eq!(ids, ["1", "2"], "the older page: {ids:?}");
+    assert_eq!(before, None, "no older page remains");
+    session.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn may_queue_an_unknown_state_is_not_pending() {
+    let dir = ScratchDir::new();
+    let (mock, started, _listener) = started(&dir).await;
+    let session = started.session;
+    let mut outputs = started.outputs;
+
+    wait_for(&mut outputs, |output| match output {
+        SessionOutput::Started { .. } => Some(()),
+        _ => None,
+    })
+    .await;
+
+    // A state the wire can't name — "held" — never surfaces as pending.
+    *mock.queues.lock().expect("queues lock") = vec![
+        serde_json::json!({
+            "id": 30, "state": "held", "content": "some future state",
+            "attachments": [], "createdAt": "2026-03-08T12:00:00Z",
+            "deliveryMode": "queue",
+        }),
+        serde_json::json!({
+            "id": 31, "state": "pending", "content": "real",
+            "attachments": [], "createdAt": "2026-03-08T12:01:00Z",
+            "deliveryMode": "queue",
+        }),
+    ];
+
+    let actions = session.may_actions().expect("a May session offers actions");
+    let MayReply::Queue { entries } = actions
+        .perform(&MayAction::Queue)
+        .await
+        .expect("queue answers")
+    else {
+        panic!("queue answered");
+    };
+    assert_eq!(entries.len(), 1, "held stays out: {entries:?}");
+    assert_eq!(entries[0].content, "real");
+    session.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn may_turn_a_bad_mention_uploads_nothing() {
+    let dir = ScratchDir::new();
+    let (mock, started, _listener) = started(&dir).await;
+    let session = started.session;
+    let mut outputs = started.outputs;
+
+    wait_for(&mut outputs, |output| match output {
+        SessionOutput::Started { .. } => Some(()),
+        _ => None,
+    })
+    .await;
+
+    tokio::fs::create_dir_all(dir.path().join("work"))
+        .await
+        .expect("the workspace makes");
+    let workspace = crate::workdir::Workspace::new(dir.path().join("work"), None);
+
+    // A mention the workspace refuses must leave the mock's upload and
+    // turn logs empty — no partial send.
+    let actions = session.may_actions().expect("a May session offers actions");
+    let error = actions
+        .perform_with_workspace(
+            &MayAction::SendTurn {
+                mode: flyco_core::may::MayDelivery::Queue,
+                content: "here".to_owned(),
+                attachments: vec![
+                    flyco_core::may::MayAttachmentInput::Mention {
+                        path: "missing.txt".to_owned(),
+                    },
+                    flyco_core::may::MayAttachmentInput::Upload {
+                        name: "pic.png".to_owned(),
+                        media_type: "image/png".to_owned(),
+                        bytes: "aGk=".to_owned(),
+                    },
+                ],
+            },
+            workspace,
+        )
+        .await
+        .expect_err("the refused mention fails the send");
+    assert!(matches!(error, MayError::Protocol(_)), "{error:?}");
+    assert!(
+        mock.requests_to("POST", "/api/sessions/mock-session-1/attachments")
+            .is_empty(),
+        "a refused mention uploads nothing"
+    );
+    assert!(
+        mock.requests_to("POST", "/api/sessions/mock-session-1/turns")
+            .is_empty(),
+        "a refused mention sends no turn"
+    );
+    session.shutdown().await.expect("shutdown");
 }

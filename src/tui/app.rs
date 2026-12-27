@@ -38,6 +38,7 @@ use crate::tui::input::Composer;
 use crate::tui::link::{self, LinkCapture, LinkTarget};
 use crate::tui::may::{MayOverlay, MayOverlayState};
 use crate::tui::may_questions::{MayQuestionsOverlay, QuestionsOutcome};
+use crate::tui::may_turns::{MayTurnsOverlay, TurnView, TurnsOutcome};
 use crate::tui::may_work::{MayWorkOverlay, WorkKeyOutcome, WorkView};
 use crate::tui::picker::{Picker, PickerEntry};
 use crate::tui::render;
@@ -130,6 +131,8 @@ pub enum Overlay {
     MayWork(Box<MayWorkOverlay>),
     /// The questions form — May's outstanding question sets.
     MayQuestions(Box<MayQuestionsOverlay>),
+    /// The turns surface — May's queue and history.
+    MayTurns(Box<MayTurnsOverlay>),
 }
 
 /// The pick a [`Overlay::MayPicker`] entry stands for — translated to its
@@ -321,6 +324,7 @@ impl AppState {
             || matches!(&self.overlay, Some(Overlay::May(overlay)) if overlay.state == MayOverlayState::Loading)
             || matches!(&self.overlay, Some(Overlay::MayWork(overlay)) if overlay.loading)
             || matches!(&self.overlay, Some(Overlay::MayQuestions(overlay)) if overlay.loading)
+            || matches!(&self.overlay, Some(Overlay::MayTurns(overlay)) if overlay.loading)
             || self
                 .session
                 .as_ref()
@@ -406,6 +410,15 @@ pub(crate) enum BgResult {
         /// Which overlay open the answer belongs to.
         generation: u64,
         result: Outcome<MayReply>,
+    },
+    /// A picked upload's bytes — the path stays in the overlay.
+    TurnUpload {
+        session: SessionId,
+        /// The panel the pick left — a stale completion names it,
+        /// never a reopened panel.
+        panel_id: u64,
+        name: String,
+        result: Result<Vec<u8>, String>,
     },
     DetailRefreshed {
         session_id: SessionId,
@@ -1178,6 +1191,76 @@ async fn handle_bg_result<'a>(
                         overlay.fail(&error.text, error.retry_after);
                     }
                 }
+            } else if let Some(Overlay::MayTurns(overlay)) = &mut app.overlay
+                && overlay.session == session
+                && overlay.generation == generation
+            {
+                match result {
+                    Ok(reply) => {
+                        overlay.apply(&reply);
+                        // A queued invalidation fires exactly one
+                        // trailing refresh.
+                        if overlay.take_queued_refresh() {
+                            let generation = {
+                                app.may_generation += 1;
+                                app.may_generation
+                            };
+                            overlay.generation = generation;
+                            overlay.loading = true;
+                            let action = match reply {
+                                MayReply::History { .. } => MayAction::History { before: None },
+                                _ => MayAction::Queue,
+                            };
+                            spawn_may_action(
+                                api.clone(),
+                                session,
+                                action,
+                                generation,
+                                bg_tx.clone(),
+                            );
+                        }
+                    }
+                    Err(error) => {
+                        overlay.fail(&error.text, error.retry_after);
+                    }
+                }
+            }
+        }
+        BgResult::TurnUpload {
+            session,
+            panel_id,
+            name,
+            result,
+        } => {
+            if let Some(Overlay::MayTurns(overlay)) = &mut app.overlay
+                && overlay.session == session
+                && overlay.panel_id == panel_id
+                && overlay.awaiting_upload
+            {
+                match result {
+                    Ok(bytes) => {
+                        let media_type = match name
+                            .rsplit('.')
+                            .next()
+                            .unwrap_or_default()
+                            .to_ascii_lowercase()
+                            .as_str()
+                        {
+                            "md" | "markdown" | "txt" | "log" | "rs" | "ts" | "tsx" | "js"
+                            | "jsx" | "py" | "go" | "toml" | "yaml" | "yml" | "sh" | "css"
+                            | "html" => "text/plain",
+                            "json" => "application/json",
+                            "png" => "image/png",
+                            "jpg" | "jpeg" => "image/jpeg",
+                            "gif" => "image/gif",
+                            "pdf" => "application/pdf",
+                            "svg" => "image/svg+xml",
+                            _ => "application/octet-stream",
+                        };
+                        overlay.push_upload(name, media_type.to_owned(), bytes);
+                    }
+                    Err(message) => overlay.upload_refused(&message),
+                }
             }
         }
         BgResult::DetailRefreshed { session_id, result } => {
@@ -1280,6 +1363,37 @@ fn handle_stream_event(
                     bg_tx.clone(),
                 );
             }
+            // A queue or history section moving refreshes the matching
+            // open panel once — coalesced, never past a failure.
+            let turns_section = work_changed.filter(|section| {
+                matches!(
+                    section,
+                    flyco_core::may::MayWorkSection::Queue
+                        | flyco_core::may::MayWorkSection::History
+                        | flyco_core::may::MayWorkSection::All
+                )
+            });
+            if let Some(section) = turns_section
+                && let Some(Overlay::MayTurns(overlay)) = &mut app.overlay
+                && overlay.session == session_id
+                && (matches!(section, flyco_core::may::MayWorkSection::All)
+                    || matches!(
+                        (section, overlay.view),
+                        (flyco_core::may::MayWorkSection::Queue, TurnView::Queue)
+                            | (flyco_core::may::MayWorkSection::History, TurnView::History)
+                    ))
+                && overlay.wants_refresh()
+            {
+                app.may_generation += 1;
+                let generation = app.may_generation;
+                overlay.generation = generation;
+                overlay.loading = true;
+                let action = match overlay.view {
+                    TurnView::Queue => MayAction::Queue,
+                    TurnView::History => MayAction::History { before: None },
+                };
+                spawn_may_action(api.clone(), session_id, action, generation, bg_tx.clone());
+            }
             // A section moving invalidates the open panel for it — one
             // refresh, coalesced while a request is in flight, never
             // over a dirty draft.
@@ -1365,6 +1479,7 @@ fn handle_terminal_event(
             // newlines are content, not submits.
             Some(Overlay::MayWork(overlay)) => overlay.paste(&text),
             Some(Overlay::MayQuestions(overlay)) => overlay.paste(&text),
+            Some(Overlay::MayTurns(overlay)) => overlay.paste(&text),
             Some(_) => {}
             None => app.composer.insert_str(&text),
         },
@@ -1418,6 +1533,13 @@ fn handle_overlay_key(
     // editor and the armed submit live in `may_questions::key`.
     if matches!(app.overlay, Some(Overlay::MayQuestions(_))) {
         handle_may_questions_key(api, app, bg_tx, key);
+        return;
+    }
+
+    // The turns panel owns its key table — drafts, attachments and
+    // the armed send/remove live in `may_turns::key`.
+    if matches!(app.overlay, Some(Overlay::MayTurns(_))) {
+        handle_may_turns_key(api, app, bg_tx, key);
         return;
     }
 
@@ -1557,6 +1679,7 @@ fn with_overlay_picker_mut(app: &mut AppState, f: impl FnOnce(&mut dyn PickerCon
             | Overlay::MayConfirm(_)
             | Overlay::MayWork(_)
             | Overlay::MayQuestions(_)
+            | Overlay::MayTurns(_)
             | Overlay::Help,
         )
         | None => {}
@@ -1616,6 +1739,9 @@ fn confirm_overlay_selection(
         Overlay::MayWork(overlay) => app.overlay = Some(Overlay::MayWork(overlay)),
         Overlay::MayQuestions(overlay) => {
             app.overlay = Some(Overlay::MayQuestions(overlay));
+        }
+        Overlay::MayTurns(overlay) => {
+            app.overlay = Some(Overlay::MayTurns(overlay));
         }
         Overlay::Sessions(mut picker) => {
             if let Some(summary) = picker.take_selected() {
@@ -2174,6 +2300,36 @@ fn execute_slash(
         }
         SlashCommand::Jobs => open_may_work(api, app, bg_tx, WorkView::Jobs),
         SlashCommand::Questions => open_may_questions(api, app, bg_tx),
+        SlashCommand::Queue => {
+            open_may_turns(
+                api,
+                app,
+                bg_tx,
+                TurnView::Queue,
+                args,
+                flyco_core::may::MayDelivery::Queue,
+            );
+        }
+        SlashCommand::Steer => {
+            open_may_turns(
+                api,
+                app,
+                bg_tx,
+                TurnView::Queue,
+                args,
+                flyco_core::may::MayDelivery::Steer,
+            );
+        }
+        SlashCommand::History => {
+            open_may_turns(
+                api,
+                app,
+                bg_tx,
+                TurnView::History,
+                "",
+                flyco_core::may::MayDelivery::Queue,
+            );
+        }
         SlashCommand::Tasks => open_may_work(api, app, bg_tx, WorkView::Tasks),
         SlashCommand::Repositories => {
             open_may_work(api, app, bg_tx, WorkView::Repositories);
@@ -2975,6 +3131,160 @@ fn open_may_questions(api: &Api, app: &mut AppState, bg_tx: &mpsc::UnboundedSend
         generation,
         bg_tx.clone(),
     );
+}
+
+/// Opens the turns panel — `/queue` for the pending queue and drafts,
+/// `/history` for the stored conversation — and fires its first read.
+/// `prefill` seeds a draft when the slash carried text (`/queue hi`,
+/// `/steer go`).
+fn open_may_turns(
+    api: &Api,
+    app: &mut AppState,
+    bg_tx: &mpsc::UnboundedSender<BgResult>,
+    view: TurnView,
+    prefill: &str,
+    mode: flyco_core::may::MayDelivery,
+) {
+    let Some(session) = &app.session else {
+        app.push_warning("not attached to a session");
+        return;
+    };
+    if !matches!(session.harness, HarnessKind::May) {
+        app.push_warning("May actions exist only on May sessions");
+        return;
+    }
+    let session = session.id;
+    app.may_generation += 1;
+    let generation = app.may_generation;
+    let mut overlay = MayTurnsOverlay::new(session, generation, view);
+    if view == TurnView::Queue && !prefill.trim().is_empty() {
+        overlay.prefill(mode, prefill.trim());
+    }
+    app.overlay = Some(Overlay::MayTurns(Box::new(overlay)));
+    spawn_may_action(
+        api.clone(),
+        session,
+        match view {
+            TurnView::Queue => MayAction::Queue,
+            TurnView::History => MayAction::History { before: None },
+        },
+        generation,
+        bg_tx.clone(),
+    );
+}
+
+/// The turns panel's keys — `may_turns::key` maps them, the outcome
+/// drives the overlay, fires the action or starts a file read.
+fn handle_may_turns_key(
+    api: &Api,
+    app: &mut AppState,
+    bg_tx: &mpsc::UnboundedSender<BgResult>,
+    key: KeyEvent,
+) {
+    let Some(Overlay::MayTurns(overlay)) = &mut app.overlay else {
+        return;
+    };
+    // The panel is bound to the session that opened it — after a
+    // switch its keys are dead, never another session's.
+    if app.session.as_ref().map(|s| s.id) != Some(overlay.session) {
+        return;
+    }
+    let session = overlay.session;
+    match crate::tui::may_turns::key(overlay, key) {
+        TurnsOutcome::None => {}
+        TurnsOutcome::Close => {
+            app.overlay = None;
+        }
+        TurnsOutcome::Refresh => {
+            if overlay.cooling_down() {
+                return;
+            }
+            app.may_generation += 1;
+            let generation = app.may_generation;
+            overlay.generation = generation;
+            overlay.loading = true;
+            spawn_may_action(
+                api.clone(),
+                session,
+                match overlay {
+                    overlay if overlay.view == TurnView::History => {
+                        MayAction::History { before: None }
+                    }
+                    _ => MayAction::Queue,
+                },
+                generation,
+                bg_tx.clone(),
+            );
+        }
+        TurnsOutcome::Older => {
+            let Some(before) = overlay.older_cursor() else {
+                return;
+            };
+            app.may_generation += 1;
+            let generation = app.may_generation;
+            overlay.generation = generation;
+            overlay.loading = true;
+            spawn_may_action(
+                api.clone(),
+                session,
+                MayAction::History {
+                    before: Some(before),
+                },
+                generation,
+                bg_tx.clone(),
+            );
+        }
+        TurnsOutcome::Send(action) | TurnsOutcome::Remove(action) => {
+            if overlay.cooling_down() {
+                return;
+            }
+            app.may_generation += 1;
+            let generation = app.may_generation;
+            overlay.generation = generation;
+            overlay.loading = true;
+            spawn_may_action(api.clone(), session, action, generation, bg_tx.clone());
+        }
+        TurnsOutcome::PickUpload { path } => {
+            // Read the file off the main loop — regular files only,
+            // bounded: the size check precedes the open and the read
+            // stops at the wire ceiling plus one.
+            let tx = bg_tx.clone();
+            let panel_id = overlay.panel_id;
+            tokio::spawn(async move {
+                let name = std::path::Path::new(&path)
+                    .file_name()
+                    .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+                let limit = crate::tui::may_turns::MAX_UPLOAD_BYTES;
+                let result = match tokio::fs::metadata(&path).await {
+                    Ok(meta) if !meta.is_file() => Err(format!("`{name}` is not a regular file")),
+                    Ok(meta) if meta.len() > limit => Err(format!(
+                        "`{name}` is over the upload ceiling — the wire pays base64"
+                    )),
+                    Ok(_) => match tokio::fs::File::open(&path).await {
+                        Ok(file) => {
+                            use tokio::io::AsyncReadExt;
+                            let mut bytes = Vec::new();
+                            match file.take(limit + 1).read_to_end(&mut bytes).await {
+                                Ok(_) if bytes.len() as u64 > limit => {
+                                    Err(format!("`{name}` is over the upload ceiling"))
+                                }
+                                Ok(_) => Ok(bytes),
+                                Err(error) => Err(format!("could not read `{name}`: {error}")),
+                            }
+                        }
+                        Err(error) => Err(format!("could not read `{name}`: {error}")),
+                    },
+                    Err(error) => Err(format!("could not read `{name}`: {error}")),
+                };
+                let _ = tx.send(BgResult::TurnUpload {
+                    session,
+                    panel_id,
+                    name,
+                    result,
+                });
+            });
+        }
+    }
 }
 
 /// The work overlay's keys — `may_work::key` maps them, the outcome
