@@ -7,7 +7,7 @@ use std::convert::Infallible;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use flyco_core::may::{MayAction, MayReply};
+use flyco_core::may::{MayAction, MayAnswer, MayReply, MaySecretScope};
 use flyco_core::{HarnessEvent, PermissionMode};
 use http_body_util::{BodyExt as _, StreamBody, combinators::UnsyncBoxBody};
 use hyper::body::Frame as HyperFrame;
@@ -1468,21 +1468,37 @@ async fn may_workspace_wait_becomes_an_approval() {
     session.shutdown().await.expect("shutdown");
 }
 
-/// An ask-user wait is answered one non-secret question per prompt —
-/// the second question renders only after the first is answered.
+/// A runtime's question sets surface as `MayQuestionsChanged` — count
+/// only, blocking first — and a typed user message is always a turn,
+/// never a swallowed answer.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn may_ask_user_prompts_one_question_at_a_time() {
+async fn may_questions_surface_and_never_eat_chat() {
     let dir = ScratchDir::new();
     let (mock, started, _listener) = started(&dir).await;
     let session = started.session;
     let mut outputs = started.outputs;
 
-    wait_for(&mut outputs, |output| match output {
-        SessionOutput::Started { .. } => Some(()),
-        _ => None,
-    })
-    .await;
+    await_started(&mut outputs).await;
 
+    // The waits live on the runtime snapshot — `questions` re-reads it;
+    // the frame below is the surface's own change notice.
+    *mock.runtime.lock().expect("runtime lock") = serde_json::json!({
+        "state": "running",
+        "executionMode": {"mode": "standard"},
+        "waitingAskUser": {
+            "id": "ask-1",
+            "questions": [
+                {"section": "scope", "question": "which file?", "option": ["a.rs", "b.rs"], "multiSelect": false},
+                {"section": "vault", "question": "the token?", "option": [], "multiSelect": false,
+                 "secret": {"name": "TOKEN", "scope": "session"}}
+            ]
+        },
+        "openQuestions": [
+            {"id": "open-1", "questions": [
+                {"section": "", "question": "yes?", "option": ["yes", "no"], "multiSelect": false}
+            ]}
+        ]
+    });
     mock.push(
         "runtime.changed",
         &serde_json::json!({
@@ -1494,173 +1510,309 @@ async fn may_ask_user_prompts_one_question_at_a_time() {
                     "id": "ask-1",
                     "questions": [
                         {"section": "scope", "question": "which file?", "option": ["a.rs", "b.rs"], "multiSelect": false},
-                        {"section": "scope", "question": "and then?", "option": [], "multiSelect": false}
+                        {"section": "vault", "question": "the token?", "option": [], "multiSelect": false,
+                         "secret": {"name": "TOKEN", "scope": "session"}}
                     ]
-                }
+                },
+                "openQuestions": [
+                    {"id": "open-1", "questions": [
+                        {"section": "", "question": "yes?", "option": ["yes", "no"], "multiSelect": false}
+                    ]}
+                ]
             }
         }),
     );
 
-    // Only the first question renders — the second waits its turn.
-    let first = wait_for(&mut outputs, |output| match output {
+    // One event names the whole surface — two sets pending, question
+    // texts never crossing the stream.
+    let pending = wait_for(&mut outputs, |output| match output {
         SessionOutput::Event {
-            event: HarnessEvent::LocalCommandOutput { content },
-        } => Some(content.clone()),
+            event: HarnessEvent::MayQuestionsChanged { pending },
+        } => Some(*pending),
         _ => None,
     })
     .await;
-    assert!(first.contains("which file?"), "{first}");
-    assert!(!first.contains("and then?"), "{first}");
-    assert!(mock.requests_to("POST", "/api/interactions/").is_empty());
+    assert_eq!(pending, 2);
 
-    session
-        .send_user_message("a.rs".to_owned())
+    // `questions` lists both — blocking first — and the secret arrives
+    // as name+scope, its value's shape never invented.
+    let actions = session.may_actions().expect("a May session offers actions");
+    let reply = actions
+        .perform(&MayAction::Questions)
         .await
-        .expect("the answer is consumed");
+        .expect("the questions list answers");
+    let MayReply::Questions { requests } = reply else {
+        panic!("questions answers Questions: {reply:?}");
+    };
+    assert_eq!(requests.len(), 2);
+    assert!(requests[0].blocking);
+    assert_eq!(requests[0].questions.len(), 2);
+    let secret = requests[0].questions[1]
+        .secret
+        .as_ref()
+        .expect("a typed secret request");
+    assert_eq!(secret.name, "TOKEN");
+    assert_eq!(secret.scope, MaySecretScope::Session);
+    assert!(!requests[1].blocking);
+    // The ids are opaque — the native wait id never leaks.
+    assert_ne!(requests[0].request, "ask-1");
+    assert_eq!(requests[0].request.len(), 64);
 
-    let second = wait_for(&mut outputs, |output| match output {
-        SessionOutput::Event {
-            event: HarnessEvent::LocalCommandOutput { content },
-        } if content.contains("and then?") => Some(content.clone()),
-        _ => None,
-    })
-    .await;
-    assert!(second.contains("and then?"), "{second}");
-    assert!(mock.requests_to("POST", "/api/interactions/").is_empty());
-
-    session
-        .send_user_message("nothing".to_owned())
-        .await
-        .expect("the last answer posts");
-
-    let answers = mock.requests_to("POST", "/api/interactions/");
-    assert_eq!(answers.len(), 1);
-    assert_eq!(answers[0].path, "/api/interactions/ask-1");
-    let posted: serde_json::Value = serde_json::from_slice(&answers[0].body).expect("answer body");
-    assert_eq!(posted["kind"], "askUser");
-    assert_eq!(
-        posted["answers"],
-        serde_json::json!([
-            {"section": "scope", "answer": {"kind": "custom", "text": "a.rs"}},
-            {"section": "scope", "answer": {"kind": "custom", "text": "nothing"}}
-        ])
-    );
-
-    session.shutdown().await.expect("shutdown");
-}
-
-/// A trailing secret declines itself without consuming typed text — and
-/// an all-secret request posts its declines with no prompt at all.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn may_ask_user_secrets_are_declined_without_a_prompt() {
-    let dir = ScratchDir::new();
-    let (mock, started, _listener) = started(&dir).await;
-    let session = started.session;
-    let mut outputs = started.outputs;
-
-    await_started(&mut outputs).await;
-
-    // One real question then a secret: the secret must not eat "yes".
+    // Resolving them all emits `0` — a cleared surface is news too.
     mock.push(
         "runtime.changed",
         &serde_json::json!({
             "sessionId": SESSION,
-            "runtime": {
-                "state": "running",
-                "executionMode": {"mode": "standard"},
-                "waitingAskUser": {
-                    "id": "ask-2",
-                    "questions": [
-                        {"section": "deploy", "question": "proceed?", "option": [], "multiSelect": false},
-                        {"section": "deploy", "question": "token?", "option": [], "multiSelect": false, "secret": {"name": "TOKEN", "scope": "session"}}
-                    ]
-                }
-            }
+            "runtime": {"state": "running", "executionMode": {"mode": "standard"}}
         }),
     );
-
-    let prompt = wait_for(&mut outputs, |output| match output {
+    let pending = wait_for(&mut outputs, |output| match output {
         SessionOutput::Event {
-            event: HarnessEvent::LocalCommandOutput { content },
-        } => Some(content.clone()),
+            event: HarnessEvent::MayQuestionsChanged { pending },
+        } => Some(*pending),
         _ => None,
     })
     .await;
-    assert!(prompt.contains("proceed?"), "{prompt}");
-    assert!(!prompt.contains("token"), "{prompt}");
+    assert_eq!(pending, 0);
 
-    session
-        .send_user_message("yes".to_owned())
-        .await
-        .expect("the answer is consumed");
-
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-    let posted = loop {
-        assert!(tokio::time::Instant::now() < deadline, "no answer posted");
-        let answers = mock.requests_to("POST", "/api/interactions/");
-        if !answers.is_empty() {
-            break serde_json::from_slice::<serde_json::Value>(&answers[0].body)
-                .expect("answer body");
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    };
-    assert_eq!(
-        posted["answers"],
-        serde_json::json!([
-            {"section": "deploy", "answer": {"kind": "custom", "text": "yes"}},
-            {"section": "deploy", "answer": {"kind": "declined"}}
-        ])
-    );
-
-    // An all-secret request never prompts — it posts the declines.
-    mock.push(
-        "runtime.changed",
-        &serde_json::json!({
-            "sessionId": SESSION,
-            "runtime": {
-                "state": "running",
-                "executionMode": {"mode": "standard"},
-                "waitingAskUser": {
-                    "id": "ask-3",
-                    "questions": [
-                        {"section": "vault", "question": "key?", "option": [], "multiSelect": false, "secret": {"name": "KEY", "scope": "session"}}
-                    ]
-                }
-            }
-        }),
-    );
-
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-    let posted = loop {
-        assert!(tokio::time::Instant::now() < deadline, "no answer posted");
-        let answers = mock
-            .requests_to("POST", "/api/interactions/")
-            .into_iter()
-            .filter(|r| r.path == "/api/interactions/ask-3")
-            .collect::<Vec<_>>();
-        if !answers.is_empty() {
-            break serde_json::from_slice::<serde_json::Value>(&answers[0].body)
-                .expect("answer body");
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    };
-    assert_eq!(
-        posted["answers"],
-        serde_json::json!([
-            {"section": "vault", "answer": {"kind": "declined"}}
-        ])
-    );
-
-    // Nothing asked — a stray user message must NOT be eaten as an
-    // answer; it starts a turn instead.
+    // A user message with nothing pending is a turn — questions never
+    // eat chat.
     session
         .send_user_message("real prompt".to_owned())
         .await
         .expect("the message posts a turn");
     let turns = mock.requests_to("POST", "/api/sessions/mock-session-1/turns");
     assert_eq!(turns.len(), 1);
-    let turn: serde_json::Value = serde_json::from_slice(&turns[0].body).expect("turn body");
-    assert_eq!(turn["content"], "real prompt");
+    assert!(mock.requests_to("POST", "/api/interactions/").is_empty());
+
+    session.shutdown().await.expect("shutdown");
+}
+
+/// `AnswerQuestions` validates against the live wait — stale requests,
+/// wrong counts, unknown options, secret selections and non-secret
+/// declines are all refused before the wire, and a real answer posts
+/// the exact `askUser` body.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[expect(clippy::too_many_lines)]
+async fn may_questions_answers_validate_before_the_wire() {
+    let dir = ScratchDir::new();
+    let (mock, started, _listener) = started(&dir).await;
+    let session = started.session;
+    let mut outputs = started.outputs;
+
+    await_started(&mut outputs).await;
+    let actions = session.may_actions().expect("a May session offers actions");
+
+    // The wait lives in the runtime snapshot — the action re-reads it.
+    *mock.runtime.lock().expect("runtime lock") = serde_json::json!({
+        "state": "running",
+        "executionMode": {"mode": "standard"},
+        "waitingAskUser": {
+            "id": "ask-1",
+            "questions": [
+                {"section": "scope", "question": "which file?", "option": ["a.rs", "b.rs"], "multiSelect": false},
+                {"section": "", "question": "the token?", "option": [], "multiSelect": false,
+                 "secret": {"name": "TOKEN", "scope": "global"}}
+            ]
+        }
+    });
+    let MayReply::Questions { requests } = actions
+        .perform(&MayAction::Questions)
+        .await
+        .expect("the questions list answers")
+    else {
+        panic!("questions answers Questions");
+    };
+    assert_eq!(requests.len(), 1);
+    let request = requests[0].request.clone();
+
+    // A stale or guessed request is refused — the wire is never built.
+    let stale = actions
+        .perform(&MayAction::AnswerQuestions {
+            request: "ask-1".to_owned(),
+            answers: vec![MayAnswer::Declined],
+        })
+        .await
+        .expect_err("the native id is not the request");
+    assert!(matches!(stale, MayError::Protocol(_)));
+    assert!(mock.requests_to("POST", "/api/interactions/").is_empty());
+
+    // The wrong count is refused.
+    actions
+        .perform(&MayAction::AnswerQuestions {
+            request: request.clone(),
+            answers: vec![MayAnswer::Selected {
+                values: vec!["a.rs".to_owned()],
+            }],
+        })
+        .await
+        .expect_err("one answer is not the set");
+
+    // An unknown option is refused.
+    actions
+        .perform(&MayAction::AnswerQuestions {
+            request: request.clone(),
+            answers: vec![
+                MayAnswer::Selected {
+                    values: vec!["c.rs".to_owned()],
+                },
+                MayAnswer::Declined,
+            ],
+        })
+        .await
+        .expect_err("the question offers no c.rs");
+
+    // Several picks on a single-select question are refused.
+    actions
+        .perform(&MayAction::AnswerQuestions {
+            request: request.clone(),
+            answers: vec![
+                MayAnswer::Selected {
+                    values: vec!["a.rs".to_owned(), "b.rs".to_owned()],
+                },
+                MayAnswer::Declined,
+            ],
+        })
+        .await
+        .expect_err("one option, not several");
+
+    // A selected answer on a secret is refused.
+    actions
+        .perform(&MayAction::AnswerQuestions {
+            request: request.clone(),
+            answers: vec![
+                MayAnswer::Selected {
+                    values: vec!["a.rs".to_owned()],
+                },
+                MayAnswer::Selected {
+                    values: vec!["v".to_owned()],
+                },
+            ],
+        })
+        .await
+        .expect_err("a secret takes no option");
+
+    // A decline on a non-secret question is refused.
+    actions
+        .perform(&MayAction::AnswerQuestions {
+            request: request.clone(),
+            answers: vec![
+                MayAnswer::Declined,
+                MayAnswer::Custom {
+                    text: "sk-live".to_owned(),
+                },
+            ],
+        })
+        .await
+        .expect_err("a non-secret question is answered, not declined");
+
+    // An empty custom is refused.
+    actions
+        .perform(&MayAction::AnswerQuestions {
+            request: request.clone(),
+            answers: vec![
+                MayAnswer::Custom {
+                    text: "   ".to_owned(),
+                },
+                MayAnswer::Declined,
+            ],
+        })
+        .await
+        .expect_err("blank is not an answer");
+
+    assert!(mock.requests_to("POST", "/api/interactions/").is_empty());
+
+    // The real answer posts the exact native shape — sections from the
+    // wait, a supplied secret as `custom`, and the reply carries
+    // nothing of the answers.
+    let reply = actions
+        .perform(&MayAction::AnswerQuestions {
+            request: request.clone(),
+            answers: vec![
+                MayAnswer::Selected {
+                    values: vec!["a.rs".to_owned()],
+                },
+                MayAnswer::Custom {
+                    text: "sk-live".to_owned(),
+                },
+            ],
+        })
+        .await
+        .expect("a valid answer posts");
+    assert!(matches!(reply, MayReply::Answered));
+
+    let posted = mock.requests_to("POST", "/api/interactions/");
+    assert_eq!(posted.len(), 1);
+    assert_eq!(posted[0].path, "/api/interactions/ask-1");
+    let body: serde_json::Value = serde_json::from_slice(&posted[0].body).expect("answer body");
+    assert_eq!(body["kind"], "askUser");
+    assert_eq!(
+        body["answers"],
+        serde_json::json!([
+            {"section": "scope", "answer": {"kind": "selected", "values": ["a.rs"]}},
+            {"section": "", "answer": {"kind": "custom", "text": "sk-live"}}
+        ])
+    );
+
+    // A declining answer posts declines — allowed on the secret alone.
+    let reply = actions
+        .perform(&MayAction::AnswerQuestions {
+            request,
+            answers: vec![
+                MayAnswer::Selected {
+                    values: vec!["b.rs".to_owned()],
+                },
+                MayAnswer::Declined,
+            ],
+        })
+        .await
+        .expect("the secret decline posts");
+    assert!(matches!(reply, MayReply::Answered));
+
+    session.shutdown().await.expect("shutdown");
+}
+
+/// A request minted under this open is stale under a re-open — the
+/// identity is bound to the open, like a work target's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn may_questions_requests_bind_to_the_open() {
+    let dir = ScratchDir::new();
+    let (mock, started, _listener) = started(&dir).await;
+    let session = started.session;
+    let mut outputs = started.outputs;
+    await_started(&mut outputs).await;
+
+    *mock.runtime.lock().expect("runtime lock") = serde_json::json!({
+        "state": "running",
+        "executionMode": {"mode": "standard"},
+        "openQuestions": [
+            {"id": "open-1", "questions": [
+                {"section": "go", "question": "proceed?", "option": ["yes", "no"], "multiSelect": false}
+            ]}
+        ]
+    });
+    let actions = session.may_actions().expect("a May session offers actions");
+    let MayReply::Questions { requests } = actions
+        .perform(&MayAction::Questions)
+        .await
+        .expect("the questions list answers")
+    else {
+        panic!("questions answers Questions");
+    };
+    assert_eq!(requests.len(), 1);
+    // A request lists, and answering the open one works — the open's own
+    // identity resolves against the live snapshot.
+    actions
+        .perform(&MayAction::AnswerQuestions {
+            request: requests[0].request.clone(),
+            answers: vec![MayAnswer::Selected {
+                values: vec!["yes".to_owned()],
+            }],
+        })
+        .await
+        .expect("the listed request answers");
+    let posted = mock.requests_to("POST", "/api/interactions/");
+    assert_eq!(posted[0].path, "/api/interactions/open-1");
 
     session.shutdown().await.expect("shutdown");
 }

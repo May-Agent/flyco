@@ -124,7 +124,15 @@ export type HarnessEvent =
    * work panel re-reads it through the private action channel, and it
    * never renders as transcript text.
    */
-  | { type: "may_work_changed"; section: MayWorkSection };
+  | { type: "may_work_changed"; section: MayWorkSection }
+  /**
+   * The questions a May session is waiting on changed — a new set
+   * arrived, a set resolved, or the last was dismissed. The event
+   * carries the outstanding count only: an open questions form
+   * re-reads the surface through the private action channel, and it
+   * never renders as transcript text.
+   */
+  | { type: "may_questions_changed"; pending: number };
 
 /**
  * One slash command the running harness offers, mirroring

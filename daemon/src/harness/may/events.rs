@@ -6,7 +6,9 @@
 //! a frame that does not parse is a protocol failure, not a guessed-at
 //! default.
 
-use flyco_core::may::{MayExecution, MayModes, MayPlan, MayTruman, MayWorkSection};
+use flyco_core::may::{
+    MayExecution, MayModes, MayPlan, MaySecretRequest, MayTruman, MayWorkSection,
+};
 use flyco_core::{ContextCost, ContextUsage, ContextWindow, HarnessEvent, UsageReport};
 
 use super::MayError;
@@ -160,9 +162,13 @@ pub struct RuntimeSnapshot {
     /// A workspace-access request blocking the session.
     #[serde(default)]
     pub waiting_workspace: Option<WorkspaceWait>,
-    /// An ask-user question blocking the session.
+    /// An ask-user question set blocking the session.
     #[serde(default)]
     pub waiting_ask_user: Option<AskUserWait>,
+    /// Ask-user sets open beside the turn — the session runs on while
+    /// they wait for answers.
+    #[serde(default)]
+    pub open_questions: Vec<AskUserWait>,
 }
 
 impl RuntimeSnapshot {
@@ -208,7 +214,7 @@ pub struct WorkspaceWait {
 }
 
 /// An ask-user request `POST /api/interactions/{id}` answers.
-#[derive(Debug, Clone, serde::Deserialize)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AskUserWait {
     /// The interaction id.
@@ -218,7 +224,7 @@ pub struct AskUserWait {
 }
 
 /// One ask-user question.
-#[derive(Debug, Clone, serde::Deserialize)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AskUserQuestion {
     /// The section the question is grouped under — the answers array keys
@@ -232,10 +238,10 @@ pub struct AskUserQuestion {
     /// Whether several options may be chosen.
     #[serde(default)]
     pub multi_select: bool,
-    /// Present when the question asks for a secret — its value never
-    /// enters the transcript; the answer is a decline.
+    /// Present when the question asks for a secret — its name and scope
+    /// only; the value never crosses this boundary.
     #[serde(default)]
-    pub secret: Option<serde_json::Value>,
+    pub secret: Option<MaySecretRequest>,
 }
 
 /// `session_warning`: a notice shown to the user, never part of the

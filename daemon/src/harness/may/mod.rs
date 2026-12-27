@@ -15,7 +15,7 @@ mod client;
 mod events;
 mod work;
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
@@ -36,7 +36,7 @@ use crate::mount::Mount;
 use crate::privilege::{AgentUser, chown_path, write_agent_file};
 
 use client::MayClient;
-use events::{AskUserQuestion, Frame};
+use events::Frame;
 
 /// The May binary the installer provisions.
 const MAY_BIN: &str = flyco_provider::flycod::MAY_BIN;
@@ -232,7 +232,7 @@ impl crate::harness::Harness for MayHarness {
             active_turn: None,
             approvals: HashMap::new(),
             seen_interactions: HashMap::new(),
-            ask_user: None,
+            questions_sig: None,
             models: gateway.provider.models(),
             last_modes: None,
             checkpoint_seq: None,
@@ -476,7 +476,9 @@ impl MayActions {
             | MayAction::Tasks
             | MayAction::SaveTasks { .. }
             | MayAction::Repositories
-            | MayAction::Swarm => work::perform(&self.work(), action).await?,
+            | MayAction::Swarm
+            | MayAction::Questions
+            | MayAction::AnswerQuestions { .. } => work::perform(&self.work(), action).await?,
         })
     }
 
@@ -718,13 +720,6 @@ struct PendingWait {
     kind: &'static str,
 }
 
-/// An ask-user request mid-answer: questions left, answers gathered.
-struct AskUser {
-    id: String,
-    questions: VecDeque<AskUserQuestion>,
-    answers: Vec<serde_json::Value>,
-}
-
 struct Driver {
     client: MayClient,
     session: String,
@@ -746,7 +741,9 @@ struct Driver {
     /// waits on every poll item, and a wait is one approval, not one per
     /// sighting.
     seen_interactions: HashMap<String, ApprovalId>,
-    ask_user: Option<AskUser>,
+    /// The question sets the last runtime snapshot named — ids and
+    /// contents hashed; a change emits one `MayQuestionsChanged`.
+    questions_sig: Option<String>,
     /// The models the bound account may run — the catalog `set_model`
     /// and the companion roles validate against, frozen at launch.
     models: Vec<ModelOption>,
@@ -1012,75 +1009,17 @@ impl Driver {
         true
     }
 
-    /// A user message either answers the pending ask-user question — the
-    /// next non-secret reply per question, in order — or starts a turn.
+    /// A user message always starts or steers a turn — a pending
+    /// question set is answered through the questions surface, never
+    /// by swallowing chat.
+    #[expect(
+        clippy::needless_pass_by_ref_mut,
+        reason = "&self would require Driver: Sync — its event streams are not — and the spawned loop must stay Send"
+    )]
     async fn user_message(&mut self, text: String) -> Result<(), MayError> {
-        if self.ask_user.is_some() {
-            self.answer_ask_user(text).await?;
-            return Ok(());
-        }
         self.client
             .post_turn(&self.session, &text, self.running)
             .await
-    }
-
-    /// Consumes `text` as the answer to the question waiting at the
-    /// front — always a non-secret one, since secrets advance as
-    /// declines without ever asking for text.
-    async fn answer_ask_user(&mut self, text: String) -> Result<(), MayError> {
-        let Some(mut ask) = self.ask_user.take() else {
-            return Ok(());
-        };
-        if let Some(question) = ask.questions.pop_front() {
-            ask.answers.push(serde_json::json!({
-                "section": question.section,
-                "answer": { "kind": "custom", "text": text },
-            }));
-        }
-        self.ask_user = Some(ask);
-        self.advance_ask().await
-    }
-
-    /// Drives the ask-user state machine to its next visible step:
-    /// leading secret questions answer `declined` without consuming any
-    /// typed text — trailing and all-secret requests post what was
-    /// gathered with no prompt at all — then either the complete answer
-    /// set posts to the interaction, or the ONE non-secret question now
-    /// at the front renders as the next prompt.
-    async fn advance_ask(&mut self) -> Result<(), MayError> {
-        let Some(mut ask) = self.ask_user.take() else {
-            return Ok(());
-        };
-        while let Some(question) = ask.questions.front() {
-            if question.secret.is_none() {
-                break;
-            }
-            let question = ask.questions.pop_front().expect("front was checked");
-            ask.answers.push(serde_json::json!({
-                "section": question.section,
-                "answer": { "kind": "declined" },
-            }));
-        }
-        if let Some(next) = ask.questions.front() {
-            let display = render_question(next);
-            self.ask_user = Some(ask);
-            if !emit(
-                &self.outputs,
-                SessionOutput::Event {
-                    event: HarnessEvent::LocalCommandOutput { content: display },
-                },
-            )
-            .await
-            {
-                return Ok(());
-            }
-            return Ok(());
-        }
-        let body = serde_json::json!({
-            "kind": "askUser",
-            "answers": ask.answers,
-        });
-        self.client.respond_interaction(&ask.id, &body).await
     }
 
     /// `decide_approval` → `POST /api/interactions/{id}`.
@@ -1153,21 +1092,26 @@ impl Driver {
             .retain(|_, wait| live.contains(&wait.interaction_id));
         self.seen_interactions.retain(|id, _| live.contains(id));
 
-        if let Some(wait) = &changed.runtime.waiting_ask_user
-            && self
-                .ask_user
-                .as_ref()
-                .is_none_or(|open: &AskUser| open.id != wait.id)
-        {
-            self.ask_user = Some(AskUser {
-                id: wait.id.clone(),
-                questions: wait.questions.iter().cloned().collect(),
-                answers: Vec::new(),
-            });
-            self.advance_ask().await?;
-        }
-        if changed.runtime.waiting_ask_user.is_none() {
-            self.ask_user = None;
+        // The question surface — blocking waits and open sets — is state
+        // like modes: a count-only `MayQuestionsChanged` when its
+        // signature moves, never a prompt in the transcript. The same
+        // dedup the GET and the submit share decides both.
+        let waits: Vec<_> = work::waits(&changed.runtime).collect();
+        let pending = waits.len();
+        let sig = serde_json::to_string(&waits).unwrap_or_default();
+        if self.questions_sig.as_deref() != Some(sig.as_str()) {
+            let was = self.questions_sig.replace(sig);
+            if pending > 0 || was.is_some() {
+                emit(
+                    &self.outputs,
+                    SessionOutput::Event {
+                        event: HarnessEvent::MayQuestionsChanged {
+                            pending: u32::try_from(pending).unwrap_or(u32::MAX),
+                        },
+                    },
+                )
+                .await;
+            }
         }
 
         // Modes are state, not conversation: a changed snapshot is one
@@ -1643,20 +1587,6 @@ impl Driver {
         let _ = self.child.wait().await;
         Ok(())
     }
-}
-
-/// One ask-user question's prompt — the only text an answered step
-/// emits, and never for a secret question (those decline unseen).
-fn render_question(question: &AskUserQuestion) -> String {
-    use core::fmt::Write as _;
-    let mut out = format!("May asks: [{}] {}", question.section, question.question);
-    if !question.option.is_empty() {
-        let _ = write!(out, " [{}]", question.option.join(" / "));
-    }
-    if question.multi_select {
-        out.push_str(" (several may apply)");
-    }
-    out
 }
 
 /// Writes `~/.may/config.toml` and `~/.may/mcp.json` under the agent's

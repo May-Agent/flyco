@@ -18,8 +18,10 @@ import {
   type MayClone,
   type MayExecution,
   type MayIssue,
+  type MayAnswer,
   type MayModes,
   type MayOutputTarget,
+  type MayQuestionSet,
   type MayPlan,
   type MayPr,
   type MayReply,
@@ -44,6 +46,7 @@ import {
   jobStatusLabel,
   stageStatusLabel,
 } from "./MayWork";
+import MayQuestions from "./MayQuestions";
 
 export interface MayActionsProps {
   /** The May session the actions run on. */
@@ -61,6 +64,11 @@ export interface MayActionsProps {
    * same object and never does.
    */
   workSection?: { type: "may_work_changed"; section: MayWorkSection } | null;
+  /**
+   * The newest `may_questions_changed` event — the wire object itself,
+   * same identity rules as `workSection`. Its `pending` is the badge.
+   */
+  questionsEvent?: { type: "may_questions_changed"; pending: number } | null;
   /** The machine's link — a rising edge re-reads an open panel. */
   machineUp?: boolean;
   /** The relay's link — a rising edge re-reads an open panel too. */
@@ -392,7 +400,7 @@ export default function MayActions(props: MayActionsProps) {
     props.modes ?? undefined,
   );
   const [view, setView] = createSignal<
-    "main" | "modes" | "jobs" | "tasks" | "repos" | "swarm" | "output"
+    "main" | "modes" | "jobs" | "tasks" | "repos" | "swarm" | "output" | "questions"
   >("main");
   // The work views' data — each reply writes its own view's state.
   const [workData, setWorkData] = createSignal<MayBackground>();
@@ -402,6 +410,12 @@ export default function MayActions(props: MayActionsProps) {
     clones: MayClone[];
   }>();
   const [boards, setBoards] = createSignal<MayBoard[]>();
+  // The questions surface — the last `questions` reply, refreshed by
+  // `may_questions_changed` events while its view is open.
+  const [questionsData, setQuestionsData] = createSignal<MayQuestionSet[]>();
+  // The request a submit is in flight for — its `answered` drops the set.
+  let answeringRequest: string | undefined;
+  const [questionsNotice, setQuestionsNotice] = createSignal<string>();
   const [tasksState, setTasksState] = createSignal<{
     revision: string;
     saved: string;
@@ -487,6 +501,9 @@ export default function MayActions(props: MayActionsProps) {
         setWorkData(undefined);
         setReposData(undefined);
         setBoards(undefined);
+        setQuestionsData(undefined);
+        setQuestionsNotice(undefined);
+        answeringRequest = undefined;
         setTasksState(undefined);
         setDraft("");
         setSaveNotice(undefined);
@@ -548,6 +565,9 @@ export default function MayActions(props: MayActionsProps) {
           refreshQueued = false;
           if (action.action === "save_tasks") {
             setSaveNotice(`${r.message} — Refresh reads the newer list`);
+          } else if (action.action === "questions" || action.action === "answer_questions") {
+            answeringRequest = undefined;
+            setQuestionsNotice(r.message);
           } else {
             setError(r.message);
           }
@@ -614,6 +634,18 @@ export default function MayActions(props: MayActionsProps) {
           setReposData({ issues: r.issues, prs: r.prs, clones: r.clones });
         } else if (r.kind === "swarm") {
           setBoards(r.boards);
+        } else if (r.kind === "questions") {
+          setQuestionsNotice(undefined);
+          setQuestionsData(r.requests);
+        } else if (r.kind === "answered") {
+          setQuestionsNotice(undefined);
+          const done = answeringRequest;
+          answeringRequest = undefined;
+          if (done !== undefined) {
+            setQuestionsData((current) =>
+              current?.filter((set) => set.request !== done),
+            );
+          }
         } else {
           setReply(r);
         }
@@ -648,6 +680,12 @@ export default function MayActions(props: MayActionsProps) {
         // safe: a tasks read lands beside it, never over it.
         if (refreshQueued) {
           refreshQueued = false;
+          if (view() === "questions") {
+            if (Date.now() >= retryCooldownUntil) {
+              void run("Questions", { action: "questions" });
+            }
+            return;
+          }
           const which = sectionView("all");
           if (which !== undefined && Date.now() >= retryCooldownUntil) {
             void refreshView(which);
@@ -688,6 +726,24 @@ export default function MayActions(props: MayActionsProps) {
       setSaveNotice(undefined);
     }
     void refreshView(which);
+  }
+
+  /** Opens the questions form with its first read. */
+  function openQuestions() {
+    setConfirming(undefined);
+    setPager(undefined);
+    decoder = undefined;
+    setQuestionsNotice(undefined);
+    setView("questions");
+    setWorkOpen(true);
+    autosBlocked = false;
+    void run("Questions", { action: "questions" });
+  }
+
+  /** A confirmed submit — the set's own request, its own order. */
+  function submitAnswers(request: string, answers: MayAnswer[]) {
+    answeringRequest = request;
+    run("Answers", { action: "answer_questions", request, answers });
   }
 
   /** A job or stage output read from the start. */
@@ -826,6 +882,27 @@ export default function MayActions(props: MayActionsProps) {
     ),
   );
 
+  /** A `may_questions_changed` refreshes the open form once — a closed
+   *  panel reads nothing, the badge still moves. */
+  createEffect(
+    on(
+      () => props.questionsEvent,
+      (latest) => {
+        if (latest == null || !workOpen() || view() !== "questions") {
+          return;
+        }
+        if (autosBlocked || Date.now() < retryCooldownUntil) {
+          return;
+        }
+        if (pending() !== undefined) {
+          refreshQueued = true;
+          return;
+        }
+        void run("Questions", { action: "questions" });
+      },
+    ),
+  );
+
   /** The machine or the relay returning invalidates the open panel. */
   let lastUp: boolean | undefined;
   createEffect(() => {
@@ -833,6 +910,12 @@ export default function MayActions(props: MayActionsProps) {
     const was = lastUp;
     lastUp = up;
     if (was === false && up && workOpen()) {
+      if (view() === "questions") {
+        if (!autosBlocked && pending() === undefined && Date.now() >= retryCooldownUntil) {
+          void run("Questions", { action: "questions" });
+        }
+        return;
+      }
       const which = sectionView("all");
       if (
         which !== undefined &&
@@ -968,6 +1051,11 @@ export default function MayActions(props: MayActionsProps) {
           decoder = undefined;
           generation += 1;
           refreshQueued = false;
+          // A dismissed form drops its half-typed answers — secrets
+          // included; the sets re-read on the next open.
+          setQuestionsData(undefined);
+          setQuestionsNotice(undefined);
+          answeringRequest = undefined;
         }
       }}
       trigger={(attrs) => (
@@ -983,6 +1071,11 @@ export default function MayActions(props: MayActionsProps) {
         >
           <Logomark mark={HARNESS_MARK["may"]} size={13} />
           <span class={composer.chipLabel}>May</span>
+          <Show when={(props.questionsEvent?.pending ?? 0) > 0}>
+            <span class={styles.chipBadge} aria-hidden="true">
+              {props.questionsEvent!.pending}
+            </span>
+          </Show>
         </button>
       )}
     >
@@ -1034,6 +1127,19 @@ export default function MayActions(props: MayActionsProps) {
                 </button>
               )}
             </For>
+            <button
+              type="button"
+              class={styles.action}
+              disabled={pending() !== undefined}
+              onClick={openQuestions}
+            >
+              Questions
+              <Show when={(props.questionsEvent?.pending ?? 0) > 0}>
+                <span class={styles.badge} aria-hidden="true">
+                  {props.questionsEvent!.pending}
+                </span>
+              </Show>
+            </button>
             <button
               type="button"
               class={styles.action}
@@ -1424,6 +1530,22 @@ export default function MayActions(props: MayActionsProps) {
           </Show>
           <Show when={error()}>
             {(message) => <p class={styles.refused}>{message()}</p>}
+          </Show>
+          <Show when={view() === "questions"}>
+            <MayQuestions
+              sets={questionsData()}
+              pending={pending()}
+              notice={questionsNotice()}
+              onBack={() => {
+                setConfirming(undefined);
+                setView("main");
+              }}
+              onRefresh={() => {
+                autosBlocked = false;
+                void run("Questions", { action: "questions" });
+              }}
+              onSubmit={submitAnswers}
+            />
           </Show>
           <Show
             when={view() === "main" && reply() !== undefined && pending() === undefined}

@@ -388,6 +388,28 @@ function SessionView(props: { id: string }) {
   });
 
   /**
+   * The newest `may_questions_changed` wire object — the same identity
+   * rules as `latestMayWork`: successive events are different objects
+   * and each re-read the open form; its `pending` is the badge.
+   */
+  const latestMayQuestions = createMemo(():
+    | { type: "may_questions_changed"; pending: number }
+    | null => {
+    const events = relay.events();
+    for (let i = events.length - 1; i >= 0; i -= 1) {
+      const entry = events[i];
+      if (
+        entry !== undefined &&
+        entry.event.type === "harness" &&
+        entry.event.event.type === "may_questions_changed"
+      ) {
+        return entry.event.event;
+      }
+    }
+    return null;
+  });
+
+  /**
    * How full the context window is, from wherever said so last.
    *
    * Three frames carry a window reading, newest wins: a `usage` report, a
@@ -1328,6 +1350,7 @@ function SessionView(props: { id: string }) {
                         models={bound()?.models}
                         modes={latestMayModes()}
                         workSection={latestMayWork()}
+                        questionsEvent={latestMayQuestions()}
                         machineUp={machineUp()}
                         relayLive={relay.state() === "live"}
                       />

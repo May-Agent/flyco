@@ -5078,6 +5078,14 @@ export interface components {
             section: components["schemas"]["MayWorkSection"];
             /** @enum {string} */
             type: "may_work_changed";
+        } | {
+            /**
+             * Format: int32
+             * @description Requests outstanding — `0` when the last resolved.
+             */
+            pending: number;
+            /** @enum {string} */
+            type: "may_questions_changed";
         };
         /** @description One row of the per-harness feature matrix. */
         HarnessFeature: {
@@ -5912,6 +5920,38 @@ export interface components {
         } | {
             /** @enum {string} */
             action: "swarm";
+        } | {
+            /** @enum {string} */
+            action: "questions";
+        } | {
+            /** @enum {string} */
+            action: "answer_questions";
+            /** @description One answer per question, in the set's own order. */
+            answers: components["schemas"]["MayAnswer"][];
+            /** @description The request as it was listed. */
+            request: string;
+        };
+        /**
+         * @description One answer, by kind — `answers` in
+         *     [`MayAction::AnswerQuestions`](super::MayAction::AnswerQuestions)
+         *     position themselves against the set's own question order.
+         *
+         *     The `Debug` impl never prints a value: a typed answer or a supplied
+         *     secret is sensitive the moment it exists.
+         */
+        MayAnswer: {
+            /** @enum {string} */
+            kind: "selected";
+            /** @description The chosen option strings, from the question's own list. */
+            values: string[];
+        } | {
+            /** @enum {string} */
+            kind: "custom";
+            /** @description The text. */
+            text: string;
+        } | {
+            /** @enum {string} */
+            kind: "declined";
         };
         /** @description A session's live background work — jobs, subagent runs and pipelines. */
         MayBackground: {
@@ -6316,6 +6356,37 @@ export interface components {
             /** @description When (RFC 3339). */
             time: string;
         };
+        /** @description One question inside a request. */
+        MayQuestion: {
+            /** @description Whether several options may be chosen. */
+            multi_select: boolean;
+            /**
+             * @description The options to choose from — empty means the answer is typed or,
+             *     for a secret, supplied once.
+             */
+            options: string[];
+            /** @description The question text. */
+            question: string;
+            secret?: null | components["schemas"]["MaySecretRequest"];
+            /** @description The section the answer keys on — may be blank. */
+            section: string;
+        };
+        /** @description One set of questions the session is waiting on. */
+        MayQuestionSet: {
+            /**
+             * @description Whether the session blocks on these answers (`waitingAskUser`)
+             *     rather than asking alongside the turn (`openQuestions`).
+             */
+            blocking: boolean;
+            /** @description The questions, in the order they must be answered. */
+            questions: components["schemas"]["MayQuestion"][];
+            /**
+             * @description The request's opaque identity — `SHA-256` hex of the wait's own
+             *     fields bound to the session and the open that listed it; a client
+             *     never learns or supplies the native interaction id.
+             */
+            request: string;
+        };
         /**
          * @description The answer to a [`MayAction`].
          *
@@ -6461,6 +6532,14 @@ export interface components {
             kind: "swarm";
         } | {
             /** @enum {string} */
+            kind: "questions";
+            /** @description Requests outstanding. */
+            requests: components["schemas"]["MayQuestionSet"][];
+        } | {
+            /** @enum {string} */
+            kind: "answered";
+        } | {
+            /** @enum {string} */
             kind: "refused";
             /** @description Why it was refused. */
             message: string;
@@ -6521,6 +6600,22 @@ export interface components {
             /** @description The run id within the session, decimal. */
             runId: string;
         };
+        /** @description A secret the question asks for — name and scope only. */
+        MaySecretRequest: {
+            /**
+             * @description The secret's name — the value is typed into the form, never
+             *     carried as text anywhere.
+             */
+            name: string;
+            /** @description Where May stores it. */
+            scope: components["schemas"]["MaySecretScope"];
+        };
+        /**
+         * @description Where a requested secret is stored — the answer never carries the
+         *     value out of the form.
+         * @enum {string}
+         */
+        MaySecretScope: "session" | "global";
         /** @description One pipeline stage's execution state. */
         MayStageStatus: {
             /** @enum {string} */
@@ -13528,6 +13623,16 @@ export interface operations {
                 } | {
                     /** @enum {string} */
                     action: "swarm";
+                } | {
+                    /** @enum {string} */
+                    action: "questions";
+                } | {
+                    /** @enum {string} */
+                    action: "answer_questions";
+                    /** @description One answer per question, in the set's own order. */
+                    answers: components["schemas"]["MayAnswer"][];
+                    /** @description The request as it was listed. */
+                    request: string;
                 };
             };
         };
@@ -13674,6 +13779,14 @@ export interface operations {
                         boards: components["schemas"]["MayBoard"][];
                         /** @enum {string} */
                         kind: "swarm";
+                    } | {
+                        /** @enum {string} */
+                        kind: "questions";
+                        /** @description Requests outstanding. */
+                        requests: components["schemas"]["MayQuestionSet"][];
+                    } | {
+                        /** @enum {string} */
+                        kind: "answered";
                     } | {
                         /** @enum {string} */
                         kind: "refused";

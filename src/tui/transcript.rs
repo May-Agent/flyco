@@ -142,6 +142,10 @@ pub struct SessionTranscript {
     /// mode verbs' pickers and `/modes` show; `None` on every other
     /// harness and until the first runtime snapshot arrives.
     pub may_modes: Option<flyco_core::may::MayModes>,
+    /// How many question sets a May session is waiting on — the badge
+    /// beside the composer, from `may_questions_changed` events; never
+    /// a transcript entry.
+    pub questions_pending: u32,
     /// Latest read-only swarm snapshot.
     pub latest_swarm: Option<SwarmSnapshot>,
     /// Count of unique swarm board messages observed.
@@ -194,6 +198,7 @@ impl SessionTranscript {
             latest_usage: None,
             latest_context: None,
             may_modes: None,
+            questions_pending: 0,
             latest_swarm: None,
             swarm_message_count: 0,
             last_swarm_seq: 0,
@@ -505,6 +510,11 @@ impl SessionTranscript {
             HarnessEvent::MayWorkChanged { .. } => {
                 // The open work panel refreshes itself — the transcript
                 // holds no state for it and writes no text.
+            }
+            HarnessEvent::MayQuestionsChanged { pending } => {
+                // A count, not a conversation — the badge beside the
+                // composer names it; nothing lands as text.
+                self.questions_pending = *pending;
             }
             HarnessEvent::LocalCommandOutput { content } => {
                 // Harness output that is not the conversation — a recap

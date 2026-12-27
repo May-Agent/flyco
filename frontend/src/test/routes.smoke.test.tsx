@@ -956,6 +956,120 @@ describe("route smoke tests", () => {
     await vi.waitFor(() => expect(backgroundPosts()).toBe(5));
   });
 
+  it("a may_questions_changed frame refreshes only the open questions form", async () => {
+    const session = () =>
+      json({
+        id: "bound-may",
+        title: "Bound May session",
+        repos: [],
+        harness: "may",
+        model: { model: "gpt-5.6-terra", effort: null },
+        model_account_id: "acct-codex",
+        permission_mode: "default",
+        state: "active",
+        machine_origin: "auto",
+        created_at_unix: 0,
+        last_active_unix: 0,
+        budget: { limit: 10_000_000, spent: 0, remaining: 10_000_000, stage: "ok" },
+      });
+    route(
+      (path, method) => method === "GET" && path === "/v1/sessions/bound-may",
+      () => session(),
+    );
+    const posts = vi.mocked(fetch).mock.calls;
+    const questionPosts = () =>
+      posts.filter(([input, init]) => {
+        const url = String(input instanceof Request ? input.url : input);
+        if (!url.endsWith("/v1/sessions/bound-may/may") || init?.method !== "POST") {
+          return false;
+        }
+        return (JSON.parse(String(init.body)) as { action: string }).action === "questions";
+      }).length;
+    route(
+      (path, method) => method === "POST" && path === "/v1/sessions/bound-may/may",
+      () =>
+        json({
+          kind: "questions",
+          requests: [],
+        }),
+    );
+
+    const base = vi.mocked(fetch).getMockImplementation();
+    const encoder = new TextEncoder();
+    const feeds: ReadableStreamDefaultController<Uint8Array>[] = [];
+    vi.mocked(fetch).mockImplementation(async (input, init) => {
+      const url = new URL(String(input instanceof Request ? input.url : input));
+      if (url.pathname === "/v1/events") {
+        return Promise.resolve(
+          new Response(
+            new ReadableStream<Uint8Array>({
+              start(controller) {
+                feeds.push(controller);
+              },
+            }),
+            { status: 200, headers: { "content-type": "text/event-stream" } },
+          ),
+        );
+      }
+      if (url.pathname === "/v1/sessions/bound-may/machine") {
+        return Promise.resolve(
+          json({
+            machine_id: "machine-1",
+            type: "m7g.xlarge",
+            state: "running",
+            hourly: 163_200,
+            spec: { machine_type: "m7g.xlarge", cores: 4, memory_gb: 32, spot: false },
+          }),
+        );
+      }
+      return base!(input, init);
+    });
+
+    const { findByRole } = renderAt("/sessions/bound-may");
+    const chip = await findByRole("button", { name: "May" });
+    chip.click();
+    (await findByRole("button", { name: /Questions/ })).click();
+    await vi.waitFor(() => expect(questionPosts()).toBe(1));
+    await vi.waitFor(() => expect(feeds.length).toBeGreaterThan(0));
+
+    let seq = 0;
+    const push = (pending: number) => {
+      seq += 1;
+      const frame = `id: ${seq}\ndata: ${JSON.stringify({
+        session: "bound-may",
+        seq,
+        event: {
+          type: "harness",
+          event: { type: "may_questions_changed", pending },
+        },
+      })}\n\n`;
+      for (const feed of feeds) {
+        feed.enqueue(encoder.encode(frame));
+      }
+    };
+
+    // Two consecutive events each re-read the open form, and the badge
+    // shows the latest count.
+    push(2);
+    await vi.waitFor(() => expect(questionPosts()).toBe(2));
+    push(1);
+    await vi.waitFor(() => expect(questionPosts()).toBe(3));
+
+    // A closed panel never refreshes.
+    fireEvent.keyDown(document.activeElement ?? document.body, { key: "Escape" });
+    fireEvent.keyDown(document.body, { key: "Escape" });
+    push(0);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(questionPosts()).toBe(3);
+
+    // Reopened, the form reads again — and the next event moves too.
+    chip.click();
+    (await findByRole("button", { name: /Questions/ })).click();
+    await vi.waitFor(() => expect(questionPosts()).toBe(4));
+    push(3);
+    await vi.waitFor(() => expect(questionPosts()).toBe(5));
+  });
+
   it("renders /sessions/:id as a header, a transcript and a composer", async () => {
     const { findByRole, findByText, getByLabelText } = renderAt("/sessions/abc-123");
 

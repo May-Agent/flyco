@@ -70,6 +70,8 @@ pub enum SlashCommand {
     Repositories,
     /// The swarm board the May session is a member of (`/swarm`).
     Swarm,
+    /// The May session's outstanding questions (`/questions`).
+    Questions,
     /// Print detailed session, machine, budget, and swarm status.
     Status,
     /// Detach from the current session back to the lobby.
@@ -95,7 +97,7 @@ pub struct CommandSpec {
 
 impl SlashCommand {
     /// Ordered table of all TUI slash commands.
-    pub const ALL: [Self; 36] = [
+    pub const ALL: [Self; 37] = [
         Self::Sessions,
         Self::Resume,
         Self::Model,
@@ -128,6 +130,7 @@ impl SlashCommand {
         Self::Tasks,
         Self::Repositories,
         Self::Swarm,
+        Self::Questions,
         Self::Status,
         Self::Detach,
         Self::Help,
@@ -170,6 +173,7 @@ impl SlashCommand {
             Self::Tasks => ("/tasks", "", "Task list"),
             Self::Repositories => ("/repos", "", "Issues, PRs & clones"),
             Self::Swarm => ("/swarm", "", "Swarm board"),
+            Self::Questions => ("/questions", "", "Answer May's questions"),
             Self::Status => ("/status", "", "Session & swarm status"),
             Self::Detach => ("/detach", "", "Detach to lobby"),
             Self::Help => ("/help", "", "Commands & keybindings"),
@@ -217,6 +221,7 @@ impl SlashCommand {
                 | Self::Tasks
                 | Self::Repositories
                 | Self::Swarm
+                | Self::Questions
         )
     }
 
@@ -363,6 +368,7 @@ mod tests {
             ("/tasks", SlashCommand::Tasks),
             ("/repos", SlashCommand::Repositories),
             ("/swarm", SlashCommand::Swarm),
+            ("/questions", SlashCommand::Questions),
         ] {
             assert_eq!(parse_slash(name), Some((command, "")), "{name} parses");
             assert!(command.may_only(), "{name} is May-only");

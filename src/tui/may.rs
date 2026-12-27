@@ -178,6 +178,8 @@ pub fn reply_lines(reply: &MayReply) -> Vec<String> {
         MayReply::Background { .. }
         | MayReply::Output { .. }
         | MayReply::Stopped
+        | MayReply::Questions { .. }
+        | MayReply::Answered
         | MayReply::Tasks { .. }
         | MayReply::Repositories { .. }
         | MayReply::Swarm { .. } => vec!["That answer belongs to a work view.".to_owned()],

@@ -13,8 +13,10 @@
 
 use serde::{Deserialize, Serialize};
 
+pub mod questions;
 pub mod work;
 
+pub use questions::{MayAnswer, MayQuestion, MayQuestionSet, MaySecretRequest, MaySecretScope};
 pub use work::{
     MayBackground, MayBoard, MayClone, MayIssue, MayJob, MayJobStatus, MayJobTarget,
     MayOutputTarget, MayPipeline, MayPipelineStage, MayPr, MayPrChecks, MayPrTransition,
@@ -202,6 +204,22 @@ pub enum MayAction {
     /// messages. An empty `boards` answer means no board claims this
     /// session.
     Swarm,
+    /// The session's outstanding question sets — blocking waits and open
+    /// requests alike.
+    Questions,
+    /// Answers one question set. `request` must be the identity a
+    /// `questions` reply minted — a stale, foreign or guessed one is
+    /// refused, and a client can never name a native interaction id.
+    ///
+    /// The command bypasses the persisted queue: answers may carry a
+    /// secret, so the payload lives only in the room's volatile
+    /// per-activation map until the addressed daemon claims it.
+    AnswerQuestions {
+        /// The request as it was listed.
+        request: String,
+        /// One answer per question, in the set's own order.
+        answers: Vec<MayAnswer>,
+    },
 }
 
 /// The answer to a [`MayAction`].
@@ -332,6 +350,16 @@ pub enum MayReply {
         /// Boards the session is a member of.
         boards: Vec<MayBoard>,
     },
+    /// The session's outstanding question sets — the answer to
+    /// [`MayAction::Questions`]. Blocking waits list first.
+    Questions {
+        /// Requests outstanding.
+        requests: Vec<MayQuestionSet>,
+    },
+    /// The answers were delivered — the answer to
+    /// [`MayAction::AnswerQuestions`]. Carries nothing: the daemon's
+    /// own reply is never returned through.
+    Answered,
     /// The daemon would not run the action — paused session, unsupported
     /// harness, upstream refusal. `message` is the sanitized sentence a
     /// user can read, never a raw upstream error.

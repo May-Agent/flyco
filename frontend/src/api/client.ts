@@ -545,6 +545,11 @@ export type MaySubagent = Schemas["MaySubagent"];
 export type MaySwarmMember = Schemas["MaySwarmMember"];
 export type MaySwarmMessage = Schemas["MaySwarmMessage"];
 export type MayWorkSection = Schemas["MayWorkSection"];
+export type MayQuestionSet = Schemas["MayQuestionSet"];
+export type MayQuestion = Schemas["MayQuestion"];
+export type MayAnswer = Schemas["MayAnswer"];
+export type MaySecretRequest = Schemas["MaySecretRequest"];
+export type MaySecretScope = Schemas["MaySecretScope"];
 export type ContextUsage = Schemas["ContextUsage"];
 
 /**

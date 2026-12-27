@@ -36,6 +36,11 @@ pub fn draw(frame: &mut Frame<'_>, app: &AppState) {
     } else {
         0
     };
+    let questions_pending = app
+        .session
+        .as_ref()
+        .map_or(0, |session| session.questions_pending);
+    let questions_height = u16::from(questions_pending > 0);
     let palette_items = app.active_palette();
     let palette_height = if app.overlay.is_none() && !palette_items.is_empty() {
         u16::try_from(palette_items.len().min(8) + 2).unwrap_or(10)
@@ -49,6 +54,7 @@ pub fn draw(frame: &mut Frame<'_>, app: &AppState) {
             Constraint::Length(2),
             Constraint::Min(4),
             Constraint::Length(approval_height),
+            Constraint::Length(questions_height),
             Constraint::Length(palette_height),
             Constraint::Length(3),
         ])
@@ -63,10 +69,13 @@ pub fn draw(frame: &mut Frame<'_>, app: &AppState) {
     if approval_height > 0 {
         draw_approval_dock(frame, chunks[2], app);
     }
-    if palette_height > 0 {
-        draw_palette(frame, chunks[3], &palette_items, app.palette_selected);
+    if questions_height > 0 {
+        draw_questions_notice(frame, chunks[3], questions_pending);
     }
-    draw_composer(frame, chunks[4], app);
+    if palette_height > 0 {
+        draw_palette(frame, chunks[4], &palette_items, app.palette_selected);
+    }
+    draw_composer(frame, chunks[5], app);
 
     if let Some(overlay) = &app.overlay {
         let may = app
@@ -566,6 +575,28 @@ fn render_entry<'a>(lines: &mut Vec<Line<'a>>, entry: &'a Entry) {
     }
 }
 
+/// The badge a waiting question set earns — one line beside the
+/// composer, naming the `/questions` verb that answers it. The count
+/// is all it ever says: question text stays on the form.
+fn draw_questions_notice(frame: &mut Frame<'_>, area: Rect, pending: u32) {
+    let line = Line::from(vec![
+        Span::styled(
+            " ◆ ",
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            format!(
+                "May asks {pending} question{} — /questions to answer",
+                if pending == 1 { " set" } else { " sets" }
+            ),
+            Style::default().fg(Color::Yellow),
+        ),
+    ]);
+    frame.render_widget(Paragraph::new(line), area);
+}
+
 fn draw_approval_dock(frame: &mut Frame<'_>, area: Rect, app: &AppState) {
     let Some(pending) = app.pending_approval() else {
         return;
@@ -758,6 +789,9 @@ fn draw_overlay(frame: &mut Frame<'_>, root: Rect, overlay: &Overlay, may: bool,
         }
         Overlay::MayWork(overlay) => {
             crate::tui::may_work::draw(frame, root, overlay, SPINNER[tick % SPINNER.len()]);
+        }
+        Overlay::MayQuestions(overlay) => {
+            crate::tui::may_questions::draw(frame, root, overlay);
         }
     }
 }

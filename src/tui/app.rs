@@ -37,6 +37,7 @@ use crate::tui::commands::{CommandSpec, SlashCommand, parse_slash};
 use crate::tui::input::Composer;
 use crate::tui::link::{self, LinkCapture, LinkTarget};
 use crate::tui::may::{MayOverlay, MayOverlayState};
+use crate::tui::may_questions::{MayQuestionsOverlay, QuestionsOutcome};
 use crate::tui::may_work::{MayWorkOverlay, WorkKeyOutcome, WorkView};
 use crate::tui::picker::{Picker, PickerEntry};
 use crate::tui::render;
@@ -127,6 +128,8 @@ pub enum Overlay {
     MayConfirm(MayConfirm),
     /// A May work view — `/jobs`, `/tasks`, `/repos`, `/swarm`.
     MayWork(Box<MayWorkOverlay>),
+    /// The questions form — May's outstanding question sets.
+    MayQuestions(Box<MayQuestionsOverlay>),
 }
 
 /// The pick a [`Overlay::MayPicker`] entry stands for — translated to its
@@ -317,6 +320,7 @@ impl AppState {
         self.busy_label.is_some()
             || matches!(&self.overlay, Some(Overlay::May(overlay)) if overlay.state == MayOverlayState::Loading)
             || matches!(&self.overlay, Some(Overlay::MayWork(overlay)) if overlay.loading)
+            || matches!(&self.overlay, Some(Overlay::MayQuestions(overlay)) if overlay.loading)
             || self
                 .session
                 .as_ref()
@@ -1145,6 +1149,35 @@ async fn handle_bg_result<'a>(
                         overlay.fail(&error.text, error.retry_after);
                     }
                 }
+            } else if let Some(Overlay::MayQuestions(overlay)) = &mut app.overlay
+                && overlay.session == session
+                && overlay.generation == generation
+            {
+                match result {
+                    Ok(reply) => {
+                        overlay.apply(&reply);
+                        // A queued invalidation fires exactly one
+                        // trailing refresh.
+                        if overlay.take_queued_refresh() {
+                            let generation = {
+                                app.may_generation += 1;
+                                app.may_generation
+                            };
+                            overlay.generation = generation;
+                            overlay.loading = true;
+                            spawn_may_action(
+                                api.clone(),
+                                session,
+                                MayAction::Questions,
+                                generation,
+                                bg_tx.clone(),
+                            );
+                        }
+                    }
+                    Err(error) => {
+                        overlay.fail(&error.text, error.retry_after);
+                    }
+                }
             }
         }
         BgResult::DetailRefreshed { session_id, result } => {
@@ -1162,6 +1195,10 @@ async fn handle_bg_result<'a>(
     }
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "one polling surface maps every live and replayed item"
+)]
 fn handle_stream_event(
     api: &Api,
     app: &mut AppState,
@@ -1215,6 +1252,33 @@ fn handle_stream_event(
                 if is_live {
                     catchup_refresh = overlay.flush_catchup();
                 }
+            }
+            // A questions surface moving refreshes the open form once —
+            // coalesced while a request is in flight, never past a
+            // failure until the user asks. The badge's count is set by
+            // `apply_item` above.
+            let questions_changed = matches!(
+                item.event(),
+                Some(ClientEvent::Harness {
+                    event: flyco_core::HarnessEvent::MayQuestionsChanged { .. },
+                })
+            );
+            if questions_changed
+                && let Some(Overlay::MayQuestions(overlay)) = &mut app.overlay
+                && overlay.session == session_id
+                && overlay.wants_refresh()
+            {
+                app.may_generation += 1;
+                let generation = app.may_generation;
+                overlay.generation = generation;
+                overlay.loading = true;
+                spawn_may_action(
+                    api.clone(),
+                    session_id,
+                    MayAction::Questions,
+                    generation,
+                    bg_tx.clone(),
+                );
             }
             // A section moving invalidates the open panel for it — one
             // refresh, coalesced while a request is in flight, never
@@ -1300,6 +1364,7 @@ fn handle_terminal_event(
             // The task editor pastes verbatim — a bracketed paste's
             // newlines are content, not submits.
             Some(Overlay::MayWork(overlay)) => overlay.paste(&text),
+            Some(Overlay::MayQuestions(overlay)) => overlay.paste(&text),
             Some(_) => {}
             None => app.composer.insert_str(&text),
         },
@@ -1346,6 +1411,13 @@ fn handle_overlay_key(
     // confirmations and the task editor live in `may_work::key`.
     if matches!(app.overlay, Some(Overlay::MayWork(_))) {
         handle_may_work_key(api, app, bg_tx, key);
+        return;
+    }
+
+    // The questions form owns its key table — picks, the private
+    // editor and the armed submit live in `may_questions::key`.
+    if matches!(app.overlay, Some(Overlay::MayQuestions(_))) {
+        handle_may_questions_key(api, app, bg_tx, key);
         return;
     }
 
@@ -1480,7 +1552,13 @@ fn with_overlay_picker_mut(app: &mut AppState, f: impl FnOnce(&mut dyn PickerCon
         Some(Overlay::Machines(p)) => f(p),
         Some(Overlay::LinkAccounts(p)) => f(p),
         Some(Overlay::MayPicker(p, _)) => f(p),
-        Some(Overlay::May(_) | Overlay::MayConfirm(_) | Overlay::MayWork(_) | Overlay::Help)
+        Some(
+            Overlay::May(_)
+            | Overlay::MayConfirm(_)
+            | Overlay::MayWork(_)
+            | Overlay::MayQuestions(_)
+            | Overlay::Help,
+        )
         | None => {}
     }
 }
@@ -1536,6 +1614,9 @@ fn confirm_overlay_selection(
         // here just puts them back rather than closing empty-handed.
         Overlay::May(overlay) => app.overlay = Some(Overlay::May(overlay)),
         Overlay::MayWork(overlay) => app.overlay = Some(Overlay::MayWork(overlay)),
+        Overlay::MayQuestions(overlay) => {
+            app.overlay = Some(Overlay::MayQuestions(overlay));
+        }
         Overlay::Sessions(mut picker) => {
             if let Some(summary) = picker.take_selected() {
                 app.busy_label = Some(format!("attaching to {}…", summary.title));
@@ -2092,6 +2173,7 @@ fn execute_slash(
             open_may_action(api, app, bg_tx, "Modes", Some(MayAction::Modes));
         }
         SlashCommand::Jobs => open_may_work(api, app, bg_tx, WorkView::Jobs),
+        SlashCommand::Questions => open_may_questions(api, app, bg_tx),
         SlashCommand::Tasks => open_may_work(api, app, bg_tx, WorkView::Tasks),
         SlashCommand::Repositories => {
             open_may_work(api, app, bg_tx, WorkView::Repositories);
@@ -2869,6 +2951,32 @@ fn open_may_work(
     );
 }
 
+/// Opens the questions form and fires its first read — the same gates
+/// as [`open_may_work`]: attached, May, session-bound.
+fn open_may_questions(api: &Api, app: &mut AppState, bg_tx: &mpsc::UnboundedSender<BgResult>) {
+    let Some(session) = &app.session else {
+        app.push_warning("not attached to a session");
+        return;
+    };
+    if !matches!(session.harness, HarnessKind::May) {
+        app.push_warning("May actions exist only on May sessions");
+        return;
+    }
+    let session = session.id;
+    app.may_generation += 1;
+    let generation = app.may_generation;
+    app.overlay = Some(Overlay::MayQuestions(Box::new(MayQuestionsOverlay::new(
+        session, generation,
+    ))));
+    spawn_may_action(
+        api.clone(),
+        session,
+        MayAction::Questions,
+        generation,
+        bg_tx.clone(),
+    );
+}
+
 /// The work overlay's keys — `may_work::key` maps them, the outcome
 /// drives the overlay or fires the action.
 fn handle_may_work_key(
@@ -2914,6 +3022,50 @@ fn handle_may_work_key(
             let generation = app.may_generation;
             overlay.generation = generation;
             overlay.loading = true;
+            spawn_may_action(api.clone(), session, action, generation, bg_tx.clone());
+        }
+    }
+}
+
+/// The questions form's keys — `may_questions::key` maps them, the
+/// outcome drives the overlay or fires the private action.
+fn handle_may_questions_key(
+    api: &Api,
+    app: &mut AppState,
+    bg_tx: &mpsc::UnboundedSender<BgResult>,
+    key: KeyEvent,
+) {
+    let Some(Overlay::MayQuestions(overlay)) = &mut app.overlay else {
+        return;
+    };
+    // The form is bound to the session that opened it — after a switch
+    // its keys are dead, never another session's.
+    if app.session.as_ref().map(|s| s.id) != Some(overlay.session) {
+        return;
+    }
+    let session = overlay.session;
+    match crate::tui::may_questions::key(overlay, key) {
+        QuestionsOutcome::None => {}
+        QuestionsOutcome::Close => {
+            app.overlay = None;
+        }
+        QuestionsOutcome::Refresh => {
+            app.may_generation += 1;
+            let generation = app.may_generation;
+            overlay.generation = generation;
+            overlay.loading = true;
+            spawn_may_action(
+                api.clone(),
+                session,
+                MayAction::Questions,
+                generation,
+                bg_tx.clone(),
+            );
+        }
+        QuestionsOutcome::Submit(action) => {
+            app.may_generation += 1;
+            let generation = app.may_generation;
+            overlay.generation = generation;
             spawn_may_action(api.clone(), session, action, generation, bg_tx.clone());
         }
     }
@@ -4412,12 +4564,37 @@ mod tests {
             app.overlay = None;
         }
 
+        // `/questions` opens its own form, loading its first read.
+        execute_slash(
+            &api,
+            &mut app,
+            &mut follow,
+            &bg_tx,
+            SlashCommand::Questions,
+            "",
+        );
+        assert!(
+            matches!(&app.overlay, Some(Overlay::MayQuestions(overlay)) if overlay.loading),
+            "/questions opens the form: {:?}",
+            app.overlay.is_some()
+        );
+        app.overlay = None;
+
         // On a non-May session the verbs refuse before any panel.
         let mut detail = may_detail();
         detail.summary.harness = HarnessKind::Codex;
         app.session = Some(SessionTranscript::new(detail));
         execute_slash(&api, &mut app, &mut follow, &bg_tx, SlashCommand::Jobs, "");
         assert!(app.overlay.is_none(), "no panel on a Codex session");
+        execute_slash(
+            &api,
+            &mut app,
+            &mut follow,
+            &bg_tx,
+            SlashCommand::Questions,
+            "",
+        );
+        assert!(app.overlay.is_none(), "no form on a Codex session");
     }
 
     #[tokio::test]

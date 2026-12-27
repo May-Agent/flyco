@@ -2063,6 +2063,8 @@ fn may_reply_matches(command: &ControlToDaemon, reply: &MayReply) -> bool {
         | (MayAction::Background, MayReply::Background { .. })
         | (MayAction::KillJob { .. } | MayAction::CancelSubagent { .. }, MayReply::Stopped)
         | (MayAction::Tasks | MayAction::SaveTasks { .. }, MayReply::Tasks { .. })
+        | (MayAction::Questions, MayReply::Questions { .. })
+        | (MayAction::AnswerQuestions { .. }, MayReply::Answered)
         | (MayAction::Repositories, MayReply::Repositories { .. })
         | (MayAction::Swarm, MayReply::Swarm { .. }) => true,
         // An output reply is the read's own when it echoes the target

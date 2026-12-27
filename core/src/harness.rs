@@ -1038,8 +1038,8 @@ pub enum HarnessEvent {
     /// A May session's modes changed — plan state, execution mode,
     /// Truman, memory or unattended approvals.
     ///
-    /// State rather than conversation, like [`Models`](Self::Models):
-    /// the newest snapshot wins and it is what both clients' mode
+    /// State rather than conversation, like the model catalog: the
+    /// newest snapshot wins and it is what both clients' mode
     /// controls show as in effect — including changes made outside
     /// flyco's own `/modes` verbs, which a `runtime.changed` frame
     /// reports the same way. Never rendered as transcript text: it
@@ -1059,6 +1059,18 @@ pub enum HarnessEvent {
         /// Which section moved (`all` on a reconnect — any panel may be
         /// stale).
         section: crate::may::MayWorkSection,
+    },
+    /// Part of a May session's question surface changed — a request
+    /// arrived, one resolved, or the last cleared.
+    ///
+    /// Payload-free by design like `MayWorkChanged`: the shared event
+    /// stream fans this out to every attached client, so it carries
+    /// only the count — never a question, a section or an answer — and
+    /// a client showing the form re-reads through the private action
+    /// channel. Never rendered as transcript text.
+    MayQuestionsChanged {
+        /// Requests outstanding — `0` when the last resolved.
+        pending: u32,
     },
 }
 
@@ -1342,6 +1354,21 @@ mod tests {
             HarnessEvent::MayWorkChanged {
                 section: MayWorkSection::Repositories,
             }
+        ));
+    }
+
+    #[test]
+    fn may_questions_changed_serializes_its_exact_tag() {
+        // The GUI's hand-typed `wire.ts` union mirrors this spelling —
+        // drift between them drops every questions invalidation.
+        let json = serde_json::to_value(&HarnessEvent::MayQuestionsChanged { pending: 2 })
+            .expect("serialize");
+        assert_eq!(json["type"], "may_questions_changed");
+        assert_eq!(json["pending"], 2);
+        let back: HarnessEvent = serde_json::from_value(json).expect("deserialize");
+        assert!(matches!(
+            back,
+            HarnessEvent::MayQuestionsChanged { pending: 2 }
         ));
     }
 
