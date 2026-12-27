@@ -526,6 +526,25 @@ export type MayModes = Schemas["MayModes"];
 export type MayPlan = Schemas["MayPlan"];
 export type MayExecution = Schemas["MayExecution"];
 export type MayTruman = Schemas["MayTruman"];
+export type MayBackground = Schemas["MayBackground"];
+export type MayBoard = Schemas["MayBoard"];
+export type MayClone = Schemas["MayClone"];
+export type MayIssue = Schemas["MayIssue"];
+export type MayJob = Schemas["MayJob"];
+export type MayJobStatus = Schemas["MayJobStatus"];
+export type MayJobTarget = Schemas["MayJobTarget"];
+export type MayOutputTarget = Schemas["MayOutputTarget"];
+export type MayPipeline = Schemas["MayPipeline"];
+export type MayPipelineStage = Schemas["MayPipelineStage"];
+export type MayPr = Schemas["MayPr"];
+export type MayPrChecks = Schemas["MayPrChecks"];
+export type MayPrTransition = Schemas["MayPrTransition"];
+export type MayRunTarget = Schemas["MayRunTarget"];
+export type MayStageStatus = Schemas["MayStageStatus"];
+export type MaySubagent = Schemas["MaySubagent"];
+export type MaySwarmMember = Schemas["MaySwarmMember"];
+export type MaySwarmMessage = Schemas["MaySwarmMessage"];
+export type MayWorkSection = Schemas["MayWorkSection"];
 export type ContextUsage = Schemas["ContextUsage"];
 
 /**

@@ -37,6 +37,7 @@ use crate::tui::commands::{CommandSpec, SlashCommand, parse_slash};
 use crate::tui::input::Composer;
 use crate::tui::link::{self, LinkCapture, LinkTarget};
 use crate::tui::may::{MayOverlay, MayOverlayState};
+use crate::tui::may_work::{MayWorkOverlay, WorkKeyOutcome, WorkView};
 use crate::tui::picker::{Picker, PickerEntry};
 use crate::tui::render;
 use crate::tui::transcript::{Entry, PendingApproval, SessionTranscript, format_model_choice};
@@ -124,6 +125,8 @@ pub enum Overlay {
     /// A May action that must be confirmed — `yolo` grants unattended
     /// approvals, `/memory off` is one-way.
     MayConfirm(MayConfirm),
+    /// A May work view — `/jobs`, `/tasks`, `/repos`, `/swarm`.
+    MayWork(Box<MayWorkOverlay>),
 }
 
 /// The pick a [`Overlay::MayPicker`] entry stands for — translated to its
@@ -313,6 +316,7 @@ impl AppState {
     fn is_spinning(&self) -> bool {
         self.busy_label.is_some()
             || matches!(&self.overlay, Some(Overlay::May(overlay)) if overlay.state == MayOverlayState::Loading)
+            || matches!(&self.overlay, Some(Overlay::MayWork(overlay)) if overlay.loading)
             || self
                 .session
                 .as_ref()
@@ -1109,6 +1113,38 @@ async fn handle_bg_result<'a>(
                         overlay.state = MayOverlayState::Failed;
                     }
                 }
+            } else if let Some(Overlay::MayWork(overlay)) = &mut app.overlay
+                && overlay.session == session
+                && overlay.generation == generation
+            {
+                overlay.loading = false;
+                match result {
+                    Ok(reply) => {
+                        let refresh = matches!(&reply, MayReply::Stopped);
+                        overlay.apply(&reply);
+                        // A queued invalidation or a stop fires exactly
+                        // one refresh — never a queue of them.
+                        if refresh || overlay.refresh_queued {
+                            overlay.refresh_queued = false;
+                            let generation = {
+                                app.may_generation += 1;
+                                app.may_generation
+                            };
+                            overlay.generation = generation;
+                            overlay.loading = true;
+                            spawn_may_action(
+                                api.clone(),
+                                session,
+                                overlay.refresh_action(),
+                                generation,
+                                bg_tx.clone(),
+                            );
+                        }
+                    }
+                    Err(error) => {
+                        overlay.fail(&error.text, error.retry_after);
+                    }
+                }
             }
         }
         BgResult::DetailRefreshed { session_id, result } => {
@@ -1139,10 +1175,75 @@ fn handle_stream_event(
                 Some(ClientEvent::SessionStateChanged { state }) => Some(state),
                 _ => None,
             };
+            // A live frame refreshes the open panel; a replayed one is
+            // coalesced on it — catch-up fires at most one refresh when
+            // the first live item arrives.
+            let (work_changed, work_replayed, is_live) = match (&item, item.event()) {
+                (
+                    crate::follow::Item::Live(_),
+                    Some(ClientEvent::Harness {
+                        event: flyco_core::HarnessEvent::MayWorkChanged { section },
+                    }),
+                ) => (Some(section), None, true),
+                (
+                    crate::follow::Item::Live(_),
+                    Some(ClientEvent::MachineConnection { connected: true }),
+                ) => (Some(flyco_core::may::MayWorkSection::All), None, true),
+                (
+                    crate::follow::Item::Replayed(_),
+                    Some(ClientEvent::Harness {
+                        event: flyco_core::HarnessEvent::MayWorkChanged { section },
+                    }),
+                ) => (None, Some(section), false),
+                (crate::follow::Item::Live(_), _) => (None, None, true),
+                _ => (None, None, false),
+            };
             if let Some(session) = &mut app.session
                 && session.id == session_id
             {
                 session.apply_item(&item, false);
+            }
+            // A replayed may_work coalesces on the open panel; the
+            // first live item flushes it into at most one refresh.
+            let mut catchup_refresh = false;
+            if let Some(Overlay::MayWork(overlay)) = &mut app.overlay
+                && overlay.session == session_id
+            {
+                if let Some(section) = work_replayed {
+                    overlay.note_replayed(section);
+                }
+                if is_live {
+                    catchup_refresh = overlay.flush_catchup();
+                }
+            }
+            // A section moving invalidates the open panel for it — one
+            // refresh, coalesced while a request is in flight, never
+            // over a dirty draft.
+            if (catchup_refresh
+                || work_changed.is_some_and(|section| {
+                    app.overlay.as_ref().is_some_and(|overlay| match overlay {
+                        Overlay::MayWork(overlay) => {
+                            overlay.session == session_id && overlay.view.touched_by(section)
+                        }
+                        _ => false,
+                    })
+                }))
+                && let Some(Overlay::MayWork(overlay)) = &mut app.overlay
+                && overlay.session == session_id
+                && (catchup_refresh || overlay.wants_refresh())
+            {
+                app.may_generation += 1;
+                let generation = app.may_generation;
+                overlay.generation = generation;
+                overlay.loading = true;
+                overlay.failure = None;
+                spawn_may_action(
+                    api.clone(),
+                    session_id,
+                    overlay.refresh_action(),
+                    generation,
+                    bg_tx.clone(),
+                );
             }
             if matches!(
                 state_changed,
@@ -1196,6 +1297,9 @@ fn handle_terminal_event(
             Some(Overlay::May(overlay)) if overlay.state == MayOverlayState::Input => {
                 overlay.input.insert_str(&text);
             }
+            // The task editor pastes verbatim — a bracketed paste's
+            // newlines are content, not submits.
+            Some(Overlay::MayWork(overlay)) => overlay.paste(&text),
             Some(_) => {}
             None => app.composer.insert_str(&text),
         },
@@ -1235,6 +1339,13 @@ fn handle_overlay_key(
     // its own composer — the main prompt's editor, minus history.
     if matches!(app.overlay, Some(Overlay::May(_))) {
         handle_may_overlay_key(api, app, bg_tx, key);
+        return;
+    }
+
+    // The work overlay owns its key table — selection, output paging,
+    // confirmations and the task editor live in `may_work::key`.
+    if matches!(app.overlay, Some(Overlay::MayWork(_))) {
+        handle_may_work_key(api, app, bg_tx, key);
         return;
     }
 
@@ -1369,7 +1480,8 @@ fn with_overlay_picker_mut(app: &mut AppState, f: impl FnOnce(&mut dyn PickerCon
         Some(Overlay::Machines(p)) => f(p),
         Some(Overlay::LinkAccounts(p)) => f(p),
         Some(Overlay::MayPicker(p, _)) => f(p),
-        Some(Overlay::May(_) | Overlay::MayConfirm(_) | Overlay::Help) | None => {}
+        Some(Overlay::May(_) | Overlay::MayConfirm(_) | Overlay::MayWork(_) | Overlay::Help)
+        | None => {}
     }
 }
 
@@ -1420,9 +1532,10 @@ fn confirm_overlay_selection(
 ) {
     match overlay {
         Overlay::Help => {}
-        // Enter is handled inside the May overlay itself; reaching here
-        // just puts it back rather than closing it empty-handed.
+        // Enter is handled inside the May overlays themselves; reaching
+        // here just puts them back rather than closing empty-handed.
         Overlay::May(overlay) => app.overlay = Some(Overlay::May(overlay)),
+        Overlay::MayWork(overlay) => app.overlay = Some(Overlay::MayWork(overlay)),
         Overlay::Sessions(mut picker) => {
             if let Some(summary) = picker.take_selected() {
                 app.busy_label = Some(format!("attaching to {}…", summary.title));
@@ -1978,6 +2091,12 @@ fn execute_slash(
         SlashCommand::Modes => {
             open_may_action(api, app, bg_tx, "Modes", Some(MayAction::Modes));
         }
+        SlashCommand::Jobs => open_may_work(api, app, bg_tx, WorkView::Jobs),
+        SlashCommand::Tasks => open_may_work(api, app, bg_tx, WorkView::Tasks),
+        SlashCommand::Repositories => {
+            open_may_work(api, app, bg_tx, WorkView::Repositories);
+        }
+        SlashCommand::Swarm => open_may_work(api, app, bg_tx, WorkView::Swarm),
         SlashCommand::Status => push_status_summary(app),
         SlashCommand::Help => {
             app.overlay = Some(Overlay::Help);
@@ -2712,6 +2831,92 @@ fn spawn_may_action(
             result,
         });
     });
+}
+
+/// Opens a May work view and fires its first read — same gates as
+/// [`open_may_action`]: attached, May, session-bound.
+fn open_may_work(
+    api: &Api,
+    app: &mut AppState,
+    bg_tx: &mpsc::UnboundedSender<BgResult>,
+    view: WorkView,
+) {
+    let Some(session) = &app.session else {
+        app.push_warning("not attached to a session");
+        return;
+    };
+    if !matches!(session.harness, HarnessKind::May) {
+        app.push_warning("May actions exist only on May sessions");
+        return;
+    }
+    let session = session.id;
+    app.may_generation += 1;
+    let generation = app.may_generation;
+    app.overlay = Some(Overlay::MayWork(Box::new(MayWorkOverlay::new(
+        view, session, generation,
+    ))));
+    spawn_may_action(
+        api.clone(),
+        session,
+        match view {
+            WorkView::Jobs => MayAction::Background,
+            WorkView::Tasks => MayAction::Tasks,
+            WorkView::Repositories => MayAction::Repositories,
+            WorkView::Swarm => MayAction::Swarm,
+        },
+        generation,
+        bg_tx.clone(),
+    );
+}
+
+/// The work overlay's keys — `may_work::key` maps them, the outcome
+/// drives the overlay or fires the action.
+fn handle_may_work_key(
+    api: &Api,
+    app: &mut AppState,
+    bg_tx: &mpsc::UnboundedSender<BgResult>,
+    key: crossterm::event::KeyEvent,
+) {
+    let Some(Overlay::MayWork(overlay)) = &mut app.overlay else {
+        return;
+    };
+    // The panel is bound to the session that opened it — after a
+    // session switch its keys are dead, never another session's.
+    if app.session.as_ref().map(|s| s.id) != Some(overlay.session) {
+        return;
+    }
+    match crate::tui::may_work::key(overlay, key) {
+        WorkKeyOutcome::None => {}
+        WorkKeyOutcome::Close => {
+            app.overlay = None;
+        }
+        // A `429`'s cooldown swallows the fire — the request never
+        // leaves, the panel stays as it was.
+        WorkKeyOutcome::Refresh | WorkKeyOutcome::Action(_) if overlay.cooling_down() => {}
+        WorkKeyOutcome::Refresh => {
+            let session = overlay.session;
+            app.may_generation += 1;
+            let generation = app.may_generation;
+            overlay.generation = generation;
+            overlay.loading = true;
+            overlay.failure = None;
+            spawn_may_action(
+                api.clone(),
+                session,
+                overlay.refresh_action(),
+                generation,
+                bg_tx.clone(),
+            );
+        }
+        WorkKeyOutcome::Action(action) => {
+            let session = overlay.session;
+            app.may_generation += 1;
+            let generation = app.may_generation;
+            overlay.generation = generation;
+            overlay.loading = true;
+            spawn_may_action(api.clone(), session, action, generation, bg_tx.clone());
+        }
+    }
 }
 
 fn spawn_simple_post(
@@ -4182,6 +4387,200 @@ mod tests {
             "a bad effort says so: {:?}",
             warnings(&app)
         );
+    }
+
+    #[tokio::test]
+    async fn the_work_verbs_open_their_may_only_panels() {
+        let api = Api::new("http://localhost".parse().expect("a url"), None);
+        let mut app = app();
+        let mut follow = None;
+        let (bg_tx, _bg_rx) = mpsc::unbounded_channel();
+        app.session = Some(SessionTranscript::new(bound_may_detail()));
+
+        for (command, view) in [
+            (SlashCommand::Jobs, WorkView::Jobs),
+            (SlashCommand::Tasks, WorkView::Tasks),
+            (SlashCommand::Repositories, WorkView::Repositories),
+            (SlashCommand::Swarm, WorkView::Swarm),
+        ] {
+            execute_slash(&api, &mut app, &mut follow, &bg_tx, command, "");
+            let Some(Overlay::MayWork(overlay)) = &app.overlay else {
+                panic!("{command:?} opened its panel");
+            };
+            assert_eq!(overlay.view, view);
+            assert!(overlay.loading);
+            app.overlay = None;
+        }
+
+        // On a non-May session the verbs refuse before any panel.
+        let mut detail = may_detail();
+        detail.summary.harness = HarnessKind::Codex;
+        app.session = Some(SessionTranscript::new(detail));
+        execute_slash(&api, &mut app, &mut follow, &bg_tx, SlashCommand::Jobs, "");
+        assert!(app.overlay.is_none(), "no panel on a Codex session");
+    }
+
+    #[tokio::test]
+    async fn a_work_reply_binds_to_the_panels_session_and_generation() {
+        let api = Api::new("http://localhost".parse().expect("a url"), None);
+        let mut app = app();
+        let mut follow = None;
+        let (bg_tx, _bg_rx) = mpsc::unbounded_channel();
+        let session = SessionId::generate();
+        app.overlay = Some(Overlay::MayWork(Box::new(MayWorkOverlay::new(
+            WorkView::Jobs,
+            session,
+            9,
+        ))));
+
+        // A stale generation lands nowhere — the panel stays loading.
+        handle_bg_result(
+            &api,
+            &mut app,
+            &mut follow,
+            &bg_tx,
+            BgResult::MayReply {
+                session,
+                generation: 8,
+                result: Ok(MayReply::Background {
+                    work: Box::new(flyco_core::may::MayBackground {
+                        jobs: vec![],
+                        subagents: vec![],
+                        pipelines: vec![],
+                    }),
+                }),
+            },
+        )
+        .await;
+        let Some(Overlay::MayWork(overlay)) = &app.overlay else {
+            panic!("the panel is open");
+        };
+        assert!(overlay.loading && overlay.background.is_none());
+
+        // Its own generation's answer lands.
+        handle_bg_result(
+            &api,
+            &mut app,
+            &mut follow,
+            &bg_tx,
+            BgResult::MayReply {
+                session,
+                generation: 9,
+                result: Ok(MayReply::Background {
+                    work: Box::new(flyco_core::may::MayBackground {
+                        jobs: vec![],
+                        subagents: vec![],
+                        pipelines: vec![],
+                    }),
+                }),
+            },
+        )
+        .await;
+        let Some(Overlay::MayWork(overlay)) = &app.overlay else {
+            panic!("the panel is open");
+        };
+        assert!(!overlay.loading && overlay.background.is_some());
+    }
+
+    #[tokio::test]
+    async fn a_may_work_event_refreshes_the_open_panel_once() {
+        let api = Api::new("http://localhost".parse().expect("a url"), None);
+        let mut app = app();
+        let mut follow = None;
+        let (bg_tx, _bg_rx) = mpsc::unbounded_channel();
+        let session = SessionId::generate();
+        app.overlay = Some(Overlay::MayWork(Box::new(MayWorkOverlay::new(
+            WorkView::Jobs,
+            session,
+            3,
+        ))));
+        let Some(Overlay::MayWork(overlay)) = &mut app.overlay else {
+            panic!("the panel is open");
+        };
+        overlay.loading = false;
+
+        // A background-section event refreshes the open jobs panel —
+        // generation bumps so only the refresh's reply lands.
+        handle_stream_event(
+            &api,
+            &mut app,
+            &mut follow,
+            &bg_tx,
+            (
+                session,
+                Ok(crate::follow::Item::Live(flyco_core::wire::SessionEvent {
+                    session,
+                    seq: None,
+                    at_unix: 0,
+                    event: ClientEvent::Harness {
+                        event: flyco_core::HarnessEvent::MayWorkChanged {
+                            section: flyco_core::may::MayWorkSection::Background,
+                        },
+                    },
+                })),
+            ),
+        );
+        let Some(Overlay::MayWork(overlay)) = &app.overlay else {
+            panic!("the panel is open");
+        };
+        assert!(overlay.loading);
+        assert_eq!(overlay.generation, app.may_generation);
+
+        // An unrelated section does not refresh the jobs panel.
+        let Some(Overlay::MayWork(overlay)) = &mut app.overlay else {
+            panic!("the panel is open");
+        };
+        overlay.loading = false;
+        let generation = overlay.generation;
+        handle_stream_event(
+            &api,
+            &mut app,
+            &mut follow,
+            &bg_tx,
+            (
+                session,
+                Ok(crate::follow::Item::Live(flyco_core::wire::SessionEvent {
+                    session,
+                    seq: None,
+                    at_unix: 0,
+                    event: ClientEvent::Harness {
+                        event: flyco_core::HarnessEvent::MayWorkChanged {
+                            section: flyco_core::may::MayWorkSection::Repositories,
+                        },
+                    },
+                })),
+            ),
+        );
+        let Some(Overlay::MayWork(overlay)) = &app.overlay else {
+            panic!("the panel is open");
+        };
+        assert_eq!(overlay.generation, generation);
+        assert!(!overlay.loading);
+
+        // A replayed may_work frame refreshes nothing.
+        handle_stream_event(
+            &api,
+            &mut app,
+            &mut follow,
+            &bg_tx,
+            (
+                session,
+                Ok(crate::follow::Item::Replayed(
+                    flyco_core::wire::StoredEvent {
+                        seq: 1,
+                        at_unix: 0,
+                        event: serde_json::json!({
+                            "type": "harness",
+                            "event": {"type": "may_work", "section": "all"},
+                        }),
+                    },
+                )),
+            ),
+        );
+        let Some(Overlay::MayWork(overlay)) = &app.overlay else {
+            panic!("the panel is open");
+        };
+        assert_eq!(overlay.generation, generation);
     }
 
     #[tokio::test]

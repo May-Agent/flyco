@@ -8520,6 +8520,158 @@
                         "description": "Whether they run."
                       }
                     }
+                  },
+                  {
+                    "type": "object",
+                    "description": "The session's live background work — terminal jobs, subagent runs\nin flight, and running or retained pipelines.",
+                    "required": [
+                      "action"
+                    ],
+                    "properties": {
+                      "action": {
+                        "type": "string",
+                        "enum": [
+                          "background"
+                        ]
+                      }
+                    }
+                  },
+                  {
+                    "type": "object",
+                    "description": "Reads a job's or a retained pipeline stage's output since\n`cursor`. The target must be one a `background` reply minted —\nit is bound to the row, the session and the open that listed it.",
+                    "required": [
+                      "target",
+                      "cursor",
+                      "action"
+                    ],
+                    "properties": {
+                      "action": {
+                        "type": "string",
+                        "enum": [
+                          "read_output"
+                        ]
+                      },
+                      "cursor": {
+                        "type": "integer",
+                        "format": "int64",
+                        "description": "The cursor the previous read returned; `0` reads from the\nstart.",
+                        "minimum": 0
+                      },
+                      "target": {
+                        "$ref": "#/components/schemas/MayOutputTarget",
+                        "description": "The job or stage to read."
+                      }
+                    }
+                  },
+                  {
+                    "type": "object",
+                    "description": "Stops one background job. The target must be one a `background`\nreply minted — a pid alone could name a different process after\nreuse.",
+                    "required": [
+                      "target",
+                      "action"
+                    ],
+                    "properties": {
+                      "action": {
+                        "type": "string",
+                        "enum": [
+                          "kill_job"
+                        ]
+                      },
+                      "target": {
+                        "$ref": "#/components/schemas/MayJobTarget",
+                        "description": "The job as it was listed."
+                      }
+                    }
+                  },
+                  {
+                    "type": "object",
+                    "description": "Cancels one subagent run. The target must be one a `background`\nreply minted.",
+                    "required": [
+                      "target",
+                      "action"
+                    ],
+                    "properties": {
+                      "action": {
+                        "type": "string",
+                        "enum": [
+                          "cancel_subagent"
+                        ]
+                      },
+                      "target": {
+                        "$ref": "#/components/schemas/MayRunTarget",
+                        "description": "The run as it was listed."
+                      }
+                    }
+                  },
+                  {
+                    "type": "object",
+                    "description": "The session's task list — its raw content plus the revision a\n[`MayAction::SaveTasks`] must name to overwrite it.",
+                    "required": [
+                      "action"
+                    ],
+                    "properties": {
+                      "action": {
+                        "type": "string",
+                        "enum": [
+                          "tasks"
+                        ]
+                      }
+                    }
+                  },
+                  {
+                    "type": "object",
+                    "description": "Overwrites the session's task list. `revision` must be the one a\n`tasks` reply last returned — a stale one is refused rather than\nclobbering a concurrent edit.",
+                    "required": [
+                      "revision",
+                      "content",
+                      "action"
+                    ],
+                    "properties": {
+                      "action": {
+                        "type": "string",
+                        "enum": [
+                          "save_tasks"
+                        ]
+                      },
+                      "content": {
+                        "type": "string",
+                        "description": "The new task list, verbatim — never trimmed or normalized."
+                      },
+                      "revision": {
+                        "type": "string",
+                        "description": "The revision the client based its edit on."
+                      }
+                    }
+                  },
+                  {
+                    "type": "object",
+                    "description": "The session's repositories: linked issues, its pull requests and\nits clones.",
+                    "required": [
+                      "action"
+                    ],
+                    "properties": {
+                      "action": {
+                        "type": "string",
+                        "enum": [
+                          "repositories"
+                        ]
+                      }
+                    }
+                  },
+                  {
+                    "type": "object",
+                    "description": "The swarm board the session is a member of — members and recent\nmessages. An empty `boards` answer means no board claims this\nsession.",
+                    "required": [
+                      "action"
+                    ],
+                    "properties": {
+                      "action": {
+                        "type": "string",
+                        "enum": [
+                          "swarm"
+                        ]
+                      }
+                    }
                   }
                 ],
                 "description": "One action a user runs on a May session, outside the conversation."
@@ -8766,6 +8918,190 @@
                         "state": {
                           "$ref": "#/components/schemas/MayModes",
                           "description": "The modes in effect."
+                        }
+                      }
+                    },
+                    {
+                      "type": "object",
+                      "description": "The session's live background work — the answer to\n[`MayAction::Background`].",
+                      "required": [
+                        "work",
+                        "kind"
+                      ],
+                      "properties": {
+                        "kind": {
+                          "type": "string",
+                          "enum": [
+                            "background"
+                          ]
+                        },
+                        "work": {
+                          "$ref": "#/components/schemas/MayBackground",
+                          "description": "Jobs, subagents and pipelines as they stand."
+                        }
+                      }
+                    },
+                    {
+                      "type": "object",
+                      "description": "One read's worth of job or stage output — the answer to\n[`MayAction::ReadOutput`]. `target` echoes the target read, so a\nreply cannot be mistaken for another row's.",
+                      "required": [
+                        "target",
+                        "cursor",
+                        "bytes",
+                        "status",
+                        "kind"
+                      ],
+                      "properties": {
+                        "bytes": {
+                          "type": "string",
+                          "description": "The bytes since the previous cursor, base64 — output need not\nbe UTF-8."
+                        },
+                        "cursor": {
+                          "type": "integer",
+                          "format": "int64",
+                          "description": "The cursor the next read continues from.",
+                          "minimum": 0
+                        },
+                        "kind": {
+                          "type": "string",
+                          "enum": [
+                            "output"
+                          ]
+                        },
+                        "stage_status": {
+                          "oneOf": [
+                            {
+                              "type": "null"
+                            },
+                            {
+                              "$ref": "#/components/schemas/MayStageStatus",
+                              "description": "The stage's lifecycle state, when a stage was read."
+                            }
+                          ]
+                        },
+                        "status": {
+                          "$ref": "#/components/schemas/MayJobStatus",
+                          "description": "The job's state at the read."
+                        },
+                        "target": {
+                          "$ref": "#/components/schemas/MayOutputTarget",
+                          "description": "What was read, exactly as asked."
+                        },
+                        "total_bytes": {
+                          "type": [
+                            "integer",
+                            "null"
+                          ],
+                          "format": "int64",
+                          "description": "Total bytes buffered for the read stream, when a stage was\nread.",
+                          "minimum": 0
+                        }
+                      }
+                    },
+                    {
+                      "type": "object",
+                      "description": "The job was stopped or the run was cancelled — the answer to\n[`MayAction::KillJob`] and [`MayAction::CancelSubagent`].",
+                      "required": [
+                        "kind"
+                      ],
+                      "properties": {
+                        "kind": {
+                          "type": "string",
+                          "enum": [
+                            "stopped"
+                          ]
+                        }
+                      }
+                    },
+                    {
+                      "type": "object",
+                      "description": "The session's task list — the answer to [`MayAction::Tasks`] and\nthe echo a [`MayAction::SaveTasks`] verified.",
+                      "required": [
+                        "revision",
+                        "content",
+                        "plan",
+                        "kind"
+                      ],
+                      "properties": {
+                        "content": {
+                          "type": "string",
+                          "description": "The task list, verbatim."
+                        },
+                        "kind": {
+                          "type": "string",
+                          "enum": [
+                            "tasks"
+                          ]
+                        },
+                        "plan": {
+                          "$ref": "#/components/schemas/MayPlan",
+                          "description": "The plan state in effect — the field a save's PUT also\ncarries, so it is never clobbered by a stale read."
+                        },
+                        "revision": {
+                          "type": "string",
+                          "description": "The revision a save must name — changes on every write."
+                        }
+                      }
+                    },
+                    {
+                      "type": "object",
+                      "description": "The session's repositories — the answer to\n[`MayAction::Repositories`].",
+                      "required": [
+                        "issues",
+                        "prs",
+                        "clones",
+                        "kind"
+                      ],
+                      "properties": {
+                        "clones": {
+                          "type": "array",
+                          "items": {
+                            "$ref": "#/components/schemas/MayClone"
+                          },
+                          "description": "Clones in the session's registry."
+                        },
+                        "issues": {
+                          "type": "array",
+                          "items": {
+                            "$ref": "#/components/schemas/MayIssue"
+                          },
+                          "description": "Issues the tasks link."
+                        },
+                        "kind": {
+                          "type": "string",
+                          "enum": [
+                            "repositories"
+                          ]
+                        },
+                        "prs": {
+                          "type": "array",
+                          "items": {
+                            "$ref": "#/components/schemas/MayPr"
+                          },
+                          "description": "Pull requests the session touched."
+                        }
+                      }
+                    },
+                    {
+                      "type": "object",
+                      "description": "The session's swarm board — the answer to [`MayAction::Swarm`].\nEmpty when no board claims this session.",
+                      "required": [
+                        "boards",
+                        "kind"
+                      ],
+                      "properties": {
+                        "boards": {
+                          "type": "array",
+                          "items": {
+                            "$ref": "#/components/schemas/MayBoard"
+                          },
+                          "description": "Boards the session is a member of."
+                        },
+                        "kind": {
+                          "type": "string",
+                          "enum": [
+                            "swarm"
+                          ]
                         }
                       }
                     },
@@ -13797,6 +14133,26 @@
                 ]
               }
             }
+          },
+          {
+            "type": "object",
+            "description": "Part of a May session's work surface changed — its background\njobs, task list, repositories or swarm board.\n\nPayload-free by design: the shared event stream fans this out to\nevery attached client, so it names the section that moved and a\nclient showing it re-reads through the private action channel.\nNever rendered as transcript text — it carries no words.",
+            "required": [
+              "section",
+              "type"
+            ],
+            "properties": {
+              "section": {
+                "$ref": "#/components/schemas/MayWorkSection",
+                "description": "Which section moved (`all` on a reconnect — any panel may be\nstale)."
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "may_work_changed"
+                ]
+              }
+            }
           }
         ],
         "description": "A normalized event extracted from either harness's native stream.\n\nThe daemon translates Claude Code stream-json / Codex `item/*`\nnotifications into this shape; everything upstream (relay, transcript\nstore, frontend) consumes only this."
@@ -15171,9 +15527,236 @@
                 "description": "Whether they run."
               }
             }
+          },
+          {
+            "type": "object",
+            "description": "The session's live background work — terminal jobs, subagent runs\nin flight, and running or retained pipelines.",
+            "required": [
+              "action"
+            ],
+            "properties": {
+              "action": {
+                "type": "string",
+                "enum": [
+                  "background"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Reads a job's or a retained pipeline stage's output since\n`cursor`. The target must be one a `background` reply minted —\nit is bound to the row, the session and the open that listed it.",
+            "required": [
+              "target",
+              "cursor",
+              "action"
+            ],
+            "properties": {
+              "action": {
+                "type": "string",
+                "enum": [
+                  "read_output"
+                ]
+              },
+              "cursor": {
+                "type": "integer",
+                "format": "int64",
+                "description": "The cursor the previous read returned; `0` reads from the\nstart.",
+                "minimum": 0
+              },
+              "target": {
+                "$ref": "#/components/schemas/MayOutputTarget",
+                "description": "The job or stage to read."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Stops one background job. The target must be one a `background`\nreply minted — a pid alone could name a different process after\nreuse.",
+            "required": [
+              "target",
+              "action"
+            ],
+            "properties": {
+              "action": {
+                "type": "string",
+                "enum": [
+                  "kill_job"
+                ]
+              },
+              "target": {
+                "$ref": "#/components/schemas/MayJobTarget",
+                "description": "The job as it was listed."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Cancels one subagent run. The target must be one a `background`\nreply minted.",
+            "required": [
+              "target",
+              "action"
+            ],
+            "properties": {
+              "action": {
+                "type": "string",
+                "enum": [
+                  "cancel_subagent"
+                ]
+              },
+              "target": {
+                "$ref": "#/components/schemas/MayRunTarget",
+                "description": "The run as it was listed."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "The session's task list — its raw content plus the revision a\n[`MayAction::SaveTasks`] must name to overwrite it.",
+            "required": [
+              "action"
+            ],
+            "properties": {
+              "action": {
+                "type": "string",
+                "enum": [
+                  "tasks"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Overwrites the session's task list. `revision` must be the one a\n`tasks` reply last returned — a stale one is refused rather than\nclobbering a concurrent edit.",
+            "required": [
+              "revision",
+              "content",
+              "action"
+            ],
+            "properties": {
+              "action": {
+                "type": "string",
+                "enum": [
+                  "save_tasks"
+                ]
+              },
+              "content": {
+                "type": "string",
+                "description": "The new task list, verbatim — never trimmed or normalized."
+              },
+              "revision": {
+                "type": "string",
+                "description": "The revision the client based its edit on."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "The session's repositories: linked issues, its pull requests and\nits clones.",
+            "required": [
+              "action"
+            ],
+            "properties": {
+              "action": {
+                "type": "string",
+                "enum": [
+                  "repositories"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "The swarm board the session is a member of — members and recent\nmessages. An empty `boards` answer means no board claims this\nsession.",
+            "required": [
+              "action"
+            ],
+            "properties": {
+              "action": {
+                "type": "string",
+                "enum": [
+                  "swarm"
+                ]
+              }
+            }
           }
         ],
         "description": "One action a user runs on a May session, outside the conversation."
+      },
+      "MayBackground": {
+        "type": "object",
+        "description": "A session's live background work — jobs, subagent runs and pipelines.",
+        "required": [
+          "jobs",
+          "subagents",
+          "pipelines"
+        ],
+        "properties": {
+          "jobs": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/MayJob"
+            },
+            "description": "Terminal jobs."
+          },
+          "pipelines": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/MayPipeline"
+            },
+            "description": "Running and retained pipelines."
+          },
+          "subagents": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/MaySubagent"
+            },
+            "description": "Subagent runs in flight."
+          }
+        }
+      },
+      "MayBoard": {
+        "type": "object",
+        "description": "The swarm board the session is a member of, with its recent\nmessages — a session belongs to one board, so the list is short.",
+        "required": [
+          "name",
+          "epoch",
+          "max_seq",
+          "members",
+          "messages"
+        ],
+        "properties": {
+          "epoch": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The board epoch the read was answered under.",
+            "minimum": 0
+          },
+          "max_seq": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The highest message sequence on it.",
+            "minimum": 0
+          },
+          "members": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/MaySwarmMember"
+            },
+            "description": "The board's members on this machine."
+          },
+          "messages": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/MaySwarmMessage"
+            },
+            "description": "Recent messages, newest last."
+          },
+          "name": {
+            "type": "string",
+            "description": "The board's key — its worktree group."
+          }
+        }
       },
       "MayCacheMiss": {
         "type": "object",
@@ -15241,6 +15824,29 @@
           "provider_dropped"
         ]
       },
+      "MayClone": {
+        "type": "object",
+        "description": "A repository clone in the session's registry — its `source` is the\nremote with credentials stripped (userinfo, query and fragment are\nnever carried); a source that cannot be represented safely is\nwithheld rather than exposed.",
+        "required": [
+          "source",
+          "path",
+          "local"
+        ],
+        "properties": {
+          "local": {
+            "type": "boolean",
+            "description": "Whether it is local to the machine rather than remote-tracked."
+          },
+          "path": {
+            "type": "string",
+            "description": "Where it sits on the session's machine."
+          },
+          "source": {
+            "type": "string",
+            "description": "Where the clone came from, sanitized."
+          }
+        }
+      },
       "MayExecution": {
         "oneOf": [
           {
@@ -15295,6 +15901,174 @@
           }
         ],
         "description": "A session's execution mode — May's own `ExecutionMode`, serialized the\nsame way (`{\"mode\": \"fusion\", \"sidekickModel\": \"…\"}`)."
+      },
+      "MayIssue": {
+        "type": "object",
+        "description": "An issue the session's tasks link, as its issue store knows it.",
+        "required": [
+          "number",
+          "closed"
+        ],
+        "properties": {
+          "closed": {
+            "type": "boolean",
+            "description": "Whether it is closed."
+          },
+          "number": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The issue number."
+          },
+          "title": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Its title, when the lookup succeeded."
+          }
+        }
+      },
+      "MayJob": {
+        "type": "object",
+        "description": "One background terminal job, as the work view lists it.",
+        "required": [
+          "target",
+          "script",
+          "interpreter",
+          "mode",
+          "elapsed_ms",
+          "status"
+        ],
+        "properties": {
+          "elapsed_ms": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Milliseconds since it started.",
+            "minimum": 0
+          },
+          "interpreter": {
+            "type": "string",
+            "description": "Its interpreter (`sh`, `python3`, …), as May reports it."
+          },
+          "mode": {
+            "type": "string",
+            "description": "The sandbox mode it runs under."
+          },
+          "script": {
+            "type": "string",
+            "description": "The script it runs."
+          },
+          "status": {
+            "$ref": "#/components/schemas/MayJobStatus",
+            "description": "Where it stands."
+          },
+          "target": {
+            "$ref": "#/components/schemas/MayJobTarget",
+            "description": "The identity clients read or stop it through."
+          }
+        }
+      },
+      "MayJobStatus": {
+        "oneOf": [
+          {
+            "type": "object",
+            "description": "Still running.",
+            "required": [
+              "state"
+            ],
+            "properties": {
+              "state": {
+                "type": "string",
+                "enum": [
+                  "running"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Exited normally or not.",
+            "required": [
+              "exit_code",
+              "state"
+            ],
+            "properties": {
+              "exit_code": {
+                "type": "integer",
+                "format": "int32",
+                "description": "The process exit code."
+              },
+              "state": {
+                "type": "string",
+                "enum": [
+                  "completed"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Failed to run or crashed.",
+            "required": [
+              "error",
+              "state"
+            ],
+            "properties": {
+              "error": {
+                "type": "string",
+                "description": "Why it failed."
+              },
+              "state": {
+                "type": "string",
+                "enum": [
+                  "failed"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Killed — by the user, a timeout, or memory pressure.",
+            "required": [
+              "cause",
+              "state"
+            ],
+            "properties": {
+              "cause": {
+                "type": "string",
+                "description": "The cause category (`user`, `timeout`, `memory_runaway`)."
+              },
+              "state": {
+                "type": "string",
+                "enum": [
+                  "killed"
+                ]
+              }
+            }
+          }
+        ],
+        "description": "A job's lifecycle state — May's own states minus its delivery\nbookkeeping, which is a daemon detail no client shows."
+      },
+      "MayJobTarget": {
+        "type": "object",
+        "description": "A job a client may read or stop: the pid plus the identity the daemon\nminted for the row it showed — `SHA-256` hex of the row's immutable\nfields bound to the session and the open that listed it. A target\nminted by another session, another open, or a row that changed since\nnever passes, so a stale row can neither be read nor killed.",
+        "required": [
+          "pid",
+          "identity"
+        ],
+        "properties": {
+          "identity": {
+            "type": "string",
+            "description": "The row's bound identity, `SHA-256` hex — opaque to clients."
+          },
+          "pid": {
+            "type": "integer",
+            "format": "int32",
+            "description": "The job's process id inside the session's environment.",
+            "minimum": 0
+          }
+        },
+        "additionalProperties": false
       },
       "MayMissCause": {
         "type": "object",
@@ -15456,6 +16230,189 @@
           }
         }
       },
+      "MayOutputTarget": {
+        "oneOf": [
+          {
+            "type": "object",
+            "description": "A terminal job's interleaved output.",
+            "required": [
+              "target",
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "job"
+                ]
+              },
+              "target": {
+                "$ref": "#/components/schemas/MayJobTarget",
+                "description": "The job as the client listed it."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "One stage of a pipeline — live or retained.",
+            "required": [
+              "pid",
+              "launch_id",
+              "step",
+              "instance",
+              "kind"
+            ],
+            "properties": {
+              "instance": {
+                "type": "string",
+                "description": "The open that listed the pipeline — a stage read under\nanother open is stale and refused."
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "stage"
+                ]
+              },
+              "launch_id": {
+                "type": "string",
+                "description": "The launch generation key that disambiguates PID reuse —\ndecimal text, `u64` upstream."
+              },
+              "pid": {
+                "type": "integer",
+                "format": "int32",
+                "description": "The pipeline's process id.",
+                "minimum": 0
+              },
+              "step": {
+                "type": "integer",
+                "format": "int32",
+                "description": "The `0`-indexed stage within the pipeline.",
+                "minimum": 0
+              }
+            }
+          }
+        ],
+        "description": "What a `read_output` action reads — one job's stream or one retained\npipeline stage."
+      },
+      "MayPipeline": {
+        "type": "object",
+        "description": "A running or retained multi-stage shell pipeline.",
+        "required": [
+          "pid",
+          "launch_id",
+          "instance",
+          "script",
+          "status",
+          "elapsed_ms",
+          "stages"
+        ],
+        "properties": {
+          "active_step": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "The earliest stage still pending or running, `0`-indexed.",
+            "minimum": 0
+          },
+          "elapsed_ms": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Milliseconds elapsed while it ran.",
+            "minimum": 0
+          },
+          "expires_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "When retained stages expire (RFC 3339), while they do."
+          },
+          "instance": {
+            "type": "string",
+            "description": "The open that listed it — stage targets bind to it."
+          },
+          "launch_id": {
+            "type": "string",
+            "description": "The launch generation key — decimal text, `u64` upstream."
+          },
+          "pid": {
+            "type": "integer",
+            "format": "int32",
+            "description": "The pipeline's process id.",
+            "minimum": 0
+          },
+          "script": {
+            "type": "string",
+            "description": "The script, when the daemon knows it."
+          },
+          "stages": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/MayPipelineStage"
+            },
+            "description": "Ordered stages."
+          },
+          "status": {
+            "$ref": "#/components/schemas/MayJobStatus",
+            "description": "Overall job status."
+          }
+        }
+      },
+      "MayPipelineStage": {
+        "type": "object",
+        "description": "One stage of a pipeline.",
+        "required": [
+          "step",
+          "command",
+          "status",
+          "retained",
+          "bytes",
+          "lines"
+        ],
+        "properties": {
+          "bytes": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Output bytes buffered for it.",
+            "minimum": 0
+          },
+          "command": {
+            "type": "string",
+            "description": "The stage's command text."
+          },
+          "duration_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Its own active duration once exited, milliseconds.",
+            "minimum": 0
+          },
+          "lines": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Newlines in its output.",
+            "minimum": 0
+          },
+          "retained": {
+            "type": "boolean",
+            "description": "Whether its output is readable (live or retained)."
+          },
+          "status": {
+            "$ref": "#/components/schemas/MayStageStatus",
+            "description": "Its lifecycle state."
+          },
+          "step": {
+            "type": "integer",
+            "format": "int32",
+            "description": "`0`-indexed position in the pipeline.",
+            "minimum": 0
+          }
+        }
+      },
       "MayPlan": {
         "type": "string",
         "description": "A session's planning workflow — orthogonal to its execution mode.",
@@ -15464,6 +16421,114 @@
           "draft",
           "approved"
         ]
+      },
+      "MayPr": {
+        "type": "object",
+        "description": "A pull request the session touched.",
+        "required": [
+          "number",
+          "repo",
+          "title",
+          "state",
+          "backend"
+        ],
+        "properties": {
+          "backend": {
+            "type": "string",
+            "description": "The backend hosting it (`github`, …)."
+          },
+          "checks": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/MayPrChecks",
+                "description": "The check rollup, when the poller has read one."
+              }
+            ]
+          },
+          "number": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The PR number."
+          },
+          "repo": {
+            "type": "string",
+            "description": "The repository key it lives under."
+          },
+          "state": {
+            "type": "string",
+            "description": "Its state (`open`, `merged`, `closed`, …) as May names it."
+          },
+          "title": {
+            "type": "string",
+            "description": "Its title."
+          },
+          "transition": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/MayPrTransition",
+                "description": "The newest transition, when the ledger has one."
+              }
+            ]
+          }
+        }
+      },
+      "MayPrChecks": {
+        "type": "object",
+        "description": "The check rollup a pull request's poller last read.",
+        "required": [
+          "pending",
+          "passed",
+          "failed"
+        ],
+        "properties": {
+          "failed": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Checks that failed.",
+            "minimum": 0
+          },
+          "passed": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Checks that passed.",
+            "minimum": 0
+          },
+          "pending": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Checks still running.",
+            "minimum": 0
+          }
+        }
+      },
+      "MayPrTransition": {
+        "type": "object",
+        "description": "The newest transition on a pull request.",
+        "required": [
+          "kind",
+          "actor",
+          "time"
+        ],
+        "properties": {
+          "actor": {
+            "type": "string",
+            "description": "Who caused it."
+          },
+          "kind": {
+            "type": "string",
+            "description": "What changed — May's own transition kind."
+          },
+          "time": {
+            "type": "string",
+            "description": "When (RFC 3339)."
+          }
+        }
       },
       "MayReply": {
         "oneOf": [
@@ -15703,6 +16768,190 @@
           },
           {
             "type": "object",
+            "description": "The session's live background work — the answer to\n[`MayAction::Background`].",
+            "required": [
+              "work",
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "background"
+                ]
+              },
+              "work": {
+                "$ref": "#/components/schemas/MayBackground",
+                "description": "Jobs, subagents and pipelines as they stand."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "One read's worth of job or stage output — the answer to\n[`MayAction::ReadOutput`]. `target` echoes the target read, so a\nreply cannot be mistaken for another row's.",
+            "required": [
+              "target",
+              "cursor",
+              "bytes",
+              "status",
+              "kind"
+            ],
+            "properties": {
+              "bytes": {
+                "type": "string",
+                "description": "The bytes since the previous cursor, base64 — output need not\nbe UTF-8."
+              },
+              "cursor": {
+                "type": "integer",
+                "format": "int64",
+                "description": "The cursor the next read continues from.",
+                "minimum": 0
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "output"
+                ]
+              },
+              "stage_status": {
+                "oneOf": [
+                  {
+                    "type": "null"
+                  },
+                  {
+                    "$ref": "#/components/schemas/MayStageStatus",
+                    "description": "The stage's lifecycle state, when a stage was read."
+                  }
+                ]
+              },
+              "status": {
+                "$ref": "#/components/schemas/MayJobStatus",
+                "description": "The job's state at the read."
+              },
+              "target": {
+                "$ref": "#/components/schemas/MayOutputTarget",
+                "description": "What was read, exactly as asked."
+              },
+              "total_bytes": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "format": "int64",
+                "description": "Total bytes buffered for the read stream, when a stage was\nread.",
+                "minimum": 0
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "The job was stopped or the run was cancelled — the answer to\n[`MayAction::KillJob`] and [`MayAction::CancelSubagent`].",
+            "required": [
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "stopped"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "The session's task list — the answer to [`MayAction::Tasks`] and\nthe echo a [`MayAction::SaveTasks`] verified.",
+            "required": [
+              "revision",
+              "content",
+              "plan",
+              "kind"
+            ],
+            "properties": {
+              "content": {
+                "type": "string",
+                "description": "The task list, verbatim."
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "tasks"
+                ]
+              },
+              "plan": {
+                "$ref": "#/components/schemas/MayPlan",
+                "description": "The plan state in effect — the field a save's PUT also\ncarries, so it is never clobbered by a stale read."
+              },
+              "revision": {
+                "type": "string",
+                "description": "The revision a save must name — changes on every write."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "The session's repositories — the answer to\n[`MayAction::Repositories`].",
+            "required": [
+              "issues",
+              "prs",
+              "clones",
+              "kind"
+            ],
+            "properties": {
+              "clones": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/MayClone"
+                },
+                "description": "Clones in the session's registry."
+              },
+              "issues": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/MayIssue"
+                },
+                "description": "Issues the tasks link."
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "repositories"
+                ]
+              },
+              "prs": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/MayPr"
+                },
+                "description": "Pull requests the session touched."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "The session's swarm board — the answer to [`MayAction::Swarm`].\nEmpty when no board claims this session.",
+            "required": [
+              "boards",
+              "kind"
+            ],
+            "properties": {
+              "boards": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/MayBoard"
+                },
+                "description": "Boards the session is a member of."
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "swarm"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
             "description": "The daemon would not run the action — paused session, unsupported\nharness, upstream refusal. `message` is the sanitized sentence a\nuser can read, never a raw upstream error.",
             "required": [
               "message",
@@ -15802,6 +17051,198 @@
           "role": {
             "type": "string",
             "description": "The role label."
+          }
+        }
+      },
+      "MayRunTarget": {
+        "type": "object",
+        "description": "A subagent run a client may cancel: the run's id as decimal text —\na `u64` would round through JavaScript — plus its bound identity.",
+        "required": [
+          "runId",
+          "identity"
+        ],
+        "properties": {
+          "identity": {
+            "type": "string",
+            "description": "The row's bound identity, `SHA-256` hex — opaque to clients."
+          },
+          "runId": {
+            "type": "string",
+            "description": "The run id within the session, decimal."
+          }
+        },
+        "additionalProperties": false
+      },
+      "MayStageStatus": {
+        "oneOf": [
+          {
+            "type": "object",
+            "description": "Not started yet.",
+            "required": [
+              "state"
+            ],
+            "properties": {
+              "state": {
+                "type": "string",
+                "enum": [
+                  "pending"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Running now.",
+            "required": [
+              "state"
+            ],
+            "properties": {
+              "state": {
+                "type": "string",
+                "enum": [
+                  "running"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Finished.",
+            "required": [
+              "exit_code",
+              "state"
+            ],
+            "properties": {
+              "exit_code": {
+                "type": "integer",
+                "format": "int32",
+                "description": "The stage's exit code."
+              },
+              "state": {
+                "type": "string",
+                "enum": [
+                  "exited"
+                ]
+              }
+            }
+          }
+        ],
+        "description": "One pipeline stage's execution state."
+      },
+      "MaySubagent": {
+        "type": "object",
+        "description": "One subagent run in flight.",
+        "required": [
+          "target",
+          "agent",
+          "prompt",
+          "prompt_tokens",
+          "completion_tokens",
+          "requests",
+          "elapsed_ms"
+        ],
+        "properties": {
+          "agent": {
+            "type": "string",
+            "description": "The subagent's name or file."
+          },
+          "completion_tokens": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Completion tokens so far.",
+            "minimum": 0
+          },
+          "elapsed_ms": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Milliseconds since it started.",
+            "minimum": 0
+          },
+          "prompt": {
+            "type": "string",
+            "description": "The prompt it was given."
+          },
+          "prompt_tokens": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Prompt tokens so far.",
+            "minimum": 0
+          },
+          "requests": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Model responses so far.",
+            "minimum": 0
+          },
+          "target": {
+            "$ref": "#/components/schemas/MayRunTarget",
+            "description": "The identity clients cancel it through."
+          }
+        }
+      },
+      "MaySwarmMember": {
+        "type": "object",
+        "description": "One member of a swarm board.",
+        "required": [
+          "name",
+          "address",
+          "activity",
+          "roots"
+        ],
+        "properties": {
+          "activity": {
+            "type": "string",
+            "description": "`running` or `idle`."
+          },
+          "address": {
+            "type": "string",
+            "description": "Its board address."
+          },
+          "name": {
+            "type": "string",
+            "description": "The member's display name."
+          },
+          "roots": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The roots it works under."
+          }
+        }
+      },
+      "MaySwarmMessage": {
+        "type": "object",
+        "description": "One recent board message.",
+        "required": [
+          "seq",
+          "sender",
+          "kind",
+          "body",
+          "time"
+        ],
+        "properties": {
+          "body": {
+            "type": "string",
+            "description": "Its text."
+          },
+          "kind": {
+            "type": "string",
+            "description": "The message kind (`post`, `lifecycle`, `pr`)."
+          },
+          "sender": {
+            "type": "string",
+            "description": "Who sent it."
+          },
+          "seq": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Its sequence on the board.",
+            "minimum": 0
+          },
+          "time": {
+            "type": "string",
+            "description": "When it was posted (RFC 3339)."
           }
         }
       },
@@ -15939,6 +17380,17 @@
             "minimum": 0
           }
         }
+      },
+      "MayWorkSection": {
+        "type": "string",
+        "description": "Which part of a session's work surface changed — the payload of\n[`crate::harness::HarnessEvent::MayWorkChanged`]. `All` is the\nreconnect sweep: any panel may be stale.",
+        "enum": [
+          "background",
+          "tasks",
+          "repositories",
+          "swarm",
+          "all"
+        ]
       },
       "McpCatalogPage": {
         "type": "object",

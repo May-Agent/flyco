@@ -74,6 +74,12 @@ export interface PopoverProps {
   /** Extra class on the panel, for callers that need a width. */
   panelClass?: string | undefined;
   /**
+   * Fires whenever the panel's open state changes — a caller keeping
+   * per-view state drops it on close even when the dismissal was an
+   * outside press, which no `close` prop can see.
+   */
+  onOpenChange?: ((open: boolean) => void) | undefined;
+  /**
    * Extra class on the anchor, for a trigger that has to be allowed to
    * shrink inside its row instead of taking its content's width.
    */
@@ -88,6 +94,9 @@ const MIN_PANEL_PX = 160;
 
 export default function Popover(props: PopoverProps) {
   const [open, setOpen] = createSignal(false);
+  createEffect(() => {
+    props.onOpenChange?.(open());
+  });
   /**
    * Whether the panel opened upward on its own judgement.
    *

@@ -2037,7 +2037,7 @@ fn check_may_companions(
 
 /// Whether the reply is the action's own kind — a daemon that answers
 /// the wrong variant is a protocol fault, never a reply to hand back.
-const fn may_reply_matches(command: &ControlToDaemon, reply: &MayReply) -> bool {
+fn may_reply_matches(command: &ControlToDaemon, reply: &MayReply) -> bool {
     let ControlToDaemon::MayAction { action, .. } = command else {
         return false;
     };
@@ -2059,7 +2059,17 @@ const fn may_reply_matches(command: &ControlToDaemon, reply: &MayReply) -> bool 
             | MayAction::DisableMemory
             | MayAction::SetYolo { .. },
             MayReply::Modes { .. },
-        ) => true,
+        )
+        | (MayAction::Background, MayReply::Background { .. })
+        | (MayAction::KillJob { .. } | MayAction::CancelSubagent { .. }, MayReply::Stopped)
+        | (MayAction::Tasks | MayAction::SaveTasks { .. }, MayReply::Tasks { .. })
+        | (MayAction::Repositories, MayReply::Repositories { .. })
+        | (MayAction::Swarm, MayReply::Swarm { .. }) => true,
+        // An output reply is the read's own when it echoes the target
+        // asked for — bytes of another row are not an answer.
+        (MayAction::ReadOutput { target: asked, .. }, MayReply::Output { target: got, .. }) => {
+            asked == got
+        }
         _ => false,
     }
 }
@@ -4517,12 +4527,128 @@ pub fn router_from_environment() -> Router {
 
 #[cfg(test)]
 mod tests {
+    use flyco_core::may::{
+        MayAction, MayBackground, MayJobStatus, MayJobTarget, MayOutputTarget, MayReply,
+    };
+    use flyco_core::wire::ControlToDaemon;
     use flyco_core::{ApiKeySummary, CreateApiKey, CreatedApiKey, CurrentUser, Problem};
+
+    use super::may_reply_matches;
     use skyzen_services::{Db, Kv, Queue};
     use skyzen_test::TestContext;
 
     use crate::testing::{GITHUB_LOGIN, migrated_router, seed_user, test_router};
     use crate::{api_keys, session};
+
+    /// A `MayAction` wrapped as the room delivers it.
+    fn may_command(action: MayAction) -> ControlToDaemon {
+        ControlToDaemon::MayAction {
+            id: flyco_core::WorkdirRequestId::generate(),
+            action,
+        }
+    }
+
+    #[test]
+    fn may_reply_matches_its_actions_own_kind() {
+        let work = MayReply::Background {
+            work: Box::new(MayBackground {
+                jobs: vec![],
+                subagents: vec![],
+                pipelines: vec![],
+            }),
+        };
+        assert!(may_reply_matches(
+            &may_command(MayAction::Background),
+            &work
+        ));
+        assert!(!may_reply_matches(&may_command(MayAction::Tasks), &work));
+
+        let target = MayOutputTarget::Job {
+            target: MayJobTarget {
+                pid: 7,
+                identity: "the-identity".to_owned(),
+            },
+        };
+        let output = MayReply::Output {
+            target: target.clone(),
+            cursor: 4,
+            bytes: "aGk=".to_owned(),
+            status: MayJobStatus::Running,
+            stage_status: None,
+            total_bytes: None,
+        };
+        assert!(may_reply_matches(
+            &may_command(MayAction::ReadOutput {
+                target: target.clone(),
+                cursor: 0,
+            }),
+            &output,
+        ));
+        // Output of another row is not this read's answer.
+        let other = MayReply::Output {
+            target: MayOutputTarget::Stage {
+                pid: 1,
+                launch_id: "9".to_owned(),
+                step: 0,
+                instance: "open-1".to_owned(),
+            },
+            cursor: 0,
+            bytes: String::new(),
+            status: MayJobStatus::Running,
+            stage_status: None,
+            total_bytes: None,
+        };
+        assert!(!may_reply_matches(
+            &may_command(MayAction::ReadOutput { target, cursor: 0 }),
+            &other,
+        ));
+
+        assert!(may_reply_matches(
+            &may_command(MayAction::KillJob {
+                target: MayJobTarget {
+                    pid: 7,
+                    identity: "the-identity".to_owned(),
+                },
+            }),
+            &MayReply::Stopped,
+        ));
+        assert!(!may_reply_matches(
+            &may_command(MayAction::Tasks),
+            &MayReply::Stopped,
+        ));
+        let tasks = MayReply::Tasks {
+            revision: "rev".to_owned(),
+            content: "- [ ] one".to_owned(),
+            plan: flyco_core::may::MayPlan::Draft,
+        };
+        assert!(may_reply_matches(
+            &may_command(MayAction::SaveTasks {
+                revision: "rev".to_owned(),
+                content: "- [ ] one".to_owned(),
+            }),
+            &tasks,
+        ));
+        assert!(may_reply_matches(&may_command(MayAction::Tasks), &tasks));
+        assert!(!may_reply_matches(
+            &may_command(MayAction::Swarm),
+            &MayReply::Repositories {
+                issues: vec![],
+                prs: vec![],
+                clones: vec![],
+            },
+        ));
+        assert!(may_reply_matches(
+            &may_command(MayAction::Swarm),
+            &MayReply::Swarm { boards: vec![] },
+        ));
+        // A refusal answers any action — it names its own reason.
+        assert!(may_reply_matches(
+            &may_command(MayAction::Background),
+            &MayReply::Refused {
+                message: "paused".to_owned(),
+            },
+        ));
+    }
 
     #[skyzen::test]
     async fn healthz_reports_protocol_version(ctx: TestContext, db: Db, queue: Queue) {

@@ -73,6 +73,36 @@ struct MockMay {
     /// `true` makes `PATCH` answer a session that kept its old model —
     /// a daemon that says nothing changed is detected by the readback.
     freeze_model: Mutex<bool>,
+    /// The `GET /background` snapshot — its `sessionId` is patched to
+    /// the session the URL asked for, unless `foreign_session` is set.
+    background: Mutex<serde_json::Value>,
+    /// Set to a literal `sessionId` the snapshot must echo — the
+    /// wrong-session answer the caller must refuse.
+    background_session: Mutex<Option<String>>,
+    /// The `jobs/read` delta — canned bytes, cursor and status.
+    delta: Mutex<serde_json::Value>,
+    /// What `jobs/{pid}/kill` answers in `ok`.
+    kill_ok: Mutex<bool>,
+    /// What `DELETE /subagents/{run}` answers in `stopped`.
+    stopped_n: Mutex<usize>,
+    /// The task list `(content, planState)` — PUT mutates the content,
+    /// and the echo is verified by the caller.
+    tasks: Mutex<(String, String)>,
+    /// `GET /issues` — its `sessionId` patched per request like
+    /// `background`'s.
+    issues: Mutex<serde_json::Value>,
+    /// `GET /prs`.
+    prs: Mutex<serde_json::Value>,
+    /// `GET /repo-clones`.
+    clones: Mutex<serde_json::Value>,
+    /// `GET /api/peers/swarm/state` — `snake_case` as May sends it.
+    swarm: Mutex<serde_json::Value>,
+    /// `POST /api/peers/swarm/read`'s canned answer.
+    swarm_read: Mutex<serde_json::Value>,
+    /// The swarm SSE queue — separate from the session stream so a
+    /// board frame can never be mistaken for a turn frame.
+    swarm_live: Mutex<Vec<mpsc::Sender<Scripted>>>,
+    swarm_frames: Mutex<VecDeque<Scripted>>,
 }
 
 impl MockMay {
@@ -98,7 +128,56 @@ impl MockMay {
                 "memoryOff": false,
                 "truman": null,
             })),
+            background: Mutex::new(serde_json::json!({
+                "jobs": [], "subagents": [], "pipelines": [], "resuming": false,
+            })),
+            background_session: Mutex::new(None),
+            delta: Mutex::new(serde_json::json!({
+                "cursor": 5,
+                "bytes": "aGVsbG8=",
+                "status": {"state": "running"},
+            })),
+            kill_ok: Mutex::new(true),
+            stopped_n: Mutex::new(1),
+            tasks: Mutex::new(("- [ ] write the tests\n".to_owned(), "disabled".to_owned())),
+            issues: Mutex::new(serde_json::json!({"issues": []})),
+            prs: Mutex::new(serde_json::json!([])),
+            clones: Mutex::new(serde_json::json!([])),
+            swarm: Mutex::new(serde_json::json!({
+                "machine": "mock-machine",
+                "sessions": [],
+                "hosted_boards": [],
+            })),
+            swarm_read: Mutex::new(serde_json::json!({
+                "board_epoch": 1,
+                "messages": [],
+                "next_seq": 1,
+                "max_seq": 0,
+                "cursor": 0,
+            })),
+            swarm_live: Mutex::new(Vec::new()),
+            swarm_frames: Mutex::new(VecDeque::new()),
         })
+    }
+
+    /// Queues a frame every open `/api/events` (swarm) subscriber
+    /// receives — board changes only; the session stream never sees it.
+    fn push_swarm(&self, kind: &str, data: &serde_json::Value) {
+        let scripted = Scripted {
+            kind: kind.to_owned(),
+            data: serde_json::to_string(data).expect("frame serializes"),
+        };
+        let mut pending = self.swarm_frames.lock().expect("swarm frames lock");
+        pending.push_back(scripted);
+        // Frames wait for a subscriber — a board change pushed before
+        // the driver's subscribe is a backlog, not a loss.
+        let mut live = self.swarm_live.lock().expect("swarm live lock");
+        while !live.is_empty()
+            && let Some(scripted) = pending.pop_front()
+        {
+            live.retain(|tx| tx.try_send(scripted.clone()).is_ok());
+        }
+        drop(live);
     }
 
     fn recorded(&self) -> Vec<Recorded> {
@@ -222,6 +301,35 @@ fn events_stream(mock: &Arc<MockMay>) -> Response<UnsyncBoxBody<Bytes, std::io::
         .expect("sse response builds")
 }
 
+/// The `/api/events` answer — the swarm-only stream, its own channel so
+/// a board frame can never leak into the session's turn stream.
+fn swarm_events_stream(mock: &Arc<MockMay>) -> Response<UnsyncBoxBody<Bytes, std::io::Error>> {
+    let (tx, mut rx) = mpsc::channel::<Scripted>(64);
+    {
+        let mut live = mock.swarm_live.lock().expect("swarm live lock");
+        live.push(tx);
+    }
+    {
+        let mut pending = mock.swarm_frames.lock().expect("swarm frames lock");
+        let mut live = mock.swarm_live.lock().expect("swarm live lock");
+        while let Some(scripted) = pending.pop_front() {
+            live.retain(|tx| tx.try_send(scripted.clone()).is_ok());
+        }
+        drop(live);
+    }
+    let frames =
+        futures_util::stream::poll_fn(move |context| rx.poll_recv(context)).map(|scripted| {
+            Ok::<_, std::io::Error>(HyperFrame::data(Bytes::from(format!(
+                "event: {}\ndata: {}\n\n",
+                scripted.kind, scripted.data
+            ))))
+        });
+    Response::builder()
+        .header("content-type", "text/event-stream")
+        .body(StreamBody::new(frames).boxed_unsync())
+        .expect("sse response builds")
+}
+
 type JsonResponse = Response<UnsyncBoxBody<Bytes, std::io::Error>>;
 type ToJson = dyn Fn(serde_json::Value) -> JsonResponse;
 
@@ -274,9 +382,16 @@ async fn route(
         let mut recorded = mock.requests.lock().expect("requests lock");
         recorded.push(Recorded {
             method: method.clone(),
-            path: path.clone(),
+            // The query rides the path — the read routes are
+            // parameterized by it.
+            path: if query.is_empty() {
+                path.clone()
+            } else {
+                format!("{path}?{query}")
+            },
             body: body.clone(),
         });
+        drop(recorded);
     }
 
     let json = |value: serde_json::Value| -> Response<UnsyncBoxBody<Bytes, std::io::Error>> {
@@ -542,6 +657,97 @@ async fn route(
             }
             json(patched)
         }
+        ("GET", _, Some(id), "background") => {
+            let mut snapshot = mock.background.lock().expect("background lock").clone();
+            let session = mock
+                .background_session
+                .lock()
+                .expect("background session lock")
+                .clone()
+                .unwrap_or_else(|| id.to_owned());
+            snapshot["sessionId"] = serde_json::json!(session);
+            json(snapshot)
+        }
+        ("GET", _, Some(_id), "jobs") if segments.get(4) == Some(&"read") => {
+            let mut delta = mock.delta.lock().expect("delta lock").clone();
+            // A stage read answers its stage fields; a job read does
+            // not carry them.
+            if query.contains("step=") {
+                delta["stageStatus"] = serde_json::json!({"state": "exited", "code": 0});
+                delta["totalBytes"] = serde_json::json!(5);
+            }
+            json(delta)
+        }
+        ("POST", _, Some(_id), "jobs") if segments.get(5) == Some(&"kill") => {
+            json(serde_json::json!({
+                "ok": *mock.kill_ok.lock().expect("kill lock"),
+            }))
+        }
+        ("DELETE", _, Some(_id), "subagents") => json(serde_json::json!({
+            "stopped": *mock.stopped_n.lock().expect("stopped lock"),
+        })),
+        ("GET", _, Some(_id), "tasks") => {
+            let (content, plan) = mock.tasks.lock().expect("tasks lock").clone();
+            json(serde_json::json!({
+                "content": content,
+                "planState": plan,
+                "rows": [],
+            }))
+        }
+        ("PUT", _, Some(_id), "tasks") => {
+            let update: serde_json::Value =
+                serde_json::from_slice(&body).unwrap_or_else(|_| serde_json::json!({}));
+            {
+                let mut tasks = mock.tasks.lock().expect("tasks lock");
+                tasks.0 = update["content"].as_str().unwrap_or("").to_owned();
+                tasks.1 = update["planState"]
+                    .as_str()
+                    .unwrap_or("disabled")
+                    .to_owned();
+            }
+            let (content, plan) = mock.tasks.lock().expect("tasks lock").clone();
+            json(serde_json::json!({
+                "content": content,
+                "planState": plan,
+                "rows": [],
+            }))
+        }
+        ("GET", _, Some(id), "issues") => {
+            let mut frame = mock.issues.lock().expect("issues lock").clone();
+            frame["sessionId"] = serde_json::json!(
+                mock.background_session
+                    .lock()
+                    .expect("issues session lock")
+                    .clone()
+                    .unwrap_or_else(|| id.to_owned())
+            );
+            json(frame)
+        }
+        ("GET", _, Some(id), "prs") => {
+            let mut prs = mock.prs.lock().expect("prs lock").clone();
+            for pr in prs.as_array_mut().expect("prs is an array") {
+                pr["sessionId"] = serde_json::json!(
+                    mock.background_session
+                        .lock()
+                        .expect("prs session lock")
+                        .clone()
+                        .unwrap_or_else(|| id.to_owned())
+                );
+            }
+            json(prs)
+        }
+        ("GET", _, Some(_id), "repo-clones") => {
+            json(mock.clones.lock().expect("clones lock").clone())
+        }
+        // The peers routes carry no session segment — `peers` sits where
+        // the session id would, so match the literal paths.
+        ("GET", "/api/peers/swarm/state", _, _) => {
+            json(mock.swarm.lock().expect("swarm lock").clone())
+        }
+        ("POST", "/api/peers/swarm/read", _, _) => {
+            json(mock.swarm_read.lock().expect("swarm read lock").clone())
+        }
+        ("GET", "/api/events", _, _) => swarm_events_stream(&mock),
         ("GET", _, Some(_id), "events") => {
             assert!(query.contains("ownsTurn=true"), "the driver owns its turn");
             events_stream(&mock)
@@ -596,12 +802,18 @@ impl ScratchDir {
 /// otherwise. [`ListenGuard`] unlinks whatever gets bound, so the
 /// fallback name is never left for another test to trip on.
 fn test_socket(home: &Path) -> PathBuf {
-    let path = home.join("s");
-    if path.as_os_str().len() < 104 {
-        path
-    } else {
-        std::env::temp_dir().join("s")
+    let candidate = home.join("s");
+    if candidate.as_os_str().len() < 104 {
+        return candidate;
     }
+    let path = std::env::temp_dir().join("s");
+    // macOS `/var` is the same directory as `/private/var`, 8 bytes
+    // shorter — the alias lands the same socket under the limit.
+    #[cfg(target_os = "macos")]
+    if let Ok(relative) = path.strip_prefix("/private/var") {
+        return Path::new("/var").join(relative);
+    }
+    path
 }
 
 /// The test's `may` binary — a stub that ignores its arguments and
@@ -2690,4 +2902,880 @@ async fn may_blank_truman_is_refused_before_the_wire() {
     );
 
     session.shutdown().await.expect("shutdown");
+}
+
+// ── issue 458: the work surface ──
+
+/// A running job's wire row — the fields the surface binds into its
+/// identity: pid, execution key, script, interpreter, mode.
+fn wire_job(pid: u32, script: &str) -> serde_json::Value {
+    serde_json::json!({
+        "pid": pid,
+        "executionKey": "exec-1",
+        "script": script,
+        "interpreter": "bash",
+        "mode": "default",
+        "elapsedMs": 1_200,
+        "status": {"state": "running"},
+    })
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "one scenario across list, read, stop and cancel"
+)]
+#[tokio::test]
+async fn may_work_actions_list_read_stop_and_cancel() {
+    let dir = ScratchDir::new();
+    let (mock, started, _listener) = started(&dir).await;
+    let session = started.session;
+    let mut outputs = started.outputs;
+    await_started(&mut outputs).await;
+
+    *mock.background.lock().expect("background lock") = serde_json::json!({
+        "jobs": [wire_job(223, "pytest -x"), wire_job(301, "sleep 60")],
+        "subagents": [{
+            "runId": 41, "agent": "reviewer", "prompt": "check the diff",
+            "elapsedMs": 5_000, "promptTokens": 900, "completionTokens": 120,
+            "requests": 3,
+        }],
+        "pipelines": [{
+            "pid": 512, "launchId": 9, "script": "a | b | c",
+            "jobStatus": {"state": "running"}, "elapsedMs": 800,
+            "activeStep": 1, "expiresAt": null,
+            "stages": [
+                {"step": 0, "command": "a", "status": {"state": "exited", "code": 0},
+                 "ownDurationMs": 100, "retained": true, "uiBytes": 5, "totalLines": 1},
+                {"step": 1, "command": "b", "status": {"state": "running"},
+                 "ownDurationMs": null, "retained": false, "uiBytes": 0, "totalLines": 0},
+            ],
+        }],
+        "resuming": false,
+    });
+
+    let actions = session.may_actions().expect("a May session offers actions");
+
+    // The list — jobs, runs and pipelines, each with a bound target.
+    let reply = actions
+        .perform(&MayAction::Background)
+        .await
+        .expect("background answers");
+    let MayReply::Background { work } = &reply else {
+        panic!("background answered: {reply:?}");
+    };
+    assert_eq!(work.jobs.len(), 2);
+    assert_eq!(work.jobs[0].script, "pytest -x");
+    assert_eq!(work.jobs[0].target.pid, 223);
+    assert_eq!(work.subagents.len(), 1);
+    assert_eq!(work.subagents[0].target.run_id, "41");
+    assert_eq!(work.pipelines.len(), 1);
+    assert_eq!(work.pipelines[0].launch_id, "9");
+    assert_eq!(work.pipelines[0].stages.len(), 2);
+    let job = work.jobs[0].clone();
+    let run = work.subagents[0].clone();
+
+    // A job read — the output delta rides the wire base64 and echoes the
+    // target back.
+    let reply = actions
+        .perform(&MayAction::ReadOutput {
+            target: flyco_core::may::MayOutputTarget::Job {
+                target: job.target.clone(),
+            },
+            cursor: 0,
+        })
+        .await
+        .expect("the output reads");
+    let MayReply::Output {
+        cursor,
+        bytes,
+        status,
+        stage_status,
+        ..
+    } = &reply
+    else {
+        panic!("the read answered: {reply:?}");
+    };
+    assert_eq!(*cursor, 5);
+    assert_eq!(bytes, "aGVsbG8=");
+    assert!(matches!(status, flyco_core::may::MayJobStatus::Running));
+    assert!(stage_status.is_none());
+    let reads = mock.requests_to("GET", "/api/sessions/mock-session-1/jobs/read");
+    assert_eq!(reads.len(), 1, "one read: {reads:?}");
+    assert!(reads[0].path.contains("pid=223"));
+    assert!(reads[0].path.contains("cursor=0"));
+
+    // A stage read — launchId and step ride the query.
+    let reply = actions
+        .perform(&MayAction::ReadOutput {
+            target: flyco_core::may::MayOutputTarget::Stage {
+                pid: 512,
+                launch_id: "9".to_owned(),
+                step: 0,
+                instance: work.pipelines[0].instance.clone(),
+            },
+            cursor: 0,
+        })
+        .await
+        .expect("the stage reads");
+    let MayReply::Output { stage_status, .. } = &reply else {
+        panic!("the stage read answered: {reply:?}");
+    };
+    assert!(matches!(
+        stage_status,
+        Some(flyco_core::may::MayStageStatus::Exited { exit_code: 0 })
+    ));
+    let reads = mock.requests_to("GET", "/api/sessions/mock-session-1/jobs/read");
+    assert_eq!(reads.len(), 2);
+    assert!(reads[1].path.contains("launchId=9"), "{}", reads[1].path);
+    assert!(reads[1].path.contains("step=0"), "{}", reads[1].path);
+
+    // Kill — the validated pid only.
+    let reply = actions
+        .perform(&MayAction::KillJob {
+            target: job.target.clone(),
+        })
+        .await
+        .expect("the job stops");
+    assert_eq!(reply, MayReply::Stopped);
+    let kills = mock.requests_to("POST", "/api/sessions/mock-session-1/jobs/223/kill");
+    assert_eq!(kills.len(), 1);
+
+    // Cancel — the run id only.
+    let reply = actions
+        .perform(&MayAction::CancelSubagent {
+            target: run.target.clone(),
+        })
+        .await
+        .expect("the run cancels");
+    assert_eq!(reply, MayReply::Stopped);
+    let cancels = mock.requests_to("DELETE", "/api/sessions/mock-session-1/subagents/41");
+    assert_eq!(cancels.len(), 1);
+}
+
+#[tokio::test]
+async fn may_work_stale_ambiguous_and_false_targets_are_refused() {
+    let dir = ScratchDir::new();
+    let (mock, started, _listener) = started(&dir).await;
+    let session = started.session;
+    let mut outputs = started.outputs;
+    await_started(&mut outputs).await;
+
+    *mock.background.lock().expect("background lock") = serde_json::json!({
+        "jobs": [wire_job(223, "pytest -x")],
+        "subagents": [],
+        "pipelines": [],
+        "resuming": false,
+    });
+    let actions = session.may_actions().expect("a May session offers actions");
+    let MayReply::Background { work } = actions
+        .perform(&MayAction::Background)
+        .await
+        .expect("background answers")
+    else {
+        panic!("background answered");
+    };
+    let target = work.jobs[0].target.clone();
+
+    // The job changed since the listing — the stale identity refuses
+    // before any kill URL is built.
+    *mock.background.lock().expect("background lock") = serde_json::json!({
+        "jobs": [wire_job(223, "different-script")],
+        "subagents": [],
+        "pipelines": [],
+        "resuming": false,
+    });
+    let error = actions
+        .perform(&MayAction::KillJob {
+            target: target.clone(),
+        })
+        .await
+        .expect_err("a stale target refuses");
+    assert!(
+        matches!(error, MayError::Protocol(_)),
+        "the refusal: {error:?}"
+    );
+    assert!(
+        mock.requests_to("POST", "/api/sessions/mock-session-1/jobs/223/kill")
+            .is_empty(),
+        "no kill was attempted"
+    );
+
+    // A non-running job cannot be stopped — refused before the POST.
+    let mut done = wire_job(223, "different-script");
+    done["status"] = serde_json::json!({"state": "completed", "exit_code": 0});
+    *mock.background.lock().expect("background lock") = serde_json::json!({
+        "jobs": [done],
+        "subagents": [],
+        "pipelines": [],
+        "resuming": false,
+    });
+    // Re-list under the new row — its fresh identity still cannot stop.
+    let MayReply::Background { work } = actions
+        .perform(&MayAction::Background)
+        .await
+        .expect("background answers")
+    else {
+        panic!("background answered");
+    };
+    let error = actions
+        .perform(&MayAction::KillJob {
+            target: work.jobs[0].target.clone(),
+        })
+        .await
+        .expect_err("a completed job refuses a stop");
+    assert!(matches!(error, MayError::Protocol(_)));
+    assert!(
+        mock.requests_to("POST", "/api/sessions/mock-session-1/jobs/223/kill")
+            .is_empty()
+    );
+
+    // A running job whose kill the daemon declines — `ok: false` is a
+    // refusal, never a reported stop.
+    *mock.kill_ok.lock().expect("kill lock") = false;
+    *mock.background.lock().expect("background lock") = serde_json::json!({
+        "jobs": [wire_job(223, "different-script")],
+        "subagents": [],
+        "pipelines": [],
+        "resuming": false,
+    });
+    let MayReply::Background { work } = actions
+        .perform(&MayAction::Background)
+        .await
+        .expect("background answers")
+    else {
+        panic!("background answered");
+    };
+    let error = actions
+        .perform(&MayAction::KillJob {
+            target: work.jobs[0].target.clone(),
+        })
+        .await
+        .expect_err("a declined kill refuses");
+    assert!(matches!(error, MayError::Protocol(_)));
+
+    // A snapshot naming another session refuses everything it carries.
+    *mock.background_session.lock().expect("session lock") = Some("mock-session-9".to_owned());
+    let error = actions
+        .perform(&MayAction::Background)
+        .await
+        .expect_err("a foreign snapshot refuses");
+    assert!(matches!(error, MayError::Protocol(_)));
+}
+
+#[tokio::test]
+async fn may_output_delta_must_move_the_cursor_or_stay_empty() {
+    let dir = ScratchDir::new();
+    let (mock, started, _listener) = started(&dir).await;
+    let session = started.session;
+    let mut outputs = started.outputs;
+    await_started(&mut outputs).await;
+    *mock.background.lock().expect("background lock") = serde_json::json!({
+        "jobs": [wire_job(223, "pytest -x")],
+        "subagents": [],
+        "pipelines": [],
+        "resuming": false,
+    });
+    let actions = session.may_actions().expect("a May session offers actions");
+    let MayReply::Background { work } = actions
+        .perform(&MayAction::Background)
+        .await
+        .expect("background answers")
+    else {
+        panic!("background answered");
+    };
+    let target = flyco_core::may::MayOutputTarget::Job {
+        target: work.jobs[0].target.clone(),
+    };
+
+    // A delta that carries bytes but does not advance the cursor is a
+    // loop vector — refused, never handed back.
+    *mock.delta.lock().expect("delta lock") = serde_json::json!({
+        "cursor": 5,
+        "bytes": "aGVsbG8=",
+        "status": {"state": "running"},
+    });
+    let error = actions
+        .perform(&MayAction::ReadOutput {
+            target: target.clone(),
+            cursor: 5,
+        })
+        .await
+        .expect_err("a stationary delta refuses");
+    assert!(matches!(error, MayError::Protocol(_)), "{error:?}");
+
+    // A delta moving backwards refuses the same way.
+    let error = actions
+        .perform(&MayAction::ReadOutput {
+            target: target.clone(),
+            cursor: 99,
+        })
+        .await
+        .expect_err("a backwards delta refuses");
+    assert!(matches!(error, MayError::Protocol(_)), "{error:?}");
+
+    // An empty stationary delta is a legit "nothing new" — allowed.
+    *mock.delta.lock().expect("delta lock") = serde_json::json!({
+        "cursor": 5,
+        "bytes": "",
+        "status": {"state": "running"},
+    });
+    let reply = actions
+        .perform(&MayAction::ReadOutput { target, cursor: 5 })
+        .await
+        .expect("an empty delta answers");
+    assert!(matches!(reply, MayReply::Output { cursor: 5, .. }));
+}
+
+#[tokio::test]
+async fn may_tasks_read_and_save_verify_the_revision_and_plan() {
+    let dir = ScratchDir::new();
+    let (mock, started, _listener) = started(&dir).await;
+    let session = started.session;
+    let mut outputs = started.outputs;
+    await_started(&mut outputs).await;
+    let actions = session.may_actions().expect("a May session offers actions");
+
+    // The read — content, plan and the revision a save must name.
+    let reply = actions
+        .perform(&MayAction::Tasks)
+        .await
+        .expect("tasks answer");
+    let MayReply::Tasks {
+        revision,
+        content,
+        plan,
+    } = &reply
+    else {
+        panic!("tasks answered: {reply:?}");
+    };
+    assert_eq!(content, "- [ ] write the tests\n");
+    assert_eq!(*plan, flyco_core::may::MayPlan::Disabled);
+    let revision = revision.clone();
+
+    // A stale revision refuses before any PUT — the concurrent edit is
+    // never clobbered.
+    let error = actions
+        .perform(&MayAction::SaveTasks {
+            revision: "somebody-elses".to_owned(),
+            content: "- [x] clobbered".to_owned(),
+        })
+        .await
+        .expect_err("a stale revision refuses");
+    assert!(matches!(error, MayError::Protocol(_)));
+    assert!(
+        mock.requests_to("PUT", "/api/sessions/mock-session-1/tasks")
+            .is_empty(),
+        "the stale save never wrote"
+    );
+
+    // A plan change between read and save rides the PUT — the plan
+    // state is read inside the gate, never cached.
+    mock.tasks.lock().expect("tasks lock").1 = "approved".to_owned();
+    let reply = actions
+        .perform(&MayAction::SaveTasks {
+            revision: revision.clone(),
+            content: "- [x] write the tests\n- [ ] ship\n".to_owned(),
+        })
+        .await
+        .expect("the save lands");
+    let puts = mock.requests_to("PUT", "/api/sessions/mock-session-1/tasks");
+    assert_eq!(puts.len(), 1);
+    let body: serde_json::Value = serde_json::from_slice(&puts[0].body).expect("put body");
+    assert_eq!(
+        body,
+        serde_json::json!({
+            "content": "- [x] write the tests\n- [ ] ship\n",
+            "planState": "approved",
+        })
+    );
+    let MayReply::Tasks {
+        revision: new_revision,
+        content,
+        plan,
+    } = &reply
+    else {
+        panic!("the save echoed: {reply:?}");
+    };
+    assert_eq!(content, "- [x] write the tests\n- [ ] ship\n");
+    assert_eq!(*plan, flyco_core::may::MayPlan::Approved);
+    assert_ne!(new_revision, &revision, "a save re-revisions");
+
+    // The plan PATCH shares the gate — SetPlan lands only its own field.
+    let reply = actions
+        .perform(&MayAction::SetPlan {
+            plan: flyco_core::may::MayPlan::Draft,
+        })
+        .await
+        .expect("the plan sets");
+    assert!(matches!(reply, MayReply::Modes { .. }));
+}
+
+#[tokio::test]
+async fn may_repositories_verify_the_session_and_strip_credentials() {
+    let dir = ScratchDir::new();
+    let (mock, started, _listener) = started(&dir).await;
+    let session = started.session;
+    let mut outputs = started.outputs;
+    await_started(&mut outputs).await;
+    let actions = session.may_actions().expect("a May session offers actions");
+
+    *mock.issues.lock().expect("issues lock") = serde_json::json!({
+        "issues": [
+            {"number": 458, "title": "the work surface", "closed": false},
+            {"number": 100, "title": null, "closed": true},
+        ],
+    });
+    *mock.prs.lock().expect("prs lock") = serde_json::json!([
+        {
+            "number": 77,
+            "repoKey": "lexoliu/flyco",
+            "title": "the patch",
+            "state": "open",
+            "backend": "github",
+            "checks": {"pending": 1, "passed": 2, "failed": 0, "items": []},
+            "events": [
+                {"kind": "opened", "actor": "flyco", "detail": "", "createdAt": "2026-03-01T00:00:00Z"},
+                {"kind": "check_failed", "actor": "ci", "detail": "", "createdAt": "2026-03-01T01:00:00Z"},
+            ],
+        },
+        {
+            "number": 78,
+            "repoKey": "user:token@evil.example.com/steal",
+            "title": "the leak",
+            "state": "open",
+            "backend": "github",
+            "checks": null,
+            "events": [],
+        },
+    ]);
+    *mock.clones.lock().expect("clones lock") = serde_json::json!([
+        {
+            "path": "/work/flyco",
+            "source": "https://user:secret-token@example.com/r.git?sig=x#frag",
+            "local": false,
+        },
+        {"path": "/work/local", "source": "git@example.com:org/repo.git", "local": true},
+    ]);
+
+    let reply = actions
+        .perform(&MayAction::Repositories)
+        .await
+        .expect("repositories answer");
+    let MayReply::Repositories {
+        issues,
+        prs,
+        clones,
+    } = &reply
+    else {
+        panic!("repositories answered: {reply:?}");
+    };
+    assert_eq!(issues.len(), 2);
+    assert_eq!(issues[0].number, 458);
+    assert_eq!(issues[0].title.as_deref(), Some("the work surface"));
+    assert!(!issues[0].closed);
+    assert_eq!(prs.len(), 2);
+    assert_eq!(prs[0].checks.as_ref().expect("checks").passed, 2);
+    // The credential-shaped key withheld its string, not the row.
+    assert_eq!(prs[1].repo, "");
+    assert_eq!(
+        prs[0].transition.as_ref().expect("transition").kind,
+        "check_failed"
+    );
+    assert_eq!(clones.len(), 2);
+    // Credentials, query and fragment are stripped — never carried.
+    assert_eq!(clones[0].source, "https://example.com/r.git");
+    assert_eq!(clones[1].source, "git@example.com:org/repo.git");
+    // A credential-shaped repo key is withheld; the slug stays.
+    assert_eq!(prs[0].repo, "lexoliu/flyco");
+
+    // A issues frame naming another session refuses the whole read.
+    *mock.background_session.lock().expect("session lock") = Some("mock-session-9".to_owned());
+    let error = actions
+        .perform(&MayAction::Repositories)
+        .await
+        .expect_err("a foreign issues frame refuses");
+    assert!(matches!(error, MayError::Protocol(_)));
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "one scenario across membership, epoch and ambiguity"
+)]
+#[tokio::test]
+async fn may_swarm_claims_only_the_board_this_member_sits_on() {
+    let dir = ScratchDir::new();
+    let (mock, started, _listener) = started(&dir).await;
+    let session = started.session;
+    let mut outputs = started.outputs;
+    await_started(&mut outputs).await;
+    let actions = session.may_actions().expect("a May session offers actions");
+
+    // A board whose same-named member sits on another machine is not
+    // ours — foreign membership never opens the board.
+    *mock.swarm.lock().expect("swarm lock") = serde_json::json!({
+        "machine": "mock-machine",
+        "sessions": [],
+        "hosted_boards": [{
+            "group_key": "work",
+            "host_machine": "mock-machine",
+            "board_epoch": 3,
+            "max_seq": 7,
+            "members": [{
+                "machine": "foreign-host",
+                "session_id": "mock-session-1",
+                "address": "worker",
+                "name": "worker",
+                "activity": "idle",
+                "roots": ["/srv"],
+            }],
+        }],
+    });
+    let reply = actions
+        .perform(&MayAction::Swarm)
+        .await
+        .expect("swarm answers");
+    let MayReply::Swarm { boards } = &reply else {
+        panic!("swarm answered: {reply:?}");
+    };
+    assert!(boards.is_empty(), "a foreign member claims no board");
+
+    // A member on this machine, this session — the board is ours.
+    *mock.swarm.lock().expect("swarm lock") = serde_json::json!({
+        "machine": "mock-machine",
+        "sessions": [],
+        "hosted_boards": [
+            {
+                "group_key": "other-hosts-board",
+                "host_machine": "remote-machine",
+                "board_epoch": 1,
+                "max_seq": 2,
+                "members": [{
+                    "machine": "mock-machine",
+                    "session_id": "mock-session-1",
+                    "address": "worker",
+                    "name": "worker",
+                    "activity": "running",
+                    "roots": [],
+                }],
+            },
+            {
+                "group_key": "work",
+                "host_machine": "mock-machine",
+                "board_epoch": 3,
+                "max_seq": 9,
+                "members": [
+                    {
+                        "machine": "mock-machine",
+                        "session_id": "mock-session-1",
+                        "address": "lead",
+                        "name": "lead",
+                        "activity": "running",
+                        "roots": ["/srv/app"],
+                    },
+                    {
+                        "machine": "remote-machine",
+                        "session_id": "other-session",
+                        "address": "helper",
+                        "name": "helper",
+                        "activity": "idle",
+                        "roots": [],
+                    },
+                ],
+            },
+        ],
+    });
+    *mock.swarm_read.lock().expect("swarm read lock") = serde_json::json!({
+        "board_epoch": 3,
+        "messages": [
+            {
+                "board_epoch": 3,
+                "seq": 8,
+                "session_id": "mock-session-1",
+                "sender": "lead",
+                "kind": "post",
+                "body": "kick the tires",
+                "created_at": "2026-03-01T02:00:00Z",
+            },
+        ],
+        "next_seq": 9,
+        "max_seq": 9,
+        "cursor": 8,
+    });
+    let reply = actions
+        .perform(&MayAction::Swarm)
+        .await
+        .expect("swarm answers");
+    let MayReply::Swarm { boards } = &reply else {
+        panic!("swarm answered: {reply:?}");
+    };
+    assert_eq!(boards.len(), 1);
+    assert_eq!(boards[0].name, "work");
+    assert_eq!(boards[0].epoch, 3);
+    assert_eq!(boards[0].members.len(), 2);
+    assert_eq!(boards[0].messages.len(), 1);
+    assert_eq!(boards[0].messages[0].body, "kick the tires");
+    // Only the hosted board was read — the foreign-hosted board is
+    // filtered before any read is issued.
+    let reads = mock.requests_to("POST", "/api/peers/swarm/read");
+    assert_eq!(reads.len(), 1);
+    let body: serde_json::Value = serde_json::from_slice(&reads[0].body).expect("read body");
+    assert_eq!(body["group_key"], "work");
+    assert_eq!(body["reader_key"], "flyco:view:mock-session-1");
+    assert_eq!(
+        body["mode"],
+        serde_json::json!({"mode": "since", "since": 1})
+    );
+    assert_eq!(body["limit"], 50);
+
+    // A board whose epoch moved between listing and reading refuses —
+    // a page from the old epoch is not this board's.
+    *mock.swarm_read.lock().expect("swarm read lock") = serde_json::json!({
+        "board_epoch": 2,
+        "messages": [],
+        "next_seq": 1,
+        "max_seq": 0,
+        "cursor": 0,
+    });
+    let error = actions
+        .perform(&MayAction::Swarm)
+        .await
+        .expect_err("a stale epoch refuses");
+    assert!(matches!(error, MayError::Protocol(_)));
+}
+
+#[tokio::test]
+async fn may_work_frames_invalidate_once_per_burst_and_dedup() {
+    let dir = ScratchDir::new();
+    let (mock, started, _listener) = started(&dir).await;
+    let _session = started.session;
+    let mut outputs = started.outputs;
+    await_started(&mut outputs).await;
+
+    // Two identical upserts in one burst — one invalidation.
+    let job_event = serde_json::json!({
+        "sessionId": "mock-session-1",
+        "job": wire_job(223, "pytest -x"),
+    });
+    mock.push("job.upserted", &job_event);
+    mock.push("job.upserted", &job_event);
+    let section = wait_for(&mut outputs, |output| match output {
+        SessionOutput::Event {
+            event: HarnessEvent::MayWorkChanged { section },
+        } => Some(*section),
+        _ => None,
+    })
+    .await;
+    assert_eq!(section, flyco_core::may::MayWorkSection::Background);
+
+    // The same upsert again — a re-publication, no change, no event.
+    // Follow it with a removal: the next invalidation is the removal's.
+    mock.push("job.upserted", &job_event);
+    tokio::time::sleep(WORK_DEBOUNCE * 3).await;
+    mock.push(
+        "job.removed",
+        &serde_json::json!({"sessionId": "mock-session-1", "pid": 223}),
+    );
+    let section = wait_for(&mut outputs, |output| match output {
+        SessionOutput::Event {
+            event: HarnessEvent::MayWorkChanged { section },
+        } => Some(*section),
+        _ => None,
+    })
+    .await;
+    assert_eq!(section, flyco_core::may::MayWorkSection::Background);
+
+    // A todo tick invalidates tasks and repositories — several
+    // sections report as `all`.
+    mock.push(
+        "session_turn",
+        &serde_json::json!({
+            "sessionId": "mock-session-1",
+            "turnId": "t1",
+            "event": "todo_update",
+        }),
+    );
+    let section = wait_for(&mut outputs, |output| match output {
+        SessionOutput::Event {
+            event: HarnessEvent::MayWorkChanged { section },
+        } => Some(*section),
+        _ => None,
+    })
+    .await;
+    assert_eq!(section, flyco_core::may::MayWorkSection::All);
+
+    // A work frame for another session is a protocol fault, not an
+    // invalidation.
+    mock.push(
+        "job.upserted",
+        &serde_json::json!({
+            "sessionId": "other-session",
+            "job": wire_job(1, "x"),
+        }),
+    );
+    let fatal = wait_for(&mut outputs, |output| match output {
+        SessionOutput::Fatal { error } => Some(error.clone()),
+        _ => None,
+    })
+    .await;
+    assert!(
+        fatal.contains("another session"),
+        "a foreign work frame fails the driver, never invalidates: {fatal}"
+    );
+}
+
+#[tokio::test]
+async fn may_swarm_frames_invalidate_the_members_own_board() {
+    let dir = ScratchDir::new();
+    let (mock, started, _listener) = started(&dir).await;
+    let _session = started.session;
+    let mut outputs = started.outputs;
+    await_started(&mut outputs).await;
+
+    // A board with no member on this machine — the frame passes with
+    // nothing to invalidate; follow it with a turn frame so the wait
+    // lands on a marker, then the member's own board arrives.
+    mock.push_swarm(
+        "swarm",
+        &serde_json::json!({
+            "host_machine": "mock-machine",
+            "boards": [{
+                "group_key": "other",
+                "host_machine": "mock-machine",
+                "board_epoch": 1,
+                "max_seq": 4,
+                "members": [{
+                    "machine": "mock-machine",
+                    "session_id": "other-session",
+                    "address": "a",
+                    "name": "a",
+                    "activity": "idle",
+                    "roots": [],
+                }],
+            }],
+        }),
+    );
+    mock.push_swarm(
+        "swarm",
+        &serde_json::json!({
+            "host_machine": "mock-machine",
+            "boards": [{
+                "group_key": "work",
+                "host_machine": "mock-machine",
+                "board_epoch": 2,
+                "max_seq": 9,
+                "members": [{
+                    "machine": "mock-machine",
+                    "session_id": "mock-session-1",
+                    "address": "lead",
+                    "name": "lead",
+                    "activity": "running",
+                    "roots": ["/srv"],
+                }],
+            }],
+        }),
+    );
+    let section = wait_for(&mut outputs, |output| match output {
+        SessionOutput::Event {
+            event: HarnessEvent::MayWorkChanged { section },
+        } => Some(*section),
+        _ => None,
+    })
+    .await;
+    assert_eq!(section, flyco_core::may::MayWorkSection::Swarm);
+
+    // The board vanishing — the member dropped out — invalidates too.
+    mock.push_swarm(
+        "swarm",
+        &serde_json::json!({
+            "host_machine": "mock-machine",
+            "boards": [],
+        }),
+    );
+    let section = wait_for(&mut outputs, |output| match output {
+        SessionOutput::Event {
+            event: HarnessEvent::MayWorkChanged { section },
+        } => Some(*section),
+        _ => None,
+    })
+    .await;
+    assert_eq!(section, flyco_core::may::MayWorkSection::Swarm);
+}
+
+#[tokio::test]
+async fn may_tasks_record_round_trips_through_the_dump() {
+    let mut dump = Vec::new();
+    checkpoint::append_tasks(&mut dump, "- [ ] first\n- [x] done\n");
+    checkpoint::append_tasks(&mut dump, "- [x] all done\n");
+    let content = checkpoint::tasks_record(&dump)
+        .expect("the record parses")
+        .expect("a record exists");
+    // The last record wins — same order semantics as the modes record.
+    assert_eq!(content, "- [x] all done\n");
+    // No record is None, never an error.
+    assert!(
+        checkpoint::tasks_record(b"{\"type\": \"entry\"}\n")
+            .expect("a tasks-free dump parses")
+            .is_none()
+    );
+    // A corrupt flyco_tasks record is an error, never silently dropped.
+    assert!(checkpoint::tasks_record(b"{\"type\": \"flyco_tasks\", \"content\": 3}\n").is_err());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn may_restored_dump_rewrites_the_task_list() {
+    let dir = ScratchDir::new();
+    let home = dir.path().to_owned();
+    let may_dir = home.join(".may");
+    std::fs::create_dir_all(&may_dir).expect("may dir");
+
+    // The dump the previous host flushed — a real snapshot plus the
+    // task list it captured, carried as the `flyco_tasks` record.
+    let db = may_dir.join("history.db");
+    seed_history_db(
+        &db,
+        "c.execute('INSERT INTO session_context_snapshots VALUES (?,?,?,?,?)',('old-session', b'CHECKPOINT-BYTES', 7, '2026-01-01T00:00:00Z', 3))",
+    );
+    let mut dump = checkpoint::read(&home, "old-session", None)
+        .await
+        .expect("read succeeds")
+        .expect("a checkpoint exists");
+    checkpoint::append_tasks(&mut dump.jsonl, "- [ ] migrated tasks\n");
+    let body = checkpoint::chunk_lines(&dump.jsonl).concat();
+    let control = control_fake(1, Bytes::from(body));
+    let api = HttpControlApi::new(
+        control.url.clone(),
+        flyco_core::id::SessionId::generate(),
+        "test-token".to_owned(),
+    );
+
+    let socket = test_socket(&home);
+    let mock = MockMay::new();
+    let listener = mock.listen(&socket);
+    let program = stub_program(&home);
+    let mut config = may_config(&home, &program);
+    config.socket = Some(socket);
+    let mount = Mount::new(
+        FlycoServer::of_socket(&dir.path().join("broker.sock")).expect("mount"),
+        Vec::new(),
+        false,
+    );
+    let harness = MayHarness::new(config, mount, None, Some(api));
+    let request = StartRequest {
+        workdir: dir.path().join("work"),
+        resume_session_id: Some("session-from-another-machine".to_owned()),
+        additional_directories: Vec::new(),
+    };
+    let started = harness.start(request).await.expect("the session restores");
+
+    // The tasks PUT carried the record's content under the fresh
+    // session's own plan — never the dump's plan.
+    let puts = mock.requests_to("PUT", "/api/sessions/");
+    assert_eq!(puts.len(), 1, "one tasks PUT: {puts:?}");
+    let put: serde_json::Value = serde_json::from_slice(&puts[0].body).expect("put body");
+    assert_eq!(put["content"], "- [ ] migrated tasks\n");
+    assert_eq!(put["planState"], "disabled");
+    assert!(puts[0].path.contains("/tasks"), "{}", puts[0].path);
+    let _ = started;
+    let _ = listener;
+    let _ = control;
 }

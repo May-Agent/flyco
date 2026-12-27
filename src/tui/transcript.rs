@@ -502,6 +502,10 @@ impl SessionTranscript {
                 // newest snapshot wins and stays out of the transcript.
                 self.may_modes = Some(state.clone());
             }
+            HarnessEvent::MayWorkChanged { .. } => {
+                // The open work panel refreshes itself — the transcript
+                // holds no state for it and writes no text.
+            }
             HarnessEvent::LocalCommandOutput { content } => {
                 // Harness output that is not the conversation — a recap
                 // card, a warning — lands as a notice, session-scoped.

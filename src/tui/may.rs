@@ -173,6 +173,14 @@ pub fn reply_lines(reply: &MayReply) -> Vec<String> {
         }
         MayReply::Modes { state } => modes_lines(state),
         MayReply::Refused { message } => vec![message.clone()],
+        // Work replies land on the work overlay (`/jobs` &co), not on
+        // this modal — a stray one here means the reply outlived it.
+        MayReply::Background { .. }
+        | MayReply::Output { .. }
+        | MayReply::Stopped
+        | MayReply::Tasks { .. }
+        | MayReply::Repositories { .. }
+        | MayReply::Swarm { .. } => vec!["That answer belongs to a work view.".to_owned()],
     }
 }
 

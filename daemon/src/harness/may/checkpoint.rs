@@ -338,6 +338,20 @@ struct ModesRecord {
 /// The modes record type tag.
 const MODES_RECORD: &str = "flyco_modes";
 
+/// The flyco record a dump carries the session's task list under —
+/// `flyco_tasks`, the same envelope the modes record uses.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct TasksRecord {
+    /// Always `"flyco_tasks"`.
+    #[serde(rename = "type")]
+    kind: std::borrow::Cow<'static, str>,
+    /// The task list's content when the dump was captured.
+    content: String,
+}
+
+/// The tasks record type tag.
+const TASKS_RECORD: &str = "flyco_tasks";
+
 /// Appends `modes` to `dump` as a trailing `flyco_modes` record — the
 /// modes a restore reapplies on another machine, since May's own
 /// checkpoint does not carry them.
@@ -389,6 +403,54 @@ pub fn modes_record(dump: &[u8]) -> Result<Option<MayModes>, MayError> {
         modes = Some(record.modes);
     }
     Ok(modes)
+}
+
+/// Appends the session's task list to `dump` as a trailing
+/// `flyco_tasks` record — the list a restore rewrites on another
+/// machine through the native PUT.
+///
+/// # Panics
+///
+/// Never — serialization of a `TasksRecord` is infallible.
+pub fn append_tasks(dump: &mut Vec<u8>, content: &str) {
+    if !dump.ends_with(b"\n") {
+        dump.push(b'\n');
+    }
+    dump.extend_from_slice(
+        serde_json::to_string(&TasksRecord {
+            kind: std::borrow::Cow::Borrowed(TASKS_RECORD),
+            content: content.to_owned(),
+        })
+        .expect("a tasks record serializes")
+        .as_bytes(),
+    );
+    dump.push(b'\n');
+}
+
+/// The last `flyco_tasks` record in `dump` — the task list a restore
+/// rewrites. `None` when the dump predates task persistence.
+///
+/// # Errors
+///
+/// A line tagged `flyco_tasks` that does not parse is a corrupt record —
+/// an error, never silently dropped.
+pub fn tasks_record(dump: &[u8]) -> Result<Option<String>, MayError> {
+    let mut content = None;
+    for line in dump
+        .split(|byte| *byte == b'\n')
+        .filter(|line| !line.is_empty())
+    {
+        let Ok(value) = serde_json::from_slice::<serde_json::Value>(line) else {
+            continue;
+        };
+        if value.get("type").and_then(|kind| kind.as_str()) != Some(TASKS_RECORD) {
+            continue;
+        }
+        let record: TasksRecord = serde_json::from_value(value)
+            .map_err(|error| MayError::Protocol(format!("a corrupt tasks record: {error}")))?;
+        content = Some(record.content);
+    }
+    Ok(content)
 }
 
 /// The sha2 digest an unchanged dump's upload is skipped on — entries

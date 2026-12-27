@@ -13,20 +13,37 @@ import type { JSX } from "solid-js";
 import {
   mayAction,
   type MayAction,
+  type MayBackground,
+  type MayBoard,
+  type MayClone,
   type MayExecution,
+  type MayIssue,
   type MayModes,
+  type MayOutputTarget,
   type MayPlan,
+  type MayPr,
   type MayReply,
   type MayUsage,
+  type MayWorkSection,
   type ContextUsage,
   type ModelOption,
 } from "../api/client";
+import { ApiProblem } from "../api/problem";
 import { formatUsd } from "../lib/money";
 import { formatMs } from "../lib/duration";
 import Logomark, { HARNESS_MARK } from "./Logomark";
 import Popover from "./Popover";
 import composer from "./Composer.module.css";
 import styles from "./MayActions.module.css";
+import {
+  JobsView,
+  OutputView,
+  RepositoriesView,
+  SwarmView,
+  TasksView,
+  jobStatusLabel,
+  stageStatusLabel,
+} from "./MayWork";
 
 export interface MayActionsProps {
   /** The May session the actions run on. */
@@ -37,6 +54,17 @@ export interface MayActionsProps {
   models?: ModelOption[] | undefined;
   /** Live modes from the relay's `may_modes` harness events, newest wins. */
   modes?: MayModes | null;
+  /**
+   * The newest `may_work_changed` event — the wire object itself:
+   * successive invalidations of the same section are different objects
+   * and each refresh the open view; an unrelated event re-yields the
+   * same object and never does.
+   */
+  workSection?: { type: "may_work_changed"; section: MayWorkSection } | null;
+  /** The machine's link — a rising edge re-reads an open panel. */
+  machineUp?: boolean;
+  /** The relay's link — a rising edge re-reads an open panel too. */
+  relayLive?: boolean;
 }
 
 /** One action button's wire body, and the panel label it answers under. */
@@ -363,7 +391,54 @@ export default function MayActions(props: MayActionsProps) {
   const [modesState, setModesState] = createSignal<MayModes | undefined>(
     props.modes ?? undefined,
   );
-  const [view, setView] = createSignal<"main" | "modes">("main");
+  const [view, setView] = createSignal<
+    "main" | "modes" | "jobs" | "tasks" | "repos" | "swarm" | "output"
+  >("main");
+  // The work views' data — each reply writes its own view's state.
+  const [workData, setWorkData] = createSignal<MayBackground>();
+  const [reposData, setReposData] = createSignal<{
+    issues: MayIssue[];
+    prs: MayPr[];
+    clones: MayClone[];
+  }>();
+  const [boards, setBoards] = createSignal<MayBoard[]>();
+  const [tasksState, setTasksState] = createSignal<{
+    revision: string;
+    saved: string;
+    plan: string;
+  }>();
+  const [draft, setDraft] = createSignal("");
+  const [saveNotice, setSaveNotice] = createSignal<string>();
+  // Whether the editor's draft was ever typed into — an untouched draft
+  // tracks the read; a touched one is the user's and is never
+  // overwritten.
+  let draftTouched = false;
+  const [pager, setPager] = createSignal<{
+    target: MayOutputTarget;
+    cursor: number;
+    text: string;
+    status: string;
+  }>();
+  // A TextDecoder carries a split UTF-8 sequence across pages.
+  let decoder: TextDecoder | undefined;
+  const dirty = createMemo(
+    () => tasksState() !== undefined && draft() !== tasksState()!.saved,
+  );
+  // An event refresh while a request was in flight — at most one.
+  let refreshQueued = false;
+  // A failed refresh ends event-driven refreshes until the user asks.
+  let autosBlocked = false;
+  // A `429` names its seconds — no read fires until they pass.
+  let retryCooldownUntil = 0;
+  // The popover's own state — a hidden panel never refreshes.
+  const [workOpen, setWorkOpen] = createSignal(false);
+  // A tasks read that arrived under a dirty draft — held beside the
+  // draft's own pair; the explicit Reload adopts it.
+  const [staleTasks, setStaleTasks] = createSignal<{
+    revision: string;
+    saved: string;
+    plan: string;
+  }>();
   const [confirming, setConfirming] = createSignal<string | undefined>();
   const [fusionModel, setFusionModel] = createSignal("");
   const [trumanPrompt, setTrumanPrompt] = createSignal("");
@@ -409,6 +484,19 @@ export default function MayActions(props: MayActionsProps) {
         setTrumanModel("");
         setTrumanEffort("");
         setView("main");
+        setWorkData(undefined);
+        setReposData(undefined);
+        setBoards(undefined);
+        setTasksState(undefined);
+        setDraft("");
+        setSaveNotice(undefined);
+        setStaleTasks(undefined);
+        draftTouched = false;
+        retryCooldownUntil = 0;
+        setPager(undefined);
+        decoder = undefined;
+        refreshQueued = false;
+        autosBlocked = false;
       },
     ),
   );
@@ -427,7 +515,9 @@ export default function MayActions(props: MayActionsProps) {
   );
 
   const run = (label: string, action: MayAction, then?: (reply: MayReply) => void) => {
-    if (props.disabled || pending() !== undefined) {
+    // A `429`'s wait gates the call itself — a queued or manual read
+    // inside the window simply does not fire.
+    if (props.disabled || pending() !== undefined || Date.now() < retryCooldownUntil) {
       return;
     }
     const gen = ++generation;
@@ -444,14 +534,86 @@ export default function MayActions(props: MayActionsProps) {
         // A refusal is an error everywhere — the modes view hides reply
         // cards, never a refusal. A modes readback is state, not a reply
         // card: it lands on the modes view (and only while the relay has
-        // not superseded it).
+        // not superseded it). Any landed reply that is not a refusal
+        // re-opens the stream's updates a failure had shut.
+        if (r.kind !== "refused") {
+          autosBlocked = false;
+        }
         if (r.kind === "refused") {
-          setError(r.message);
+          // A refusal is a failure — a queued refresh does not fire,
+          // the stream stops driving until the user asks, and a save
+          // conflict waits for an explicit Reload or Refresh: the
+          // revision the draft names is never silently rebased.
+          autosBlocked = true;
+          refreshQueued = false;
+          if (action.action === "save_tasks") {
+            setSaveNotice(`${r.message} — Refresh reads the newer list`);
+          } else {
+            setError(r.message);
+          }
         } else if (r.kind === "modes") {
           if (epoch === propsEpoch) {
             setModesState(r.state);
           }
           setConfirming(undefined);
+        } else if (r.kind === "background") {
+          setWorkData(r.work);
+        } else if (r.kind === "output") {
+          decoder ??= new TextDecoder("utf-8");
+          const bytes = Uint8Array.from(atob(r.bytes), (ch) => ch.charCodeAt(0));
+          const status =
+            r.stage_status != null
+              ? `stage ${stageStatusLabel(r.stage_status)} — ${jobStatusLabel(r.status)}`
+              : jobStatusLabel(r.status);
+          const current = pager();
+          // The text is bounded — past the cap the oldest drops first.
+          const OUTPUT_CAP = 256 * 1024;
+          const append = decoder.decode(bytes, { stream: true });
+          const base =
+            current !== undefined && current.cursor <= r.cursor ? current.text : "";
+          let text = base + append;
+          if (text.length > OUTPUT_CAP) {
+            text = `…${text.slice(text.length - OUTPUT_CAP)}`;
+          }
+          setPager({
+            target: r.target,
+            cursor: r.cursor,
+            text,
+            status,
+          });
+        } else if (r.kind === "stopped") {
+          // The row may already have vanished — one trailing refresh in
+          // `finally` shows the truth, never the request's optimism.
+          refreshQueued = true;
+        } else if (r.kind === "tasks") {
+          if (action.action === "save_tasks") {
+            setSaveNotice(undefined);
+            // A save is a fresh read — the draft is now the saved text
+            // and tracks the next read again.
+            draftTouched = false;
+            setStaleTasks(undefined);
+          }
+          if (
+            draftTouched &&
+            draft() !== r.content &&
+            r.revision !== tasksState()?.revision
+          ) {
+            // A read under a dirty draft lands beside it — `Reload`
+            // adopts the newer text, the pair it replaces is the
+            // draft's own.
+            setStaleTasks({ revision: r.revision, saved: r.content, plan: r.plan });
+            setSaveNotice("the task list changed — Reload uses the newer text");
+          } else {
+            setTasksState({ revision: r.revision, saved: r.content, plan: r.plan });
+            setStaleTasks(undefined);
+            if (!draftTouched) {
+              setDraft(r.content);
+            }
+          }
+        } else if (r.kind === "repositories") {
+          setReposData({ issues: r.issues, prs: r.prs, clones: r.clones });
+        } else if (r.kind === "swarm") {
+          setBoards(r.boards);
         } else {
           setReply(r);
         }
@@ -461,15 +623,228 @@ export default function MayActions(props: MayActionsProps) {
         if (gen !== generation) {
           return;
         }
-        setError(cause instanceof Error ? cause.message : "the action could not run");
+        // A failed request ends event-driven refreshes and drops a
+        // queued one — the next read is the user's, never a timer's.
+        autosBlocked = true;
+        refreshQueued = false;
+        if (cause instanceof ApiProblem && cause.retryAfterMs != null) {
+          retryCooldownUntil = Date.now() + cause.retryAfterMs;
+          setError(
+            `${cause.message} — try again after ${Math.ceil(cause.retryAfterMs / 1000)}s`,
+          );
+        } else {
+          setError(
+            cause instanceof Error ? cause.message : "the action could not run",
+          );
+        }
       })
       .finally(() => {
         if (gen !== generation) {
           return;
         }
         setPending(undefined);
+        // A queued invalidation or a finished stop fires exactly one
+        // trailing refresh — never a queue of them. A dirty draft is
+        // safe: a tasks read lands beside it, never over it.
+        if (refreshQueued) {
+          refreshQueued = false;
+          const which = sectionView("all");
+          if (which !== undefined && Date.now() >= retryCooldownUntil) {
+            void refreshView(which);
+          }
+        }
       });
   };
+
+  /** The action a work view refreshes with. */
+  function viewAction(which: "jobs" | "tasks" | "repos" | "swarm"): MayAction {
+    switch (which) {
+      case "jobs":
+        return { action: "background" };
+      case "tasks":
+        return { action: "tasks" };
+      case "repos":
+        return { action: "repositories" };
+      case "swarm":
+        return { action: "swarm" };
+    }
+  }
+
+  /** One work view's refresh — the panel's only automatic read. */
+  function refreshView(which: "jobs" | "tasks" | "repos" | "swarm") {
+    return run("Refresh", viewAction(which));
+  }
+
+  /** Opens a work view with its first read. */
+  function openWork(which: "jobs" | "tasks" | "repos" | "swarm") {
+    setConfirming(undefined);
+    setPager(undefined);
+    decoder = undefined;
+    setView(which);
+    setWorkOpen(true);
+    autosBlocked = false;
+    if (which === "tasks") {
+      setStaleTasks(undefined);
+      setSaveNotice(undefined);
+    }
+    void refreshView(which);
+  }
+
+  /** A job or stage output read from the start. */
+  function readOutput(target: MayOutputTarget) {
+    decoder = new TextDecoder("utf-8");
+    setPager(undefined);
+    setView("output");
+    run("Read output", { action: "read_output", target, cursor: 0 });
+  }
+
+  /** The next chunk of the open read. */
+  function readMore() {
+    const current = pager();
+    if (current === undefined) {
+      return;
+    }
+    run("Read output", {
+      action: "read_output",
+      target: current.target,
+      cursor: current.cursor,
+    });
+  }
+
+  /** Arms a job's stop — the second click on the same row fires it. */
+  function stopJob(pid: number, identity: string) {
+    const key = `job:${identity}`;
+    if (confirming() !== key) {
+      setConfirming(key);
+      return;
+    }
+    setConfirming(undefined);
+    run("Stop job", { action: "kill_job", target: { pid, identity } });
+  }
+
+  /** Arms a run's cancel — the second click on the same row fires it. */
+  function cancelRun(runId: string, identity: string) {
+    const key = `run:${identity}`;
+    if (confirming() !== key) {
+      setConfirming(key);
+      return;
+    }
+    setConfirming(undefined);
+    run("Cancel run", {
+      action: "cancel_subagent",
+      target: { runId, identity },
+    });
+  }
+
+  /** Saves the draft under the revision it was read at. */
+  function saveDraft() {
+    const state = tasksState();
+    if (state === undefined) {
+      return;
+    }
+    run("Save tasks", {
+      action: "save_tasks",
+      revision: state.revision,
+      content: draft(),
+    });
+  }
+
+  /** The read that waited beside the draft becomes the draft. */
+  function reloadDraft() {
+    const stale = staleTasks();
+    if (stale === undefined) {
+      return;
+    }
+    setTasksState(stale);
+    setStaleTasks(undefined);
+    // The draft is the adopted text — its dirt starts from it.
+    draftTouched = false;
+    setDraft(stale.saved);
+    setSaveNotice(undefined);
+  }
+
+  /** The draft goes back to the saved text. */
+  function discardDraft() {
+    setStaleTasks(undefined);
+    const state = tasksState();
+    if (state === undefined) {
+      return;
+    }
+    draftTouched = false;
+    setDraft(state.saved);
+    setSaveNotice(undefined);
+  }
+
+  /** A `may_work` section → the view it concerns — `all` the open one. */
+  function sectionView(
+    section: MayWorkSection,
+  ): "jobs" | "tasks" | "repos" | "swarm" | undefined {
+    if (section === "all") {
+      const v = view();
+      return v === "output" ? "jobs" : v === "jobs" || v === "tasks" || v === "repos" || v === "swarm" ? v : undefined;
+    }
+    const which =
+      section === "background"
+        ? "jobs"
+        : section === "tasks"
+          ? "tasks"
+          : section === "repositories"
+            ? "repos"
+            : "swarm";
+    // Only the open relevant panel refreshes.
+    return view() === which || (view() === "output" && which === "jobs") ? which : undefined;
+  }
+
+  /** An event invalidation → one refresh of the open relevant panel. */
+  createEffect(
+    on(
+      () => props.workSection,
+      (latest) => {
+        if (latest == null || !workOpen()) {
+          return;
+        }
+        const which = sectionView(latest.section);
+        if (which === undefined) {
+          return;
+        }
+        // A dirty draft holds only the tasks view — jobs, repos and the
+        // board refresh under any draft; a pending request coalesces
+        // the invalidation into one trailing refresh.
+        if (
+          autosBlocked ||
+          (which === "tasks" && dirty()) ||
+          Date.now() < retryCooldownUntil
+        ) {
+          return;
+        }
+        if (pending() !== undefined) {
+          refreshQueued = true;
+          return;
+        }
+        void refreshView(which);
+      },
+    ),
+  );
+
+  /** The machine or the relay returning invalidates the open panel. */
+  let lastUp: boolean | undefined;
+  createEffect(() => {
+    const up = (props.machineUp ?? false) && (props.relayLive ?? true);
+    const was = lastUp;
+    lastUp = up;
+    if (was === false && up && workOpen()) {
+      const which = sectionView("all");
+      if (
+        which !== undefined &&
+        !autosBlocked &&
+        !(which === "tasks" && dirty()) &&
+        pending() === undefined &&
+        Date.now() >= retryCooldownUntil
+      ) {
+        void refreshView(which);
+      }
+    }
+  });
 
   const ask = () => {
     const text = question().trim();
@@ -578,6 +953,23 @@ export default function MayActions(props: MayActionsProps) {
       align="end"
       side="top"
       panelClass={styles.panel}
+      onOpenChange={(open) => {
+        if (!open) {
+          // A dismissal — trigger, outside press or Esc alike — drops
+          // the work surface: in-flight answers die by generation, an
+          // armed confirm disarms, a queued refresh drops, the view
+          // returns to the menu, and no stream event refreshes a
+          // hidden panel.
+          setWorkOpen(false);
+          setView("main");
+          setConfirming(undefined);
+          setPending(undefined);
+          setPager(undefined);
+          decoder = undefined;
+          generation += 1;
+          refreshQueued = false;
+        }
+      }}
       trigger={(attrs) => (
         <button
           id={attrs.id}
@@ -649,6 +1041,38 @@ export default function MayActions(props: MayActionsProps) {
               onClick={openModes}
             >
               Modes
+            </button>
+            <button
+              type="button"
+              class={styles.action}
+              disabled={pending() !== undefined}
+              onClick={() => openWork("jobs")}
+            >
+              Jobs
+            </button>
+            <button
+              type="button"
+              class={styles.action}
+              disabled={pending() !== undefined}
+              onClick={() => openWork("tasks")}
+            >
+              Tasks
+            </button>
+            <button
+              type="button"
+              class={styles.action}
+              disabled={pending() !== undefined}
+              onClick={() => openWork("repos")}
+            >
+              Repos
+            </button>
+            <button
+              type="button"
+              class={styles.action}
+              disabled={pending() !== undefined}
+              onClick={() => openWork("swarm")}
+            >
+              Swarm
             </button>
             <input
               class={styles.input}
@@ -865,6 +1289,133 @@ export default function MayActions(props: MayActionsProps) {
               </section>
             )}
             </Show>
+          </Show>
+          <Show when={view() === "jobs"}>
+            <div class={styles.actions}>
+              <button
+                type="button"
+                class={styles.action}
+                aria-label="Back to May actions"
+                onClick={() => {
+                  setConfirming(undefined);
+                  setView("main");
+                }}
+              >
+                Back
+              </button>
+              <button
+                type="button"
+                class={styles.action}
+                disabled={pending() !== undefined}
+                onClick={() => void refreshView("jobs")}
+              >
+                Refresh
+              </button>
+            </div>
+            <JobsView
+              work={workData()}
+              outputTarget={undefined}
+              confirming={confirming()}
+              pending={pending()}
+              onStopJob={stopJob}
+              onCancelRun={cancelRun}
+              onRead={readOutput}
+            />
+          </Show>
+          <Show when={view() === "output"}>
+            <OutputView
+              pending={pending()}
+              text={pager()?.text ?? ""}
+              status={pager()?.status ?? ""}
+              onMore={readMore}
+              onBack={() => {
+                setPager(undefined);
+                setView("jobs");
+              }}
+            />
+          </Show>
+          <Show when={view() === "tasks"}>
+            <div class={styles.actions}>
+              <button
+                type="button"
+                class={styles.action}
+                aria-label="Back to May actions"
+                onClick={() => setView("main")}
+              >
+                Back
+              </button>
+              <button
+                type="button"
+                class={styles.action}
+                disabled={pending() !== undefined}
+                onClick={() => void refreshView("tasks")}
+              >
+                Refresh
+              </button>
+            </div>
+            <TasksView
+              saved={tasksState()?.saved}
+              plan={tasksState()?.plan}
+              draft={draft()}
+              dirty={dirty()}
+              stale={staleTasks() !== undefined}
+              notice={saveNotice()}
+              pending={pending()}
+              onDraft={(text) => {
+                draftTouched = true;
+                setDraft(text);
+              }}
+              onSave={saveDraft}
+              onReload={reloadDraft}
+              onDiscard={discardDraft}
+            />
+          </Show>
+          <Show when={view() === "repos"}>
+            <div class={styles.actions}>
+              <button
+                type="button"
+                class={styles.action}
+                aria-label="Back to May actions"
+                onClick={() => setView("main")}
+              >
+                Back
+              </button>
+              <button
+                type="button"
+                class={styles.action}
+                disabled={pending() !== undefined}
+                onClick={() => void refreshView("repos")}
+              >
+                Refresh
+              </button>
+            </div>
+            <RepositoriesView
+              pending={pending()}
+              issues={reposData()?.issues}
+              prs={reposData()?.prs}
+              clones={reposData()?.clones}
+            />
+          </Show>
+          <Show when={view() === "swarm"}>
+            <div class={styles.actions}>
+              <button
+                type="button"
+                class={styles.action}
+                aria-label="Back to May actions"
+                onClick={() => setView("main")}
+              >
+                Back
+              </button>
+              <button
+                type="button"
+                class={styles.action}
+                disabled={pending() !== undefined}
+                onClick={() => void refreshView("swarm")}
+              >
+                Refresh
+              </button>
+            </div>
+            <SwarmView pending={pending()} boards={boards()} />
           </Show>
           <Show when={pending() !== undefined}>
             <p class={styles.meta} aria-live="polite">

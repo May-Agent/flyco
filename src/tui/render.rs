@@ -756,6 +756,9 @@ fn draw_overlay(frame: &mut Frame<'_>, root: Rect, overlay: &Overlay, may: bool,
         Overlay::May(overlay) => {
             crate::tui::may::draw(frame, root, overlay, SPINNER[tick % SPINNER.len()]);
         }
+        Overlay::MayWork(overlay) => {
+            crate::tui::may_work::draw(frame, root, overlay, SPINNER[tick % SPINNER.len()]);
+        }
     }
 }
 

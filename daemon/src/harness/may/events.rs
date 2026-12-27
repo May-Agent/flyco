@@ -6,7 +6,7 @@
 //! a frame that does not parse is a protocol failure, not a guessed-at
 //! default.
 
-use flyco_core::may::{MayExecution, MayModes, MayPlan, MayTruman};
+use flyco_core::may::{MayExecution, MayModes, MayPlan, MayTruman, MayWorkSection};
 use flyco_core::{ContextCost, ContextUsage, ContextWindow, HarnessEvent, UsageReport};
 
 use super::MayError;
@@ -289,9 +289,51 @@ pub enum Frame {
         /// The daemon's outcome word.
         outcome: String,
     },
-    /// A kind the driver does not consume (`job.*`, `artifact.*`,
+    /// A work-surface change — deduplicated by the driver against the
+    /// stable marker each row carries (`key`/`marker`; a `None` marker
+    /// is a removal, a `None` key is never deduplicated).
+    Work(WorkEvent),
+    /// A kind the driver does not consume (`artifact.*`,
     /// `session_agent`, heartbeats).
     Ignored,
+}
+
+/// Which sections of the work surface one frame dirtied.
+pub mod sections {
+    /// Jobs, subagents or pipelines.
+    pub const BACKGROUND: u8 = 1;
+    /// The task list.
+    pub const TASKS: u8 = 2;
+    /// Issues, pull requests or clones.
+    pub const REPOSITORIES: u8 = 4;
+    /// The swarm board.
+    pub const SWARM: u8 = 8;
+}
+
+/// One work-surface event: the sections it dirties and, for a row the
+/// stream dedupes, the stable key and the marker its change is seen by.
+#[derive(Debug)]
+pub struct WorkEvent {
+    /// Section bits (`sections::*`) this frame turns on.
+    pub bits: u8,
+    /// The row key — `job:{pid}`, `run:{id}`, `pipeline:{launch}`,
+    /// `issue:{number}`, `prs` — when the frame names a deduped row.
+    pub key: Option<String>,
+    /// The marker the row's change is seen by — `None` is a removal.
+    pub marker: Option<String>,
+}
+
+/// The section a dirty mask resolves to — one bit is its section,
+/// several is `All`.
+#[must_use]
+pub const fn work_section(bits: u8) -> MayWorkSection {
+    match bits {
+        sections::BACKGROUND => MayWorkSection::Background,
+        sections::TASKS => MayWorkSection::Tasks,
+        sections::REPOSITORIES => MayWorkSection::Repositories,
+        sections::SWARM => MayWorkSection::Swarm,
+        _ => MayWorkSection::All,
+    }
 }
 
 /// Reads one [`Event`](super::client::Event) into what the driver does
@@ -360,11 +402,20 @@ pub fn translate(session: &str, event: &Event) -> Result<Frame, MayError> {
             }
         }
         "reset" => Ok(Frame::Reset),
+        "job.upserted" | "job.removed" | "subagent.upserted" | "subagent.removed"
+        | "pipeline.upserted" | "pipeline.removed" => translate_work(session, event),
+        "issue.upserted" | "issue.removed" | "prs.changed" => {
+            translate_repositories(session, event)
+        }
         _ => Ok(Frame::Ignored),
     }
 }
 
 /// One `session_turn` frame → its [`HarnessEvent`].
+#[expect(
+    clippy::too_many_lines,
+    reason = "the turn frame's whole table in one place"
+)]
 fn translate_turn(session: &str, event: &Event) -> Result<Frame, MayError> {
     let frame: TurnFrame = parse(&event.data, "session_turn")?;
     if frame.session_id != session {
@@ -461,9 +512,164 @@ fn translate_turn(session: &str, event: &Event) -> Result<Frame, MayError> {
                 outcome: end.outcome,
             });
         }
+        "todo_update" => {
+            // The task list moved — and the issues it links may have.
+            return Ok(Frame::Work(WorkEvent {
+                bits: sections::TASKS | sections::REPOSITORIES,
+                key: None,
+                marker: None,
+            }));
+        }
         _ => return Ok(Frame::Ignored),
     };
     Ok(Frame::Event(event))
+}
+
+/// A `*.upserted`/`*removed` frame for jobs, subagents and pipelines —
+/// each names its session and carries the row; the dedup marker holds
+/// only the fields that make the row meaningfully different (pid and
+/// execution key plus its state — never elapsed, tokens or output).
+fn translate_work(session: &str, event: &Event) -> Result<Frame, MayError> {
+    /// Every work frame is `sessionId`-scoped.
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Scoped {
+        session_id: String,
+    }
+    let data: serde_json::Value = parse(&event.data, "a work frame")?;
+    let scoped: Scoped = serde_json::from_value(data.clone()).map_err(|_| {
+        MayError::Protocol(format!(
+            "a `{}` frame did not carry its session",
+            event.kind
+        ))
+    })?;
+    if scoped.session_id != session {
+        return Err(MayError::Protocol(format!(
+            "a `{}` frame named another session",
+            event.kind
+        )));
+    }
+    let (key, marker) = match event.kind.as_str() {
+        "job.upserted" => {
+            let job: super::work::WireJob = parse_field(&data, "job", "job.upserted")?;
+            let marker = serde_json::to_string(&serde_json::json!([
+                job.pid,
+                job.execution_key,
+                serde_json::to_value(&job.status).unwrap_or(serde_json::Value::Null),
+            ]))
+            .expect("the marker serializes");
+            (format!("job:{}", job.pid), Some(marker))
+        }
+        "job.removed" => (
+            format!("job:{}", parse_field::<u32>(&data, "pid", "job.removed")?),
+            None,
+        ),
+        "subagent.upserted" => {
+            let run: super::work::WireSubagentRun =
+                parse_field(&data, "subagent", "subagent.upserted")?;
+            let marker =
+                serde_json::to_string(&serde_json::json!([run.run_id.to_string(), run.agent,]))
+                    .expect("the marker serializes");
+            (format!("run:{}", run.run_id), Some(marker))
+        }
+        "subagent.removed" => (
+            format!(
+                "run:{}",
+                parse_field::<u64>(&data, "runId", "subagent.removed")?
+            ),
+            None,
+        ),
+        "pipeline.upserted" => {
+            let pipeline: super::work::WirePipeline =
+                parse_field(&data, "pipeline", "pipeline.upserted")?;
+            let states: Vec<serde_json::Value> = pipeline
+                .stages
+                .iter()
+                .map(|stage| serde_json::json!([stage.step, stage.status.state_value()]))
+                .collect();
+            let marker = serde_json::to_string(&serde_json::json!([
+                pipeline.launch_id.to_string(),
+                pipeline.active_step,
+                states,
+            ]))
+            .expect("the marker serializes");
+            (format!("pipeline:{}", pipeline.launch_id), Some(marker))
+        }
+        "pipeline.removed" => (
+            format!(
+                "pipeline:{}",
+                parse_field::<u64>(&data, "launchId", "pipeline.removed")?
+            ),
+            None,
+        ),
+        _ => unreachable!("translate_work dispatches only work kinds"),
+    };
+    Ok(Frame::Work(WorkEvent {
+        bits: sections::BACKGROUND,
+        key: Some(key),
+        marker,
+    }))
+}
+
+/// An `issue.*`/`prs.changed` frame — the repositories section. Issues
+/// dedupe per number on `(title, closed)`; the PR list dedupes on its
+/// whole serialized shape.
+fn translate_repositories(session: &str, event: &Event) -> Result<Frame, MayError> {
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Scoped {
+        session_id: String,
+    }
+    let data: serde_json::Value = parse(&event.data, "a repositories frame")?;
+    let scoped: Scoped = serde_json::from_value(data.clone()).map_err(|_| {
+        MayError::Protocol(format!(
+            "a `{}` frame did not carry its session",
+            event.kind
+        ))
+    })?;
+    if scoped.session_id != session {
+        return Err(MayError::Protocol(format!(
+            "a `{}` frame named another session",
+            event.kind
+        )));
+    }
+    let (key, marker) = match event.kind.as_str() {
+        "issue.upserted" => {
+            let issue: super::work::WireIssue = parse_field(&data, "issue", "issue.upserted")?;
+            let marker = serde_json::to_string(&serde_json::json!([issue.title, issue.closed,]))
+                .expect("the marker serializes");
+            (format!("issue:{}", issue.number), Some(marker))
+        }
+        "issue.removed" => (
+            format!(
+                "issue:{}",
+                parse_field::<i64>(&data, "key", "issue.removed")?
+            ),
+            None,
+        ),
+        "prs.changed" => ("prs".to_owned(), Some(event.data.clone())),
+        _ => unreachable!("translate_repositories dispatches only issue and prs kinds"),
+    };
+    Ok(Frame::Work(WorkEvent {
+        bits: sections::REPOSITORIES,
+        key: Some(key),
+        marker,
+    }))
+}
+
+/// `data[field]` parsed — a work frame missing its row is a protocol
+/// failure.
+fn parse_field<T: serde::de::DeserializeOwned>(
+    data: &serde_json::Value,
+    field: &str,
+    what: &str,
+) -> Result<T, MayError> {
+    serde_json::from_value(
+        data.get(field)
+            .ok_or_else(|| MayError::Protocol(format!("a `{what}` frame had no `{field}`")))?
+            .clone(),
+    )
+    .map_err(|_| MayError::Protocol(format!("a `{what}` frame's `{field}` did not parse")))
 }
 
 /// A `/context-report` answer as the wire's [`ContextUsage`] — what

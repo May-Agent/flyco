@@ -62,6 +62,14 @@ pub enum SlashCommand {
     Yolo,
     /// The May session's current modes.
     Modes,
+    /// May background jobs, runs and pipelines (`/jobs`).
+    Jobs,
+    /// The May session's task list (`/tasks`).
+    Tasks,
+    /// The May session's repositories (`/repos`).
+    Repositories,
+    /// The swarm board the May session is a member of (`/swarm`).
+    Swarm,
     /// Print detailed session, machine, budget, and swarm status.
     Status,
     /// Detach from the current session back to the lobby.
@@ -87,7 +95,7 @@ pub struct CommandSpec {
 
 impl SlashCommand {
     /// Ordered table of all TUI slash commands.
-    pub const ALL: [Self; 32] = [
+    pub const ALL: [Self; 36] = [
         Self::Sessions,
         Self::Resume,
         Self::Model,
@@ -116,6 +124,10 @@ impl SlashCommand {
         Self::Memory,
         Self::Yolo,
         Self::Modes,
+        Self::Jobs,
+        Self::Tasks,
+        Self::Repositories,
+        Self::Swarm,
         Self::Status,
         Self::Detach,
         Self::Help,
@@ -154,6 +166,10 @@ impl SlashCommand {
             Self::Memory => ("/memory", "off", "Turn memory off"),
             Self::Yolo => ("/yolo", "[off]", "Unattended approvals"),
             Self::Modes => ("/modes", "", "Current modes"),
+            Self::Jobs => ("/jobs", "", "Background jobs & pipelines"),
+            Self::Tasks => ("/tasks", "", "Task list"),
+            Self::Repositories => ("/repos", "", "Issues, PRs & clones"),
+            Self::Swarm => ("/swarm", "", "Swarm board"),
             Self::Status => ("/status", "", "Session & swarm status"),
             Self::Detach => ("/detach", "", "Detach to lobby"),
             Self::Help => ("/help", "", "Commands & keybindings"),
@@ -197,6 +213,10 @@ impl SlashCommand {
                 | Self::Memory
                 | Self::Yolo
                 | Self::Modes
+                | Self::Jobs
+                | Self::Tasks
+                | Self::Repositories
+                | Self::Swarm
         )
     }
 
@@ -333,6 +353,32 @@ mod tests {
         for name in ["/btw", "/progress", "/recap", "/usage"] {
             let matches = SlashCommand::filter(name);
             assert_eq!(matches[0].command.name(), name, "{name} filters to itself");
+        }
+    }
+
+    #[test]
+    fn the_work_verbs_parse_and_gate_may_only() {
+        for (name, command) in [
+            ("/jobs", SlashCommand::Jobs),
+            ("/tasks", SlashCommand::Tasks),
+            ("/repos", SlashCommand::Repositories),
+            ("/swarm", SlashCommand::Swarm),
+        ] {
+            assert_eq!(parse_slash(name), Some((command, "")), "{name} parses");
+            assert!(command.may_only(), "{name} is May-only");
+            // On a non-May palette they are not offered at all.
+            assert!(
+                SlashCommand::filter_for(name, false)
+                    .iter()
+                    .all(|spec| spec.command != command),
+                "{name} is filtered out for other harnesses"
+            );
+            // On a May palette the verb filters to itself.
+            let may = SlashCommand::ALL
+                .iter()
+                .filter(|command| command.may_only())
+                .any(|known| *known == command);
+            assert!(may, "{name} is in the May set");
         }
     }
 }

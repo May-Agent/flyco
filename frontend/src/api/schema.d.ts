@@ -5070,6 +5070,14 @@ export interface components {
             state: components["schemas"]["MayModes"];
             /** @enum {string} */
             type: "may_modes";
+        } | {
+            /**
+             * @description Which section moved (`all` on a reconnect — any panel may be
+             *     stale).
+             */
+            section: components["schemas"]["MayWorkSection"];
+            /** @enum {string} */
+            type: "may_work_changed";
         };
         /** @description One row of the per-harness feature matrix. */
         HarnessFeature: {
@@ -5864,6 +5872,77 @@ export interface components {
             action: "set_yolo";
             /** @description Whether they run. */
             enabled: boolean;
+        } | {
+            /** @enum {string} */
+            action: "background";
+        } | {
+            /** @enum {string} */
+            action: "read_output";
+            /**
+             * Format: int64
+             * @description The cursor the previous read returned; `0` reads from the
+             *     start.
+             */
+            cursor: number;
+            /** @description The job or stage to read. */
+            target: components["schemas"]["MayOutputTarget"];
+        } | {
+            /** @enum {string} */
+            action: "kill_job";
+            /** @description The job as it was listed. */
+            target: components["schemas"]["MayJobTarget"];
+        } | {
+            /** @enum {string} */
+            action: "cancel_subagent";
+            /** @description The run as it was listed. */
+            target: components["schemas"]["MayRunTarget"];
+        } | {
+            /** @enum {string} */
+            action: "tasks";
+        } | {
+            /** @enum {string} */
+            action: "save_tasks";
+            /** @description The new task list, verbatim — never trimmed or normalized. */
+            content: string;
+            /** @description The revision the client based its edit on. */
+            revision: string;
+        } | {
+            /** @enum {string} */
+            action: "repositories";
+        } | {
+            /** @enum {string} */
+            action: "swarm";
+        };
+        /** @description A session's live background work — jobs, subagent runs and pipelines. */
+        MayBackground: {
+            /** @description Terminal jobs. */
+            jobs: components["schemas"]["MayJob"][];
+            /** @description Running and retained pipelines. */
+            pipelines: components["schemas"]["MayPipeline"][];
+            /** @description Subagent runs in flight. */
+            subagents: components["schemas"]["MaySubagent"][];
+        };
+        /**
+         * @description The swarm board the session is a member of, with its recent
+         *     messages — a session belongs to one board, so the list is short.
+         */
+        MayBoard: {
+            /**
+             * Format: int64
+             * @description The board epoch the read was answered under.
+             */
+            epoch: number;
+            /**
+             * Format: int64
+             * @description The highest message sequence on it.
+             */
+            max_seq: number;
+            /** @description The board's members on this machine. */
+            members: components["schemas"]["MaySwarmMember"][];
+            /** @description Recent messages, newest last. */
+            messages: components["schemas"]["MaySwarmMessage"][];
+            /** @description The board's key — its worktree group. */
+            name: string;
         };
         /** @description One recorded cache miss. */
         MayCacheMiss: {
@@ -5901,6 +5980,20 @@ export interface components {
          */
         MayCacheMissCause: "tools_changed" | "compaction" | "expired" | "agent_rebuilt" | "prefix_changed" | "model_switched" | "provider_dropped";
         /**
+         * @description A repository clone in the session's registry — its `source` is the
+         *     remote with credentials stripped (userinfo, query and fragment are
+         *     never carried); a source that cannot be represented safely is
+         *     withheld rather than exposed.
+         */
+        MayClone: {
+            /** @description Whether it is local to the machine rather than remote-tracked. */
+            local: boolean;
+            /** @description Where it sits on the session's machine. */
+            path: string;
+            /** @description Where the clone came from, sanitized. */
+            source: string;
+        };
+        /**
          * @description A session's execution mode — May's own `ExecutionMode`, serialized the
          *     same way (`{"mode": "fusion", "sidekickModel": "…"}`).
          */
@@ -5921,6 +6014,78 @@ export interface components {
              *     always pick up, and the schema must say what the wire says.
              */
             sidekickModel: string;
+        };
+        /** @description An issue the session's tasks link, as its issue store knows it. */
+        MayIssue: {
+            /** @description Whether it is closed. */
+            closed: boolean;
+            /**
+             * Format: int64
+             * @description The issue number.
+             */
+            number: number;
+            /** @description Its title, when the lookup succeeded. */
+            title?: string | null;
+        };
+        /** @description One background terminal job, as the work view lists it. */
+        MayJob: {
+            /**
+             * Format: int64
+             * @description Milliseconds since it started.
+             */
+            elapsed_ms: number;
+            /** @description Its interpreter (`sh`, `python3`, …), as May reports it. */
+            interpreter: string;
+            /** @description The sandbox mode it runs under. */
+            mode: string;
+            /** @description The script it runs. */
+            script: string;
+            /** @description Where it stands. */
+            status: components["schemas"]["MayJobStatus"];
+            /** @description The identity clients read or stop it through. */
+            target: components["schemas"]["MayJobTarget"];
+        };
+        /**
+         * @description A job's lifecycle state — May's own states minus its delivery
+         *     bookkeeping, which is a daemon detail no client shows.
+         */
+        MayJobStatus: {
+            /** @enum {string} */
+            state: "running";
+        } | {
+            /**
+             * Format: int32
+             * @description The process exit code.
+             */
+            exit_code: number;
+            /** @enum {string} */
+            state: "completed";
+        } | {
+            /** @description Why it failed. */
+            error: string;
+            /** @enum {string} */
+            state: "failed";
+        } | {
+            /** @description The cause category (`user`, `timeout`, `memory_runaway`). */
+            cause: string;
+            /** @enum {string} */
+            state: "killed";
+        };
+        /**
+         * @description A job a client may read or stop: the pid plus the identity the daemon
+         *     minted for the row it showed — `SHA-256` hex of the row's immutable
+         *     fields bound to the session and the open that listed it. A target
+         *     minted by another session, another open, or a row that changed since
+         *     never passes, so a stale row can neither be read nor killed.
+         */
+        MayJobTarget: {
+            /** @description The row's bound identity, `SHA-256` hex — opaque to clients. */
+            identity: string;
+            /**
+             * Format: int32
+             * @description The job's process id inside the session's environment.
+             */
+            pid: number;
         };
         /** @description The cache misses of one cause inside a session. */
         MayMissCause: {
@@ -6008,10 +6173,147 @@ export interface components {
             yolo: boolean;
         };
         /**
+         * @description What a `read_output` action reads — one job's stream or one retained
+         *     pipeline stage.
+         */
+        MayOutputTarget: {
+            /** @enum {string} */
+            kind: "job";
+            /** @description The job as the client listed it. */
+            target: components["schemas"]["MayJobTarget"];
+        } | {
+            /**
+             * @description The open that listed the pipeline — a stage read under
+             *     another open is stale and refused.
+             */
+            instance: string;
+            /** @enum {string} */
+            kind: "stage";
+            /**
+             * @description The launch generation key that disambiguates PID reuse —
+             *     decimal text, `u64` upstream.
+             */
+            launch_id: string;
+            /**
+             * Format: int32
+             * @description The pipeline's process id.
+             */
+            pid: number;
+            /**
+             * Format: int32
+             * @description The `0`-indexed stage within the pipeline.
+             */
+            step: number;
+        };
+        /** @description A running or retained multi-stage shell pipeline. */
+        MayPipeline: {
+            /**
+             * Format: int32
+             * @description The earliest stage still pending or running, `0`-indexed.
+             */
+            active_step?: number | null;
+            /**
+             * Format: int64
+             * @description Milliseconds elapsed while it ran.
+             */
+            elapsed_ms: number;
+            /** @description When retained stages expire (RFC 3339), while they do. */
+            expires_at?: string | null;
+            /** @description The open that listed it — stage targets bind to it. */
+            instance: string;
+            /** @description The launch generation key — decimal text, `u64` upstream. */
+            launch_id: string;
+            /**
+             * Format: int32
+             * @description The pipeline's process id.
+             */
+            pid: number;
+            /** @description The script, when the daemon knows it. */
+            script: string;
+            /** @description Ordered stages. */
+            stages: components["schemas"]["MayPipelineStage"][];
+            /** @description Overall job status. */
+            status: components["schemas"]["MayJobStatus"];
+        };
+        /** @description One stage of a pipeline. */
+        MayPipelineStage: {
+            /**
+             * Format: int64
+             * @description Output bytes buffered for it.
+             */
+            bytes: number;
+            /** @description The stage's command text. */
+            command: string;
+            /**
+             * Format: int64
+             * @description Its own active duration once exited, milliseconds.
+             */
+            duration_ms?: number | null;
+            /**
+             * Format: int64
+             * @description Newlines in its output.
+             */
+            lines: number;
+            /** @description Whether its output is readable (live or retained). */
+            retained: boolean;
+            /** @description Its lifecycle state. */
+            status: components["schemas"]["MayStageStatus"];
+            /**
+             * Format: int32
+             * @description `0`-indexed position in the pipeline.
+             */
+            step: number;
+        };
+        /**
          * @description A session's planning workflow — orthogonal to its execution mode.
          * @enum {string}
          */
         MayPlan: "disabled" | "draft" | "approved";
+        /** @description A pull request the session touched. */
+        MayPr: {
+            /** @description The backend hosting it (`github`, …). */
+            backend: string;
+            checks?: null | components["schemas"]["MayPrChecks"];
+            /**
+             * Format: int64
+             * @description The PR number.
+             */
+            number: number;
+            /** @description The repository key it lives under. */
+            repo: string;
+            /** @description Its state (`open`, `merged`, `closed`, …) as May names it. */
+            state: string;
+            /** @description Its title. */
+            title: string;
+            transition?: null | components["schemas"]["MayPrTransition"];
+        };
+        /** @description The check rollup a pull request's poller last read. */
+        MayPrChecks: {
+            /**
+             * Format: int32
+             * @description Checks that failed.
+             */
+            failed: number;
+            /**
+             * Format: int32
+             * @description Checks that passed.
+             */
+            passed: number;
+            /**
+             * Format: int32
+             * @description Checks still running.
+             */
+            pending: number;
+        };
+        /** @description The newest transition on a pull request. */
+        MayPrTransition: {
+            /** @description Who caused it. */
+            actor: string;
+            /** @description What changed — May's own transition kind. */
+            kind: string;
+            /** @description When (RFC 3339). */
+            time: string;
+        };
         /**
          * @description The answer to a [`MayAction`].
          *
@@ -6099,6 +6401,64 @@ export interface components {
             state: components["schemas"]["MayModes"];
         } | {
             /** @enum {string} */
+            kind: "background";
+            /** @description Jobs, subagents and pipelines as they stand. */
+            work: components["schemas"]["MayBackground"];
+        } | {
+            /**
+             * @description The bytes since the previous cursor, base64 — output need not
+             *     be UTF-8.
+             */
+            bytes: string;
+            /**
+             * Format: int64
+             * @description The cursor the next read continues from.
+             */
+            cursor: number;
+            /** @enum {string} */
+            kind: "output";
+            stage_status?: null | components["schemas"]["MayStageStatus"];
+            /** @description The job's state at the read. */
+            status: components["schemas"]["MayJobStatus"];
+            /** @description What was read, exactly as asked. */
+            target: components["schemas"]["MayOutputTarget"];
+            /**
+             * Format: int64
+             * @description Total bytes buffered for the read stream, when a stage was
+             *     read.
+             */
+            total_bytes?: number | null;
+        } | {
+            /** @enum {string} */
+            kind: "stopped";
+        } | {
+            /** @description The task list, verbatim. */
+            content: string;
+            /** @enum {string} */
+            kind: "tasks";
+            /**
+             * @description The plan state in effect — the field a save's PUT also
+             *     carries, so it is never clobbered by a stale read.
+             */
+            plan: components["schemas"]["MayPlan"];
+            /** @description The revision a save must name — changes on every write. */
+            revision: string;
+        } | {
+            /** @description Clones in the session's registry. */
+            clones: components["schemas"]["MayClone"][];
+            /** @description Issues the tasks link. */
+            issues: components["schemas"]["MayIssue"][];
+            /** @enum {string} */
+            kind: "repositories";
+            /** @description Pull requests the session touched. */
+            prs: components["schemas"]["MayPr"][];
+        } | {
+            /** @description Boards the session is a member of. */
+            boards: components["schemas"]["MayBoard"][];
+            /** @enum {string} */
+            kind: "swarm";
+        } | {
+            /** @enum {string} */
             kind: "refused";
             /** @description Why it was refused. */
             message: string;
@@ -6148,6 +6508,88 @@ export interface components {
             requests: number;
             /** @description The role label. */
             role: string;
+        };
+        /**
+         * @description A subagent run a client may cancel: the run's id as decimal text —
+         *     a `u64` would round through JavaScript — plus its bound identity.
+         */
+        MayRunTarget: {
+            /** @description The row's bound identity, `SHA-256` hex — opaque to clients. */
+            identity: string;
+            /** @description The run id within the session, decimal. */
+            runId: string;
+        };
+        /** @description One pipeline stage's execution state. */
+        MayStageStatus: {
+            /** @enum {string} */
+            state: "pending";
+        } | {
+            /** @enum {string} */
+            state: "running";
+        } | {
+            /**
+             * Format: int32
+             * @description The stage's exit code.
+             */
+            exit_code: number;
+            /** @enum {string} */
+            state: "exited";
+        };
+        /** @description One subagent run in flight. */
+        MaySubagent: {
+            /** @description The subagent's name or file. */
+            agent: string;
+            /**
+             * Format: int64
+             * @description Completion tokens so far.
+             */
+            completion_tokens: number;
+            /**
+             * Format: int64
+             * @description Milliseconds since it started.
+             */
+            elapsed_ms: number;
+            /** @description The prompt it was given. */
+            prompt: string;
+            /**
+             * Format: int64
+             * @description Prompt tokens so far.
+             */
+            prompt_tokens: number;
+            /**
+             * Format: int64
+             * @description Model responses so far.
+             */
+            requests: number;
+            /** @description The identity clients cancel it through. */
+            target: components["schemas"]["MayRunTarget"];
+        };
+        /** @description One member of a swarm board. */
+        MaySwarmMember: {
+            /** @description `running` or `idle`. */
+            activity: string;
+            /** @description Its board address. */
+            address: string;
+            /** @description The member's display name. */
+            name: string;
+            /** @description The roots it works under. */
+            roots: string[];
+        };
+        /** @description One recent board message. */
+        MaySwarmMessage: {
+            /** @description Its text. */
+            body: string;
+            /** @description The message kind (`post`, `lifecycle`, `pr`). */
+            kind: string;
+            /** @description Who sent it. */
+            sender: string;
+            /**
+             * Format: int64
+             * @description Its sequence on the board.
+             */
+            seq: number;
+            /** @description When it was posted (RFC 3339). */
+            time: string;
         };
         /**
          * @description The Truman simulator's configuration — `model` is `flyco::<id>`
@@ -6224,6 +6666,13 @@ export interface components {
              */
             user_wait_ms: number;
         };
+        /**
+         * @description Which part of a session's work surface changed — the payload of
+         *     [`crate::harness::HarnessEvent::MayWorkChanged`]. `All` is the
+         *     reconnect sweep: any panel may be stale.
+         * @enum {string}
+         */
+        MayWorkSection: "background" | "tasks" | "repositories" | "swarm" | "all";
         /** @description One page of `GET /v1/catalog/mcp-servers`. */
         McpCatalogPage: {
             /** @description Cursor for the next page, absent on the last. */
@@ -13037,6 +13486,46 @@ export interface operations {
                     action: "set_yolo";
                     /** @description Whether they run. */
                     enabled: boolean;
+                } | {
+                    /** @enum {string} */
+                    action: "background";
+                } | {
+                    /** @enum {string} */
+                    action: "read_output";
+                    /**
+                     * Format: int64
+                     * @description The cursor the previous read returned; `0` reads from the
+                     *     start.
+                     */
+                    cursor: number;
+                    /** @description The job or stage to read. */
+                    target: components["schemas"]["MayOutputTarget"];
+                } | {
+                    /** @enum {string} */
+                    action: "kill_job";
+                    /** @description The job as it was listed. */
+                    target: components["schemas"]["MayJobTarget"];
+                } | {
+                    /** @enum {string} */
+                    action: "cancel_subagent";
+                    /** @description The run as it was listed. */
+                    target: components["schemas"]["MayRunTarget"];
+                } | {
+                    /** @enum {string} */
+                    action: "tasks";
+                } | {
+                    /** @enum {string} */
+                    action: "save_tasks";
+                    /** @description The new task list, verbatim — never trimmed or normalized. */
+                    content: string;
+                    /** @description The revision the client based its edit on. */
+                    revision: string;
+                } | {
+                    /** @enum {string} */
+                    action: "repositories";
+                } | {
+                    /** @enum {string} */
+                    action: "swarm";
                 };
             };
         };
@@ -13125,6 +13614,64 @@ export interface operations {
                         kind: "modes";
                         /** @description The modes in effect. */
                         state: components["schemas"]["MayModes"];
+                    } | {
+                        /** @enum {string} */
+                        kind: "background";
+                        /** @description Jobs, subagents and pipelines as they stand. */
+                        work: components["schemas"]["MayBackground"];
+                    } | {
+                        /**
+                         * @description The bytes since the previous cursor, base64 — output need not
+                         *     be UTF-8.
+                         */
+                        bytes: string;
+                        /**
+                         * Format: int64
+                         * @description The cursor the next read continues from.
+                         */
+                        cursor: number;
+                        /** @enum {string} */
+                        kind: "output";
+                        stage_status?: null | components["schemas"]["MayStageStatus"];
+                        /** @description The job's state at the read. */
+                        status: components["schemas"]["MayJobStatus"];
+                        /** @description What was read, exactly as asked. */
+                        target: components["schemas"]["MayOutputTarget"];
+                        /**
+                         * Format: int64
+                         * @description Total bytes buffered for the read stream, when a stage was
+                         *     read.
+                         */
+                        total_bytes?: number | null;
+                    } | {
+                        /** @enum {string} */
+                        kind: "stopped";
+                    } | {
+                        /** @description The task list, verbatim. */
+                        content: string;
+                        /** @enum {string} */
+                        kind: "tasks";
+                        /**
+                         * @description The plan state in effect — the field a save's PUT also
+                         *     carries, so it is never clobbered by a stale read.
+                         */
+                        plan: components["schemas"]["MayPlan"];
+                        /** @description The revision a save must name — changes on every write. */
+                        revision: string;
+                    } | {
+                        /** @description Clones in the session's registry. */
+                        clones: components["schemas"]["MayClone"][];
+                        /** @description Issues the tasks link. */
+                        issues: components["schemas"]["MayIssue"][];
+                        /** @enum {string} */
+                        kind: "repositories";
+                        /** @description Pull requests the session touched. */
+                        prs: components["schemas"]["MayPr"][];
+                    } | {
+                        /** @description Boards the session is a member of. */
+                        boards: components["schemas"]["MayBoard"][];
+                        /** @enum {string} */
+                        kind: "swarm";
                     } | {
                         /** @enum {string} */
                         kind: "refused";

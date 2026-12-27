@@ -1048,6 +1048,18 @@ pub enum HarnessEvent {
         /// The modes now in effect.
         state: crate::may::MayModes,
     },
+    /// Part of a May session's work surface changed — its background
+    /// jobs, task list, repositories or swarm board.
+    ///
+    /// Payload-free by design: the shared event stream fans this out to
+    /// every attached client, so it names the section that moved and a
+    /// client showing it re-reads through the private action channel.
+    /// Never rendered as transcript text — it carries no words.
+    MayWorkChanged {
+        /// Which section moved (`all` on a reconnect — any panel may be
+        /// stale).
+        section: crate::may::MayWorkSection,
+    },
 }
 
 #[cfg(test)]
@@ -1056,6 +1068,7 @@ mod tests {
         Availability, ContextWindow, Feature, HarnessEvent, HarnessKind, ModelChoice,
         ModelChoiceError, ModelOption, UsageReport, availability, builtin_models, matrix,
     };
+    use crate::may::MayWorkSection;
     use crate::money::Usd;
 
     #[test]
@@ -1311,6 +1324,25 @@ mod tests {
         assert_eq!(json["default_effort"], "medium");
         let back: ModelOption = serde_json::from_value(json).expect("deserialize");
         assert_eq!(back, option);
+    }
+
+    #[test]
+    fn may_work_changed_serializes_its_exact_tag() {
+        // The GUI's hand-typed `wire.ts` union mirrors this spelling —
+        // drift between them drops every work invalidation silently.
+        let json = serde_json::to_value(&HarnessEvent::MayWorkChanged {
+            section: MayWorkSection::Repositories,
+        })
+        .expect("serialize");
+        assert_eq!(json["type"], "may_work_changed");
+        assert_eq!(json["section"], "repositories");
+        let back: HarnessEvent = serde_json::from_value(json).expect("deserialize");
+        assert!(matches!(
+            back,
+            HarnessEvent::MayWorkChanged {
+                section: MayWorkSection::Repositories,
+            }
+        ));
     }
 
     #[test]
