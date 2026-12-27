@@ -46,6 +46,22 @@ pub enum SlashCommand {
     Recap,
     /// May provider usage report — times, tokens, cost.
     Usage,
+    /// Reasoning effort of the May session's model.
+    Effort,
+    /// May plan-mode state (`disabled`, `draft`, `approved`).
+    Plan,
+    /// May orchestrator execution mode (`/orchestrator [off]`).
+    Orchestrator,
+    /// May fusion pairing (`/fusion [model|off]`).
+    Fusion,
+    /// May Truman simulator (`/truman <prompt>|model|effort|off`).
+    Truman,
+    /// Turn May's memory off for the session (`/memory off`).
+    Memory,
+    /// May unattended approvals (`/yolo [off]`).
+    Yolo,
+    /// The May session's current modes.
+    Modes,
     /// Print detailed session, machine, budget, and swarm status.
     Status,
     /// Detach from the current session back to the lobby.
@@ -71,7 +87,7 @@ pub struct CommandSpec {
 
 impl SlashCommand {
     /// Ordered table of all TUI slash commands.
-    pub const ALL: [Self; 24] = [
+    pub const ALL: [Self; 32] = [
         Self::Sessions,
         Self::Resume,
         Self::Model,
@@ -92,6 +108,14 @@ impl SlashCommand {
         Self::Progress,
         Self::Recap,
         Self::Usage,
+        Self::Effort,
+        Self::Plan,
+        Self::Orchestrator,
+        Self::Fusion,
+        Self::Truman,
+        Self::Memory,
+        Self::Yolo,
+        Self::Modes,
         Self::Status,
         Self::Detach,
         Self::Help,
@@ -122,6 +146,14 @@ impl SlashCommand {
             Self::Progress => ("/progress", "", "Work remaining"),
             Self::Recap => ("/recap", "", "Catch-up card"),
             Self::Usage => ("/usage", "", "Provider usage report"),
+            Self::Effort => ("/effort", "[level]", "Reasoning effort"),
+            Self::Plan => ("/plan", "[state]", "Plan-mode state"),
+            Self::Orchestrator => ("/orchestrator", "[off]", "Orchestrator mode"),
+            Self::Fusion => ("/fusion", "[model|off]", "Fusion pairing"),
+            Self::Truman => ("/truman", "<prompt>|model|effort|off", "Truman simulator"),
+            Self::Memory => ("/memory", "off", "Turn memory off"),
+            Self::Yolo => ("/yolo", "[off]", "Unattended approvals"),
+            Self::Modes => ("/modes", "", "Current modes"),
             Self::Status => ("/status", "", "Session & swarm status"),
             Self::Detach => ("/detach", "", "Detach to lobby"),
             Self::Help => ("/help", "", "Commands & keybindings"),
@@ -151,7 +183,21 @@ impl SlashCommand {
     /// the palette and help omit them under any other harness.
     #[must_use]
     pub const fn may_only(self) -> bool {
-        matches!(self, Self::Btw | Self::Progress | Self::Recap | Self::Usage)
+        matches!(
+            self,
+            Self::Btw
+                | Self::Progress
+                | Self::Recap
+                | Self::Usage
+                | Self::Effort
+                | Self::Plan
+                | Self::Orchestrator
+                | Self::Fusion
+                | Self::Truman
+                | Self::Memory
+                | Self::Yolo
+                | Self::Modes
+        )
     }
 
     /// The spec as the harness at hand sees it: May-only verbs and

@@ -1352,6 +1352,45 @@ pub enum ApiError {
     )]
     MayTimeout,
 
+    /// A Fusion or Truman model selector is not in the bound account's
+    /// catalog (`flyco::<id>` of a `ModelProvider::models()` row).
+    #[error(
+        "`{model}` is not a model this session's account may run",
+        status = StatusCode::UNPROCESSABLE_ENTITY
+    )]
+    MayCompanionModel {
+        /// The refused selector.
+        model: String,
+    },
+
+    /// A Truman effort the chosen model does not accept.
+    #[error(
+        "`{effort}` is not an effort `{model}` accepts",
+        status = StatusCode::UNPROCESSABLE_ENTITY
+    )]
+    MayCompanionEffort {
+        /// The refused effort.
+        effort: String,
+        /// The model it was asked on.
+        model: String,
+    },
+
+    /// Enabling unattended approvals — May runs them without asking
+    /// flyco, so the session's Default policy refuses the action.
+    #[error(
+        "This session requires Flyco approval.",
+        status = StatusCode::FORBIDDEN
+    )]
+    MayApprovalRequired,
+
+    /// A Truman premise with no words — disabling is `truman: null`,
+    /// not an empty prompt.
+    #[error(
+        "a Truman premise must be a non-empty prompt",
+        status = StatusCode::UNPROCESSABLE_ENTITY
+    )]
+    MayBlankTrumanPrompt,
+
     /// A pagination cursor was not one this API issued.
     #[error("`{0}` is not a page cursor from this API", status = StatusCode::BAD_REQUEST)]
     InvalidCursor(String),
@@ -1957,6 +1996,10 @@ impl ApiError {
             Self::InvalidMayQuestion => "invalid-may-question",
             Self::MayCommandTooLarge { .. } => "may-command-too-large",
             Self::MayTimeout => "may-timeout",
+            Self::MayCompanionModel { .. } => "may-companion-model",
+            Self::MayCompanionEffort { .. } => "may-companion-effort",
+            Self::MayApprovalRequired => "may-approval-required",
+            Self::MayBlankTrumanPrompt => "invalid-may-command",
             Self::EmptyObservation => "empty-observation",
             Self::InvalidCursor(_) => "invalid-cursor",
             Self::MalformedId(_) => "malformed-id",

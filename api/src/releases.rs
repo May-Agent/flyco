@@ -88,19 +88,22 @@ fn is_valid_sha256(digest: &str) -> bool {
 ///
 /// The probe is the checksum objects rather than the binaries themselves:
 /// each pair is published binary-then-checksum, so a checksum's presence
-/// means its architecture's pair is complete, and `head` answers it from
-/// metadata alone — no daemon is downloaded to ask the question. Both
-/// architectures are required, the same completeness a release itself
-/// promises.
+/// means its pair is complete, and `head` answers it from metadata alone —
+/// no daemon is downloaded to ask the question. All four pairs are
+/// required — flycod *and* May per architecture — the same completeness a
+/// release itself promises: a checksum missing anywhere is a release that
+/// is not ready.
 ///
 /// # Errors
 ///
 /// Returns [`StorageError`] if R2 cannot be read.
 pub async fn daemon_is_published(storage: &Storage) -> Result<bool, StorageError> {
     for architecture in release::BINARIES {
-        let key = format!("{ROOT}/{}", architecture.checksum.storage_key());
-        if storage.head(&key).await?.is_none() {
-            return Ok(false);
+        for object in [architecture.checksum, architecture.may_checksum] {
+            let key = format!("{ROOT}/{}", object.storage_key());
+            if storage.head(&key).await?.is_none() {
+                return Ok(false);
+            }
         }
     }
     Ok(true)
@@ -201,7 +204,56 @@ mod tests {
             )
             .await
             .expect("seed");
+        // Both flycod checksums without the May pair is still a release
+        // that cannot finish: every checksum object is required.
+        assert!(!daemon_is_published(&storage).await.expect("read"));
+
+        storage
+            .put(
+                &key(release::X86_64.may_checksum),
+                b"digest  may-linux-x86_64.xz\n".to_vec(),
+            )
+            .await
+            .expect("seed");
+        storage
+            .put(
+                &key(release::AARCH64.may_checksum),
+                b"digest  may-linux-aarch64.xz\n".to_vec(),
+            )
+            .await
+            .expect("seed");
         assert!(daemon_is_published(&storage).await.expect("read"));
+    }
+
+    /// The May archive rides the same digest route as flycod on both
+    /// architectures: content-addressed by its sha256, nothing else.
+    #[skyzen::test]
+    async fn the_may_archive_is_served_by_digest_on_both_architectures() {
+        let storage = store();
+        let digest = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        for (name, archive) in [
+            ("may-linux-x86_64.xz", release::X86_64.may_archive),
+            ("may-linux-aarch64.xz", release::AARCH64.may_archive),
+        ] {
+            storage
+                .put(
+                    &format!("{ROOT}/{}", archive.versioned_digest_key(digest)),
+                    name.as_bytes().to_vec(),
+                )
+                .await
+                .expect("seed");
+            let hit = super::get_with_digest(&storage, name, Some(digest))
+                .await
+                .expect("read")
+                .expect("present");
+            assert_eq!(hit.body, name.as_bytes());
+        }
+        assert_eq!(
+            super::get_with_digest(&storage, "may-linux-x86_64.xz", Some("../bad"))
+                .await
+                .expect("read"),
+            None
+        );
     }
 
     #[skyzen::test]

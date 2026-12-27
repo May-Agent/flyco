@@ -6,6 +6,7 @@
 //! a frame that does not parse is a protocol failure, not a guessed-at
 //! default.
 
+use flyco_core::may::{MayExecution, MayModes, MayPlan, MayTruman};
 use flyco_core::{ContextCost, ContextUsage, ContextWindow, HarnessEvent, UsageReport};
 
 use super::MayError;
@@ -127,13 +128,32 @@ pub struct RuntimeChanged {
 }
 
 /// The runtime pieces the driver watches — permission, workspace and
-/// ask-user waits.
-#[derive(Debug, Default, serde::Deserialize)]
+/// ask-user waits, and the modes both clients surface.
+#[derive(Debug, Default, Clone, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RuntimeSnapshot {
     /// The session's coarse state — used to pick `steer` over `start`.
     #[serde(default)]
     pub state: String,
+    /// The planning workflow's state.
+    #[serde(default)]
+    pub plan_state: MayPlan,
+    /// The execution mode in effect — required: a runtime that cannot
+    /// report it predates modes and must not read as "fully capable"
+    /// defaults.
+    pub execution_mode: MayExecution,
+    /// The Fusion member actively running a turn, when one is.
+    #[serde(default)]
+    pub fusion_active_agent: Option<String>,
+    /// Whether unattended approvals run.
+    #[serde(default)]
+    pub yolo: bool,
+    /// Whether memory is off for the rest of the session.
+    #[serde(default)]
+    pub memory_off: bool,
+    /// The Truman simulator's configuration, when active.
+    #[serde(default)]
+    pub truman: Option<MayTruman>,
     /// A permission request blocking the session.
     #[serde(default)]
     pub waiting_permission: Option<PermissionWait>,
@@ -143,6 +163,22 @@ pub struct RuntimeSnapshot {
     /// An ask-user question blocking the session.
     #[serde(default)]
     pub waiting_ask_user: Option<AskUserWait>,
+}
+
+impl RuntimeSnapshot {
+    /// The modes this snapshot carries — the state both clients' mode
+    /// controls show.
+    #[must_use]
+    pub fn modes(&self) -> MayModes {
+        MayModes {
+            plan: self.plan_state,
+            execution: self.execution_mode.clone(),
+            truman: self.truman.clone(),
+            memory_off: self.memory_off,
+            yolo: self.yolo,
+            fusion_active_agent: self.fusion_active_agent.clone(),
+        }
+    }
 }
 
 /// A permission request `POST /api/interactions/{id}` answers.
@@ -454,7 +490,17 @@ pub fn context_usage(report: &ContextReport) -> ContextUsage {
             .collect(),
         mcp_tools: Vec::new(),
         memory_files: Vec::new(),
-        agents: Vec::new(),
+        // Fusion companions each carry their own window — surface them
+        // as agent rows so `/context` shows the pair's spend.
+        agents: report
+            .roles
+            .iter()
+            .map(|role| ContextCost {
+                name: role.role.clone(),
+                tokens: role.report.used_tokens as u64,
+                deferred: false,
+            })
+            .collect(),
         skills: Vec::new(),
     }
 }

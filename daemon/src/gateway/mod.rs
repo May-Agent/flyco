@@ -148,12 +148,13 @@ impl Gateway {
         session: SessionId,
         provider: ModelProvider,
         model: ModelChoice,
+        may_models: Option<Vec<flyco_core::harness::ModelOption>>,
     ) -> Result<Self, GatewayError> {
         let upstream = match provider {
             ModelProvider::OpenAi => UPSTREAM_CHATGPT.to_owned(),
             ModelProvider::Xai => UPSTREAM_XAI.to_owned(),
         };
-        Self::listen(api, session, provider, model, upstream).await
+        Self::listen(api, session, provider, model, may_models, upstream).await
     }
 
     /// The constructor [`start`](Self::start) delegates to, with the
@@ -165,9 +166,10 @@ impl Gateway {
         session: SessionId,
         provider: ModelProvider,
         model: ModelChoice,
+        may_models: Option<Vec<flyco_core::harness::ModelOption>>,
         upstream: String,
     ) -> Result<Self, GatewayError> {
-        Self::listen(api, session, provider, model, upstream).await
+        Self::listen(api, session, provider, model, may_models, upstream).await
     }
 
     async fn listen(
@@ -175,6 +177,7 @@ impl Gateway {
         session: SessionId,
         provider: ModelProvider,
         model: ModelChoice,
+        may_models: Option<Vec<flyco_core::harness::ModelOption>>,
         upstream: String,
     ) -> Result<Self, GatewayError> {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
@@ -182,12 +185,21 @@ impl Gateway {
             .map_err(GatewayError::Bind)?;
         let address = listener.local_addr().map_err(GatewayError::Address)?;
         let key = uuid::Uuid::new_v4().to_string();
-        let access = access::Access::new(api, provider, model.model.clone());
+        // A May session's model moves over its life — its grant is
+        // authorized for the provider, like the managed listener's;
+        // every other gateway's grant stays pinned to the one model it
+        // opened with.
+        let access = if may_models.is_some() {
+            access::Access::managed_for(api, provider)
+        } else {
+            access::Access::new(api, provider, model.model.clone())
+        };
         let service = Arc::new(Service::Inference(Core {
             access,
             session,
             provider,
             model,
+            may_models,
             upstream,
             key: key.clone(),
         }));
@@ -264,6 +276,10 @@ struct Core {
     session: SessionId,
     provider: ModelProvider,
     model: ModelChoice,
+    /// The models a May session may run besides `model.model` — the
+    /// bound account's catalog, frozen at launch. `None` on every other
+    /// gateway, where `model.model` is the only model served.
+    may_models: Option<Vec<flyco_core::harness::ModelOption>>,
     upstream: String,
     key: String,
 }
@@ -540,16 +556,86 @@ fn json(bytes: Vec<u8>) -> Response<Body> {
     response
 }
 
-/// `GET /v1/models` — the one model this gateway will ever serve.
+/// `GET /v1/models` — the models this gateway will serve: the fixed one
+/// on an ordinary gateway, the bound account's whole catalog on May's.
 fn models(core: &Core) -> Response<Body> {
+    let ids: Vec<&str> = core.may_models.as_ref().map_or_else(
+        || vec![core.model.model.as_str()],
+        |models| models.iter().map(|option| option.id.as_str()).collect(),
+    );
+    let data: Vec<serde_json::Value> = ids
+        .iter()
+        .map(|id| serde_json::json!({ "id": id, "object": "model" }))
+        .collect();
     json(
         serde_json::json!({
             "object": "list",
-            "data": [{ "id": core.model.model, "object": "model" }],
+            "data": data,
         })
         .to_string()
         .into_bytes(),
     )
+}
+
+/// Whether `model` is one this gateway serves — the fixed model alone,
+/// or any of the bound catalog when the gateway is May's.
+fn check_model(core: &Core, model: &str) -> Result<(), Failure> {
+    let allowed = core.may_models.as_ref().map_or_else(
+        || model == core.model.model,
+        |models| models.iter().any(|option| option.id == model),
+    );
+    if allowed {
+        Ok(())
+    } else {
+        Err(Failure::new(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            format!("unknown model `{model}`"),
+        ))
+    }
+}
+
+/// The `reasoning` member of a request body — only `effort` is read.
+#[derive(serde::Deserialize)]
+struct Reasoning<'a> {
+    /// The effort level asked for.
+    effort: Option<&'a str>,
+}
+
+/// The effort a request's `reasoning` member asks for, checked for a May
+/// gateway: per-request effort is what May sends and the bound catalog
+/// is what it may say. Any other gateway injects the session's effort
+/// centrally and is never asked one.
+fn check_may_effort(
+    core: &Core,
+    fields: &BTreeMap<String, Box<RawValue>>,
+    model: &str,
+) -> Result<(), Failure> {
+    let Some(models) = &core.may_models else {
+        return Ok(());
+    };
+    let effort = fields
+        .get("reasoning")
+        .map(|raw| serde_json::from_str::<Reasoning>(raw.get()))
+        .transpose()
+        .map_err(|_| bad("`reasoning` must be an object"))?
+        .and_then(|reasoning| reasoning.effort);
+    let Some(effort) = effort else {
+        return Ok(());
+    };
+    let offered = models
+        .iter()
+        .find(|option| option.id == model)
+        .expect("the model was checked first");
+    if offered.efforts.iter().any(|level| level == effort) {
+        Ok(())
+    } else {
+        Err(Failure::new(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            format!("`{effort}` is not an effort `{model}` accepts"),
+        ))
+    }
 }
 
 /// An SSE response over upstream bytes that are forwarded verbatim.

@@ -721,6 +721,120 @@ describe("route smoke tests", () => {
     expect(queryByTitle("Model")).toBeNull();
   });
 
+  it("lets a bound May session pick model and effort from its account's catalog", async () => {
+    // A May session bound to an OpenAI account: unlike the other gateways
+    // the model is a live control, but only ever over the bound account's
+    // own catalog — the harness's wider list never leaks in.
+    const session = (model: string, effort?: string) =>
+      json({
+        id: "bound-may",
+        title: "Bound May session",
+        repos: [],
+        harness: "may",
+        model: { model, effort: effort ?? null },
+        model_account_id: "acct-codex",
+        permission_mode: "default",
+        state: "active",
+        machine_origin: "auto",
+        created_at_unix: 0,
+        last_active_unix: 0,
+        budget: { limit: 10_000_000, spent: 0, remaining: 10_000_000, stage: "ok" },
+      });
+    route(
+      (path, method) => method === "GET" && path === "/v1/model-accounts",
+      () =>
+        json([
+          {
+            id: "acct-codex",
+            provider: "openai",
+            label: "@lexo",
+            linked_at_unix: 1_787_000_000,
+            expires_at_unix: 1_787_003_600,
+            harnesses: ["may"],
+            models: [
+              {
+                id: "gpt-5.6-terra",
+                label: "GPT-5.6-Terra",
+                description: "Balanced agentic coding model.",
+                is_default: true,
+                efforts: ["low", "medium", "high", "xhigh", "max", "ultra"],
+                default_effort: "medium",
+              },
+              {
+                id: "gpt-5.6-luna",
+                label: "GPT-5.6-Luna",
+                description: "Fast companion model.",
+                is_default: false,
+                efforts: ["low", "medium", "high", "xhigh", "max"],
+                default_effort: "medium",
+              },
+            ],
+          },
+        ]),
+    );
+    route(
+      (path, method) => method === "GET" && path === "/v1/sessions/bound-may",
+      () => session("gpt-5.6-terra"),
+    );
+    route(
+      (path, method) => method === "PATCH" && path === "/v1/sessions/bound-may",
+      (init) => {
+        const body = JSON.parse(String(init?.body)) as {
+          model: { model: string; effort?: string | null };
+        };
+        return session(body.model.model, body.model.effort ?? undefined);
+      },
+    );
+
+    const { findByRole, getByTitle, findAllByRole } =
+      renderAt("/sessions/bound-may");
+
+    // Bound or not, a May session's model is a control — its account's
+    // identity stays beside it in the same place a readout would be.
+    const chip = await findByRole("button", { name: /GPT-5.6-Terra/ });
+    expect(getByTitle("Model")).toBeInTheDocument();
+    chip.click();
+    (await findByRole("button", { name: "Choose a model" })).click();
+
+    // Exactly the bound catalog: both its models, and nothing foreign.
+    const options = await findAllByRole("option");
+    expect(options.map((option) => option.textContent)).toEqual([
+      expect.stringContaining("GPT-5.6-Terra"),
+      expect.stringContaining("GPT-5.6-Luna"),
+    ]);
+
+    (await findByRole("option", { name: /GPT-5.6-Luna/ })).click();
+    const patches = () =>
+      vi
+        .mocked(fetch)
+        .mock.calls.filter(
+          ([input, init]) =>
+            String(input instanceof Request ? input.url : input).endsWith(
+              "/v1/sessions/bound-may",
+            ) && init?.method === "PATCH",
+        )
+        .map(([, init]) => JSON.parse(String(init?.body)));
+    // The model pick alone is a PATCH — Luna opens on her own default.
+    await vi.waitFor(() => {
+      expect(patches().at(-1)).toEqual({
+        model: { model: "gpt-5.6-luna", effort: "medium" },
+      });
+    });
+
+    // The pick's PATCH must have committed — a move while `saving`
+    // holds is dropped on purpose.
+    await findByRole("button", { name: /GPT-5.6-Luna/ });
+    // Luna's rail, up to her own top rung — the effort rides the same
+    // PATCH the model did.
+    const slider = await findByRole("slider", { name: "Effort" });
+    fireEvent.keyDown(slider, { key: "End" });
+    await vi.waitFor(() => {
+      expect(patches().at(-1)).toEqual({
+        model: { model: "gpt-5.6-luna", effort: "max" },
+      });
+    });
+  });
+
   it("renders /sessions/:id as a header, a transcript and a composer", async () => {
     const { findByRole, findByText, getByLabelText } = renderAt("/sessions/abc-123");
 

@@ -80,13 +80,15 @@ jobs:
           --channel ${{ inputs.channel }}
           ${{ inputs.dry_run && '--dry-run' || '' }}
           ${{ inputs.allow_wire_mismatch && '--allow-wire-mismatch' || '' }}
-      - name: Upload ${{ matrix.arch }} release binary and checksum
+      - name: Upload ${{ matrix.arch }} release binaries and checksums
         uses: actions/upload-artifact@v4
         with:
           name: flycod-${{ matrix.arch }}
           path: |
             target/flycod-release/${{ inputs.channel }}/flycod-linux-${{ matrix.arch }}
             target/flycod-release/${{ inputs.channel }}/flycod-linux-${{ matrix.arch }}.sha256
+            target/flycod-release/${{ inputs.channel }}/may-linux-${{ matrix.arch }}.xz
+            target/flycod-release/${{ inputs.channel }}/may-linux-${{ matrix.arch }}.xz.sha256
           retention-days: 90
           if-no-files-found: error
       - name: Upload ${{ matrix.docker_arch }} image digest
@@ -168,8 +170,12 @@ jobs:
           subject-path: |
             target/flycod-release/${{ inputs.channel }}/flycod-linux-x86_64
             target/flycod-release/${{ inputs.channel }}/flycod-linux-x86_64.sha256
+            target/flycod-release/${{ inputs.channel }}/may-linux-x86_64.xz
+            target/flycod-release/${{ inputs.channel }}/may-linux-x86_64.xz.sha256
             target/flycod-release/${{ inputs.channel }}/flycod-linux-aarch64
             target/flycod-release/${{ inputs.channel }}/flycod-linux-aarch64.sha256
+            target/flycod-release/${{ inputs.channel }}/may-linux-aarch64.xz
+            target/flycod-release/${{ inputs.channel }}/may-linux-aarch64.xz.sha256
             target/flycod-release/${{ inputs.channel }}/flycod.service
             target/flycod-release/${{ inputs.channel }}/flycod-host.service
             target/flycod-release/${{ inputs.channel }}/flycod.sh

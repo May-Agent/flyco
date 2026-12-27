@@ -7,11 +7,57 @@
 # cache reuses the entire apt + Bun + harness-CLI layer whenever only `flycod`
 # Rust code changes. The target-architecture `flycod` binary is copied into a
 # separate layer afterwards and verified natively with `flycod --version`.
+
+# May is built from source at the pinned commit — the publish never trusts a
+# hand-rolled vendor tarball. `--platform linux/<arch>` runs the stage
+# natively on each architecture's runner, and `may-artifact` is what
+# `Invocation::may_build` exports to the publish's staging directory; the
+# final stage below installs the same staged bytes, checksum-verified, so a
+# build cannot drift from what the release uploads.
+FROM ubuntu:24.04 AS may-build
+ARG MAY_COMMIT
+RUN apt-get update \
+    && apt-get install --yes --no-install-recommends \
+       ca-certificates curl git build-essential pkg-config libssl-dev \
+       cmake clang nasm xz-utils unzip \
+    && rm -rf /var/lib/apt/lists/*
+# Rust from the official multiarch image — `/usr/local/cargo` + `rustup`
+# with the toolchain's own env, per the image's own Dockerfile layout.
+ENV CARGO_HOME=/usr/local/cargo \
+    RUSTUP_HOME=/usr/local/rustup \
+    PATH=/usr/local/cargo/bin:/usr/local/bin:/usr/bin:/bin
+COPY --from=rust:1-bookworm /usr/local/cargo /usr/local/cargo
+COPY --from=rust:1-bookworm /usr/local/rustup /usr/local/rustup
+# Bun, installed by the installer's hash-pinned block: May's `ui` feature
+# builds web-ui with it.
+RUN --mount=type=bind,source=flycod.sh,target=/tmp/flycod.sh \
+    sh /tmp/flycod.sh build-tools
+WORKDIR /may
+RUN git init . \
+    && git remote add origin https://github.com/May-Agent/may.git \
+    && git fetch --depth=1 origin "$MAY_COMMIT" \
+    && git checkout --detach FETCH_HEAD \
+    && test "$(git rev-parse HEAD)" = "$MAY_COMMIT"
+RUN cargo build --locked --release --bin may --features ui \
+    && strip target/release/may \
+    && xz -T0 -c target/release/may > "/may-linux-$(uname -m).xz"
+
+FROM scratch AS may-artifact
+COPY --from=may-build /may-linux-*.xz /
+
 FROM ubuntu:24.04
 LABEL org.opencontainers.image.source="https://github.com/May-Agent/flyco"
-RUN --mount=type=bind,source=flycod.sh,target=/tmp/flycod.sh \
-    sh /tmp/flycod.sh image-runtime
 ARG TARGETARCH
+# The May archive the publish staged for this platform is bind-mounted into
+# the runtime install, which checksum-verifies exactly the bytes the
+# release will upload — the image build predates the upload, so it cannot
+# download them.
+RUN --mount=type=bind,source=flycod.sh,target=/tmp/flycod.sh \
+    --mount=type=bind,source=may-bin/${TARGETARCH},target=/tmp/may-bin \
+    sh -c 'may_archive=$(echo /tmp/may-bin/may-linux-*.xz); \
+    FLYCO_MAY_ARCHIVE="$may_archive" \
+    FLYCO_MAY_CHECKSUM="$may_archive.sha256" \
+    sh /tmp/flycod.sh image-runtime'
 COPY --chmod=0755 image-bin/${TARGETARCH}/flycod /usr/local/bin/flycod
 RUN /usr/local/bin/flycod --version
 COPY --chmod=0755 flyco-session /usr/local/bin/flyco-session

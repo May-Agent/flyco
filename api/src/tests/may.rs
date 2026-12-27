@@ -220,3 +220,170 @@ async fn an_unknown_may_action_fails_to_parse(ctx: TestContext, kv: Kv, db: Db) 
         "an action the wire does not name never leaves the route: {status}"
     );
 }
+
+/// A bound May session — its `model_account_id` points at `account`.
+async fn live_bound_may_session(db: &Db, session: SessionId, account: flyco_core::ModelAccountId) {
+    sql!(
+        db,
+        "UPDATE sessions SET harness = 'may', model_account_id = {account} WHERE id = {session}"
+    )
+    .execute()
+    .await
+    .expect("the session runs on May, bound");
+    crate::sessions::daemon_arrived(db, &testing::test_rooms(), session)
+        .await
+        .expect("the session went live");
+}
+
+#[skyzen::test]
+async fn a_may_session_moves_its_model_within_the_bound_catalog(ctx: TestContext, kv: Kv, db: Db) {
+    let client = ctx.client(testing::migrated_router(&db).await);
+    let user = seed_user(&db).await;
+    let token = session::issue(&kv, user.id).await.expect("issue a session");
+    let account =
+        testing::seed_model_account(&db, user.id, flyco_core::ModelProvider::OpenAi).await;
+    let session = testing::seed_session(&db, &user).await;
+    live_bound_may_session(&db, session, account).await;
+
+    // A catalog model at a catalog effort moves — May's is the one
+    // bound session whose selection is not fixed at creation.
+    let response = client
+        .patch(&format!("/v1/sessions/{session}"))
+        .bearer(&token)
+        .json(&serde_json::json!({
+            "model": {"model": "gpt-5.6-luna", "effort": "high"}
+        }))
+        .send()
+        .await;
+    response.assert_status(200);
+    let detail: flyco_core::SessionDetail = response.json();
+    assert_eq!(detail.summary.model.model, "gpt-5.6-luna");
+    assert_eq!(detail.summary.model.effort.as_deref(), Some("high"));
+    // The account itself never moved.
+    assert_eq!(detail.summary.model_account_id, Some(account));
+
+    // A model the account does not offer is refused the same way
+    // session creation refuses it.
+    let response = client
+        .patch(&format!("/v1/sessions/{session}"))
+        .bearer(&token)
+        .json(&serde_json::json!({
+            "model": {"model": "grok-4.7", "effort": null}
+        }))
+        .send()
+        .await;
+    response.assert_status(400);
+    assert_eq!(
+        response.json::<Problem>().kind,
+        problem_kind("invalid-model")
+    );
+
+    // An effort the model does not take is refused too.
+    let response = client
+        .patch(&format!("/v1/sessions/{session}"))
+        .bearer(&token)
+        .json(&serde_json::json!({
+            "model": {"model": "gpt-5.6-luna", "effort": "bogus"}
+        }))
+        .send()
+        .await;
+    response.assert_status(400);
+    assert_eq!(
+        response.json::<Problem>().kind,
+        problem_kind("invalid-model")
+    );
+}
+
+#[skyzen::test]
+async fn a_may_modes_action_checks_its_companion_against_the_catalog(
+    ctx: TestContext,
+    kv: Kv,
+    db: Db,
+) {
+    let client = ctx.client(testing::migrated_router(&db).await);
+    let user = seed_user(&db).await;
+    let token = session::issue(&kv, user.id).await.expect("issue a session");
+    let account =
+        testing::seed_model_account(&db, user.id, flyco_core::ModelProvider::OpenAi).await;
+    let session = testing::seed_session(&db, &user).await;
+    live_bound_may_session(&db, session, account).await;
+
+    let post = |body: serde_json::Value| {
+        client
+            .post(&format!("/v1/sessions/{session}/may"))
+            .bearer(&token)
+            .json(&body)
+            .send()
+    };
+
+    // Valid bodies reach the room — `503` is the daemon's absence, the
+    // proof every earlier gate let them pass.
+    for body in [
+        serde_json::json!({"action": "modes"}),
+        serde_json::json!({"action": "set_plan", "plan": "draft"}),
+        serde_json::json!({"action": "set_execution", "execution": {"mode": "orchestrator"}}),
+        serde_json::json!({"action": "set_execution", "execution": {"mode": "fusion", "sidekickModel": "flyco::gpt-5.6-luna"}}),
+        serde_json::json!({"action": "set_truman", "truman": {"prompt": "play the sceptic", "model": "flyco::gpt-5.6-luna", "effort": "high"}}),
+        serde_json::json!({"action": "set_truman", "truman": null}),
+        serde_json::json!({"action": "disable_memory"}),
+        serde_json::json!({"action": "set_yolo", "enabled": false}),
+    ] {
+        let response = post(body.clone()).await;
+        response.assert_status(503);
+        assert_eq!(
+            response.json::<Problem>().kind,
+            problem_kind("session-daemon-offline"),
+            "{body}"
+        );
+    }
+
+    // A companion naming a model outside the bound catalog — or one
+    // that is not flyco-qualified — is refused before the room.
+    for body in [
+        serde_json::json!({"action": "set_execution", "execution": {"mode": "fusion", "sidekickModel": "flyco::grok-4.7"}}),
+        serde_json::json!({"action": "set_execution", "execution": {"mode": "fusion", "sidekickModel": "gpt-5.6-luna"}}),
+        serde_json::json!({"action": "set_truman", "truman": {"prompt": "x", "model": "flyco::grok-4.7"}}),
+    ] {
+        let response = post(body.clone()).await;
+        response.assert_status(422);
+        assert_eq!(
+            response.json::<Problem>().kind,
+            problem_kind("may-companion-model"),
+            "{body}"
+        );
+    }
+
+    // A Truman effort its model does not take.
+    let response = post(serde_json::json!({
+        "action": "set_truman",
+        "truman": {"prompt": "x", "model": "flyco::gpt-5.6-luna", "effort": "bogus"}
+    }))
+    .await;
+    response.assert_status(422);
+    assert_eq!(
+        response.json::<Problem>().kind,
+        problem_kind("may-companion-effort")
+    );
+
+    // Unattended approvals are flyco's boundary — enabling them is a
+    // policy refusal, not a relay. Disabling stays a plain mode change
+    // (it rode the 503 list above).
+    let response = post(serde_json::json!({"action": "set_yolo", "enabled": true})).await;
+    response.assert_status(403);
+    let problem = response.json::<Problem>();
+    assert_eq!(problem.kind, problem_kind("may-approval-required"));
+    assert_eq!(problem.detail, "This session requires Flyco approval.");
+
+    // A blank premise is not a Truman enable — rejected before the
+    // command ever reaches the room.
+    let response = post(serde_json::json!({
+        "action": "set_truman",
+        "truman": {"prompt": "   ", "model": "flyco::gpt-5.6-luna"}
+    }))
+    .await;
+    response.assert_status(422);
+    assert_eq!(
+        response.json::<Problem>().kind,
+        problem_kind("invalid-may-command")
+    );
+}

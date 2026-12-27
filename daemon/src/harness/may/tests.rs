@@ -54,9 +54,12 @@ struct MockMay {
     /// Session ids `GET /api/sessions/{id}` knows — a resume onto a new
     /// machine finds the recorded id absent.
     known: Mutex<Vec<String>>,
-    /// The model each known session runs — `GET /api/sessions/{id}`
-    /// echoes it back for the driver's sanity check.
+    /// The model each known session runs — `GET`/`PATCH` echo it back
+    /// for the driver's sanity check.
     models: Mutex<std::collections::HashMap<String, String>>,
+    /// The reasoning-effort override each known session carries — the
+    /// tri-state `reasoningEffort` patch writes here (`null` clears).
+    efforts: Mutex<std::collections::HashMap<String, Option<String>>>,
     /// The `cwd`/`model` `POST /api/sessions` last carried.
     created: Mutex<Vec<(String, String)>>,
     /// Action names the mock answers `409` for — a busy session's answer.
@@ -64,6 +67,12 @@ struct MockMay {
     /// The `sessionId` the usage report echoes, when the test wants a
     /// report naming someone else's session.
     usage_session: Mutex<Option<String>>,
+    /// The runtime snapshot `GET /runtime` answers and `PATCH` mutates —
+    /// the modes readback mirror.
+    runtime: Mutex<serde_json::Value>,
+    /// `true` makes `PATCH` answer a session that kept its old model —
+    /// a daemon that says nothing changed is detected by the readback.
+    freeze_model: Mutex<bool>,
 }
 
 impl MockMay {
@@ -75,9 +84,20 @@ impl MockMay {
             next_id: Mutex::new(1),
             known: Mutex::new(Vec::new()),
             models: Mutex::new(std::collections::HashMap::new()),
+            efforts: Mutex::new(std::collections::HashMap::new()),
             created: Mutex::new(Vec::new()),
             conflicts: Mutex::new(std::collections::HashSet::new()),
             usage_session: Mutex::new(None),
+            freeze_model: Mutex::new(false),
+            runtime: Mutex::new(serde_json::json!({
+                "state": "idle",
+                "planState": "disabled",
+                "executionMode": {"mode": "standard"},
+                "fusionActiveAgent": null,
+                "yolo": false,
+                "memoryOff": false,
+                "truman": null,
+            })),
         })
     }
 
@@ -303,13 +323,28 @@ async fn route(
                     .get(id)
                     .cloned()
                     .unwrap_or_else(|| "flyco::mock-model".to_owned());
-                json(serde_json::json!({
+                let mut runtime = mock.runtime.lock().expect("runtime lock").clone();
+                if let Some(rt) = runtime.as_object_mut() {
+                    rt.insert("state".to_owned(), serde_json::json!("idle"));
+                }
+                let effort = mock
+                    .efforts
+                    .lock()
+                    .expect("efforts lock")
+                    .get(id)
+                    .cloned()
+                    .unwrap_or(None);
+                let mut body = serde_json::json!({
                     "id": id,
                     "title": "mock",
                     "model": model,
                     "cursor": "1.0",
-                    "runtime": {"state": "idle"},
-                }))
+                    "runtime": runtime,
+                });
+                if let Some(effort) = effort {
+                    body["reasoningEffort"] = serde_json::json!(effort);
+                }
+                json(body)
             } else {
                 not_found()
             }
@@ -385,6 +420,30 @@ async fn route(
                 "costUsd": 1.25,
                 "keepWarmRequests": 1u64,
             }],
+            "roles": [{
+                "role": "sidekick",
+                "requests": 2u64,
+                "promptTokens": 9_000u64,
+                "completionTokens": 500u64,
+                "cacheReadTokens": 6_000u64,
+                "cacheWriteTokens": 2_500u64,
+                "apiMs": 3_000u64,
+                "costUsd": 0.20,
+                "keepWarmRequests": 0u64,
+                "models": [{
+                    "model": "mock-sidekick",
+                    "requests": 2u64,
+                    "promptTokens": 9_000u64,
+                    "completionTokens": 500u64,
+                    "cacheReadTokens": 6_000u64,
+                    "cacheWriteTokens": 2_500u64,
+                    "apiMs": 3_000u64,
+                    "cacheMisses": 0u64,
+                    "cacheMissTokens": 0u64,
+                    "costUsd": 0.20,
+                    "keepWarmRequests": 0u64,
+                }],
+            }],
             "cacheMissCauses": [{"cause": "compaction", "misses": 1u64, "missedTokens": 4_000u64}],
             "recentCacheMisses": [{
                 "timestamp": "2026-03-01T12:00:00Z",
@@ -406,6 +465,83 @@ async fn route(
                 {"kind": "conversation", "tokens": 1_200u32}
             ],
         })),
+        ("GET", _, Some(_id), "runtime") => {
+            json(mock.runtime.lock().expect("runtime lock").clone())
+        }
+        ("PATCH", _, Some(id), "") => {
+            if mock
+                .conflicts
+                .lock()
+                .expect("conflicts lock")
+                .contains("patch")
+            {
+                return Ok(Response::builder()
+                    .status(409)
+                    .body(
+                        http_body_util::Full::new(Bytes::from("busy"))
+                            .map_err(|never: Infallible| match never {})
+                            .boxed_unsync(),
+                    )
+                    .expect("a 409 response builds"));
+            }
+            let update: serde_json::Value =
+                serde_json::from_slice(&body).unwrap_or_else(|_| serde_json::json!({}));
+            {
+                let mut runtime = mock.runtime.lock().expect("runtime lock");
+                if let (Some(rt), Some(p)) = (runtime.as_object_mut(), update.as_object()) {
+                    for (key, value) in p {
+                        // The runtime names only what it knows: model and
+                        // effort live on the session, not the snapshot.
+                        if !matches!(key.as_str(), "model" | "reasoningEffort") {
+                            rt.insert(key.clone(), value.clone());
+                        }
+                    }
+                }
+            }
+            if let Some(model) = update.get("model").and_then(|v| v.as_str())
+                && !*mock.freeze_model.lock().expect("freeze lock")
+            {
+                mock.models
+                    .lock()
+                    .expect("models lock")
+                    .insert(id.to_owned(), model.to_owned());
+            }
+            if let Some(effort) = update.get("reasoningEffort") {
+                // Tri-state: explicit null clears the override.
+                mock.efforts
+                    .lock()
+                    .expect("efforts lock")
+                    .insert(id.to_owned(), effort.as_str().map(str::to_owned));
+            }
+            // PATCH answers the patched session, like May's own route —
+            // the readback the driver checks against.
+            let model = mock
+                .models
+                .lock()
+                .expect("models lock")
+                .get(id)
+                .cloned()
+                .unwrap_or_else(|| "flyco::mock-model".to_owned());
+            let effort = mock
+                .efforts
+                .lock()
+                .expect("efforts lock")
+                .get(id)
+                .cloned()
+                .unwrap_or(None);
+            let runtime = mock.runtime.lock().expect("runtime lock").clone();
+            let mut patched = serde_json::json!({
+                "id": id,
+                "title": "mock",
+                "model": model,
+                "cursor": "1.1",
+                "runtime": runtime,
+            });
+            if let Some(effort) = effort {
+                patched["reasoningEffort"] = serde_json::json!(effort);
+            }
+            json(patched)
+        }
         ("GET", _, Some(_id), "events") => {
             assert!(query.contains("ownsTurn=true"), "the driver owns its turn");
             events_stream(&mock)
@@ -493,10 +629,26 @@ fn may_config(home: &Path, program: &Path) -> MayConfig {
             origin: "http://127.0.0.1:9".to_owned(),
             key: "flyco-local-test-key".to_owned(),
             home: home.to_owned(),
+            provider: flyco_core::ModelProvider::OpenAi,
         }),
         program: Some(program.to_owned()),
         socket: Some(test_socket(home)),
     }
+}
+
+/// The JSON body of the `n`th session PATCH the mock recorded.
+fn patch_body(mock: &MockMay, n: usize) -> serde_json::Value {
+    let patches = mock.requests_to("PATCH", "/api/sessions/mock-session-1");
+    serde_json::from_slice(&patches[n].body).expect("patch body")
+}
+
+/// The `Started` output's wait — the preamble every driver test shares.
+async fn await_started(outputs: &mut mpsc::Receiver<SessionOutput>) {
+    wait_for(outputs, |output| match output {
+        SessionOutput::Started { .. } => Some(()),
+        _ => None,
+    })
+    .await;
 }
 
 /// A started session on a freshly bound mock daemon: the mock, the
@@ -504,20 +656,20 @@ fn may_config(home: &Path, program: &Path) -> MayConfig {
 /// process-global cwd moves — the socket is bound at its absolute
 /// scratch path, short by construction.
 async fn started(dir: &ScratchDir) -> (Arc<MockMay>, Started<MaySession>, ListenGuard) {
-    started_with(dir, None).await.0
+    started_with(dir, MockMay::new(), None).await.0
 }
 
 /// [`started`] returning the scratch's home too — a driver-level
 /// checkpoint test seeds `history.db` there.
 async fn started_with(
     dir: &ScratchDir,
+    mock: Arc<MockMay>,
     api: Option<HttpControlApi>,
 ) -> ((Arc<MockMay>, Started<MaySession>, ListenGuard), PathBuf) {
     let home = dir.path().to_owned();
     std::fs::create_dir_all(home.join(".may")).expect("may dir");
     let socket = test_socket(&home);
 
-    let mock = MockMay::new();
     // The mock binds the socket the client will dial before the driver
     // "spawns" the stub — the order the real daemon holds too. The
     // guard travels with the test's handle: dropped, it stops serving
@@ -726,6 +878,7 @@ async fn may_permission_wait_becomes_an_approval() {
             "sessionId": SESSION,
             "runtime": {
                 "state": "running",
+                "executionMode": {"mode": "standard"},
                 "waitingPermission": {
                     "id": "perm-1",
                     "script": "rm -rf /tmp/x",
@@ -767,7 +920,7 @@ async fn may_permission_wait_becomes_an_approval() {
         "runtime.changed",
         &serde_json::json!({
             "sessionId": SESSION,
-            "runtime": {"state": "running"}
+            "runtime": {"state": "running", "executionMode": {"mode": "standard"}}
         }),
     );
 
@@ -1065,6 +1218,7 @@ async fn may_workspace_wait_becomes_an_approval() {
             "sessionId": SESSION,
             "runtime": {
                 "state": "running",
+                "executionMode": {"mode": "standard"},
                 "waitingWorkspace": {
                     "id": "ws-1",
                     "path": "/opt/shared",
@@ -1123,6 +1277,7 @@ async fn may_ask_user_prompts_one_question_at_a_time() {
             "sessionId": SESSION,
             "runtime": {
                 "state": "running",
+                "executionMode": {"mode": "standard"},
                 "waitingAskUser": {
                     "id": "ask-1",
                     "questions": [
@@ -1191,11 +1346,7 @@ async fn may_ask_user_secrets_are_declined_without_a_prompt() {
     let session = started.session;
     let mut outputs = started.outputs;
 
-    wait_for(&mut outputs, |output| match output {
-        SessionOutput::Started { .. } => Some(()),
-        _ => None,
-    })
-    .await;
+    await_started(&mut outputs).await;
 
     // One real question then a secret: the secret must not eat "yes".
     mock.push(
@@ -1204,6 +1355,7 @@ async fn may_ask_user_secrets_are_declined_without_a_prompt() {
             "sessionId": SESSION,
             "runtime": {
                 "state": "running",
+                "executionMode": {"mode": "standard"},
                 "waitingAskUser": {
                     "id": "ask-2",
                     "questions": [
@@ -1255,6 +1407,7 @@ async fn may_ask_user_secrets_are_declined_without_a_prompt() {
             "sessionId": SESSION,
             "runtime": {
                 "state": "running",
+                "executionMode": {"mode": "standard"},
                 "waitingAskUser": {
                     "id": "ask-3",
                     "questions": [
@@ -1433,6 +1586,7 @@ async fn may_pending_wait_at_startup_surfaces() {
             "sessionId": "existing-session",
             "runtime": {
                 "state": "running",
+                "executionMode": {"mode": "standard"},
                 "waitingPermission": {"id": "perm-pending", "script": "make", "mode": "default"}
             }
         }),
@@ -1447,10 +1601,11 @@ async fn may_pending_wait_at_startup_surfaces() {
     session.shutdown().await.expect("shutdown");
 }
 
-/// A recorded session whose model is not the selected one is a protocol
-/// failure, not a silent switch.
+/// A recorded session still on a stale model is patched back to the
+/// account's selection — the authoritative model — rather than stranded
+/// or silently continued on the old billing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn may_recorded_model_mismatch_is_refused() {
+async fn may_recorded_model_mismatch_is_reconciled() {
     let dir = ScratchDir::new();
     let home = dir.path().to_owned();
     std::fs::create_dir_all(home.join(".may")).expect("may dir");
@@ -1479,11 +1634,62 @@ async fn may_recorded_model_mismatch_is_refused() {
         resume_session_id: Some("other-model-session".to_owned()),
         additional_directories: Vec::new(),
     };
+    let started = harness
+        .start(request)
+        .await
+        .expect("a stale model reconciles");
+    // The reconcile is a session PATCH carrying the selected model.
+    let patches = mock.requests_to("PATCH", "/api/sessions/other-model-session");
+    assert!(
+        patches
+            .iter()
+            .any(|r| String::from_utf8_lossy(&r.body).contains("\"model\":\"flyco::mock-model\"")),
+        "expected a model PATCH, got {patches:?}"
+    );
+    started.session.shutdown().await.expect("shutdown");
+}
+
+/// A recorded session whose model is not the selected one is a protocol
+/// failure only when the reconcile itself is refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn may_recorded_model_mismatch_is_refused() {
+    let dir = ScratchDir::new();
+    let home = dir.path().to_owned();
+    std::fs::create_dir_all(home.join(".may")).expect("may dir");
+    let socket = test_socket(&home);
+    let mock = MockMay::new();
+    mock.known
+        .lock()
+        .expect("known lock")
+        .push("other-model-session".to_owned());
+    mock.models.lock().expect("models lock").insert(
+        "other-model-session".to_owned(),
+        "flyco::some-other-model".to_owned(),
+    );
+    let _listener = mock.listen(&socket);
+
+    let program = stub_program(&home);
+    let config = may_config(&home, &program);
+    let mount = Mount::new(
+        FlycoServer::of_socket(&dir.path().join("broker.sock")).expect("mount"),
+        Vec::new(),
+        false,
+    );
+    mock.conflict("patch");
+    let harness = MayHarness::new(config, mount, None, None);
+    let request = StartRequest {
+        workdir: dir.path().join("work"),
+        resume_session_id: Some("other-model-session".to_owned()),
+        additional_directories: Vec::new(),
+    };
     let error = harness
         .start(request)
         .await
-        .expect_err("a model mismatch is refused");
-    assert!(error.to_string().contains("not the selected"), "{error}");
+        .expect_err("a refused reconcile fails the resume");
+    assert!(
+        error.to_string().contains("refused") || error.to_string().contains("409"),
+        "{error}"
+    );
 }
 
 // ── A control-plane TCP fake for checkpoint-stream tests ──
@@ -1641,7 +1847,7 @@ async fn may_checkpoint_upload_continues_the_stream_count() {
         "test-token".to_owned(),
     );
 
-    let ((mock, started, _listener), _home) = started_with(&dir, Some(api)).await;
+    let ((mock, started, _listener), _home) = started_with(&dir, MockMay::new(), Some(api)).await;
     let session = started.session;
     let mut outputs = started.outputs;
     wait_for(&mut outputs, |output| match output {
@@ -1824,6 +2030,12 @@ async fn may_actions_run_against_the_session_daemon() {
                 report.cache_miss_causes[0].cause,
                 flyco_core::may::MayCacheMissCause::Compaction
             );
+            // The Fusion role rollup rides the same report.
+            assert_eq!(report.roles.len(), 1, "roles: {report:?}");
+            let role = &report.roles[0];
+            assert_eq!(role.role, "sidekick");
+            assert_eq!(role.requests, 2);
+            assert_eq!(role.models[0].model, "mock-sidekick");
         }
         other => panic!("usage answered {other:?}"),
     }
@@ -1974,4 +2186,508 @@ async fn may_recap_for_another_session_is_dropped() {
 
     // The protocol error ended the driver; shutdown reports it stopped.
     let _ = session.shutdown().await;
+}
+
+/// The mode verbs speak `PATCH /api/sessions/{id}` with exactly the
+/// field each one owns — camelCase, `truman`/`reasoningEffort` explicit
+/// nulls, `memoryOff` one-way — and read the effective runtime back
+/// into a `MayReply::Modes`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn may_mode_actions_patch_and_read_back() {
+    let dir = ScratchDir::new();
+    let (mock, started, _listener) = started(&dir).await;
+    let session = started.session;
+    let mut outputs = started.outputs;
+    await_started(&mut outputs).await;
+    let actions = session
+        .may_actions()
+        .expect("a May session offers its actions");
+
+    // Modes — the runtime GET readback alone.
+    let reply = actions
+        .perform(&MayAction::Modes)
+        .await
+        .expect("modes answer");
+    match &reply {
+        MayReply::Modes { state } => {
+            assert_eq!(state.plan, flyco_core::may::MayPlan::Disabled);
+            assert_eq!(state.execution, flyco_core::may::MayExecution::Standard);
+            assert!(!state.yolo && !state.memory_off && state.truman.is_none());
+        }
+        other => panic!("modes answered {other:?}"),
+    }
+
+    // Fusion — the sidekick model is flyco-qualified on the wire.
+    let reply = actions
+        .perform(&MayAction::SetExecution {
+            execution: flyco_core::may::MayExecution::Fusion {
+                sidekick_model: "flyco::gpt-5.6-luna".to_owned(),
+            },
+        })
+        .await
+        .expect("fusion answers");
+    let body = patch_body(&mock, 0);
+    assert_eq!(
+        body,
+        serde_json::json!({"executionMode": {"mode": "fusion", "sidekickModel": "flyco::gpt-5.6-luna"}})
+    );
+    assert!(
+        matches!(&reply, MayReply::Modes { state } if state.execution
+            == flyco_core::may::MayExecution::Fusion { sidekick_model: "flyco::gpt-5.6-luna".to_owned() }),
+        "the readback reports fusion: {reply:?}"
+    );
+
+    // Truman off — an explicit null, not an absent field.
+    let reply = actions
+        .perform(&MayAction::SetTruman { truman: None })
+        .await
+        .expect("truman off answers");
+    let body = patch_body(&mock, 1);
+    assert_eq!(body, serde_json::json!({"truman": null}));
+    assert!(matches!(&reply, MayReply::Modes { .. }));
+
+    // Truman on — premise, qualified model, effort.
+    let _ = actions
+        .perform(&MayAction::SetTruman {
+            truman: Some(flyco_core::may::MayTruman {
+                prompt: "play the sceptic".to_owned(),
+                model: "flyco::gpt-5.6-luna".to_owned(),
+                effort: Some("high".to_owned()),
+            }),
+        })
+        .await
+        .expect("truman answers");
+    let body = patch_body(&mock, 2);
+    assert_eq!(
+        body,
+        serde_json::json!({"truman": {"prompt": "play the sceptic", "model": "flyco::gpt-5.6-luna", "effort": "high"}})
+    );
+
+    // Memory — one way only; nothing sends `memoryOff: false`.
+    let _ = actions
+        .perform(&MayAction::DisableMemory)
+        .await
+        .expect("memory off answers");
+    let body = patch_body(&mock, 3);
+    assert_eq!(body, serde_json::json!({"memoryOff": true}));
+
+    // Yolo on — flyco owns unattended approvals: refused before the
+    // wire, no PATCH ever left for it.
+    let reply = actions
+        .perform(&MayAction::SetYolo { enabled: true })
+        .await
+        .expect("the refusal is a reply, not an error");
+    assert!(
+        matches!(&reply, MayReply::Refused { message } if message.contains("flyco")),
+        "enabling unattended approvals is refused: {reply:?}"
+    );
+    assert_eq!(
+        mock.requests_to("PATCH", "/api/sessions/mock-session-1")
+            .len(),
+        4,
+        "the refusal never reached the socket"
+    );
+
+    // Yolo off — disabling is plain state, it does patch.
+    let _ = actions
+        .perform(&MayAction::SetYolo { enabled: false })
+        .await
+        .expect("yolo off answers");
+    let body = patch_body(&mock, 4);
+    assert_eq!(body, serde_json::json!({"yolo": false}));
+
+    // Plan — its own field.
+    let _ = actions
+        .perform(&MayAction::SetPlan {
+            plan: flyco_core::may::MayPlan::Approved,
+        })
+        .await
+        .expect("plan answers");
+    let body = patch_body(&mock, 5);
+    assert_eq!(body, serde_json::json!({"planState": "approved"}));
+
+    session.shutdown().await.expect("shutdown");
+}
+
+/// A Fusion sidekick named a model outside the bound account's catalog
+/// is refused before the PATCH ever leaves the driver.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn may_fusion_sidekick_must_come_from_the_catalog() {
+    let dir = ScratchDir::new();
+    let (mock, started, _listener) = started(&dir).await;
+    let session = started.session;
+    let actions = session
+        .may_actions()
+        .expect("a May session offers its actions");
+    let error = actions
+        .perform(&MayAction::SetExecution {
+            execution: flyco_core::may::MayExecution::Fusion {
+                sidekick_model: "flyco::foreign-model".to_owned(),
+            },
+        })
+        .await
+        .expect_err("a foreign sidekick is refused");
+    assert!(error.to_string().contains("foreign-model"), "{error}");
+    assert!(
+        mock.requests_to("PATCH", "/api/sessions/mock-session-1")
+            .is_empty(),
+        "no PATCH left the driver"
+    );
+    session.shutdown().await.expect("shutdown");
+}
+
+/// A `runtime.changed` frame's modes land as `HarnessEvent::MayModes` —
+/// and the identical snapshot a second time emits nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn may_runtime_changes_reach_clients_as_may_modes() {
+    let dir = ScratchDir::new();
+    let (mock, started, _listener) = started(&dir).await;
+    let session = started.session;
+    let mut outputs = started.outputs;
+    wait_for(&mut outputs, |output| match output {
+        SessionOutput::Started { .. } => Some(()),
+        _ => None,
+    })
+    .await;
+
+    // The initial GET snapshot already yields the first modes event.
+    let state = wait_for(&mut outputs, |output| match output {
+        SessionOutput::Event {
+            event: HarnessEvent::MayModes { state },
+        } => Some(state.clone()),
+        _ => None,
+    })
+    .await;
+    assert_eq!(state.execution, flyco_core::may::MayExecution::Standard);
+
+    mock.push(
+        "runtime.changed",
+        &serde_json::json!({
+            "sessionId": "mock-session-1",
+            "runtime": {
+                "state": "running",
+                "executionMode": {"mode": "fusion", "sidekickModel": "flyco::mock-sidekick"},
+                "fusionActiveAgent": "sidekick",
+                "yolo": true,
+            }
+        }),
+    );
+    let state = wait_for(&mut outputs, |output| match output {
+        SessionOutput::Event {
+            event: HarnessEvent::MayModes { state },
+        } if state.fusion_active_agent.as_deref() == Some("sidekick") => Some(state.clone()),
+        _ => None,
+    })
+    .await;
+    assert_eq!(
+        state.execution,
+        flyco_core::may::MayExecution::Fusion {
+            sidekick_model: "flyco::mock-sidekick".to_owned()
+        }
+    );
+    assert!(state.yolo);
+
+    // The identical snapshot again — no event.
+    mock.push(
+        "runtime.changed",
+        &serde_json::json!({
+            "sessionId": "mock-session-1",
+            "runtime": {
+                "state": "running",
+                "executionMode": {"mode": "fusion", "sidekickModel": "flyco::mock-sidekick"},
+                "fusionActiveAgent": "sidekick",
+                "yolo": true,
+            }
+        }),
+    );
+    mock.push(
+        "session_turn",
+        &turn_frame("start", &serde_json::json!({"turnId": "t-end"})),
+    );
+    // The turn-start lands after the dedup'd second snapshot; nothing
+    // MayModes may arrive between the two.
+    let mut extra = 0usize;
+    loop {
+        match wait_for(&mut outputs, |output| Some(output.clone())).await {
+            SessionOutput::Event {
+                event: HarnessEvent::MayModes { .. },
+            } => extra += 1,
+            SessionOutput::Event {
+                event: HarnessEvent::TurnStarted { .. },
+            } => break,
+            _ => {}
+        }
+    }
+    assert_eq!(extra, 0, "an unchanged snapshot emits nothing");
+
+    session.shutdown().await.expect("shutdown");
+}
+
+/// `set_model` is a session `PATCH` carrying the qualified id and the
+/// effort — an explicit `null` clears a stale override — and the patched
+/// session the call answered is the readback: a daemon that kept the old
+/// values is a protocol failure, not a slow apply.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn may_set_model_patches_and_verifies_the_session_it_answered() {
+    let dir = ScratchDir::new();
+    let (mock, started, _listener) = started(&dir).await;
+    let session = started.session;
+    let mut outputs = started.outputs;
+    wait_for(&mut outputs, |output| match output {
+        SessionOutput::Started { .. } => Some(()),
+        _ => None,
+    })
+    .await;
+
+    session
+        .set_model(flyco_core::ModelChoice {
+            model: "gpt-5.6-luna".to_owned(),
+            effort: Some("max".to_owned()),
+        })
+        .await
+        .expect("the catalog's own model applies");
+    let patches = mock.requests_to("PATCH", "/api/sessions/mock-session-1");
+    let body: serde_json::Value =
+        serde_json::from_slice(&patches.last().expect("a patch").body).expect("patch body");
+    assert_eq!(
+        body,
+        serde_json::json!({"model": "flyco::gpt-5.6-luna", "reasoningEffort": "max"})
+    );
+
+    // The same pick with no effort is an explicit `null` — a stale
+    // override does not survive a selection that named none.
+    session
+        .set_model(flyco_core::ModelChoice {
+            model: "gpt-5.6-luna".to_owned(),
+            effort: None,
+        })
+        .await
+        .expect("a cleared effort applies");
+    let patches = mock.requests_to("PATCH", "/api/sessions/mock-session-1");
+    let body: serde_json::Value =
+        serde_json::from_slice(&patches.last().expect("a patch").body).expect("patch body");
+    assert_eq!(
+        body,
+        serde_json::json!({"model": "flyco::gpt-5.6-luna", "reasoningEffort": null})
+    );
+
+    // The PATCH's own answer kept the old model — the session is broken,
+    // the caller is told.
+    *mock.freeze_model.lock().expect("freeze lock") = true;
+    let error = session
+        .set_model(flyco_core::ModelChoice {
+            model: "gpt-5.6-terra".to_owned(),
+            effort: None,
+        })
+        .await
+        .expect_err("a session that kept its model is not success");
+    assert!(matches!(error, MayError::Protocol(_)), "{error}");
+
+    session.shutdown().await.expect("shutdown");
+}
+
+/// A session May left under unattended approvals is normalized at open:
+/// the flag is cleared through the session PATCH — verified by the
+/// answer — before the session is offered. Enabling it again is the
+/// refusal `set_yolo` already carries.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn may_open_clears_unattended_approvals() {
+    let dir = ScratchDir::new();
+    let mock = MockMay::new();
+    {
+        let mut runtime = mock.runtime.lock().expect("runtime lock");
+        runtime["yolo"] = serde_json::json!(true);
+    }
+    let (mock, started, _listener) = started_with(&dir, mock, None).await.0;
+    let session = started.session;
+    let mut outputs = started.outputs;
+    wait_for(&mut outputs, |output| match output {
+        SessionOutput::Started { .. } => Some(()),
+        _ => None,
+    })
+    .await;
+
+    let patches = mock.requests_to("PATCH", "/api/sessions/mock-session-1");
+    let cleared = patches.iter().any(|r| {
+        serde_json::from_slice::<serde_json::Value>(&r.body)
+            .is_ok_and(|body| body == serde_json::json!({"yolo": false}))
+    });
+    assert!(cleared, "open cleared the flag: {patches:?}");
+
+    session.shutdown().await.expect("shutdown");
+}
+
+/// The checkpoint's `flyco_modes` record round-trips the modes a session
+/// ended on, and the restore PATCH it becomes never replays a recorded
+/// `yolo` — plan, execution, Truman and memory all survive, unattended
+/// approvals do not, because flyco owns that boundary.
+#[test]
+fn may_modes_checkpoint_round_trip_drops_yolo_but_keeps_the_rest() {
+    let modes = MayModes {
+        plan: flyco_core::may::MayPlan::Approved,
+        execution: MayExecution::Fusion {
+            sidekick_model: "flyco::gpt-5.6-luna".to_owned(),
+        },
+        truman: Some(flyco_core::may::MayTruman {
+            prompt: "play the sceptic".to_owned(),
+            model: "flyco::gpt-5.6-terra".to_owned(),
+            effort: Some("high".to_owned()),
+        }),
+        memory_off: true,
+        yolo: true,
+        fusion_active_agent: Some("sidekick".to_owned()),
+    };
+    let mut dump = b"{\"kind\":\"session\",\"id\":\"s-1\"}\n".to_vec();
+    checkpoint::append_modes(&mut dump, &modes);
+
+    let restored = checkpoint::modes_record(&dump)
+        .expect("a well-formed record parses")
+        .expect("the record is there");
+    assert_eq!(restored, modes, "the modes round-trip exactly");
+
+    // The restore PATCH is what the session PATCH endpoint would carry:
+    // every mode but yolo.
+    let patch = client::SessionPatch::of_modes(&restored);
+    let body = serde_json::to_value(&patch).expect("the patch serializes");
+    assert_eq!(
+        body,
+        serde_json::json!({
+            "planState": "approved",
+            "executionMode": {"mode": "fusion", "sidekickModel": "flyco::gpt-5.6-luna"},
+            "truman": {"prompt": "play the sceptic", "model": "flyco::gpt-5.6-terra", "effort": "high"},
+            "memoryOff": true,
+            "yolo": false,
+        }),
+        "a recorded yolo is coerced off, never replayed on"
+    );
+}
+
+/// A `flyco_modes` line that does not parse is a corrupt record — an
+/// error the restore reports, never a quiet skip that would drop the
+/// session's modes.
+#[test]
+fn may_modes_checkpoint_corrupt_record_is_an_error() {
+    let dump = b"{\"type\":\"flyco_modes\",\"modes\":{\"plan\":\"bogus\"}}\n";
+    assert!(
+        checkpoint::modes_record(dump).is_err(),
+        "a corrupt record surfaces"
+    );
+}
+
+/// A modes record that survived with a companion outside the bound
+/// catalog fails the restore check before the PATCH is ever sent.
+#[test]
+fn may_modes_checkpoint_rejects_companions_outside_the_catalog() {
+    let models = [ModelOption {
+        id: "gpt-5.6-luna".to_owned(),
+        label: "Luna".to_owned(),
+        description: String::new(),
+        is_default: true,
+        efforts: vec!["high".to_owned()],
+        default_effort: None,
+    }];
+    let foreign = |execution: MayExecution, truman: Option<flyco_core::may::MayTruman>| MayModes {
+        plan: flyco_core::may::MayPlan::Disabled,
+        execution,
+        truman,
+        memory_off: false,
+        yolo: false,
+        fusion_active_agent: None,
+    };
+
+    // A Fusion sidekick the account does not run.
+    assert!(
+        check_modes_companions(
+            &models,
+            &foreign(
+                MayExecution::Fusion {
+                    sidekick_model: "flyco::grok-4.7".to_owned(),
+                },
+                None
+            ),
+        )
+        .is_err()
+    );
+    // A Truman effort its model does not take.
+    assert!(
+        check_modes_companions(
+            &models,
+            &foreign(
+                MayExecution::Standard,
+                Some(flyco_core::may::MayTruman {
+                    prompt: "x".to_owned(),
+                    model: "flyco::gpt-5.6-luna".to_owned(),
+                    effort: Some("bogus".to_owned()),
+                }),
+            ),
+        )
+        .is_err()
+    );
+    // An empty premise — disabling is `truman: null`, not a blank.
+    assert!(
+        check_modes_companions(
+            &models,
+            &foreign(
+                MayExecution::Standard,
+                Some(flyco_core::may::MayTruman {
+                    prompt: "  ".to_owned(),
+                    model: "flyco::gpt-5.6-luna".to_owned(),
+                    effort: None,
+                }),
+            ),
+        )
+        .is_err()
+    );
+    // And a record that checks out passes.
+    check_modes_companions(
+        &models,
+        &foreign(
+            MayExecution::Fusion {
+                sidekick_model: "flyco::gpt-5.6-luna".to_owned(),
+            },
+            Some(flyco_core::may::MayTruman {
+                prompt: "x".to_owned(),
+                model: "flyco::gpt-5.6-luna".to_owned(),
+                effort: Some("high".to_owned()),
+            }),
+        ),
+    )
+    .expect("catalog companions pass");
+}
+
+/// A blank Truman premise never reaches the wire — the daemon's own
+/// check rejects it before `PATCH`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn may_blank_truman_is_refused_before_the_wire() {
+    let dir = ScratchDir::new();
+    let (mock, started, _listener) = started(&dir).await;
+    let session = started.session;
+    let mut outputs = started.outputs;
+    wait_for(&mut outputs, |output| match output {
+        SessionOutput::Started { .. } => Some(()),
+        _ => None,
+    })
+    .await;
+    let actions = session
+        .may_actions()
+        .expect("a May session offers its actions");
+
+    let error = actions
+        .perform(&MayAction::SetTruman {
+            truman: Some(flyco_core::may::MayTruman {
+                prompt: "   ".to_owned(),
+                model: "flyco::gpt-5.6-luna".to_owned(),
+                effort: None,
+            }),
+        })
+        .await
+        .expect_err("a blank premise is not a Truman");
+    assert!(matches!(error, MayError::Protocol(_)), "{error}");
+    assert!(
+        mock.requests_to("PATCH", "/api/sessions/mock-session-1")
+            .is_empty(),
+        "nothing was sent"
+    );
+
+    session.shutdown().await.expect("shutdown");
 }

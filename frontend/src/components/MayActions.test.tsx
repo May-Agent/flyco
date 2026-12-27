@@ -1,7 +1,8 @@
-import { fireEvent, render } from "@solidjs/testing-library";
+import { fireEvent, render, waitFor } from "@solidjs/testing-library";
 import { createSignal } from "solid-js";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import MayActions from "./MayActions";
+import type { MayModes } from "../api/client";
 
 const SESSION = "0190e8c6-0000-7000-8000-000000000001";
 const OTHER = "0190e8c6-0000-7000-8000-000000000002";
@@ -36,6 +37,20 @@ function usageReply() {
       ],
       cache_miss_causes: [{ cause: "compaction", misses: 1, missed_tokens: 4_000 }],
       recent_cache_misses: [],
+    },
+  };
+}
+
+function modesReply() {
+  return {
+    kind: "modes",
+    state: {
+      plan: "disabled",
+      execution: { mode: "standard" },
+      truman: null,
+      memory_off: false,
+      yolo: false,
+      fusion_active_agent: null,
     },
   };
 }
@@ -153,6 +168,7 @@ describe("MayActions", () => {
                 { name: "system", tokens: 3_000 },
                 { name: "conversation", tokens: 1_200 },
               ],
+              agents: [{ name: "sidekick", tokens: 1_500 }],
             },
           }),
         );
@@ -168,6 +184,10 @@ describe("MayActions", () => {
     expect(await findByText("mock-model")).toBeInTheDocument();
     expect(await findByText(/4,200 \/ 100,000 \(4%\)/)).toBeInTheDocument();
     expect(await findByText("system")).toBeInTheDocument();
+    // Companion roles break out with their own tokens — never folded
+    // away inside "agents" the user cannot see.
+    expect(await findByText("sidekick")).toBeInTheDocument();
+    expect(await findByText("1,500")).toBeInTheDocument();
   });
 
   it("shows the exported context's text, not just its path", async () => {
@@ -214,7 +234,7 @@ describe("MayActions", () => {
     expect(await findByText(/Recap started/)).toBeInTheDocument();
   });
 
-  it("shows a refusal as the action's answer, not a failure", async () => {
+  it("shows a refusal as the panel's error, visible on either view", async () => {
     const base = vi.mocked(fetch).getMockImplementation();
     vi.mocked(fetch).mockImplementation((input, init) => {
       const url = String(input instanceof Request ? input.url : input);
@@ -230,6 +250,11 @@ describe("MayActions", () => {
     fireEvent.click(getByRole("button", { name: "May" }));
     fireEvent.click(getByRole("button", { name: "Progress" }));
 
+    expect(await findByText("the session is paused")).toBeInTheDocument();
+
+    // A refusal from the modes view must not vanish behind the missing
+    // reply card — same error, other view.
+    fireEvent.click(getByRole("button", { name: "Modes" }));
     expect(await findByText("the session is paused")).toBeInTheDocument();
   });
 
@@ -357,5 +382,309 @@ describe("MayActions", () => {
     fireEvent.click(getByRole("button", { name: "Recap" }));
     expect(mayCalls(OTHER)).toEqual([{ body: { action: "recap" } }]);
     expect(await findByText(/Recap started/)).toBeInTheDocument();
+  });
+
+  it("shows the modes readback and drives plan, fusion and truman", async () => {
+    const base = vi.mocked(fetch).getMockImplementation();
+    vi.mocked(fetch).mockImplementation((input, init) => {
+      const url = String(input instanceof Request ? input.url : input);
+      if (url.endsWith(`/v1/sessions/${SESSION}/may`)) {
+        return Promise.resolve(ok(modesReply()));
+      }
+      return base!(input, init);
+    });
+
+    const models = [
+      { id: "gpt-a", label: "A", description: "", is_default: true, efforts: ["high"], default_effort: null },
+      { id: "gpt-b", label: "B", description: "", is_default: false, efforts: [], default_effort: null },
+    ];
+    const { getByRole, findByRole, findByText, findAllByText } = render(() => (
+      <MayActions sessionId={SESSION} models={models} />
+    ));
+    fireEvent.click(getByRole("button", { name: "May" }));
+
+    // Modes fetches the readback and shows it as labeled rows.
+    fireEvent.click(getByRole("button", { name: "Modes" }));
+    expect(mayCalls()).toEqual([{ body: { action: "modes" } }]);
+    expect(await findByText("disabled")).toBeInTheDocument();
+    expect((await findAllByText("standard")).length).toBeGreaterThan(0);
+
+    const flush = () => new Promise((r) => setTimeout(r, 0));
+
+    // Plan — the verb carries the wire state.
+    fireEvent.click(getByRole("button", { name: "Draft" }));
+    expect(mayCalls().at(-1)).toEqual({ body: { action: "set_plan", plan: "draft" } });
+    await flush();
+
+    // Fusion — the picker model is flyco-qualified on the wire.
+    fireEvent.change(getByRole("combobox", { name: "Fusion sidekick model" }), {
+      target: { value: "gpt-b" },
+    });
+    fireEvent.click(getByRole("button", { name: "Fuse" }));
+    expect(mayCalls().at(-1)).toEqual({
+      body: {
+        action: "set_execution",
+        execution: { mode: "fusion", sidekickModel: "flyco::gpt-b" },
+      },
+    });
+    await flush();
+
+    // Truman — premise, qualified model, optional effort.
+    fireEvent.input(getByRole("textbox", { name: "Truman premise" }), {
+      target: { value: "play the sceptic" },
+    });
+    fireEvent.change(getByRole("combobox", { name: "Truman model" }), {
+      target: { value: "flyco::gpt-a" },
+    });
+    fireEvent.change(getByRole("combobox", { name: "Truman effort" }), {
+      target: { value: "high" },
+    });
+    // Enabling Truman confirms first — it turns memory off for the
+    // session, so one click only arms.
+    fireEvent.click(getByRole("button", { name: "Enable Truman" }));
+    expect(mayCalls().length).toBe(3);
+    fireEvent.click(
+      await findByRole("button", {
+        name: "Enable Truman and turn memory off for this session?",
+      }),
+    );
+    expect(mayCalls().at(-1)).toEqual({
+      body: {
+        action: "set_truman",
+        truman: { prompt: "play the sceptic", model: "flyco::gpt-a", effort: "high" },
+      },
+    });
+  });
+
+  it("confirms before disabling memory and declines to offer unattended approvals", async () => {
+    const base = vi.mocked(fetch).getMockImplementation();
+    vi.mocked(fetch).mockImplementation((input, init) => {
+      const url = String(input instanceof Request ? input.url : input);
+      if (url.endsWith(`/v1/sessions/${SESSION}/may`)) {
+        return Promise.resolve(ok(modesReply()));
+      }
+      return base!(input, init);
+    });
+
+    const { getByRole, findByRole } = mount();
+    fireEvent.click(getByRole("button", { name: "May" }));
+    fireEvent.click(getByRole("button", { name: "Modes" }));
+    const memoryButton = await findByRole("button", { name: "Turn memory off" });
+    await waitFor(() => expect(memoryButton).not.toBeDisabled());
+
+    const flush = () => new Promise((r) => setTimeout(r, 0));
+
+    // First click arms, second runs — nothing fires on one click.
+    fireEvent.click(getByRole("button", { name: "Turn memory off" }));
+    expect(mayCalls().length).toBe(1);
+    fireEvent.click(await findByRole("button", { name: "Confirm Turn memory off?" }));
+    expect(mayCalls().at(-1)).toEqual({ body: { action: "disable_memory" } });
+    await flush();
+
+    // Enabling unattended approvals is flyco's boundary, not a control:
+    // the panel names the policy and offers nothing to click.
+    const policy = await findByRole("button", {
+      name: "Unattended approvals: managed by Flyco policy",
+    });
+    expect(policy).toBeDisabled();
+    fireEvent.click(policy);
+    expect(mayCalls().length).toBe(2);
+  });
+
+  it("a relay snapshot supersedes a modes readback in flight", async () => {
+    // The room's relay is the newest truth there is: a snapshot that
+    // lands while a `modes` reply is still in flight wins, and the late
+    // reply cannot roll the panel back to what it asked about.
+    const base = vi.mocked(fetch).getMockImplementation();
+    let resolveReply: ((reply: Response) => void) | undefined;
+    vi.mocked(fetch).mockImplementation((input, init) => {
+      const url = String(input instanceof Request ? input.url : input);
+      if (url.endsWith(`/v1/sessions/${SESSION}/may`)) {
+        return new Promise<Response>((resolve) => {
+          resolveReply = resolve;
+        });
+      }
+      return base!(input, init);
+    });
+
+    const [modesProp, setModesProp] = createSignal<MayModes>({
+      plan: "disabled",
+      execution: { mode: "standard" },
+      truman: null,
+      memory_off: false,
+      yolo: false,
+      fusion_active_agent: null,
+    });
+    const { getByRole, findByText, queryByText } = render(() => (
+      <MayActions sessionId={SESSION} modes={modesProp()} />
+    ));
+    fireEvent.click(getByRole("button", { name: "May" }));
+    fireEvent.click(getByRole("button", { name: "Modes" }));
+    expect(await findByText("disabled")).toBeInTheDocument();
+
+    // Relay answers first: the live modes it carries supersede whatever
+    // the in-flight readback still holds.
+    setModesProp({
+      plan: "draft",
+      execution: { mode: "orchestrator" },
+      truman: null,
+      memory_off: false,
+      yolo: false,
+      fusion_active_agent: null,
+    });
+    resolveReply?.(
+      ok({
+        kind: "modes",
+        state: {
+          plan: "disabled",
+          execution: { mode: "standard" },
+          truman: null,
+          memory_off: false,
+          yolo: false,
+          fusion_active_agent: null,
+        },
+      }),
+    );
+    await waitFor(() => expect(queryByText("draft")).toBeInTheDocument());
+    expect(await findByText("orchestrator")).toBeInTheDocument();
+    // Two superseded sources — the prop that started the view and the
+    // reply that landed after the relay — are both gone.
+    expect(queryByText("standard")).not.toBeInTheDocument();
+  });
+
+  it("a prompt-only Truman edit keeps the effort it runs under", async () => {
+    const base = vi.mocked(fetch).getMockImplementation();
+    vi.mocked(fetch).mockImplementation((input, init) => {
+      const url = String(input instanceof Request ? input.url : input);
+      if (url.endsWith(`/v1/sessions/${SESSION}/may`)) {
+        return Promise.resolve(
+          ok({
+            kind: "modes",
+            state: {
+              plan: "disabled",
+              execution: { mode: "standard" },
+              truman: {
+                prompt: "be the sceptic",
+                model: "flyco::gpt-a",
+                effort: "high",
+              },
+              memory_off: true,
+              yolo: false,
+              fusion_active_agent: null,
+            },
+          }),
+        );
+      }
+      return base!(input, init);
+    });
+
+    const models = [
+      {
+        id: "gpt-a",
+        label: "A",
+        description: "",
+        is_default: true,
+        efforts: ["high"],
+        default_effort: null,
+      },
+    ];
+    const { getByRole, findByRole, findByText } = render(() => (
+      <MayActions sessionId={SESSION} models={models} />
+    ));
+    fireEvent.click(getByRole("button", { name: "May" }));
+    fireEvent.click(getByRole("button", { name: "Modes" }));
+    await findByText("be the sceptic");
+
+    // Change only the premise — a running Truman keeps model and effort.
+    // The controls un-disable when the readback's request finishes.
+    const input = getByRole("textbox", { name: "Truman premise" }) as HTMLInputElement;
+    await waitFor(() => expect(input).not.toBeDisabled());
+    fireEvent.input(input, {
+      target: { value: "argue both sides" },
+    });
+    const set = await findByRole("button", { name: "Set" });
+    await waitFor(() => expect(set).not.toBeDisabled());
+    fireEvent.click(set);
+    expect(mayCalls().at(-1)).toEqual({
+      body: {
+        action: "set_truman",
+        truman: {
+          prompt: "argue both sides",
+          model: "flyco::gpt-a",
+          effort: "high",
+        },
+      },
+    });
+  });
+
+  it("a Truman model switch drops an effort the new model does not take", async () => {
+    const base = vi.mocked(fetch).getMockImplementation();
+    vi.mocked(fetch).mockImplementation((input, init) => {
+      const url = String(input instanceof Request ? input.url : input);
+      if (url.endsWith(`/v1/sessions/${SESSION}/may`)) {
+        return Promise.resolve(
+          ok({
+            kind: "modes",
+            state: {
+              plan: "disabled",
+              execution: { mode: "standard" },
+              truman: {
+                prompt: "be the sceptic",
+                model: "flyco::gpt-a",
+                effort: "ultra",
+              },
+              memory_off: true,
+              yolo: false,
+              fusion_active_agent: null,
+            },
+          }),
+        );
+      }
+      return base!(input, init);
+    });
+
+    const models = [
+      {
+        id: "gpt-a",
+        label: "A",
+        description: "",
+        is_default: true,
+        efforts: ["ultra"],
+        default_effort: null,
+      },
+      {
+        id: "gpt-b",
+        label: "B",
+        description: "",
+        is_default: false,
+        efforts: ["low"],
+        default_effort: null,
+      },
+    ];
+    const { getByRole, findByRole, findByText } = render(() => (
+      <MayActions sessionId={SESSION} models={models} />
+    ));
+    fireEvent.click(getByRole("button", { name: "May" }));
+    fireEvent.click(getByRole("button", { name: "Modes" }));
+    await findByText("be the sceptic");
+
+    const model = getByRole("combobox", { name: "Truman model" });
+    await waitFor(() => expect(model).not.toBeDisabled());
+    fireEvent.change(model, { target: { value: "flyco::gpt-b" } });
+    const set = await findByRole("button", { name: "Set" });
+    await waitFor(() => expect(set).not.toBeDisabled());
+    fireEvent.click(set);
+    // `ultra` is not a level gpt-b takes — it cleared rather than ride
+    // the switch as a stale override the catalog would refuse.
+    expect(mayCalls().at(-1)).toEqual({
+      body: {
+        action: "set_truman",
+        truman: {
+          prompt: "be the sceptic",
+          model: "flyco::gpt-b",
+          effort: null,
+        },
+      },
+    });
   });
 });

@@ -138,6 +138,10 @@ pub struct SessionTranscript {
     pub latest_usage: Option<UsageReport>,
     /// Latest context window usage snapshot.
     pub latest_context: Option<ContextUsage>,
+    /// The modes a May session currently runs under — the state the
+    /// mode verbs' pickers and `/modes` show; `None` on every other
+    /// harness and until the first runtime snapshot arrives.
+    pub may_modes: Option<flyco_core::may::MayModes>,
     /// Latest read-only swarm snapshot.
     pub latest_swarm: Option<SwarmSnapshot>,
     /// Count of unique swarm board messages observed.
@@ -189,6 +193,7 @@ impl SessionTranscript {
             active_shell: None,
             latest_usage: None,
             latest_context: None,
+            may_modes: None,
             latest_swarm: None,
             swarm_message_count: 0,
             last_swarm_seq: 0,
@@ -491,6 +496,11 @@ impl SessionTranscript {
             }
             HarnessEvent::ContextUsage { usage } => {
                 self.latest_context = Some(usage.clone());
+            }
+            HarnessEvent::MayModes { state } => {
+                // Mode settings are state, not conversation — the
+                // newest snapshot wins and stays out of the transcript.
+                self.may_modes = Some(state.clone());
             }
             HarnessEvent::LocalCommandOutput { content } => {
                 // Harness output that is not the conversation — a recap

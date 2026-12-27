@@ -11,6 +11,8 @@
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
+use flyco_core::may::MayModes;
+
 use crate::control::rest::{ControlApi, ControlApiError, HttpControlApi};
 use crate::privilege::AgentUser;
 
@@ -319,6 +321,74 @@ fn finish_snapshot(
         dump.extend_from_slice(&decoded);
     }
     Ok(Some(dump))
+}
+
+/// The flyco record a dump carries the session's modes under — unknown
+/// to May's restore (which writes only `checkpoint`/`entry` rows), so it
+/// survives the dump's journey without ever confusing `history.db`.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct ModesRecord {
+    /// Always `"flyco_modes"`.
+    #[serde(rename = "type")]
+    kind: std::borrow::Cow<'static, str>,
+    /// The modes in effect when the dump was captured.
+    modes: MayModes,
+}
+
+/// The modes record type tag.
+const MODES_RECORD: &str = "flyco_modes";
+
+/// Appends `modes` to `dump` as a trailing `flyco_modes` record — the
+/// modes a restore reapplies on another machine, since May's own
+/// checkpoint does not carry them.
+///
+/// # Panics
+///
+/// Never — serialization of a `MayModes` is infallible.
+pub fn append_modes(dump: &mut Vec<u8>, modes: &MayModes) {
+    if !dump.ends_with(b"\n") {
+        dump.push(b'\n');
+    }
+    dump.extend_from_slice(
+        serde_json::to_string(&ModesRecord {
+            kind: std::borrow::Cow::Borrowed(MODES_RECORD),
+            modes: modes.clone(),
+        })
+        .expect("a modes record serializes")
+        .as_bytes(),
+    );
+    dump.push(b'\n');
+}
+
+/// The last `flyco_modes` record in `dump` — the modes a restore
+/// reapplies. `None` when the dump predates mode persistence.
+///
+/// # Errors
+///
+/// A line tagged `flyco_modes` that does not parse is a corrupt record —
+/// an error, never silently dropped: replaying nothing when a record
+/// exists would quietly lose the session's modes.
+pub fn modes_record(dump: &[u8]) -> Result<Option<MayModes>, MayError> {
+    let mut modes = None;
+    for line in dump
+        .split(|byte| *byte == b'\n')
+        .filter(|line| !line.is_empty())
+    {
+        let Ok(value) = serde_json::from_slice::<serde_json::Value>(line) else {
+            // Rows that are not flyco's are May's own records — parsed
+            // only far enough to ask whether they tag as ours.
+            continue;
+        };
+        if value.get("type").and_then(|kind| kind.as_str()) != Some(MODES_RECORD) {
+            continue;
+        }
+        let record: ModesRecord = serde_json::from_value(value)
+            .map_err(|error| MayError::Protocol(format!("a corrupt modes record: {error}")))?;
+        // The newest record wins — it describes the modes the dump's
+        // tail ran under.
+        modes = Some(record.modes);
+    }
+    Ok(modes)
 }
 
 /// The sha2 digest an unchanged dump's upload is skipped on — entries

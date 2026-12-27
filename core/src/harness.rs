@@ -1035,6 +1035,19 @@ pub enum HarnessEvent {
         /// The breakdown.
         usage: ContextUsage,
     },
+    /// A May session's modes changed — plan state, execution mode,
+    /// Truman, memory or unattended approvals.
+    ///
+    /// State rather than conversation, like [`Models`](Self::Models):
+    /// the newest snapshot wins and it is what both clients' mode
+    /// controls show as in effect — including changes made outside
+    /// flyco's own `/modes` verbs, which a `runtime.changed` frame
+    /// reports the same way. Never rendered as transcript text: it
+    /// carries settings, not words.
+    MayModes {
+        /// The modes now in effect.
+        state: crate::may::MayModes,
+    },
 }
 
 #[cfg(test)]
