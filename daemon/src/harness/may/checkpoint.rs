@@ -1,5 +1,8 @@
-//! The May session's own opaque checkpoint — `session_context_snapshots`
-//! plus the transcript entries that came after it.
+//! The May session's own durable history — `session_context_snapshots`
+//! plus every `session_transcript_entries` row (the seqs the snapshot
+//! already folded in too: May needs them to rewind past a stale
+//! checkpoint) and the visible `messages` records, all read in one
+//! consistent transaction.
 //!
 //! Read and restored session-scoped through tiny `python3 -I` helpers
 //! running as the session's agent user. The JSONL the helpers speak is
@@ -18,8 +21,8 @@ use crate::privilege::AgentUser;
 
 use super::MayError;
 
-/// `python3 -I`, reading the checkpoint and post-checkpoint entries of
-/// one session id out of `history.db`.
+/// `python3 -I`, reading the checkpoint, every transcript entry and the
+/// visible messages of one session id out of `history.db`.
 const READ_CHECKPOINT: &str = include_str!("scripts/read_checkpoint.py");
 
 /// `python3 -I`, writing that same JSONL into `history.db` under a new
@@ -30,7 +33,8 @@ const RESTORE_CHECKPOINT: &str = include_str!("scripts/restore_checkpoint.py");
 const CHECKPOINT_STREAM: &str = "may-checkpoint";
 
 /// The mark "skip unchanged" compares — the first line of a
-/// `read_checkpoint.py` dump.
+/// `read_checkpoint.py` dump: a `checkpoint` header's own values or a
+/// `history` header's `applied_seq: -1` + the session's `updated_at`.
 #[derive(serde::Deserialize)]
 struct CheckpointMark {
     /// May's own `-1` means "no transcript entries yet" — signed like
@@ -136,8 +140,9 @@ async fn run_helper(
     Ok(output.stdout)
 }
 
-/// `session_id`'s checkpoint dump, or `None` when May never wrote one —
-/// a session that finished no turn yet has nothing to carry.
+/// `session_id`'s checkpoint dump — a snapshot or a `history` header
+/// when only transcript rows remain — or `None` when the db never heard
+/// of the id at all.
 ///
 /// # Errors
 ///

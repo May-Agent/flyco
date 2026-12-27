@@ -1384,6 +1384,10 @@ async fn may_resume_unknown_without_checkpoint_fails_clearly() {
 /// The checkpoint round-trip: rows written into one `history.db` under
 /// one session id come back byte-identical under another after
 /// `checkpoint::read` → `checkpoint::restore`.
+#[expect(
+    clippy::too_many_lines,
+    reason = "seed, read, restore and verify are one table"
+)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn may_checkpoint_round_trips_through_the_helpers() {
     let dir = ScratchDir::new();
@@ -1392,13 +1396,24 @@ async fn may_checkpoint_round_trips_through_the_helpers() {
     std::fs::create_dir_all(&may_dir).expect("may dir");
     let db = may_dir.join("history.db");
 
-    // The May v0.1.1 schema rows the helpers read — seeded directly, as
-    // the daemon's own migrations would have made them.
+    // The May schema rows the helpers read — seeded directly against
+    // the pinned fixture, as the daemon's own migrations would have
+    // made them. seq 5 predates the snapshot's applied_seq — the dump
+    // carries it too: May needs earlier rows to rewind past the blob.
     seed_history_db(
         &db,
-        "c.execute('INSERT INTO session_context_snapshots VALUES (?,?,?,?,?)',('old-session', b'CHECKPOINT-BYTES', 7, '2026-01-01T00:00:00Z', 3))\n\
-             c.execute('INSERT INTO session_transcript_entries VALUES (?,?,?,?)',('old-session', 8, b'ENTRY-EIGHT', '2026-01-01T00:00:01Z'))\n\
-             c.execute('INSERT INTO session_transcript_entries VALUES (?,?,?,?)',('old-session', 9, b'ENTRY-NINE', '2026-01-01T00:00:02Z'))",
+        &format!(
+            "INSERT INTO session_context_snapshots VALUES ('old-session', {blob}, 7, '2026-01-01T00:00:00Z', 3);\n\
+             INSERT INTO session_transcript_entries VALUES ('old-session', 5, {five}, '2026-01-01T00:00:00Z');\n\
+             INSERT INTO session_transcript_entries VALUES ('old-session', 8, {eight}, '2026-01-01T00:00:01Z');\n\
+             INSERT INTO session_transcript_entries VALUES ('old-session', 9, {nine}, '2026-01-01T00:00:02Z');\n\
+             INSERT INTO sessions (id, preview, message_count, pinned, archived, created_at, updated_at)\
+             VALUES ('new-session', NULL, 0, 0, 0, '2026-01-02T00:00:00Z', '2026-01-02T00:00:00Z');",
+            blob = sql_blob("CHECKPOINT-BYTES"),
+            five = sql_blob("ENTRY-FIVE"),
+            eight = sql_blob("ENTRY-EIGHT"),
+            nine = sql_blob("ENTRY-NINE"),
+        ),
     );
 
     let dump = checkpoint::read(&home, "old-session", None)
@@ -1408,8 +1423,8 @@ async fn may_checkpoint_round_trips_through_the_helpers() {
     assert_eq!(dump.applied_seq, 7);
     assert_eq!(dump.updated_at, "2026-01-01T00:00:00Z");
 
-    // The dump's entry lines carry only seq>applied — the checkpoint
-    // already folded the earlier ones in.
+    // The dump's entry lines carry EVERY seq — the ones the checkpoint
+    // folded in too, so a restore can rewind past it.
     let entries: Vec<u64> = dump
         .jsonl
         .split(|b| *b == b'\n')
@@ -1420,7 +1435,7 @@ async fn may_checkpoint_round_trips_through_the_helpers() {
                 .expect("seq is a number")
         })
         .collect();
-    assert_eq!(entries, vec![8, 9]);
+    assert_eq!(entries, vec![5, 8, 9]);
 
     checkpoint::restore(&home, "new-session", &dump.jsonl, None)
         .await
@@ -1460,6 +1475,15 @@ async fn may_checkpoint_round_trips_through_the_helpers() {
         restored["entries"],
         serde_json::json!([
             [
+                5,
+                b"ENTRY-FIVE"
+                    .as_slice()
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect::<Vec<_>>()
+                    .concat()
+            ],
+            [
                 8,
                 b"ENTRY-EIGHT"
                     .as_slice()
@@ -1478,6 +1502,449 @@ async fn may_checkpoint_round_trips_through_the_helpers() {
                     .concat()
             ]
         ])
+    );
+}
+
+/// Runs `sql` against `db`, one JSON array of values per row — the
+/// test fixture's own reader.
+fn history_rows(db: &Path, sql: &str) -> Vec<serde_json::Value> {
+    const QUERY: &str = include_str!("scripts/query_history_db.py");
+    let mut query = std::process::Command::new("python3")
+        .arg("-I")
+        .arg("-c")
+        .arg(QUERY)
+        .arg(db)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .expect("python3 queries");
+    {
+        use std::io::Write as _;
+        query
+            .stdin
+            .take()
+            .expect("stdin")
+            .write_all(sql.as_bytes())
+            .expect("sql feeds");
+    }
+    let output = query.wait_with_output().expect("the query reports");
+    assert!(output.status.success());
+    output
+        .stdout
+        .split(|byte| *byte == b'\n')
+        .filter(|line| !line.is_empty())
+        .map(|line| serde_json::from_slice(line).expect("a row parses"))
+        .collect()
+}
+
+/// The messages a dump carries, decoded to JSON values.
+fn dump_records(dump: &[u8]) -> Vec<serde_json::Value> {
+    dump.split(|byte| *byte == b'\n')
+        .filter(|line| !line.is_empty())
+        .map(|line| serde_json::from_slice(line).expect("a dump line parses"))
+        .collect()
+}
+
+/// The full machine-change: a source db's snapshot, transcript rows —
+/// earlier seqs included — and visible messages land in a SECOND db
+/// under the new session, private and foreign rows never crossing,
+/// watermarks and attachment urls remapped to the destination's own.
+#[expect(
+    clippy::too_many_lines,
+    reason = "the seed and the assertions are one table — splitting them reads worse"
+)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn may_checkpoint_history_survives_machine_change() {
+    let dir = ScratchDir::new();
+    let home = dir.path().to_owned();
+    let db = home.join(".may").join("history.db");
+    std::fs::create_dir_all(db.parent().expect("may dir")).expect("may dir");
+
+    seed_history_db(&db, MACHINE_CHANGE_SEED);
+
+    let dump = checkpoint::read(&home, "old-session", None)
+        .await
+        .expect("read succeeds")
+        .expect("a checkpoint exists");
+    let records = dump_records(&dump.jsonl);
+    assert_eq!(records[0]["type"], "checkpoint");
+    assert_eq!(records[0]["source_session"], "old-session");
+    let seqs: Vec<i64> = records
+        .iter()
+        .filter(|line| line["type"] == "entry")
+        .map(|line| line["seq"].as_i64().expect("seq"))
+        .collect();
+    assert_eq!(seqs, [3, 8, 9], "earlier and later seqs both travel");
+    let messages: Vec<&serde_json::Value> = records
+        .iter()
+        .filter(|line| line["type"] == "message")
+        .collect();
+    // 2 user + assistant + call-1 start & end — call-2 (ask_user in the
+    // arguments), call-3 (the card names it), call-9 (an unmatched
+    // completion), the hidden row and the foreign session's stay home.
+    assert_eq!(messages.len(), 5, "{messages:?}");
+    let user_texts: Vec<&str> = messages
+        .iter()
+        .filter(|line| line["role"] == "user")
+        .map(|line| line["content"].as_str().expect("text"))
+        .collect();
+    assert_eq!(
+        user_texts,
+        ["same words", "same words"],
+        "equal text still travels as two rows"
+    );
+    let tool_ids: Vec<&str> = messages
+        .iter()
+        .filter(|line| line["role"] == "tool")
+        .map(|line| line["tool_call_id"].as_str().expect("id"))
+        .collect();
+    assert_eq!(tool_ids, ["call-1", "call-1"]);
+    assert_eq!(messages[0]["transcript_seq"], 8, "the watermark rides");
+    assert_eq!(messages[2]["thinking"], "中文 日本語 한국어");
+    assert_eq!(messages[2]["provider_id"], "prov");
+
+    // A second machine — a different db whose own row keeps the
+    // AUTOINCREMENT ids from colliding.
+    let dest = dir.path().join("dest");
+    let dest_db = dest.join(".may").join("history.db");
+    std::fs::create_dir_all(dest_db.parent().expect("may dir")).expect("dest dir");
+    seed_history_db(
+        &dest_db,
+        "INSERT INTO sessions (id, preview, message_count, pinned, archived, created_at, updated_at)\
+         VALUES ('new-session', NULL, 0, 0, 0, '2026-01-02T00:00:00Z', '2026-01-02T00:00:00Z');\n\
+         INSERT INTO messages (session_id, role, content, timestamp)\
+         VALUES ('other', 'user', 'this db already ran', '2026-01-01T00:00:00Z');",
+    );
+    checkpoint::restore(&dest, "new-session", &dump.jsonl, None)
+        .await
+        .expect("restore succeeds");
+
+    let restored = history_rows(
+        &dest_db,
+        "SELECT role, content, attachments FROM messages WHERE session_id='new-session' ORDER BY id",
+    );
+    assert_eq!(restored.len(), 5, "{restored:?}");
+    assert_eq!(restored[0][0], "user");
+    let attachments: serde_json::Value =
+        serde_json::from_str(restored[0][2].as_str().expect("attachments text"))
+            .expect("attachments parse");
+    assert_eq!(
+        attachments,
+        serde_json::json!([{"id":"att-1","name":"f.txt","type":"text","url":"/api/sessions/new-session/files/a.txt"}]),
+        "the url names the destination's own files prefix"
+    );
+    // The session's own list row carries the restored count and the
+    // last visible message's preview.
+    let session_row = history_rows(
+        &dest_db,
+        "SELECT message_count, preview FROM sessions WHERE id='new-session'",
+    );
+    assert_eq!(
+        session_row,
+        [serde_json::json!([3, "the reply"])],
+        "three visible rows, the last assistant text as preview"
+    );
+    // The watermark points at the NEW row's id — the source's `1` was
+    // never carried.
+    let watermarks = history_rows(
+        &dest_db,
+        "SELECT message_id, transcript_seq FROM session_prompt_watermarks WHERE session_id='new-session'",
+    );
+    let new_user_id = history_rows(
+        &dest_db,
+        "SELECT id FROM messages WHERE session_id='new-session' AND role='user' ORDER BY id LIMIT 1",
+    );
+    assert_eq!(watermarks.len(), 1);
+    assert_eq!(watermarks[0][0], new_user_id[0][0], "remapped, not copied");
+    assert_ne!(watermarks[0][0], 1, "the source's id stayed home");
+    let entries = history_rows(
+        &dest_db,
+        "SELECT seq FROM session_transcript_entries WHERE session_id='new-session' ORDER BY seq",
+    );
+    assert_eq!(
+        entries.iter().map(|row| row[0].clone()).collect::<Vec<_>>(),
+        [
+            serde_json::json!(3),
+            serde_json::json!(8),
+            serde_json::json!(9)
+        ]
+    );
+}
+
+/// A session rewound past its snapshot dumps a `history` header with
+/// `applied_seq: -1`; its stream record wins over an earlier full
+/// snapshot, and restoring it leaves no old context behind.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn may_checkpoint_empty_rewind_replaces_old_context() {
+    let dir = ScratchDir::new();
+    let home = dir.path().to_owned();
+    let db = home.join(".may").join("history.db");
+    std::fs::create_dir_all(db.parent().expect("may dir")).expect("may dir");
+
+    // The known session — a sessions row, no snapshot, no rows left.
+    seed_history_db(
+        &db,
+        "INSERT INTO sessions (id, preview, message_count, pinned, archived, created_at, updated_at)\
+         VALUES ('old-session', NULL, 0, 0, 0, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');",
+    );
+    let rewound = checkpoint::read(&home, "old-session", None)
+        .await
+        .expect("read succeeds")
+        .expect("a known session dumps its history header");
+    assert_eq!(rewound.applied_seq, -1);
+    let records = dump_records(&rewound.jsonl);
+    assert_eq!(records.len(), 1, "one header, nothing else: {records:?}");
+    assert_eq!(records[0]["type"], "history");
+
+    // The earlier upload still sits in the stream — the history header
+    // is the newer, winning snapshot.
+    let fuller = format!(
+        "{{\"type\":\"checkpoint\",\"checkpoint_blob\":\"{}\",\"applied_seq\":7,\"updated_at\":\"t\",\"format_version\":3,\"source_session\":\"old-session\"}}\n\
+         {{\"type\":\"entry\",\"seq\":8,\"message_blob\":\"{}\",\"committed_at\":\"t\"}}\n",
+        base64::engine::Engine::encode(
+            &base64::engine::general_purpose::STANDARD,
+            b"OLDER-BLOB".as_slice()
+        ),
+        base64::engine::Engine::encode(
+            &base64::engine::general_purpose::STANDARD,
+            b"OLDER-ENTRY".as_slice()
+        ),
+    );
+    let stream = format!(
+        "{}{}",
+        checkpoint::chunk_lines(fuller.as_bytes()).concat(),
+        checkpoint::chunk_lines(&rewound.jsonl).concat()
+    );
+    let decoded = checkpoint::decode(stream.as_bytes())
+        .expect("the stream parses")
+        .expect("the rewind header is the latest complete snapshot");
+    assert_eq!(decoded, rewound.jsonl);
+
+    // Restoring the rewind into a fresh machine writes nothing old.
+    let dest = dir.path().join("dest");
+    let dest_db = dest.join(".may").join("history.db");
+    std::fs::create_dir_all(dest_db.parent().expect("may dir")).expect("dest dir");
+    seed_history_db(
+        &dest_db,
+        "INSERT INTO sessions (id, preview, message_count, pinned, archived, created_at, updated_at)\
+         VALUES ('new-session', NULL, 0, 0, 0, '2026-01-02T00:00:00Z', '2026-01-02T00:00:00Z');",
+    );
+    checkpoint::restore(&dest, "new-session", &decoded, None)
+        .await
+        .expect("restore succeeds");
+    assert!(
+        history_rows(
+            &dest_db,
+            "SELECT 1 FROM session_context_snapshots WHERE session_id='new-session'",
+        )
+        .is_empty(),
+        "no snapshot row for a history dump"
+    );
+    assert!(
+        history_rows(
+            &dest_db,
+            "SELECT 1 FROM messages WHERE session_id='new-session'",
+        )
+        .is_empty(),
+        "no message rows for a history dump"
+    );
+    assert_eq!(
+        history_rows(
+            &dest_db,
+            "SELECT 1 FROM session_transcript_entries WHERE session_id='new-session'",
+        )
+        .len(),
+        0
+    );
+
+    // A session the db never heard of dumps nothing.
+    assert!(
+        checkpoint::read(&home, "ghost-session", None)
+            .await
+            .expect("read succeeds")
+            .is_none(),
+        "an unknown id has no dump"
+    );
+}
+
+/// A torn dump rolls the whole restore back; a repeat import into an
+/// already-restored destination refuses without touching its rows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn may_checkpoint_corrupt_history_rolls_back() {
+    let dir = ScratchDir::new();
+    let home = dir.path().to_owned();
+    let db = home.join(".may").join("history.db");
+    std::fs::create_dir_all(db.parent().expect("may dir")).expect("may dir");
+    seed_history_db(
+        &db,
+        "INSERT INTO sessions (id, preview, message_count, pinned, archived, created_at, updated_at)\
+         VALUES ('new-session', NULL, 0, 0, 0, '2026-01-02T00:00:00Z', '2026-01-02T00:00:00Z');",
+    );
+
+    let blob = base64::engine::Engine::encode(
+        &base64::engine::general_purpose::STANDARD,
+        b"BLOB".as_slice(),
+    );
+    let header = serde_json::json!({
+        "type": "checkpoint",
+        "checkpoint_blob": blob,
+        "applied_seq": 7,
+        "updated_at": "t",
+        "format_version": 3,
+        "source_session": "old-session",
+    })
+    .to_string();
+    // A torn row mid-dump — the entry's blob is not base64.
+    let torn = format!(
+        "{header}\n{}\n",
+        serde_json::json!({
+            "type": "entry",
+            "seq": 8,
+            "message_blob": "!!!not-base64",
+            "committed_at": "t",
+        })
+    );
+    assert!(
+        checkpoint::restore(&home, "new-session", torn.as_bytes(), None)
+            .await
+            .is_err(),
+        "a torn row fails the restore"
+    );
+    // Nothing half-landed.
+    assert!(
+        history_rows(
+            &db,
+            "SELECT 1 FROM session_context_snapshots WHERE session_id='new-session'",
+        )
+        .is_empty(),
+        "the torn restore rolled back"
+    );
+
+    // A record the dump never speaks.
+    let bad = format!(
+        "{header}\n{}\n",
+        serde_json::json!({"type": "message", "role": "system", "content": "x"})
+    );
+    assert!(
+        checkpoint::restore(&home, "new-session", bad.as_bytes(), None)
+            .await
+            .is_err(),
+        "a hidden role refuses"
+    );
+    // Two headers.
+    let dup = format!("{header}\n{header}\n");
+    assert!(
+        checkpoint::restore(&home, "new-session", dup.as_bytes(), None)
+            .await
+            .is_err(),
+        "a second header refuses"
+    );
+
+    // A clean dump lands; the SAME dump a second time refuses rather
+    // than clobber — and the destination's rows stay the first ones.
+    let good = format!(
+        "{header}\n{}\n{}\n",
+        serde_json::json!({
+            "type": "entry",
+            "seq": 8,
+            "message_blob": blob,
+            "committed_at": "t",
+        }),
+        serde_json::json!({
+            "type": "message",
+            "role": "user",
+            "content": "hello",
+            "timestamp": "t",
+        }),
+    );
+    checkpoint::restore(&home, "new-session", good.as_bytes(), None)
+        .await
+        .expect("the clean dump restores");
+    assert!(
+        checkpoint::restore(&home, "new-session", good.as_bytes(), None)
+            .await
+            .is_err(),
+        "a second import refuses"
+    );
+    let rows = history_rows(
+        &db,
+        "SELECT content FROM messages WHERE session_id='new-session'",
+    );
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0][0], "hello", "the first import's rows survived");
+}
+
+/// A dump captured before `source_session` existed restores untouched —
+/// the id is needed only when an attachment url must be rewritten.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn may_checkpoint_a_legacy_header_without_source_restores() {
+    let dir = ScratchDir::new();
+    let home = dir.path().to_owned();
+    let db = home.join(".may").join("history.db");
+    std::fs::create_dir_all(db.parent().expect("may dir")).expect("may dir");
+    seed_history_db(
+        &db,
+        "INSERT INTO sessions (id, preview, message_count, pinned, archived, created_at, updated_at)\
+         VALUES ('new-session', NULL, 0, 0, 0, '2026-01-02T00:00:00Z', '2026-01-02T00:00:00Z');",
+    );
+
+    let dump = format!(
+        "{}\n{}\n",
+        serde_json::json!({
+            "type": "checkpoint",
+            "checkpoint_blob": base64::engine::Engine::encode(
+                &base64::engine::general_purpose::STANDARD,
+                b"LEGACY-BLOB".as_slice()
+            ),
+            "applied_seq": 7,
+            "updated_at": "t",
+            "format_version": 3,
+        }),
+        serde_json::json!({
+            "type": "entry",
+            "seq": 8,
+            "message_blob": base64::engine::Engine::encode(
+                &base64::engine::general_purpose::STANDARD,
+                b"LEGACY-ENTRY".as_slice()
+            ),
+            "committed_at": "t",
+        }),
+    );
+    checkpoint::restore(&home, "new-session", dump.as_bytes(), None)
+        .await
+        .expect("a legacy dump restores");
+    assert_eq!(
+        history_rows(
+            &db,
+            "SELECT applied_seq FROM session_context_snapshots WHERE session_id='new-session'",
+        ),
+        [serde_json::json!([7])]
+    );
+    // But a dump carrying attachments with no source to rewrite from
+    // refuses outright.
+    let attached = format!(
+        "{dump}{}\n",
+        serde_json::json!({
+            "type": "message",
+            "role": "user",
+            "content": "with file",
+            "timestamp": "t",
+            "attachments": "[{\"name\":\"f.txt\",\"url\":\"/api/sessions/old-session/files/a.txt\"}]",
+        }),
+    );
+    let other = dir.path().join("other");
+    let other_db = other.join(".may").join("history.db");
+    std::fs::create_dir_all(other_db.parent().expect("may dir")).expect("other dir");
+    seed_history_db(
+        &other_db,
+        "INSERT INTO sessions (id, preview, message_count, pinned, archived, created_at, updated_at)\
+         VALUES ('new-session', NULL, 0, 0, 0, '2026-01-02T00:00:00Z', '2026-01-02T00:00:00Z');",
+    );
+    assert!(
+        checkpoint::restore(&other, "new-session", attached.as_bytes(), None)
+            .await
+            .is_err(),
+        "attachments without a source refuse"
     );
 }
 
@@ -2266,28 +2733,57 @@ fn control_fake(batches: u64, body: Bytes) -> ControlFake {
     }
 }
 
-/// Creates `db` with the May v0.1.1 tables the checkpoint helpers read,
-/// then runs `statements` — the seed rows — inside the same connection.
+/// May's `history.db` schema at the pinned rev (09276ebb) — the six
+/// tables the checkpoint helpers read and write.
+const MAY_SCHEMA: &str = include_str!("testdata/may_schema.sql");
+
+/// The source db's rows for the machine-change test — a snapshot,
+/// transcript rows on both sides of its `applied_seq`, visible and
+/// private messages, watermarks, cards, foreign and hidden sentinels.
+const MACHINE_CHANGE_SEED: &str = include_str!("testdata/machine_change_seed.sql");
+
+/// The fixture's seeder — `executescript` over stdin, test-only.
+const SEED_HISTORY_DB: &str = include_str!("scripts/seed_history_db.py");
+
+/// Creates `db` with the pinned May schema, then runs `statements` —
+/// the test's seed SQL — inside the same `executescript`.
 fn seed_history_db(db: &Path, statements: &str) {
-    let seed = std::process::Command::new("python3")
+    let mut seed = std::process::Command::new("python3")
         .arg("-I")
         .arg("-c")
-        .arg(format!(
-            "import sqlite3,sys\n\
-             c=sqlite3.connect(sys.argv[1])\n\
-             c.execute('CREATE TABLE session_context_snapshots (session_id TEXT PRIMARY KEY, checkpoint_blob BLOB, applied_seq INTEGER, updated_at TEXT, format_version INTEGER)')\n\
-             c.execute('CREATE TABLE session_transcript_entries (session_id TEXT, seq INTEGER, message_blob BLOB, committed_at TEXT, PRIMARY KEY (session_id, seq))')\n\
-             {statements}\n\
-             c.commit();c.close()\n"
-        ))
+        .arg(SEED_HISTORY_DB)
         .arg(db)
-        .output()
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
         .expect("python3 seeds");
+    {
+        use std::io::Write as _;
+        let mut stdin = seed.stdin.take().expect("stdin piped");
+        stdin
+            .write_all(MAY_SCHEMA.as_bytes())
+            .expect("schema feeds");
+        stdin.write_all(b"\n").expect("newline");
+        stdin.write_all(statements.as_bytes()).expect("seed feeds");
+    }
+    let output = seed.wait_with_output().expect("the seeder reports");
     assert!(
-        seed.status.success(),
-        "{}",
-        String::from_utf8_lossy(&seed.stderr)
+        output.status.success(),
+        "the seeder failed: {:?}",
+        String::from_utf8_lossy(&output.stdout)
     );
+}
+
+/// A blob literal for a seed statement — `X'hex'`, SQLite's own form.
+fn sql_blob(text: &str) -> String {
+    format!(
+        "X'{}'",
+        text.as_bytes()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<Vec<_>>()
+            .concat()
+    )
 }
 
 /// The `/transcript/.../batches/...` PUT paths the control fake saw, once
@@ -2325,7 +2821,10 @@ async fn may_checkpoint_upload_continues_the_stream_count() {
     let db = may_dir.join("history.db");
     seed_history_db(
         &db,
-        "c.execute('INSERT INTO session_context_snapshots VALUES (?,?,?,?,?)',('mock-session-1', b'BLOB', -1, 't0', 3))",
+        &format!(
+            "INSERT INTO session_context_snapshots VALUES ('mock-session-1', {blob}, -1, 't0', 3);",
+            blob = sql_blob("BLOB"),
+        ),
     );
 
     // The stream already carries 3 batches from the previous host.
@@ -4010,7 +4509,12 @@ async fn may_restored_dump_rewrites_the_task_list() {
     let db = may_dir.join("history.db");
     seed_history_db(
         &db,
-        "c.execute('INSERT INTO session_context_snapshots VALUES (?,?,?,?,?)',('old-session', b'CHECKPOINT-BYTES', 7, '2026-01-01T00:00:00Z', 3))",
+        &format!(
+            "INSERT INTO session_context_snapshots VALUES ('old-session', {blob}, 7, '2026-01-01T00:00:00Z', 3);\n\
+             INSERT INTO sessions (id, preview, message_count, pinned, archived, created_at, updated_at)\
+             VALUES ('mock-session-1', NULL, 0, 0, 0, '2026-01-02T00:00:00Z', '2026-01-02T00:00:00Z');",
+            blob = sql_blob("CHECKPOINT-BYTES"),
+        ),
     );
     let mut dump = checkpoint::read(&home, "old-session", None)
         .await
