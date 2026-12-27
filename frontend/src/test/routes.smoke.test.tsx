@@ -835,6 +835,127 @@ describe("route smoke tests", () => {
     });
   });
 
+  it("a may_work_changed frame refreshes only the open May panel", async () => {
+    // A bound May session with a live machine — the work panel's own
+    // reads go through `POST /v1/sessions/:id/may`.
+    const session = () =>
+      json({
+        id: "bound-may",
+        title: "Bound May session",
+        repos: [],
+        harness: "may",
+        model: { model: "gpt-5.6-terra", effort: null },
+        model_account_id: "acct-codex",
+        permission_mode: "default",
+        state: "active",
+        machine_origin: "auto",
+        created_at_unix: 0,
+        last_active_unix: 0,
+        budget: { limit: 10_000_000, spent: 0, remaining: 10_000_000, stage: "ok" },
+      });
+    route(
+      (path, method) => method === "GET" && path === "/v1/sessions/bound-may",
+      () => session(),
+    );
+    const posts = vi.mocked(fetch).mock.calls;
+    const backgroundPosts = () =>
+      posts.filter(([input, init]) => {
+        const url = String(input instanceof Request ? input.url : input);
+        if (!url.endsWith("/v1/sessions/bound-may/may") || init?.method !== "POST") {
+          return false;
+        }
+        return (JSON.parse(String(init.body)) as { action: string }).action === "background";
+      }).length;
+    route(
+      (path, method) => method === "POST" && path === "/v1/sessions/bound-may/may",
+      () =>
+        json({
+          kind: "background",
+          work: { jobs: [], subagents: [], pipelines: [] },
+        }),
+    );
+
+    // The user stream stood up as an enqueueable SSE body.
+    const base = vi.mocked(fetch).getMockImplementation();
+    const encoder = new TextEncoder();
+    const feeds: ReadableStreamDefaultController<Uint8Array>[] = [];
+    vi.mocked(fetch).mockImplementation(async (input, init) => {
+      const url = new URL(String(input instanceof Request ? input.url : input));
+      if (url.pathname === "/v1/events") {
+        return Promise.resolve(
+          new Response(
+            new ReadableStream<Uint8Array>({
+              start(controller) {
+                feeds.push(controller);
+              },
+            }),
+            { status: 200, headers: { "content-type": "text/event-stream" } },
+          ),
+        );
+      }
+      if (url.pathname === "/v1/sessions/bound-may/machine") {
+        return Promise.resolve(
+          json({
+            machine_id: "machine-1",
+            type: "m7g.xlarge",
+            state: "running",
+            hourly: 163_200,
+            spec: { machine_type: "m7g.xlarge", cores: 4, memory_gb: 32, spot: false },
+          }),
+        );
+      }
+      return base!(input, init);
+    });
+
+    const { findByRole } = renderAt("/sessions/bound-may");
+    const chip = await findByRole("button", { name: "May" });
+    chip.click();
+    (await findByRole("button", { name: "Jobs" })).click();
+    await vi.waitFor(() => expect(backgroundPosts()).toBe(1));
+    await vi.waitFor(() => expect(feeds.length).toBeGreaterThan(0));
+
+    let seq = 0;
+    const push = (section: string) => {
+      seq += 1;
+      const frame = `id: ${seq}\ndata: ${JSON.stringify({
+        session: "bound-may",
+        seq,
+        event: {
+          type: "harness",
+          event: { type: "may_work_changed", section },
+        },
+      })}\n\n`;
+      for (const feed of feeds) {
+        feed.enqueue(encoder.encode(frame));
+      }
+    };
+
+    // An unrelated section is not the open panel's.
+    push("tasks");
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(backgroundPosts()).toBe(1);
+
+    // Two consecutive invalidations of the same section each refresh.
+    push("background");
+    await vi.waitFor(() => expect(backgroundPosts()).toBe(2));
+    push("background");
+    await vi.waitFor(() => expect(backgroundPosts()).toBe(3));
+
+    // A closed panel never refreshes.
+    fireEvent.keyDown(document.activeElement ?? document.body, { key: "Escape" });
+    fireEvent.keyDown(document.body, { key: "Escape" });
+    push("background");
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(backgroundPosts()).toBe(3);
+
+    // Reopened, the panel reads again — and the next event moves too.
+    chip.click();
+    (await findByRole("button", { name: "Jobs" })).click();
+    await vi.waitFor(() => expect(backgroundPosts()).toBe(4));
+    push("background");
+    await vi.waitFor(() => expect(backgroundPosts()).toBe(5));
+  });
+
   it("renders /sessions/:id as a header, a transcript and a composer", async () => {
     const { findByRole, findByText, getByLabelText } = renderAt("/sessions/abc-123");
 

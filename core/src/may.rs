@@ -13,6 +13,14 @@
 
 use serde::{Deserialize, Serialize};
 
+pub mod work;
+
+pub use work::{
+    MayBackground, MayBoard, MayClone, MayIssue, MayJob, MayJobStatus, MayJobTarget,
+    MayOutputTarget, MayPipeline, MayPipelineStage, MayPr, MayPrChecks, MayPrTransition,
+    MayRunTarget, MayStageStatus, MaySubagent, MaySwarmMember, MaySwarmMessage, MayWorkSection,
+};
+
 use crate::harness::{ContextUsage, ModelChoice, ModelChoiceError, ModelOption};
 use crate::money::Usd;
 
@@ -149,6 +157,51 @@ pub enum MayAction {
         /// Whether they run.
         enabled: bool,
     },
+    /// The session's live background work — terminal jobs, subagent runs
+    /// in flight, and running or retained pipelines.
+    Background,
+    /// Reads a job's or a retained pipeline stage's output since
+    /// `cursor`. The target must be one a `background` reply minted —
+    /// it is bound to the row, the session and the open that listed it.
+    ReadOutput {
+        /// The job or stage to read.
+        target: MayOutputTarget,
+        /// The cursor the previous read returned; `0` reads from the
+        /// start.
+        cursor: u64,
+    },
+    /// Stops one background job. The target must be one a `background`
+    /// reply minted — a pid alone could name a different process after
+    /// reuse.
+    KillJob {
+        /// The job as it was listed.
+        target: MayJobTarget,
+    },
+    /// Cancels one subagent run. The target must be one a `background`
+    /// reply minted.
+    CancelSubagent {
+        /// The run as it was listed.
+        target: MayRunTarget,
+    },
+    /// The session's task list — its raw content plus the revision a
+    /// [`MayAction::SaveTasks`] must name to overwrite it.
+    Tasks,
+    /// Overwrites the session's task list. `revision` must be the one a
+    /// `tasks` reply last returned — a stale one is refused rather than
+    /// clobbering a concurrent edit.
+    SaveTasks {
+        /// The revision the client based its edit on.
+        revision: String,
+        /// The new task list, verbatim — never trimmed or normalized.
+        content: String,
+    },
+    /// The session's repositories: linked issues, its pull requests and
+    /// its clones.
+    Repositories,
+    /// The swarm board the session is a member of — members and recent
+    /// messages. An empty `boards` answer means no board claims this
+    /// session.
+    Swarm,
 }
 
 /// The answer to a [`MayAction`].
@@ -223,6 +276,61 @@ pub enum MayReply {
     Modes {
         /// The modes in effect.
         state: MayModes,
+    },
+    /// The session's live background work — the answer to
+    /// [`MayAction::Background`].
+    Background {
+        /// Jobs, subagents and pipelines as they stand.
+        work: Box<MayBackground>,
+    },
+    /// One read's worth of job or stage output — the answer to
+    /// [`MayAction::ReadOutput`]. `target` echoes the target read, so a
+    /// reply cannot be mistaken for another row's.
+    Output {
+        /// What was read, exactly as asked.
+        target: MayOutputTarget,
+        /// The cursor the next read continues from.
+        cursor: u64,
+        /// The bytes since the previous cursor, base64 — output need not
+        /// be UTF-8.
+        bytes: String,
+        /// The job's state at the read.
+        status: MayJobStatus,
+        /// The stage's lifecycle state, when a stage was read.
+        stage_status: Option<MayStageStatus>,
+        /// Total bytes buffered for the read stream, when a stage was
+        /// read.
+        total_bytes: Option<u64>,
+    },
+    /// The job was stopped or the run was cancelled — the answer to
+    /// [`MayAction::KillJob`] and [`MayAction::CancelSubagent`].
+    Stopped,
+    /// The session's task list — the answer to [`MayAction::Tasks`] and
+    /// the echo a [`MayAction::SaveTasks`] verified.
+    Tasks {
+        /// The revision a save must name — changes on every write.
+        revision: String,
+        /// The task list, verbatim.
+        content: String,
+        /// The plan state in effect — the field a save's PUT also
+        /// carries, so it is never clobbered by a stale read.
+        plan: MayPlan,
+    },
+    /// The session's repositories — the answer to
+    /// [`MayAction::Repositories`].
+    Repositories {
+        /// Issues the tasks link.
+        issues: Vec<MayIssue>,
+        /// Pull requests the session touched.
+        prs: Vec<MayPr>,
+        /// Clones in the session's registry.
+        clones: Vec<MayClone>,
+    },
+    /// The session's swarm board — the answer to [`MayAction::Swarm`].
+    /// Empty when no board claims this session.
+    Swarm {
+        /// Boards the session is a member of.
+        boards: Vec<MayBoard>,
     },
     /// The daemon would not run the action — paused session, unsupported
     /// harness, upstream refusal. `message` is the sanitized sentence a

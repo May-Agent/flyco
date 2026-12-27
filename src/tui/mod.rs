@@ -12,6 +12,7 @@ pub mod commands;
 pub mod input;
 pub mod link;
 pub mod may;
+pub mod may_work;
 pub mod picker;
 pub mod render;
 pub mod transcript;

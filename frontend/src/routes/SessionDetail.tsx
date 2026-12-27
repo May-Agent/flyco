@@ -69,7 +69,7 @@ import {
   type PermissionMode,
 } from "../api/client";
 import { ApiProblem } from "../api/problem";
-import type { ContextUsage, ContextWindow, UsageWindow } from "../api/wire";
+import type { ContextUsage, ContextWindow, MayWorkSection, UsageWindow } from "../api/wire";
 import type { MayModes } from "../api/client";
 import { createSessionRelay } from "../api/relay";
 import type { HarnessCommand } from "../api/wire";
@@ -359,6 +359,29 @@ function SessionView(props: { id: string }) {
       }
       if (event.type === "harness" && event.event.type === "turn_completed") {
         return event.event.usage;
+      }
+    }
+    return null;
+  });
+
+  /**
+   * The newest `may_work_changed` event — the wire object itself, so
+   * the memo's identity is stable: two consecutive invalidations of the
+   * same section are different objects and each refresh, and an
+   * unrelated event re-yields the same object and never does.
+   */
+  const latestMayWork = createMemo(():
+    | { type: "may_work_changed"; section: MayWorkSection }
+    | null => {
+    const events = relay.events();
+    for (let i = events.length - 1; i >= 0; i -= 1) {
+      const entry = events[i];
+      if (
+        entry !== undefined &&
+        entry.event.type === "harness" &&
+        entry.event.event.type === "may_work_changed"
+      ) {
+        return entry.event.event;
       }
     }
     return null;
@@ -1304,6 +1327,9 @@ function SessionView(props: { id: string }) {
                         disabled={session()?.state !== "active" || !machineUp()}
                         models={bound()?.models}
                         modes={latestMayModes()}
+                        workSection={latestMayWork()}
+                        machineUp={machineUp()}
+                        relayLive={relay.state() === "live"}
                       />
                     </Show>
                     <Show when={session()}>

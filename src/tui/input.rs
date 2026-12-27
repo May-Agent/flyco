@@ -68,6 +68,58 @@ impl Composer {
         self.history_pos = None;
     }
 
+    /// Byte offset of the cursor inside the buffer — the multiline task
+    /// editor needs it to place the caret across lines.
+    #[must_use]
+    pub const fn cursor_byte(&self) -> usize {
+        self.cursor
+    }
+
+    /// Inserts pasted text verbatim except `\r` — for the multiline task
+    /// editor, where a newline is content, not a space.
+    pub fn insert_raw_str(&mut self, text: &str) {
+        for ch in text.chars() {
+            if ch != '\r' {
+                self.insert_char(ch);
+            }
+        }
+    }
+
+    /// Moves the cursor up or down one buffer line, keeping the
+    /// character column when the target line is long enough — the task
+    /// editor's `Up`/`Down`.
+    pub fn move_vertical(&mut self, up: bool) {
+        let line_start = self.buffer[..self.cursor]
+            .rfind('\n')
+            .map_or(0, |at| at + 1);
+        let column = self.buffer[line_start..self.cursor].chars().count();
+        let nth = |slice: &str| {
+            slice
+                .char_indices()
+                .nth(column)
+                .map_or(slice.len(), |(byte, _)| byte)
+        };
+        if up {
+            if line_start == 0 {
+                self.cursor = 0;
+                return;
+            }
+            let prev_end = line_start - 1;
+            let prev_start = self.buffer[..prev_end].rfind('\n').map_or(0, |at| at + 1);
+            self.cursor = prev_start + nth(&self.buffer[prev_start..prev_end]);
+        } else {
+            let Some(newline) = self.buffer[self.cursor..].find('\n') else {
+                self.cursor = self.buffer.len();
+                return;
+            };
+            let next_start = self.cursor + newline + 1;
+            let next_end = self.buffer[next_start..]
+                .find('\n')
+                .map_or(self.buffer.len(), |offset| next_start + offset);
+            self.cursor = next_start + nth(&self.buffer[next_start..next_end]);
+        }
+    }
+
     /// Submits and returns the current buffer, pushing non-empty entries into history.
     pub fn take(&mut self) -> String {
         let taken = self.take_private();

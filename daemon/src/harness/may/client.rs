@@ -37,7 +37,7 @@ const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_DUMP_TEXT_BYTES: usize = 768 * 1024;
 
 /// One request's whole budget, connect included.
-const REQUEST_BUDGET: Duration = Duration::from_secs(15);
+pub(super) const REQUEST_BUDGET: Duration = Duration::from_secs(15);
 
 /// The budget of a call that runs a generation on the session's model —
 /// `btw`, `progress`, `compact`. May bounds that work at 60s; the call
@@ -72,7 +72,7 @@ impl MayClient {
 
     /// One request/response pair: a fresh unix connection and `http1`
     /// handshake per call, under [`REQUEST_BUDGET`].
-    async fn request(
+    pub(super) async fn request(
         &self,
         method: &str,
         path: &str,
@@ -138,7 +138,7 @@ impl MayClient {
     /// One typed call under a single absolute deadline: connect, headers
     /// and body share `budget`, so the room's own wait is the only clock
     /// that bounds a generation.
-    async fn call<T: DeserializeOwned>(
+    pub(super) async fn call<T: DeserializeOwned>(
         &self,
         method: &str,
         path: &str,
@@ -548,30 +548,36 @@ impl MayClient {
         }
         let response = self.request("GET", &path, None).await?;
         let response = required(response, "subscribe events")?;
-        let stream = response
-            .into_body()
-            .into_data_stream()
-            .map_err(|error| MayError::Stream(format!("the event stream broke: {error}")))
-            .eventsource();
-        Ok(Box::pin(stream.filter_map(|event| async move {
-            match event {
-                Ok(event) => Some(Ok(Event {
-                    kind: event.event,
-                    data: event.data,
-                    id: event.id,
-                })),
-                Err(eventsource_stream::EventStreamError::Transport(_)) => {
-                    // Transport errors are surfaced by the byte stream
-                    // above; a malformed block is the one parser failure
-                    // worth a name.
-                    None
-                }
-                Err(error) => Some(Err(MayError::Stream(format!(
-                    "the event stream was malformed: {error}"
-                )))),
-            }
-        })))
+        Ok(eventsource_stream(response))
     }
+}
+
+/// A verified SSE response → the typed frame stream both the session's
+/// `events` and the daemon-wide `swarm` subscription consume.
+pub(super) fn eventsource_stream(response: Response<hyper::body::Incoming>) -> EventStream {
+    let stream = response
+        .into_body()
+        .into_data_stream()
+        .map_err(|error| MayError::Stream(format!("the event stream broke: {error}")))
+        .eventsource();
+    Box::pin(stream.filter_map(|event| async move {
+        match event {
+            Ok(event) => Some(Ok(Event {
+                kind: event.event,
+                data: event.data,
+                id: event.id,
+            })),
+            Err(eventsource_stream::EventStreamError::Transport(_)) => {
+                // Transport errors are surfaced by the byte stream
+                // above; a malformed block is the one parser failure
+                // worth a name.
+                None
+            }
+            Err(error) => Some(Err(MayError::Stream(format!(
+                "the event stream was malformed: {error}"
+            )))),
+        }
+    }))
 }
 
 /// The event stream's type at rest — boxed so the driver's struct does
@@ -1026,7 +1032,7 @@ pub struct ContextCategoryRow {
 }
 
 /// A non-success status as the error — status only, no body.
-fn required(
+pub(super) fn required(
     response: Response<hyper::body::Incoming>,
     context: &'static str,
 ) -> Result<Response<hyper::body::Incoming>, MayError> {

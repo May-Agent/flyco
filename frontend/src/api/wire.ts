@@ -26,6 +26,9 @@ export type SessionState = components["schemas"]["SessionState"];
 export type UsageReport = components["schemas"]["UsageReport"];
 export type ContextWindow = components["schemas"]["ContextWindow"];
 export type MayModes = components["schemas"]["MayModes"];
+
+/** A work-surface section a `may_work` event names. */
+export type MayWorkSection = components["schemas"]["MayWorkSection"];
 export type ModelChoice = components["schemas"]["ModelChoice"];
 export type ModelOption = components["schemas"]["ModelOption"];
 export type PermissionMode = components["schemas"]["PermissionMode"];
@@ -114,7 +117,14 @@ export type HarnessEvent =
    * memory or unattended approvals. State, not conversation: the newest
    * snapshot wins and it never renders as transcript text.
    */
-  | { type: "may_modes"; state: MayModes };
+  | { type: "may_modes"; state: MayModes }
+  /**
+   * Part of a May session's work surface changed — jobs, tasks,
+   * repositories or swarm. The event carries the section only: an open
+   * work panel re-reads it through the private action channel, and it
+   * never renders as transcript text.
+   */
+  | { type: "may_work_changed"; section: MayWorkSection };
 
 /**
  * One slash command the running harness offers, mirroring

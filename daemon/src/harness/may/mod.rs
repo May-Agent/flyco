@@ -13,6 +13,7 @@
 mod checkpoint;
 mod client;
 mod events;
+mod work;
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -55,6 +56,14 @@ const RECONNECT_ATTEMPTS: u32 = 10;
 /// How long an event stream must stay open before the reconnect ladder
 /// resets — a stream that dies sooner climbs instead of resetting.
 const STREAM_STABLE: Duration = Duration::from_secs(10);
+
+/// A burst of work-surface frames coalesces into one invalidation after
+/// this quiet — a job burst is one refresh, never one per frame.
+const WORK_DEBOUNCE: Duration = Duration::from_millis(400);
+
+/// How many times the auxiliary swarm stream reconnects before giving
+/// up — its loss ends board invalidations, never the session.
+const SWARM_RECONNECT_ATTEMPTS: u32 = 5;
 
 /// Why a May session cannot run or continue.
 #[derive(Debug, thiserror::Error)]
@@ -207,6 +216,7 @@ impl crate::harness::Harness for MayHarness {
         let initial_runtime = opened.runtime;
 
         let (commands, inbox) = mpsc::channel(CHANNEL_DEPTH);
+        let command_tx = commands.clone();
         let (outputs, output_rx) = mpsc::channel(CHANNEL_DEPTH);
         let driver = Driver {
             client: client.clone(),
@@ -232,6 +242,15 @@ impl crate::harness::Harness for MayHarness {
             initial_runtime,
             stream_opened: None,
             reconnect_attempt: 0,
+            work_marks: HashMap::new(),
+            work_dirty: 0,
+            work_dirty_at: None,
+            swarm_stream: None,
+            swarm_pending: None,
+            swarm_sig: None,
+            swarm_attempt: 0,
+            swarm_opened_at: None,
+            swarm_retry_at: None,
         };
         tokio::spawn(driver.run(inbox));
         Ok(Started {
@@ -242,6 +261,9 @@ impl crate::harness::Harness for MayHarness {
                     client,
                     session: session_id,
                     models: gateway.provider.models(),
+                    instance: uuid::Uuid::new_v4().to_string(),
+                    write_gate: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+                    command_tx,
                 },
             },
             outputs: output_rx,
@@ -277,6 +299,30 @@ pub struct MayActions {
     /// The models the bound account may run — the catalog companion
     /// roles (`fusion`, `truman`) and model switches validate against.
     models: Vec<ModelOption>,
+    /// The per-open instance work targets' identities are bound to —
+    /// fresh on every open so a target minted by a former open is
+    /// always stale.
+    instance: String,
+    /// The one gate serializing task saves against plan changes — a
+    /// `/tasks` PUT echoes the plan it read, so the read-modify-write
+    /// must be atomic with the mode PATCH.
+    write_gate: std::sync::Arc<tokio::sync::Mutex<()>>,
+    /// The driver's command channel — a successful task save posts its
+    /// flush here so the checkpoint write stays driver-side.
+    command_tx: mpsc::Sender<Command>,
+}
+
+impl MayActions {
+    /// The work surface this open's identities are bound to.
+    fn work(&self) -> work::WorkContext {
+        work::WorkContext {
+            client: self.client.clone(),
+            session: self.session.clone(),
+            instance: self.instance.clone(),
+            write_gate: std::sync::Arc::clone(&self.write_gate),
+            command_tx: self.command_tx.clone(),
+        }
+    }
 }
 
 impl MayActions {
@@ -360,14 +406,19 @@ impl MayActions {
             MayAction::Modes => MayReply::Modes {
                 state: self.client.modes(&self.session).await?,
             },
-            MayAction::SetPlan { plan } => MayReply::Modes {
-                state: self
-                    .patch_modes(client::SessionPatch {
-                        plan_state: Some(*plan),
-                        ..client::SessionPatch::default()
-                    })
-                    .await?,
-            },
+            // A plan change and a tasks save share the plan field — the
+            // session's write gate spans check and write for both.
+            MayAction::SetPlan { plan } => {
+                let _gate = self.write_gate.lock().await;
+                MayReply::Modes {
+                    state: self
+                        .patch_modes(client::SessionPatch {
+                            plan_state: Some(*plan),
+                            ..client::SessionPatch::default()
+                        })
+                        .await?,
+                }
+            }
             MayAction::SetExecution { execution } => {
                 self.check_execution(execution)?;
                 MayReply::Modes {
@@ -416,6 +467,16 @@ impl MayActions {
                     })
                     .await?,
             },
+            // The work surface — every verb validates its target against
+            // a fresh snapshot inside `work::perform`.
+            MayAction::Background
+            | MayAction::ReadOutput { .. }
+            | MayAction::KillJob { .. }
+            | MayAction::CancelSubagent { .. }
+            | MayAction::Tasks
+            | MayAction::SaveTasks { .. }
+            | MayAction::Repositories
+            | MayAction::Swarm => work::perform(&self.work(), action).await?,
         })
     }
 
@@ -642,6 +703,12 @@ enum Command {
     Shutdown {
         ack: oneshot::Sender<Result<(), MayError>>,
     },
+    /// A task-list save landed — the driver flushes the checkpoint and
+    /// invalidates the work sections, never the action beside the loop.
+    TasksSaved {
+        /// Where the flush's outcome is sent back.
+        ack: oneshot::Sender<Result<(), MayError>>,
+    },
 }
 
 /// A `runtime.changed` wait turned into a flyco approval — which
@@ -707,9 +774,40 @@ struct Driver {
     stream_opened: Option<tokio::time::Instant>,
     /// The reconnect ladder's rung — reset only by a stream that held.
     reconnect_attempt: u32,
+    /// Row key → the marker the work stream last showed for it; a
+    /// repeated upsert with an unchanged marker is no change.
+    work_marks: HashMap<String, String>,
+    /// Section bits dirty and not yet announced — a burst coalesces.
+    work_dirty: u8,
+    /// When the next coalesced `MayWorkChanged` may fire.
+    work_dirty_at: Option<tokio::time::Instant>,
+    /// The daemon-wide swarm event stream — auxiliary, its loss only
+    /// ends its own invalidations, never the session.
+    swarm_stream: Option<client::EventStream>,
+    /// A swarm subscribe in flight — spawned beside the loop so a slow
+    /// `/api/events` open never stalls the session's own stream.
+    swarm_pending: Option<tokio::task::JoinHandle<Result<client::EventStream, MayError>>>,
+    /// The signature of the board our member sits on — group, epoch,
+    /// max seq, and every member's id/address/activity; a replayed
+    /// frame is a no-op, a membership or activity shift invalidates.
+    swarm_sig: Option<work::WireSwarmBoard>,
+    /// The swarm stream's own reconnect rung — bounded, independent of
+    /// the session stream's ladder.
+    swarm_attempt: u32,
+    /// When the swarm stream last opened — a stream that HELD
+    /// `STREAM_STABLE` resets the ladder on its end; an early end and a
+    /// failed open count an attempt each.
+    swarm_opened_at: Option<tokio::time::Instant>,
+    /// When the swarm stream may be retried next — dead until the first
+    /// failure.
+    swarm_retry_at: Option<tokio::time::Instant>,
 }
 
 impl Driver {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "the loop's whole select is one polling surface"
+    )]
     async fn run(mut self, mut inbox: mpsc::Receiver<Command>) {
         if !emit(
             &self.outputs,
@@ -742,8 +840,60 @@ impl Driver {
                 return;
             }
         }
+        // The swarm board stream is auxiliary: subscribed once, never
+        // essential — its failure must not stop the session's own loop.
+        self.swarm_subscribe();
         loop {
+            let swarm_frame = async {
+                match self.swarm_stream.as_mut() {
+                    Some(stream) => stream.next().await,
+                    None => std::future::pending().await,
+                }
+            };
+            let work_fire = async {
+                match self.work_dirty_at {
+                    Some(deadline) => tokio::time::sleep_until(deadline).await,
+                    None => std::future::pending().await,
+                }
+            };
+            let swarm_retry = async {
+                match self.swarm_retry_at {
+                    Some(at) => tokio::time::sleep_until(at).await,
+                    None => std::future::pending().await,
+                }
+            };
             tokio::select! {
+                () = work_fire => {
+                    self.flush_work_dirty().await;
+                }
+                () = swarm_retry => {
+                    self.swarm_retry_at = None;
+                    self.swarm_subscribe();
+                }
+                joined = async {
+                    match self.swarm_pending.as_mut() {
+                        Some(pending) => pending.await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    self.swarm_pending = None;
+                    match joined {
+                        Ok(Ok(stream)) => self.swarm_opened(stream),
+                        // A failed open counts the attempt the kick
+                        // took and backs off — the session runs on.
+                        Ok(Err(_)) | Err(_) => self.swarm_retry(),
+                    }
+                }
+                frame = swarm_frame => {
+                    match frame {
+                        Some(Ok(event)) => {
+                            self.swarm_frame(&event);
+                        }
+                        Some(Err(_)) | None => {
+                            self.swarm_ended();
+                        }
+                    }
+                }
                 command = inbox.recv() => {
                     match command {
                         Some(command) => {
@@ -854,6 +1004,9 @@ impl Driver {
             Command::Shutdown { ack } => {
                 let _ = ack.send(self.shutdown().await);
                 return false;
+            }
+            Command::TasksSaved { ack } => {
+                let _ = ack.send(self.tasks_saved().await);
             }
         }
         true
@@ -1174,6 +1327,10 @@ impl Driver {
                 self.checkpoint_if_dirty().await?;
             }
             Frame::End { turn_id, outcome } => {
+                // A turn's close can move PRs and the board.
+                self.work_dirty |= events::sections::REPOSITORIES | events::sections::SWARM;
+                self.work_dirty_at
+                    .get_or_insert_with(|| tokio::time::Instant::now() + WORK_DEBOUNCE);
                 // `end` is the daemon's own close — a turn that already
                 // produced `done`/`error`/`paused` has its ending, and
                 // only one still open owes the transcript a failure.
@@ -1202,6 +1359,7 @@ impl Driver {
                     "the session's daemon reset its event stream".to_owned(),
                 ));
             }
+            Frame::Work(event) => self.mark_work(&event),
             Frame::Ignored => {}
         }
         Ok(())
@@ -1233,8 +1391,153 @@ impl Driver {
             {
                 self.stream = Box::pin(stream);
                 self.stream_opened = Some(tokio::time::Instant::now());
+                // A gap in frames is invisible here — every work panel
+                // is potentially stale, so the whole surface is dirtied.
+                emit(
+                    &self.outputs,
+                    SessionOutput::Event {
+                        event: HarnessEvent::MayWorkChanged {
+                            section: flyco_core::may::MayWorkSection::All,
+                        },
+                    },
+                )
+                .await;
                 return true;
             }
+        }
+    }
+
+    /// A work frame's sections go dirty unless its row's marker repeats
+    /// what the stream already showed — `work_marks` holds each deduped
+    /// row's last marker, a removal clears it.
+    fn mark_work(&mut self, event: &events::WorkEvent) {
+        if let Some(key) = &event.key {
+            match &event.marker {
+                Some(marker) => {
+                    if self.work_marks.get(key) == Some(marker) {
+                        // The same upsert again — a stream re-publication,
+                        // not a change.
+                        return;
+                    }
+                    self.work_marks.insert(key.clone(), marker.clone());
+                }
+                None => {
+                    self.work_marks.remove(key);
+                }
+            }
+        }
+        self.work_dirty |= event.bits;
+        // The first mark starts the window — sustained changes flush at
+        // its deadline, not never, because `get_or_insert` never moves it.
+        self.work_dirty_at
+            .get_or_insert_with(|| tokio::time::Instant::now() + WORK_DEBOUNCE);
+    }
+
+    /// The coalesced invalidation — one `MayWorkChanged` per burst, the
+    /// single section that moved or `All` when several did.
+    async fn flush_work_dirty(&mut self) {
+        let bits = std::mem::take(&mut self.work_dirty);
+        self.work_dirty_at = None;
+        if bits == 0 {
+            return;
+        }
+        emit(
+            &self.outputs,
+            SessionOutput::Event {
+                event: HarnessEvent::MayWorkChanged {
+                    section: events::work_section(bits),
+                },
+            },
+        )
+        .await;
+    }
+
+    /// Kicks one swarm subscribe beside the loop — a spawned future
+    /// polled in the select, so a slow or hanging `/api/events` open
+    /// never stalls the session's own stream. Each kick counts an
+    /// attempt; only a stream that held `STREAM_STABLE` resets them.
+    /// Best effort: a daemon without swarm answers `404` and the
+    /// session runs without board invalidations.
+    fn swarm_subscribe(&mut self) {
+        if self.swarm_stream.is_some() || self.swarm_pending.is_some() {
+            return;
+        }
+        if self.swarm_attempt >= SWARM_RECONNECT_ATTEMPTS {
+            return;
+        }
+        self.swarm_attempt += 1;
+        let client = self.client.clone();
+        self.swarm_pending = Some(tokio::spawn(async move { client.swarm_events().await }));
+    }
+
+    /// The stream opened — `opened_at` stamps it, and nothing else: an
+    /// attempt was already counted at the kick, and the ladder resets
+    /// only when the stream has HELD `STREAM_STABLE` when it ends.
+    fn swarm_opened(&mut self, stream: client::EventStream) {
+        self.swarm_stream = Some(stream);
+        self.swarm_opened_at = Some(tokio::time::Instant::now());
+    }
+
+    /// The stream ended: the attempt was already counted at the kick —
+    /// an early end only climbs by staying on the ladder; an end after
+    /// `STREAM_STABLE` resets it. The board's signature stays: a
+    /// resubscribed frame that no longer names it is the disappearance,
+    /// and must invalidate too.
+    fn swarm_ended(&mut self) {
+        self.swarm_stream = None;
+        if self
+            .swarm_opened_at
+            .take()
+            .is_some_and(|at| at.elapsed() >= STREAM_STABLE)
+        {
+            self.swarm_attempt = 0;
+        }
+        self.swarm_retry();
+    }
+
+    /// The swarm stream's own bounded ladder — full jitter, capped, and
+    /// terminal: after [`SWARM_RECONNECT_ATTEMPTS`] the board stays
+    /// refresh-on-demand rather than polling.
+    fn swarm_retry(&mut self) {
+        if self.swarm_attempt >= SWARM_RECONNECT_ATTEMPTS {
+            return;
+        }
+        let cap = 200u64
+            .saturating_mul(1u64 << self.swarm_attempt.min(5))
+            .min(30_000);
+        self.swarm_retry_at =
+            Some(tokio::time::Instant::now() + Duration::from_millis(rand::random_range(0..=cap)));
+    }
+
+    /// One `swarm` frame: `{"host_machine","boards":[…]}` — the board
+    /// this session is a member of decided by the member rows, never by
+    /// a name a client supplies. Any change to that board — including
+    /// its disappearance — dirties the Swarm section; foreign boards
+    /// pass silently.
+    fn swarm_frame(&mut self, event: &client::Event) {
+        if event.kind != "swarm" {
+            return;
+        }
+        let payload: work::SwarmBoardsFrame = match serde_json::from_str(&event.data) {
+            Ok(payload) => payload,
+            Err(_) => return,
+        };
+        // The board ours: hosted by the answering machine, with a member
+        // on it that is this session. The board itself — epoch, max seq,
+        // every member's name, address, activity and roots — is what a
+        // change is seen by: a membership or activity shift invalidates,
+        // a replayed frame does not, the board vanishing invalidates.
+        let ours = payload.boards.iter().find(|board| {
+            board.host_machine == payload.host_machine
+                && board.members.iter().any(|member| {
+                    member.machine == payload.host_machine && member.session_id == self.session
+                })
+        });
+        if ours.cloned() != self.swarm_sig {
+            self.swarm_sig = ours.cloned();
+            self.work_dirty |= events::sections::SWARM;
+            self.work_dirty_at
+                .get_or_insert_with(|| tokio::time::Instant::now() + WORK_DEBOUNCE);
         }
     }
 
@@ -1255,6 +1558,11 @@ impl Driver {
         if let Some(modes) = &self.last_modes {
             checkpoint::append_modes(&mut dump.jsonl, modes);
         }
+        // The task list rides the dump too — read live at snapshot time
+        // (never the cached view) so an edit with no transcript entries
+        // still migrates.
+        let tasks = self.client.tasks(&self.session).await?;
+        checkpoint::append_tasks(&mut dump.jsonl, &tasks.content);
         let digest = checkpoint::digest(&dump.jsonl);
         if self.checkpoint_digest == Some(digest) {
             self.checkpoint_dirty = false;
@@ -1304,6 +1612,17 @@ impl Driver {
         self.checkpoint_digest = Some(digest);
         self.checkpoint_dirty = false;
         Ok(())
+    }
+
+    /// A task-list save's flush: dirty the checkpoint so the restore
+    /// carries the new file, invalidate the panels it changes, then
+    /// run the snapshot — all inside the loop, never beside it.
+    async fn tasks_saved(&mut self) -> Result<(), MayError> {
+        self.checkpoint_dirty = true;
+        self.work_dirty |= events::sections::TASKS | events::sections::REPOSITORIES;
+        self.work_dirty_at
+            .get_or_insert_with(|| tokio::time::Instant::now() + WORK_DEBOUNCE);
+        self.checkpoint_if_dirty().await
     }
 
     /// A completed turn or a finished compaction owes the checkpoint
@@ -1415,10 +1734,16 @@ fn may_config_toml(origin: &str, key: &str, model: &str) -> Result<String, MayEr
         fast: Vec<&'a str>,
     }
     #[derive(Serialize)]
+    struct Experimental {
+        swarm: bool,
+        swarm_mention_wake_limit: u32,
+    }
+    #[derive(Serialize)]
     struct Config<'a> {
         daemon: Daemon,
         provider: BTreeMap<&'a str, Provider<'a>>,
         models: Models<'a>,
+        experimental: Experimental,
     }
 
     let qualified = format!("flyco::{model}");
@@ -1437,6 +1762,13 @@ fn may_config_toml(origin: &str, key: &str, model: &str) -> Result<String, MayEr
             advanced: vec![qualified.as_str()],
             balanced: vec![qualified.as_str()],
             fast: vec![qualified.as_str()],
+        },
+        // Boards may exist for the session's worktree — flyco shows
+        // them — but unattended @mention wakeups stay at zero: no turn
+        // starts without the user, ever.
+        experimental: Experimental {
+            swarm: true,
+            swarm_mention_wake_limit: 0,
         },
     };
     toml::to_string(&config)
@@ -1576,6 +1908,27 @@ async fn open_session(
                     )
                 })?
             };
+            // The task list the dump carried is rewritten through the
+            // native PUT with the plan the restored session is actually
+            // under — the file's text migrates, the plan stays the
+            // runtime's.
+            if let Some(content) = checkpoint::tasks_record(&dump)? {
+                let plan = session
+                    .runtime
+                    .as_ref()
+                    .map_or_default(|runtime| runtime.plan_state);
+                let expected = work::SessionTasks {
+                    content,
+                    plan_state: plan,
+                };
+                let saved = client.put_tasks(&fresh, &expected).await?;
+                if saved.plan_state != plan || saved.content != expected.content {
+                    return Err(MayError::Protocol(
+                        "the restored session did not echo the task list the PUT carried"
+                            .to_owned(),
+                    ));
+                }
+            }
             let session = reconcile_model(client, session, &qualified, effort).await?;
             return normalize_policy(client, session).await;
         }
