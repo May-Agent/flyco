@@ -1,6 +1,8 @@
 .panel {
   min-width: 300px;
   max-width: min(380px, calc(100vw - var(--space-6)));
+  max-height: min(70vh, calc(100vh - var(--space-6) * 4));
+  overflow-y: auto;
 }
 
 .askRow {
@@ -194,4 +196,12 @@
   content: "·";
   position: absolute;
   left: 0;
+}
+
+.modes {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  border-top: var(--border-width) solid var(--color-border);
+  padding-top: var(--space-2);
 }

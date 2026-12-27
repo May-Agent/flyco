@@ -79,9 +79,16 @@ impl Access {
     /// The `Access` of a managed `ChatGPT` session's refresh listener:
     /// authorized for the session's grant, never a model pairing.
     pub fn managed(api: HttpControlApi) -> Self {
+        Self::managed_for(api, ModelProvider::OpenAi)
+    }
+
+    /// A grant bound to `provider` and this session, not to one model —
+    /// what a May session's gateway fetches under, since its model
+    /// moves over the session's life while the account stays the same.
+    pub fn managed_for(api: HttpControlApi, provider: ModelProvider) -> Self {
         Self {
             api,
-            provider: ModelProvider::OpenAi,
+            provider,
             model: None,
             cache: Mutex::new(Cache {
                 grant: None,

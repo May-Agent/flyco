@@ -1210,9 +1210,12 @@ async fn build(
     // Asking here whether a daemon speaking this wire protocol was ever
     // published is the only version of "the machine cannot get a daemon"
     // that does not cost the user a dead machine and a fifteen-minute wait
-    // (issue #382). A container needs no such check: its image tag is
-    // already pinned to this protocol, and a pull that cannot be satisfied
-    // is the provider's answer, said in seconds rather than silence.
+    // (issue #382). The probe is completeness across both binaries both
+    // architectures ship — flycod and May — four checksum pairs, priced
+    // at four R2 head reads on this provisioning path alone. A container
+    // needs no such check: its image tag is already pinned to this
+    // protocol, and a pull that cannot be satisfied is the provider's
+    // answer, said in seconds rather than silence.
     if spec.runtime == Runtime::Vm
         && !releases::daemon_is_published(clients.storage)
             .await

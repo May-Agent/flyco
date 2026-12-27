@@ -270,10 +270,67 @@ async fn start_with(
         session,
         "fd_test".to_owned(),
     );
-    let gateway = Gateway::with_upstream(api, session, provider, model, upstream.url())
+    let gateway = Gateway::with_upstream(api, session, provider, model, None, upstream.url())
         .await
         .expect("gateway starts");
     (gateway, control_fake, upstream)
+}
+
+/// A gateway launched the way a May session's is: the bound account's
+/// catalog as its `may_models` scope — the only gateway whose `models`
+/// offer and `model` field accept more than the launch selection.
+async fn start_may(
+    catalog: Vec<flyco_core::harness::ModelOption>,
+    control: Arc<ControlAnswers>,
+    upstream_answer: impl Fn(&Recorded) -> Answer + Send + Sync + 'static,
+) -> (Gateway, Fake, Fake) {
+    let control_answers = control.clone();
+    let control_fake = fake(move |recorded| {
+        if recorded.method == "POST" && recorded.path.ends_with("/model-access") {
+            control_answers
+                .queue
+                .lock()
+                .expect("answers")
+                .pop_front()
+                .unwrap_or_else(|| Answer::json(200, grant("v1", future_expiry())))
+        } else {
+            Answer::json(404, Bytes::from_static(b"{}"))
+        }
+    })
+    .await;
+    let upstream = fake(upstream_answer).await;
+    let session = SessionId::generate();
+    let api = HttpControlApi::new(
+        Url::parse(&control_fake.url()).expect("control url"),
+        session,
+        "fd_test".to_owned(),
+    );
+    let gateway = Gateway::with_upstream(
+        api,
+        session,
+        flyco_core::ModelProvider::OpenAi,
+        flyco_core::ModelChoice {
+            model: catalog[0].id.clone(),
+            effort: None,
+        },
+        Some(catalog),
+        upstream.url(),
+    )
+    .await
+    .expect("gateway starts");
+    (gateway, control_fake, upstream)
+}
+
+/// One catalog row for [`start_may`].
+fn may_model(id: &str, efforts: &[&str]) -> flyco_core::harness::ModelOption {
+    flyco_core::harness::ModelOption {
+        id: id.to_owned(),
+        label: id.to_owned(),
+        description: String::new(),
+        is_default: false,
+        efforts: efforts.iter().map(|e| (*e).to_owned()).collect(),
+        default_effort: None,
+    }
 }
 
 /// POSTs JSON to the gateway and returns (status, headers, body).
@@ -421,6 +478,121 @@ async fn models_lists_only_the_selected() {
         serde_json::from_slice(&response.into_bytes().await.expect("body")).expect("json");
     assert_eq!(body["data"][0]["id"], MODEL);
     assert_eq!(body["data"].as_array().map(Vec::len), Some(1));
+}
+
+#[tokio::test]
+async fn may_models_scope_lists_and_moves_within_the_catalog() {
+    let catalog = vec![
+        may_model("may-a", &["low", "high"]),
+        may_model("may-b", &["medium"]),
+    ];
+    let (gateway, _control, upstream) =
+        start_may(catalog, ControlAnswers::single(), |_| sse(COMPLETED)).await;
+
+    // The catalog is the offer — both models, not only the launch pick.
+    let response = zenwave::client()
+        .get(format!("{}/v1/models", gateway.origin()))
+        .expect("get")
+        .bearer_auth(gateway.key())
+        .await
+        .expect("response");
+    let body: serde_json::Value =
+        serde_json::from_slice(&response.into_bytes().await.expect("body")).expect("json");
+    let ids: Vec<&str> = body["data"]
+        .as_array()
+        .expect("models array")
+        .iter()
+        .filter_map(|row| row["id"].as_str())
+        .collect();
+    assert_eq!(ids, ["may-a", "may-b"]);
+
+    // The other catalog model at its own effort goes upstream — the
+    // selected effort rides `reasoning.effort` through.
+    let (status, _, _) = post(
+        &gateway,
+        "/v1/responses",
+        serde_json::json!({
+            "model": "may-b",
+            "stream": false,
+            "input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "go"}]}],
+            "reasoning": {"effort": "medium"},
+        })
+        .to_string()
+        .into_bytes(),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let requests = upstream.all();
+    assert_eq!(requests.len(), 1);
+    let sent: serde_json::Value = serde_json::from_slice(&requests[0].body).expect("upstream body");
+    assert_eq!(sent["model"], "may-b");
+    assert_eq!(sent["reasoning"]["effort"], "medium");
+
+    // A model outside the catalog is refused like any other gateway's.
+    let (status, _, _) = post(
+        &gateway,
+        "/v1/responses",
+        serde_json::json!({"model": "foreign-model", "input": "hi"})
+            .to_string()
+            .into_bytes(),
+    )
+    .await;
+    assert_eq!(status, 400);
+
+    // An effort the model does not take is refused before it can
+    // reach the provider.
+    let (status, _, _) = post(
+        &gateway,
+        "/v1/responses",
+        serde_json::json!({
+            "model": "may-a",
+            "input": "hi",
+            "reasoning": {"effort": "ultra"},
+        })
+        .to_string()
+        .into_bytes(),
+    )
+    .await;
+    assert_eq!(status, 400);
+    assert_eq!(
+        upstream.all().len(),
+        1,
+        "the refused calls never reached upstream"
+    );
+
+    // Compaction is a generation route too — the catalog's effort rule
+    // binds it exactly like `/v1/responses`.
+    let (status, _, _) = post(
+        &gateway,
+        "/v1/responses/compact",
+        serde_json::json!({
+            "model": "may-a",
+            "input": "hi",
+            "reasoning": {"effort": "ultra"},
+        })
+        .to_string()
+        .into_bytes(),
+    )
+    .await;
+    assert_eq!(status, 400, "an effort may-a does not take is refused");
+    let (status, _, _) = post(
+        &gateway,
+        "/v1/responses/compact",
+        serde_json::json!({
+            "model": "may-a",
+            "input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "go"}]}],
+            "reasoning": {"effort": "high"},
+        })
+        .to_string()
+        .into_bytes(),
+    )
+    .await;
+    assert_eq!(status, 200, "a catalog effort compacts");
+    assert_eq!(
+        upstream.all().len(),
+        2,
+        "only the accepted compact reached upstream"
+    );
 }
 
 #[tokio::test]

@@ -83,12 +83,15 @@ const EXECUTABLE: &str = "application/octet-stream";
 /// Media type of the plain-text objects: the checksum lines and the unit file.
 const TEXT: &str = "text/plain; charset=utf-8";
 
-/// One published architecture: the daemon binary, and the checksum attesting
-/// it.
+/// One published architecture: the daemon binary, the May sidecar, and the
+/// checksums attesting each.
 ///
-/// The two travel together because the installer downloads both and refuses
-/// the machine if `sha256sum --check` disagrees, so a release that has one
-/// without the other is half-published.
+/// Each binary travels with its checksum because the installer downloads
+/// both and refuses the machine if `sha256sum --check` disagrees, so a
+/// release that has one without the other is half-published. May goes
+/// through the same door as `flycod` — one `may-linux-<uname>.xz` archive
+/// per architecture — because the session runtime it is bound into is
+/// built from these bytes and never a hand-pinned vendor release.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PublishedBinary {
     /// What `uname -m` reports on a machine this binary runs on, which is how
@@ -98,6 +101,10 @@ pub struct PublishedBinary {
     pub binary: PublishedObject,
     /// The `flycod-linux-<uname>.sha256` line attesting it.
     pub checksum: PublishedObject,
+    /// The `may-linux-<uname>.xz` archive.
+    pub may_archive: PublishedObject,
+    /// The `may-linux-<uname>.xz.sha256` line attesting it.
+    pub may_checksum: PublishedObject,
 }
 
 /// Claude Code's managed-policy directory on Linux.
@@ -158,6 +165,16 @@ pub const X86_64: PublishedBinary = PublishedBinary {
         content_type: TEXT,
         versioned: true,
     },
+    may_archive: PublishedObject {
+        name: "may-linux-x86_64.xz",
+        content_type: EXECUTABLE,
+        versioned: true,
+    },
+    may_checksum: PublishedObject {
+        name: "may-linux-x86_64.xz.sha256",
+        content_type: TEXT,
+        versioned: true,
+    },
 };
 
 /// The 64-bit Arm build.
@@ -170,6 +187,16 @@ pub const AARCH64: PublishedBinary = PublishedBinary {
     },
     checksum: PublishedObject {
         name: "flycod-linux-aarch64.sha256",
+        content_type: TEXT,
+        versioned: true,
+    },
+    may_archive: PublishedObject {
+        name: "may-linux-aarch64.xz",
+        content_type: EXECUTABLE,
+        versioned: true,
+    },
+    may_checksum: PublishedObject {
+        name: "may-linux-aarch64.xz.sha256",
         content_type: TEXT,
         versioned: true,
     },
@@ -230,14 +257,18 @@ pub const ASSET_COUNT: usize = 3;
 pub const ASSETS: [PublishedObject; ASSET_COUNT] = [UNIT, HOST_UNIT, INSTALLER];
 
 /// Number of objects one release publishes.
-pub const OBJECT_COUNT: usize = BINARY_COUNT * 2 + ASSET_COUNT;
+pub const OBJECT_COUNT: usize = BINARY_COUNT * 4 + ASSET_COUNT;
 
 /// Every object one release publishes, and the control plane serves.
 pub const OBJECTS: [PublishedObject; OBJECT_COUNT] = [
     X86_64.binary,
     X86_64.checksum,
+    X86_64.may_archive,
+    X86_64.may_checksum,
     AARCH64.binary,
     AARCH64.checksum,
+    AARCH64.may_archive,
+    AARCH64.may_checksum,
     UNIT,
     HOST_UNIT,
     INSTALLER,
@@ -256,7 +287,7 @@ pub fn object(name: &str) -> Option<PublishedObject> {
 #[cfg(test)]
 mod tests {
     use super::{
-        ASSETS, BINARIES, HOST_UNIT, INSTALLER, OBJECT_COUNT, OBJECTS, SESSION_IMAGE,
+        AARCH64, ASSETS, BINARIES, HOST_UNIT, INSTALLER, OBJECT_COUNT, OBJECTS, SESSION_IMAGE,
         SESSION_IMAGE_LATEST, X86_64, object, session_image_for_wire_protocol,
     };
 
@@ -315,7 +346,14 @@ mod tests {
     fn the_objects_are_the_binaries_their_checksums_and_the_assets() {
         let mut expected = BINARIES
             .into_iter()
-            .flat_map(|architecture| [architecture.binary, architecture.checksum])
+            .flat_map(|architecture| {
+                [
+                    architecture.binary,
+                    architecture.checksum,
+                    architecture.may_archive,
+                    architecture.may_checksum,
+                ]
+            })
             .chain(ASSETS)
             .map(|object| object.name)
             .collect::<Vec<_>>();
@@ -333,7 +371,17 @@ mod tests {
                 architecture.checksum.name,
                 format!("{}.sha256", architecture.binary.name)
             );
+            assert_eq!(
+                architecture.may_checksum.name,
+                format!("{}.sha256", architecture.may_archive.name)
+            );
             assert!(architecture.binary.name.ends_with(architecture.uname));
+            assert!(
+                architecture
+                    .may_archive
+                    .name
+                    .ends_with(&format!("{}.xz", architecture.uname))
+            );
         }
     }
 
@@ -341,6 +389,8 @@ mod tests {
     fn a_lookup_answers_only_for_published_names() {
         assert_eq!(object("flycod.sh"), Some(INSTALLER));
         assert_eq!(object("flycod-host.service"), Some(HOST_UNIT));
+        assert_eq!(object("may-linux-x86_64.xz"), Some(X86_64.may_archive));
+        assert_eq!(object("may-linux-aarch64.xz"), Some(AARCH64.may_archive));
         assert_eq!(object("../transcripts/private"), None);
         assert_eq!(object("flycod-linux-riscv64"), None);
     }

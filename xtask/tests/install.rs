@@ -261,3 +261,221 @@ fn the_session_installer_pins_and_verifies_native_harnesses_without_sidecar_or_u
         "native claude binary is installed and verified: {script}"
     );
 }
+
+/// May ships inside the same release as `flycod`: the installer fetches the
+/// versioned archive and its checksum from the control plane, verifies and
+/// decompresses it — never a hand-pinned vendor release URL.
+#[test]
+fn the_session_installer_verifies_the_published_may_archive() {
+    let script = asset(INSTALLER.name);
+
+    assert!(
+        script.contains("may-linux-x86_64.xz") && script.contains("may-linux-aarch64.xz"),
+        "the published May archive names are the release's own: {script}"
+    );
+    assert!(
+        script.contains("$binary_base/$may_artifact.sha256"),
+        "the archive's checksum comes from the release: {script}"
+    );
+    assert!(
+        script.contains("$binary_base/$may_artifact?sha256=$expected_may_sha256"),
+        "the archive is fetched content-addressed like flycod: {script}"
+    );
+    assert!(
+        script.contains(r#"sha256sum --check "$may_artifact.sha256""#),
+        "the archive fails the install if its checksum disagrees: {script}"
+    );
+    assert!(
+        script.contains(r#"xz -dc "$scratch/$may_artifact""#),
+        "the xz archive is decompressed before install: {script}"
+    );
+    assert!(
+        !script.contains("github.com/May-Agent/may/releases"),
+        "May never comes from a hand-pinned upstream release: {script}"
+    );
+    assert!(
+        !script.contains("may_version="),
+        "no fixed May version remains: {script}"
+    );
+    // The image build predates the upload, so it binds the staged bytes.
+    assert!(
+        script.contains("FLYCO_MAY_ARCHIVE") && script.contains("FLYCO_MAY_CHECKSUM"),
+        "the staged archive is bound for the image build: {script}"
+    );
+}
+
+/// May's `ui` feature builds its web-ui with bun — the same hash pins the
+/// session runtime uses, installed by `build-tools` for the may-build
+/// container stage.
+#[test]
+fn the_build_tools_mode_installs_the_pinned_bun() {
+    let script = asset(INSTALLER.name);
+
+    assert!(
+        script.contains("build-tools)"),
+        "the installer dispatches on `build-tools`: {script}"
+    );
+    assert!(
+        script.contains("install_build_tools"),
+        "which installs the shared pinned bun: {script}"
+    );
+    assert!(
+        script.contains("fetch_bun"),
+        "the bun fetch is shared with the session runtime: {script}"
+    );
+}
+
+/// Hosts run containers, never harnesses: enrolling one installs no May.
+#[test]
+fn a_host_enroll_installs_no_may() {
+    let script = asset(INSTALLER.name);
+    let host = script
+        .split("install_host()")
+        .nth(1)
+        .expect("install_host exists")
+        .split("\n}\n")
+        .next()
+        .expect("install_host ends");
+
+    assert!(
+        !host.contains("install_may"),
+        "a host never downloads May: {host}"
+    );
+}
+
+/// A function's body out of the installer — from `name()` to the closing
+/// brace, so a stub harness carries exactly what ships.
+fn fn_body(script: &str, name: &str) -> String {
+    let body = script
+        .split(&format!("{name}()"))
+        .nth(1)
+        .unwrap_or_else(|| panic!("{name} exists"))
+        .split("\n}\n")
+        .next()
+        .unwrap_or_else(|| panic!("{name} ends"));
+    format!("{name}(){body}\n}}")
+}
+
+/// The `install_may` body in a harness whose `download`/`sha256sum`/`xz`/
+/// `install` log instead of acting — a real fetch's shape, nothing real.
+fn stub_harness(install_may: &str, fixture_sha: &str) -> String {
+    format!(
+        r#"#!/bin/sh
+set -eu
+scratch="$1"; install_root="$2"; service_root="$3"; artifact="$4"
+binary_base="http://fixture.invalid/releases"
+download() {{
+  echo "DOWNLOAD $1" >> "$scratch/log"
+  case "$1" in
+    *.sha256) printf '%s  %s
+' "{fixture_sha}" "$(basename "$1" .sha256)" > "$2" ;;
+    *) printf 'fake-archive' > "$2" ;;
+  esac
+}}
+sha256sum() {{ echo "SHA256SUM $*" >> "$scratch/log"; }}
+xz() {{ echo "XZ $*" >> "$scratch/log"; printf 'fake-may-binary'; }}
+install() {{ echo "INSTALL $*" >> "$scratch/log"; }}
+{install_may}
+install_may
+"#
+    )
+}
+
+/// Both architectures fetch their own May archive *by the checksum the
+/// release published* — run under a fresh scratch with fixture bytes and
+/// stubbed tools (no real download, verify, or install).
+#[test]
+fn the_may_install_fetches_each_architecture_by_its_published_checksum() {
+    let install_may = fn_body(&asset(INSTALLER.name), "install_may");
+
+    let dir = std::env::temp_dir().join(format!("flyco-install-may-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("scratch");
+
+    // Fixture bytes: a checksum file whose digest the installer must echo
+    // back in the content-addressed fetch, plus stub tools that log
+    // instead of downloading/verifying/installing.
+    let fixture_sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let harness_path = dir.join("harness.sh");
+    std::fs::write(&harness_path, stub_harness(&install_may, fixture_sha)).expect("harness script");
+
+    for (artifact, expected) in [
+        ("flycod-linux-x86_64", "may-linux-x86_64.xz"),
+        ("flycod-linux-aarch64", "may-linux-aarch64.xz"),
+    ] {
+        let scratch = dir.join(artifact);
+        std::fs::create_dir_all(&scratch).expect("arch scratch");
+        let status = Command::new("/bin/sh")
+            .arg(&harness_path)
+            .arg(&scratch)
+            .arg(scratch.join("root"))
+            .arg(scratch.join("svc"))
+            .arg(artifact)
+            .status()
+            .expect("the harness runs");
+        assert!(status.success(), "{artifact}: install_may ran");
+
+        let log = std::fs::read_to_string(scratch.join("log")).expect("the stub log");
+        assert!(
+            log.contains(&format!(
+                "DOWNLOAD http://fixture.invalid/releases/{expected}.sha256"
+            )),
+            "{artifact}: the checksum comes first:\n{log}"
+        );
+        assert!(
+            log.contains(&format!(
+                "DOWNLOAD http://fixture.invalid/releases/{expected}?sha256={fixture_sha}"
+            )),
+            "{artifact}: the archive is fetched content-addressed by the served checksum:\n{log}"
+        );
+        assert!(
+            log.contains(&format!("SHA256SUM --check {expected}.sha256")),
+            "{artifact}: the archive is verified against the checksum:\n{log}"
+        );
+        assert!(log.contains("XZ -dc"), "{artifact}: decompressed:\n{log}");
+        assert!(
+            log.contains("-m 0755"),
+            "{artifact}: installed executable:\n{log}"
+        );
+    }
+
+    // The image-build path binds staged bytes instead of downloading.
+    let scratch = dir.join("bound");
+    std::fs::create_dir_all(&scratch).expect("bound scratch");
+    let staged = dir.join("staged");
+    std::fs::create_dir_all(&staged).expect("staged dir");
+    std::fs::write(staged.join("may-linux-x86_64.xz"), b"staged-archive").expect("staged archive");
+    std::fs::write(
+        staged.join("may-linux-x86_64.xz.sha256"),
+        format!(
+            "{fixture_sha}  may-linux-x86_64.xz
+"
+        ),
+    )
+    .expect("staged checksum");
+    let status = Command::new("/bin/sh")
+        .arg(&harness_path)
+        .arg(&scratch)
+        .arg(scratch.join("root"))
+        .arg(scratch.join("svc"))
+        .arg("flycod-linux-x86_64")
+        .env("FLYCO_MAY_ARCHIVE", staged.join("may-linux-x86_64.xz"))
+        .env(
+            "FLYCO_MAY_CHECKSUM",
+            staged.join("may-linux-x86_64.xz.sha256"),
+        )
+        .status()
+        .expect("the bound run");
+    assert!(status.success());
+    let log = std::fs::read_to_string(scratch.join("log")).expect("the bound log");
+    assert!(
+        !log.contains("DOWNLOAD"),
+        "staged bytes are bound, never downloaded:\n{log}"
+    );
+    assert!(
+        log.contains("SHA256SUM --check may-linux-x86_64.xz.sha256"),
+        "the bound archive is still verified:\n{log}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -11,7 +11,8 @@ use std::time::Duration;
 
 use eventsource_stream::Eventsource as _;
 use flyco_core::may::{
-    MayCacheMiss, MayCacheMissCause, MayMissCause, MayModelUsage, MayUsage, MayWallSplit,
+    MayCacheMiss, MayCacheMissCause, MayExecution, MayMissCause, MayModelUsage, MayModes, MayPlan,
+    MayRoleUsage, MayTruman, MayUsage, MayWallSplit,
 };
 use flyco_core::money::Usd;
 use futures_util::StreamExt as _;
@@ -236,9 +237,16 @@ impl MayClient {
             let _ = bounded_body(response, "get session").await;
             return Ok(None);
         }
-        self.json(required(response, "get session")?, "get session")
-            .await
-            .map(Some)
+        let session: ApiSession = self
+            .json(required(response, "get session")?, "get session")
+            .await?;
+        if session.id != id {
+            return Err(MayError::Protocol(format!(
+                "the session read answered `{}`, not `{id}`",
+                session.id
+            )));
+        }
+        Ok(Some(session))
     }
 
     /// `POST /api/sessions/{id}/turns` — `steer` interrupts the running
@@ -338,6 +346,64 @@ impl MayClient {
     pub async fn usage(&self, id: &str) -> Result<UsageReportResponse, MayError> {
         let path = format!("/api/sessions/{id}/usage");
         self.call("GET", &path, None, REQUEST_BUDGET, "usage").await
+    }
+
+    /// `GET /api/sessions/{id}/runtime` — the modes readback: the state
+    /// the session actually runs under, never what a patch asked for.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MayError`] when the daemon refuses or answers
+    /// unparseably.
+    pub async fn runtime(&self, id: &str) -> Result<super::events::RuntimeSnapshot, MayError> {
+        let path = format!("/api/sessions/{id}/runtime");
+        self.call("GET", &path, None, REQUEST_BUDGET, "runtime")
+            .await
+    }
+
+    /// The session's modes, as [`runtime`](Self::runtime) reports them.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MayError`] when the daemon refuses or answers
+    /// unparseably.
+    pub async fn modes(&self, id: &str) -> Result<MayModes, MayError> {
+        Ok(self.runtime(id).await?.modes())
+    }
+
+    /// `PATCH /api/sessions/{id}` — May answers the patched session
+    /// itself, so the readback is the response, checked field-by-field
+    /// by the caller rather than assumed. Returns `Upstream` on a
+    /// refusal (`409` busy, `404` unknown).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MayError`] when the daemon refuses, fails the call, or
+    /// answers a session other than the one patched.
+    pub async fn patch_session(
+        &self,
+        id: &str,
+        update: &SessionPatch,
+    ) -> Result<ApiSession, MayError> {
+        let body =
+            serde_json::to_vec(update).map_err(|error| MayError::Internal(error.to_string()))?;
+        let path = format!("/api/sessions/{id}");
+        let patched: ApiSession = self
+            .call(
+                "PATCH",
+                &path,
+                Some(body.into()),
+                REQUEST_BUDGET,
+                "patch session",
+            )
+            .await?;
+        if patched.id != id {
+            return Err(MayError::Protocol(format!(
+                "the session PATCH answered `{}`, not `{id}`",
+                patched.id
+            )));
+        }
+        Ok(patched)
     }
 
     /// `POST /api/sessions/{id}/actions/btw` — the side question runs a
@@ -612,6 +678,9 @@ pub struct UsageReportResponse {
     pub total_cost_usd: Option<f64>,
     /// Per-model breakdown.
     pub models: Vec<ModelUsageResponse>,
+    /// Per-role breakdown (`lead`/`sidekick`) — Fusion sessions only.
+    #[serde(default)]
+    pub roles: Vec<RoleUsageResponse>,
     /// Cache misses by cause.
     pub cache_miss_causes: Vec<MissCauseResponse>,
     /// The newest misses.
@@ -697,6 +766,90 @@ pub struct MissRowResponse {
     pub diverged_index: Option<u64>,
 }
 
+/// May's `SessionPatch` — every field optional, so a body names only
+/// what one action changes; `truman`/`reasoning_effort` are tri-state
+/// (`Some(None)` serializes `null`, which clears).
+#[derive(Debug, Default, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionPatch {
+    /// New model binding, `flyco::<id>` qualified.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Reasoning effort — `Some(None)` clears it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[expect(
+        clippy::option_option,
+        reason = "the wire needs all three: absent leaves it, null clears it, a value sets it"
+    )]
+    pub reasoning_effort: Option<Option<String>>,
+    /// New plan-mode state.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plan_state: Option<MayPlan>,
+    /// New execution mode.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub execution_mode: Option<MayExecution>,
+    /// Truman tri-state — `Some(None)` disables, `Some(Some(_))` sets.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[expect(
+        clippy::option_option,
+        reason = "the wire needs all three: absent leaves it, null disables it, a config sets it"
+    )]
+    pub truman: Option<Option<MayTruman>>,
+    /// One-way memory disable — only ever `Some(true)`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub memory_off: Option<bool>,
+    /// Unattended approvals.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub yolo: Option<bool>,
+}
+
+impl SessionPatch {
+    /// The patch a checkpoint-restore reapplies: every mode field at
+    /// once — model and effort are the config's, never the dump's.
+    #[must_use]
+    pub fn of_modes(modes: &MayModes) -> Self {
+        Self {
+            plan_state: Some(modes.plan),
+            execution_mode: Some(modes.execution.clone()),
+            truman: Some(modes.truman.clone()),
+            // One-way on May's side too: the record is only ever `true`.
+            memory_off: modes.memory_off.then_some(true),
+            // Unattended approvals are flyco's policy boundary, never
+            // state a checkpoint migrates: a recorded `true` is replayed
+            // as `false`, always.
+            yolo: Some(false),
+            ..Self::default()
+        }
+    }
+}
+
+/// May's `RoleUsageSummary` — one Fusion role's usage inside the report.
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RoleUsageResponse {
+    /// The role label (`lead`/`sidekick`).
+    pub role: String,
+    /// Requests the role made, keep-warm refreshes included.
+    pub requests: u64,
+    /// Input tokens.
+    pub prompt_tokens: u64,
+    /// Completion tokens.
+    pub completion_tokens: u64,
+    /// Input served from the provider cache.
+    pub cache_read_tokens: u64,
+    /// Written to the provider cache.
+    pub cache_write_tokens: u64,
+    /// Provider wall time, milliseconds.
+    pub api_ms: u64,
+    /// Cost when the role's models' pricing is known.
+    pub cost_usd: Option<f64>,
+    /// Cache-refresh requests.
+    #[serde(default)]
+    pub keep_warm_requests: u64,
+    /// Per-model breakdown within the role.
+    pub models: Vec<ModelUsageResponse>,
+}
+
 // ── The daemon's answers → the wire's core types ──
 
 /// float dollars → exact microdollars. A negative or NaN cost is a
@@ -721,6 +874,23 @@ fn usd_of(usd: Option<f64>) -> Result<Option<Usd>, MayError> {
     }
 }
 
+/// One `ModelUsageRow` → the wire's exact-integer form.
+fn model_usage(m: ModelUsageResponse) -> Result<MayModelUsage, MayError> {
+    Ok(MayModelUsage {
+        model: m.model,
+        requests: m.requests,
+        prompt_tokens: m.prompt_tokens,
+        completion_tokens: m.completion_tokens,
+        cache_read_tokens: m.cache_read_tokens,
+        cache_write_tokens: m.cache_write_tokens,
+        api_ms: m.api_ms,
+        cache_misses: m.cache_misses,
+        cache_miss_tokens: m.cache_miss_tokens,
+        cost: usd_of(m.cost_usd)?,
+        keep_warm_requests: m.keep_warm_requests,
+    })
+}
+
 impl TryFrom<UsageReportResponse> for MayUsage {
     type Error = MayError;
 
@@ -739,19 +909,27 @@ impl TryFrom<UsageReportResponse> for MayUsage {
             models: r
                 .models
                 .into_iter()
-                .map(|m| {
-                    Ok(MayModelUsage {
-                        model: m.model,
-                        requests: m.requests,
-                        prompt_tokens: m.prompt_tokens,
-                        completion_tokens: m.completion_tokens,
-                        cache_read_tokens: m.cache_read_tokens,
-                        cache_write_tokens: m.cache_write_tokens,
-                        api_ms: m.api_ms,
-                        cache_misses: m.cache_misses,
-                        cache_miss_tokens: m.cache_miss_tokens,
-                        cost: usd_of(m.cost_usd)?,
-                        keep_warm_requests: m.keep_warm_requests,
+                .map(model_usage)
+                .collect::<Result<Vec<_>, MayError>>()?,
+            roles: r
+                .roles
+                .into_iter()
+                .map(|role| {
+                    Ok(MayRoleUsage {
+                        role: role.role,
+                        requests: role.requests,
+                        prompt_tokens: role.prompt_tokens,
+                        completion_tokens: role.completion_tokens,
+                        cache_read_tokens: role.cache_read_tokens,
+                        cache_write_tokens: role.cache_write_tokens,
+                        api_ms: role.api_ms,
+                        cost: usd_of(role.cost_usd)?,
+                        keep_warm_requests: role.keep_warm_requests,
+                        models: role
+                            .models
+                            .into_iter()
+                            .map(model_usage)
+                            .collect::<Result<Vec<_>, MayError>>()?,
                     })
                 })
                 .collect::<Result<Vec<_>, MayError>>()?,
@@ -784,7 +962,7 @@ impl TryFrom<UsageReportResponse> for MayUsage {
 /// `GET /api/sessions/{id}` — the pieces the driver reads: the `?after=`
 /// cursor, the model for a sanity check, and the flat runtime snapshot
 /// pending waits live in.
-#[derive(Debug, serde::Deserialize)]
+#[derive(Debug, Clone, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ApiSession {
     /// The session id, echoed back.
@@ -793,6 +971,11 @@ pub struct ApiSession {
     /// required on May v0.1.1: a session doc without one is not an
     /// `ApiSession` this driver can resume.
     pub model: String,
+    /// The per-session reasoning-effort override — absent when none is
+    /// set, so a stale value the account does not select is visible,
+    /// not guessed.
+    #[serde(default)]
+    pub reasoning_effort: Option<String>,
     /// The cursor `/api/sessions/{id}/events` resumes after.
     #[serde(default)]
     pub cursor: Option<String>,
@@ -818,6 +1001,19 @@ pub struct ContextReport {
     /// The harness's own grouping of what fills it.
     #[serde(default)]
     pub categories: Vec<ContextCategoryRow>,
+    /// Companion role breakdowns — a Fusion sidekick's own window —
+    /// when the session runs paired.
+    #[serde(default)]
+    pub roles: Vec<RoleContextReport>,
+}
+
+/// May's `RoleContextReport` — one companion role's nested report.
+#[derive(Debug, serde::Deserialize)]
+pub struct RoleContextReport {
+    /// Role label (`sidekick`).
+    pub role: String,
+    /// The role's own window breakdown.
+    pub report: Box<ContextReport>,
 }
 
 /// One row of the report's `categories`.

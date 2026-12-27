@@ -13,8 +13,74 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::harness::ContextUsage;
+use crate::harness::{ContextUsage, ModelChoice, ModelChoiceError, ModelOption};
 use crate::money::Usd;
+
+/// Why a companion selector — a Fusion sidekick or a Truman model —
+/// failed the bound account's catalog.
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub enum MayCompanionError {
+    /// The selector is not `flyco::<id>` for a catalog `id`.
+    #[error("`{model}` is not a model this session may run")]
+    Model {
+        /// The selector as received.
+        model: String,
+    },
+    /// The effort is not a level the model takes.
+    #[error("`{effort}` is not an effort level `{model}` takes")]
+    Effort {
+        /// The catalog `id` the effort was paired with.
+        model: String,
+        /// The level as received.
+        effort: String,
+    },
+}
+
+/// Whether a `flyco::<id>` companion selector — and an optional effort —
+/// is in `catalog`, the bound account's authorized list.
+///
+/// One rule for the control plane's action check, the daemon's action
+/// check and its checkpoint-restore check: a companion that fails
+/// anywhere fails everywhere, named the same way.
+///
+/// # Errors
+///
+/// [`MayCompanionError::Model`] when the selector names no catalog
+/// model — wrong prefix or wrong id; [`MayCompanionError::Effort`] when
+/// the model exists but does not take the effort.
+///
+/// # Panics
+///
+/// Never — a `ModelChoice::validate` pass guarantees the id is in the
+/// catalog.
+pub fn check_may_companion<'a>(
+    catalog: &'a [ModelOption],
+    selector: &str,
+    effort: Option<&str>,
+) -> Result<&'a ModelOption, MayCompanionError> {
+    // Companions must be flyco-qualified — a bare model id is foreign.
+    let id = selector
+        .strip_prefix("flyco::")
+        .ok_or_else(|| MayCompanionError::Model {
+            model: selector.to_owned(),
+        })?;
+    let choice = ModelChoice {
+        model: id.to_owned(),
+        effort: effort.map(str::to_owned),
+    };
+    choice.validate(catalog).map_err(|error| match error {
+        ModelChoiceError::UnknownModel { .. } => MayCompanionError::Model {
+            model: selector.to_owned(),
+        },
+        ModelChoiceError::UnknownEffort { model, effort } => {
+            MayCompanionError::Effort { model, effort }
+        }
+    })?;
+    Ok(catalog
+        .iter()
+        .find(|option| option.id == choice.model)
+        .expect("a validated model is in the catalog"))
+}
 
 /// The largest `MayReply` body the relay carries — the 1 MiB frame,
 /// minus a generous margin for the frame's envelope.
@@ -55,6 +121,33 @@ pub enum MayAction {
     Compact {
         /// What the summary should keep in focus.
         focus: Option<String>,
+    },
+    /// The session's current modes — plan state, execution mode, Truman,
+    /// memory and unattended approvals.
+    Modes,
+    /// Puts the planning workflow in another state.
+    SetPlan {
+        /// The state it moves to.
+        plan: MayPlan,
+    },
+    /// Puts the execution mode in another state — including the Fusion
+    /// pair's sidekick model.
+    SetExecution {
+        /// The mode it moves to.
+        execution: MayExecution,
+    },
+    /// Enables or updates the Truman simulator; `None` turns it off.
+    SetTruman {
+        /// The Truman configuration, `None` to disable.
+        truman: Option<MayTruman>,
+    },
+    /// Turns memory off for the rest of the session. One-way: May
+    /// refuses to re-enable it, matching its own `/memory off`.
+    DisableMemory,
+    /// Turns unattended approvals (`yolo`) on or off.
+    SetYolo {
+        /// Whether they run.
+        enabled: bool,
     },
 }
 
@@ -124,6 +217,13 @@ pub enum MayReply {
         /// The summary, when one was produced.
         summary: Option<String>,
     },
+    /// The session's current modes — the answer to [`MayAction::Modes`]
+    /// and the readback every mode action returns: what is actually in
+    /// effect, never what was asked for.
+    Modes {
+        /// The modes in effect.
+        state: MayModes,
+    },
     /// The daemon would not run the action — paused session, unsupported
     /// harness, upstream refusal. `message` is the sanitized sentence a
     /// user can read, never a raw upstream error.
@@ -131,6 +231,72 @@ pub enum MayReply {
         /// Why it was refused.
         message: String,
     },
+}
+
+/// A session's planning workflow — orthogonal to its execution mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum MayPlan {
+    /// Planning is off; the session behaves normally.
+    #[default]
+    Disabled,
+    /// A plan is being drafted.
+    Draft,
+    /// The plan was approved; execution may proceed.
+    Approved,
+}
+
+/// A session's execution mode — May's own `ExecutionMode`, serialized the
+/// same way (`{"mode": "fusion", "sidekickModel": "…"}`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum MayExecution {
+    /// Default direct execution.
+    #[default]
+    Standard,
+    /// Prompt-driven subagent delegation.
+    Orchestrator,
+    /// Frontier lead paired with a persistent companion sidekick.
+    Fusion {
+        /// The sidekick's model, `flyco::<id>` qualified.
+        ///
+        /// May's wire name is `sidekickModel` — spelled out because
+        /// `rename_all_fields` is the one serde rename utoipa does not
+        /// always pick up, and the schema must say what the wire says.
+        #[serde(rename = "sidekickModel")]
+        sidekick_model: String,
+    },
+}
+
+/// The Truman simulator's configuration — `model` is `flyco::<id>`
+/// qualified; `effort` follows May's own rungs when absent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct MayTruman {
+    /// The world-premise prompt.
+    pub prompt: String,
+    /// Model driving the simulator, `flyco::<id>` qualified.
+    pub model: String,
+    /// Session-specific reasoning effort of the simulator, `None` for
+    /// May's default.
+    pub effort: Option<String>,
+}
+
+/// The modes a May session runs under — the readback every
+/// `runtime.changed` carries.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct MayModes {
+    /// The planning workflow's state.
+    pub plan: MayPlan,
+    /// The execution mode in effect.
+    pub execution: MayExecution,
+    /// The Truman simulator's configuration, when active.
+    pub truman: Option<MayTruman>,
+    /// Whether memory is off for the rest of the session.
+    pub memory_off: bool,
+    /// Whether unattended approvals run.
+    pub yolo: bool,
+    /// The Fusion member running a turn (`lead`/`sidekick`), when one is.
+    pub fusion_active_agent: Option<String>,
 }
 
 /// A session's aggregated provider usage — the answer of May's
@@ -150,10 +316,40 @@ pub struct MayUsage {
     pub total_cost: Option<Usd>,
     /// Per-model breakdown, most input first.
     pub models: Vec<MayModelUsage>,
+    /// Per-role breakdown — `lead`/`sidekick` — on a Fusion session;
+    /// empty otherwise.
+    #[serde(default)]
+    pub roles: Vec<MayRoleUsage>,
     /// Cache misses by cause, most missed tokens first.
     pub cache_miss_causes: Vec<MayMissCause>,
     /// The newest cache misses, newest first.
     pub recent_cache_misses: Vec<MayCacheMiss>,
+}
+
+/// Provider usage attributed to one role inside a Fusion session —
+/// `lead` or `sidekick`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct MayRoleUsage {
+    /// The role label.
+    pub role: String,
+    /// Requests the role made, keep-warm refreshes included.
+    pub requests: u64,
+    /// Input tokens, cached ones included.
+    pub prompt_tokens: u64,
+    /// Completion tokens.
+    pub completion_tokens: u64,
+    /// Input tokens served from the provider cache.
+    pub cache_read_tokens: u64,
+    /// Tokens written to the provider cache.
+    pub cache_write_tokens: u64,
+    /// Provider wall time across the role's requests, milliseconds.
+    pub api_ms: u64,
+    /// Cost when the role's models' pricing is known.
+    pub cost: Option<Usd>,
+    /// How many requests refreshed the prompt cache via keep-warm.
+    pub keep_warm_requests: u64,
+    /// Per-model breakdown within this role, most input first.
+    pub models: Vec<MayModelUsage>,
 }
 
 /// Where a session's wall clock went, in milliseconds. The four parts sum
@@ -292,6 +488,30 @@ mod tests {
         let reply = MayReply::Usage {
             report: MayUsage {
                 session_id: "s1".to_owned(),
+                roles: vec![MayRoleUsage {
+                    role: "lead".to_owned(),
+                    requests: 2,
+                    prompt_tokens: 10,
+                    completion_tokens: 5,
+                    cache_read_tokens: 4,
+                    cache_write_tokens: 3,
+                    api_ms: 1_000,
+                    cost: Some(Usd::from_micros(10)),
+                    keep_warm_requests: 0,
+                    models: vec![MayModelUsage {
+                        model: "m".to_owned(),
+                        requests: 2,
+                        prompt_tokens: 10,
+                        completion_tokens: 5,
+                        cache_read_tokens: 4,
+                        cache_write_tokens: 3,
+                        api_ms: 1_000,
+                        cache_misses: 0,
+                        cache_miss_tokens: 0,
+                        cost: Some(Usd::from_micros(10)),
+                        keep_warm_requests: 0,
+                    }],
+                }],
                 api_ms: 1_000,
                 wall_ms: 5_000,
                 split: MayWallSplit {
@@ -344,6 +564,32 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&reply).expect("the reply serializes"),
             r#"{"kind":"refused","message":"the session is paused"}"#
+        );
+    }
+
+    #[test]
+    fn fusion_names_its_sidekick_camel_case_like_the_wire() {
+        // The execution payload is camelCase on the wire — sidekickModel —
+        // the same name the OpenAPI schema and the GUI post; a snake_case
+        // slip here would make three serializations disagree.
+        let execution = MayExecution::Fusion {
+            sidekick_model: "flyco::gpt-5.6-luna".to_owned(),
+        };
+        let json = serde_json::to_string(&execution).expect("the mode serializes");
+        assert_eq!(
+            json,
+            r#"{"mode":"fusion","sidekickModel":"flyco::gpt-5.6-luna"}"#
+        );
+        assert_eq!(
+            serde_json::from_str::<MayExecution>(&json).expect("it parses back"),
+            execution
+        );
+        assert!(
+            serde_json::from_str::<MayExecution>(
+                r#"{"mode":"fusion","sidekick_model":"flyco::gpt-5.6-luna"}"#
+            )
+            .is_err(),
+            "the snake_case shape is not an alias — it is refused"
         );
     }
 }

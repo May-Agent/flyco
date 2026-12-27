@@ -25,6 +25,7 @@ export type ApprovalDecision = components["schemas"]["ApprovalDecision"];
 export type SessionState = components["schemas"]["SessionState"];
 export type UsageReport = components["schemas"]["UsageReport"];
 export type ContextWindow = components["schemas"]["ContextWindow"];
+export type MayModes = components["schemas"]["MayModes"];
 export type ModelChoice = components["schemas"]["ModelChoice"];
 export type ModelOption = components["schemas"]["ModelOption"];
 export type PermissionMode = components["schemas"]["PermissionMode"];
@@ -107,7 +108,13 @@ export type HarnessEvent =
    */
   | { type: "local_command_output"; content: string }
   /** The context-window breakdown answering a `context_usage` command. */
-  | { type: "context_usage"; usage: ContextUsage };
+  | { type: "context_usage"; usage: ContextUsage }
+  /**
+   * A May session's modes changed — plan state, execution mode, Truman,
+   * memory or unattended approvals. State, not conversation: the newest
+   * snapshot wins and it never renders as transcript text.
+   */
+  | { type: "may_modes"; state: MayModes };
 
 /**
  * One slash command the running harness offers, mirroring

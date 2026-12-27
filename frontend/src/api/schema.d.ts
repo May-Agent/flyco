@@ -5065,6 +5065,11 @@ export interface components {
             type: "context_usage";
             /** @description The breakdown. */
             usage: components["schemas"]["ContextUsage"];
+        } | {
+            /** @description The modes now in effect. */
+            state: components["schemas"]["MayModes"];
+            /** @enum {string} */
+            type: "may_modes";
         };
         /** @description One row of the per-harness feature matrix. */
         HarnessFeature: {
@@ -5834,6 +5839,31 @@ export interface components {
             action: "compact";
             /** @description What the summary should keep in focus. */
             focus?: string | null;
+        } | {
+            /** @enum {string} */
+            action: "modes";
+        } | {
+            /** @enum {string} */
+            action: "set_plan";
+            /** @description The state it moves to. */
+            plan: components["schemas"]["MayPlan"];
+        } | {
+            /** @enum {string} */
+            action: "set_execution";
+            /** @description The mode it moves to. */
+            execution: components["schemas"]["MayExecution"];
+        } | {
+            /** @enum {string} */
+            action: "set_truman";
+            truman?: null | components["schemas"]["MayTruman"];
+        } | {
+            /** @enum {string} */
+            action: "disable_memory";
+        } | {
+            /** @enum {string} */
+            action: "set_yolo";
+            /** @description Whether they run. */
+            enabled: boolean;
         };
         /** @description One recorded cache miss. */
         MayCacheMiss: {
@@ -5870,6 +5900,28 @@ export interface components {
          * @enum {string}
          */
         MayCacheMissCause: "tools_changed" | "compaction" | "expired" | "agent_rebuilt" | "prefix_changed" | "model_switched" | "provider_dropped";
+        /**
+         * @description A session's execution mode — May's own `ExecutionMode`, serialized the
+         *     same way (`{"mode": "fusion", "sidekickModel": "…"}`).
+         */
+        MayExecution: {
+            /** @enum {string} */
+            mode: "standard";
+        } | {
+            /** @enum {string} */
+            mode: "orchestrator";
+        } | {
+            /** @enum {string} */
+            mode: "fusion";
+            /**
+             * @description The sidekick's model, `flyco::<id>` qualified.
+             *
+             *     May's wire name is `sidekickModel` — spelled out because
+             *     `rename_all_fields` is the one serde rename utoipa does not
+             *     always pick up, and the schema must say what the wire says.
+             */
+            sidekickModel: string;
+        };
         /** @description The cache misses of one cause inside a session. */
         MayMissCause: {
             /** @description Why those requests missed. */
@@ -5938,6 +5990,28 @@ export interface components {
              */
             requests: number;
         };
+        /**
+         * @description The modes a May session runs under — the readback every
+         *     `runtime.changed` carries.
+         */
+        MayModes: {
+            /** @description The execution mode in effect. */
+            execution: components["schemas"]["MayExecution"];
+            /** @description The Fusion member running a turn (`lead`/`sidekick`), when one is. */
+            fusion_active_agent?: string | null;
+            /** @description Whether memory is off for the rest of the session. */
+            memory_off: boolean;
+            /** @description The planning workflow's state. */
+            plan: components["schemas"]["MayPlan"];
+            truman?: null | components["schemas"]["MayTruman"];
+            /** @description Whether unattended approvals run. */
+            yolo: boolean;
+        };
+        /**
+         * @description A session's planning workflow — orthogonal to its execution mode.
+         * @enum {string}
+         */
+        MayPlan: "disabled" | "draft" | "approved";
         /**
          * @description The answer to a [`MayAction`].
          *
@@ -6020,9 +6094,75 @@ export interface components {
             summary?: string | null;
         } | {
             /** @enum {string} */
+            kind: "modes";
+            /** @description The modes in effect. */
+            state: components["schemas"]["MayModes"];
+        } | {
+            /** @enum {string} */
             kind: "refused";
             /** @description Why it was refused. */
             message: string;
+        };
+        /**
+         * @description Provider usage attributed to one role inside a Fusion session —
+         *     `lead` or `sidekick`.
+         */
+        MayRoleUsage: {
+            /**
+             * Format: int64
+             * @description Provider wall time across the role's requests, milliseconds.
+             */
+            api_ms: number;
+            /**
+             * Format: int64
+             * @description Input tokens served from the provider cache.
+             */
+            cache_read_tokens: number;
+            /**
+             * Format: int64
+             * @description Tokens written to the provider cache.
+             */
+            cache_write_tokens: number;
+            /**
+             * Format: int64
+             * @description Completion tokens.
+             */
+            completion_tokens: number;
+            cost?: null | components["schemas"]["Usd"];
+            /**
+             * Format: int64
+             * @description How many requests refreshed the prompt cache via keep-warm.
+             */
+            keep_warm_requests: number;
+            /** @description Per-model breakdown within this role, most input first. */
+            models: components["schemas"]["MayModelUsage"][];
+            /**
+             * Format: int64
+             * @description Input tokens, cached ones included.
+             */
+            prompt_tokens: number;
+            /**
+             * Format: int64
+             * @description Requests the role made, keep-warm refreshes included.
+             */
+            requests: number;
+            /** @description The role label. */
+            role: string;
+        };
+        /**
+         * @description The Truman simulator's configuration — `model` is `flyco::<id>`
+         *     qualified; `effort` follows May's own rungs when absent.
+         */
+        MayTruman: {
+            /**
+             * @description Session-specific reasoning effort of the simulator, `None` for
+             *     May's default.
+             */
+            effort?: string | null;
+            /** @description Model driving the simulator, `flyco::<id>` qualified. */
+            model: string;
+            /** @description The world-premise prompt. */
+            prompt: string;
         };
         /**
          * @description A session's aggregated provider usage — the answer of May's
@@ -6041,6 +6181,11 @@ export interface components {
             models: components["schemas"]["MayModelUsage"][];
             /** @description The newest cache misses, newest first. */
             recent_cache_misses: components["schemas"]["MayCacheMiss"][];
+            /**
+             * @description Per-role breakdown — `lead`/`sidekick` — on a Fusion session;
+             *     empty otherwise.
+             */
+            roles?: components["schemas"]["MayRoleUsage"][];
             /** @description Session the report covers. */
             session_id: string;
             /** @description Where the wall clock went; the parts sum to `wall_ms`. */
@@ -12867,6 +13012,31 @@ export interface operations {
                     action: "compact";
                     /** @description What the summary should keep in focus. */
                     focus?: string | null;
+                } | {
+                    /** @enum {string} */
+                    action: "modes";
+                } | {
+                    /** @enum {string} */
+                    action: "set_plan";
+                    /** @description The state it moves to. */
+                    plan: components["schemas"]["MayPlan"];
+                } | {
+                    /** @enum {string} */
+                    action: "set_execution";
+                    /** @description The mode it moves to. */
+                    execution: components["schemas"]["MayExecution"];
+                } | {
+                    /** @enum {string} */
+                    action: "set_truman";
+                    truman?: null | components["schemas"]["MayTruman"];
+                } | {
+                    /** @enum {string} */
+                    action: "disable_memory";
+                } | {
+                    /** @enum {string} */
+                    action: "set_yolo";
+                    /** @description Whether they run. */
+                    enabled: boolean;
                 };
             };
         };
@@ -12950,6 +13120,11 @@ export interface operations {
                         messages_remaining: number;
                         /** @description The summary, when one was produced. */
                         summary?: string | null;
+                    } | {
+                        /** @enum {string} */
+                        kind: "modes";
+                        /** @description The modes in effect. */
+                        state: components["schemas"]["MayModes"];
                     } | {
                         /** @enum {string} */
                         kind: "refused";

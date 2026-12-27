@@ -70,6 +70,7 @@ import {
 } from "../api/client";
 import { ApiProblem } from "../api/problem";
 import type { ContextUsage, ContextWindow, UsageWindow } from "../api/wire";
+import type { MayModes } from "../api/client";
 import { createSessionRelay } from "../api/relay";
 import type { HarnessCommand } from "../api/wire";
 import { formatTimeOfDay } from "../lib/dates";
@@ -419,6 +420,28 @@ function SessionView(props: { id: string }) {
         entry.event.event.type === "context_usage"
       ) {
         return entry.event.event.usage;
+      }
+    }
+    return null;
+  });
+
+  /**
+   * The May session's modes, newest `may_modes` harness event wins.
+   *
+   * `runtime.changed` on May carries plan/execution/Truman/memory/yolo
+   * state; the daemon re-types it as `may_modes` so the panel shows what
+   * is actually in effect — including changes made outside this page.
+   */
+  const latestMayModes = createMemo((): MayModes | null => {
+    const events = relay.events();
+    for (let i = events.length - 1; i >= 0; i -= 1) {
+      const entry = events[i];
+      if (
+        entry !== undefined &&
+        entry.event.type === "harness" &&
+        entry.event.event.type === "may_modes"
+      ) {
+        return entry.event.event.state;
       }
     }
     return null;
@@ -1279,12 +1302,17 @@ function SessionView(props: { id: string }) {
                       <MayActions
                         sessionId={props.id}
                         disabled={session()?.state !== "active" || !machineUp()}
+                        models={bound()?.models}
+                        modes={latestMayModes()}
                       />
                     </Show>
                     <Show when={session()}>
                       {(current) => (
                         <Show
-                          when={current().model_account_id == null}
+                          when={
+                            current().model_account_id == null ||
+                            current().harness === "may"
+                          }
                           fallback={
                             <span class={styles.boundModel}>
                               {current().model.model}

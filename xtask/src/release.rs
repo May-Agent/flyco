@@ -122,6 +122,34 @@ impl Architecture {
             .join(BINARY)
     }
 
+    /// Directory `Invocation::may_build` drops this architecture's built
+    /// `may-linux-<uname>.xz` archive into, indexed by Docker `TARGETARCH`
+    /// the way [`IMAGE_BIN_DIR`] is so the final stage's bind mount reads
+    /// the one for the platform being built.
+    #[must_use]
+    pub fn may_bin_dir(self, stage_dir: &Path) -> PathBuf {
+        stage_dir.join(MAY_BIN_DIR).join(self.docker_arch)
+    }
+
+    /// The archive `may_build` leaves in [`Architecture::may_bin_dir`], named
+    /// after the published object it becomes.
+    #[must_use]
+    pub fn may_archive_path(self, stage_dir: &Path) -> PathBuf {
+        self.may_bin_dir(stage_dir)
+            .join(self.published.may_archive.name)
+    }
+
+    /// Registry cache reference for this architecture's May build stage,
+    /// kept apart from the session image's own layer cache.
+    #[must_use]
+    pub fn may_cache_ref(self) -> String {
+        format!(
+            "{}:may-buildcache-{}",
+            flyco_core::release::SESSION_IMAGE,
+            self.docker_arch
+        )
+    }
+
     /// Registry cache reference for this architecture's `BuildKit` layer cache.
     #[must_use]
     pub fn image_cache_ref(self) -> String {
@@ -386,30 +414,36 @@ pub fn asset_source(workspace_root: &Path, asset: PublishedObject) -> PathBuf {
     path
 }
 
-/// What one architecture contributes to a release: a binary and its checksum.
+/// One binary and the checksum attesting it — the pair the installer
+/// downloads together and refuses the machine without.
+///
+/// `flycod` and May travel as the same shape, so the checksum, staging,
+/// upload and verification code is written once against this and each
+/// architecture contributes two of them.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ArchitectureArtifacts {
-    /// The architecture these were built for.
-    pub architecture: Architecture,
-    /// The `flycod-linux-<arch>` binary.
+pub struct BinaryPair {
+    /// The `flycod-linux-<arch>` binary or `may-linux-<arch>.xz` archive.
     pub binary: ReleaseObject,
-    /// The `flycod-linux-<arch>.sha256` file.
+    /// Its `.sha256` file.
     pub checksum: ReleaseObject,
     /// The line that checksum file contains.
     pub line: Checksum,
 }
 
-impl ArchitectureArtifacts {
-    /// Names the two objects `architecture` contributes and where they are
+impl BinaryPair {
+    /// Names the pair `binary`/`checksum` publish under and where they are
     /// staged, given the binary's `bytes`.
     #[must_use]
-    pub fn stage(architecture: Architecture, stage_dir: &Path, bytes: &[u8]) -> Self {
-        let published = architecture.published;
+    pub fn stage(
+        binary: PublishedObject,
+        checksum: PublishedObject,
+        stage_dir: &Path,
+        bytes: &[u8],
+    ) -> Self {
         Self {
-            architecture,
-            binary: ReleaseObject::staged(published.binary, stage_dir),
-            checksum: ReleaseObject::staged(published.checksum, stage_dir),
-            line: Checksum::of(published.binary.name, bytes),
+            binary: ReleaseObject::staged(binary, stage_dir),
+            checksum: ReleaseObject::staged(checksum, stage_dir),
+            line: Checksum::of(binary.name, bytes),
         }
     }
 
@@ -418,6 +452,53 @@ impl ArchitectureArtifacts {
     /// bytes that are not there yet.
     pub fn objects(&self) -> impl Iterator<Item = &ReleaseObject> {
         [&self.binary, &self.checksum].into_iter()
+    }
+}
+
+/// What one architecture contributes to a release: `flycod` and May, each
+/// with its checksum.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArchitectureArtifacts {
+    /// The architecture these were built for.
+    pub architecture: Architecture,
+    /// The `flycod-linux-<arch>` pair.
+    pub flycod: BinaryPair,
+    /// The `may-linux-<arch>.xz` pair.
+    pub may: BinaryPair,
+}
+
+impl ArchitectureArtifacts {
+    /// Names every object `architecture` contributes and where they are
+    /// staged, given the `flycod` binary's and the May archive's `bytes`.
+    #[must_use]
+    pub fn stage(
+        architecture: Architecture,
+        stage_dir: &Path,
+        flycod_bytes: &[u8],
+        may_bytes: &[u8],
+    ) -> Self {
+        let published = architecture.published;
+        Self {
+            architecture,
+            flycod: BinaryPair::stage(
+                published.binary,
+                published.checksum,
+                stage_dir,
+                flycod_bytes,
+            ),
+            may: BinaryPair::stage(
+                published.may_archive,
+                published.may_checksum,
+                stage_dir,
+                may_bytes,
+            ),
+        }
+    }
+
+    /// Every object, in upload order: each binary before the checksum that
+    /// attests it.
+    pub fn objects(&self) -> impl Iterator<Item = &ReleaseObject> {
+        self.flycod.objects().chain(self.may.objects())
     }
 }
 
@@ -435,7 +516,7 @@ pub struct Release {
 
 impl Release {
     /// Every object of the release, in upload order: each architecture's
-    /// binary and checksum, then the two unit files, then the installer.
+    /// binaries and checksums, then the two unit files, then the installer.
     ///
     /// The installer is last because it is the entry point cloud-init
     /// fetches: the object that makes a release live is the object published
@@ -448,24 +529,26 @@ impl Release {
     }
 
     /// Uploads every object of the release in order: each architecture's
-    /// content-addressed binary (`wire-<N>/<sha256>/<name>`), its mutable
-    /// binary, and its checksum, followed by the unit files and installer.
+    /// content-addressed binaries (`wire-<N>/<sha256>/<name>`), their mutable
+    /// names, and their checksums, followed by the unit files and installer.
     #[must_use]
     pub fn upload_invocations(&self) -> Vec<(String, Invocation)> {
         let mut uploads = Vec::new();
         for artifact in &self.artifacts {
-            let digest_key = self
-                .channel
-                .digest_key(&artifact.binary.published, &artifact.line.digest);
-            uploads.push((
-                digest_key,
-                Invocation::upload_digest(self.channel, &artifact.binary, &artifact.line.digest),
-            ));
-            for object in artifact.objects() {
+            for pair in [&artifact.flycod, &artifact.may] {
+                let digest_key = self
+                    .channel
+                    .digest_key(&pair.binary.published, &pair.line.digest);
                 uploads.push((
-                    self.channel.key(&object.published),
-                    Invocation::upload(self.channel, object),
+                    digest_key,
+                    Invocation::upload_digest(self.channel, &pair.binary, &pair.line.digest),
                 ));
+                for object in pair.objects() {
+                    uploads.push((
+                        self.channel.key(&object.published),
+                        Invocation::upload(self.channel, object),
+                    ));
+                }
             }
         }
         for asset in &self.assets {
@@ -484,7 +567,7 @@ impl Release {
     pub fn verified_objects(&self) -> impl Iterator<Item = &ReleaseObject> {
         self.artifacts
             .iter()
-            .map(|artifact| &artifact.checksum)
+            .flat_map(|artifact| [&artifact.flycod.checksum, &artifact.may.checksum])
             .chain(&self.assets)
     }
 }
@@ -492,6 +575,17 @@ impl Release {
 /// Subdirectory inside the staging directory holding per-architecture binaries
 /// indexed by Docker `TARGETARCH` (`image-bin/amd64/flycod`, `image-bin/arm64/flycod`).
 pub const IMAGE_BIN_DIR: &str = "image-bin";
+
+/// Subdirectory inside the staging directory holding the per-architecture May
+/// archives `may_build` drops, indexed by Docker `TARGETARCH`
+/// (`may-bin/amd64/may-linux-x86_64.xz`, `may-bin/arm64/may-linux-aarch64.xz`):
+/// the final stage bind-mounts them so the image carries the exact bytes the
+/// publish uploads — a build cannot download what R2 does not have yet.
+pub const MAY_BIN_DIR: &str = "may-bin";
+
+/// The May source revision the publish builds, pinned to a full commit hash
+/// the Containerfile verifies after `git fetch`.
+pub const MAY_COMMIT: &str = "09276ebb284b8d0a34655f5979dcce04aaf5024f";
 
 /// The Containerfile of the session image, staged beside the binaries.
 pub const CONTAINERFILE: &str = "Containerfile";
@@ -706,6 +800,49 @@ impl Invocation {
         }
     }
 
+    /// Builds May from the pinned upstream commit for one native
+    /// architecture and drops the xz archive under [`Architecture::may_bin_dir`].
+    ///
+    /// Same `buildx --target` machinery as the session image: the
+    /// `may-artifact` stage of the staged Containerfile is a `FROM scratch`
+    /// carrying only `may-linux-<uname>.xz`, so `--output type=local` writes
+    /// the archive straight into the staging directory the rest of the
+    /// publish reads. `write_cache` is the non-dry-run case: the registry
+    /// layer cache keeps a repeat May build off the compile when the
+    /// Containerfile did not change.
+    #[must_use]
+    pub fn may_build(architecture: Architecture, stage_dir: &Path, write_cache: bool) -> Self {
+        let cache_ref = architecture.may_cache_ref();
+        let mut args = vec![
+            "buildx".to_owned(),
+            "build".to_owned(),
+            "--file".to_owned(),
+            stage_dir.join(CONTAINERFILE).display().to_string(),
+            "--platform".to_owned(),
+            architecture.docker_platform(),
+            "--target".to_owned(),
+            "may-artifact".to_owned(),
+            "--build-arg".to_owned(),
+            format!("MAY_COMMIT={MAY_COMMIT}"),
+            "--cache-from".to_owned(),
+            format!("type=registry,ref={cache_ref}"),
+        ];
+        if write_cache {
+            args.push("--cache-to".to_owned());
+            args.push(format!("type=registry,ref={cache_ref},mode=max"));
+        }
+        args.push("--output".to_owned());
+        args.push(format!(
+            "type=local,dest={}",
+            architecture.may_bin_dir(stage_dir).display()
+        ));
+        args.push(stage_dir.display().to_string());
+        Self {
+            program: "docker",
+            args,
+        }
+    }
+
     /// Merges per-architecture image digests pushed by `image_build_arch` into
     /// one multi-architecture manifest list tagged with every release tag.
     #[must_use]
@@ -876,7 +1013,7 @@ mod tests {
     }
 
     #[test]
-    fn a_release_publishes_the_seven_objects_in_upload_order() {
+    fn a_release_publishes_the_eleven_objects_in_upload_order() {
         let release = release();
 
         assert_eq!(
@@ -887,8 +1024,12 @@ mod tests {
             [
                 "flycod-linux-x86_64",
                 "flycod-linux-x86_64.sha256",
+                "may-linux-x86_64.xz",
+                "may-linux-x86_64.xz.sha256",
                 "flycod-linux-aarch64",
                 "flycod-linux-aarch64.sha256",
+                "may-linux-aarch64.xz",
+                "may-linux-aarch64.xz.sha256",
                 "flycod.service",
                 "flycod-host.service",
                 "flycod.sh",
@@ -953,7 +1094,9 @@ mod tests {
                 .collect::<Vec<_>>(),
             [
                 "flycod-linux-x86_64.sha256",
+                "may-linux-x86_64.xz.sha256",
                 "flycod-linux-aarch64.sha256",
+                "may-linux-aarch64.xz.sha256",
                 "flycod.service",
                 "flycod-host.service",
                 "flycod.sh",
@@ -989,6 +1132,45 @@ mod tests {
             channel.image_tags(9, true),
             vec!["ghcr.io/may-agent/flyco-session:wire-9".to_owned()]
         );
+    }
+
+    #[test]
+    fn may_build_targets_the_artifact_stage_and_drops_the_archive_in_may_bin() {
+        let [x86_64, _] = ARCHITECTURES;
+        let stage = Path::new("/tmp/stage");
+
+        let build = Invocation::may_build(x86_64, stage, true);
+        assert_eq!(build.program, "docker");
+        let args = &build.args;
+        assert!(args.contains(&"linux/amd64".to_owned()));
+        assert!(args.contains(&"--target".to_owned()));
+        assert!(args.contains(&"may-artifact".to_owned()));
+        assert!(
+            args.iter().any(|a| a.starts_with("MAY_COMMIT=")),
+            "the pinned commit is passed as a build arg: {args:?}"
+        );
+        assert!(
+            args.iter()
+                .any(|a| a == "type=local,dest=/tmp/stage/may-bin/amd64"),
+            "the archive lands under may-bin/<arch>: {args:?}"
+        );
+        assert!(
+            args.iter().any(|a| a.contains("may-buildcache-amd64")),
+            "the May stage gets its own registry cache ref: {args:?}"
+        );
+        // The archive is a local output, never a pushed image.
+        assert!(!args.contains(&"--push".to_owned()));
+    }
+
+    #[test]
+    fn may_build_skips_the_cache_write_on_a_dry_run() {
+        let [x86_64, _] = ARCHITECTURES;
+        let stage = Path::new("/tmp/stage");
+
+        let build = Invocation::may_build(x86_64, stage, false);
+        assert!(!build.args.iter().any(|a| a == "--cache-to"));
+        let caching = Invocation::may_build(x86_64, stage, true);
+        assert!(caching.args.iter().any(|a| a == "--cache-to"));
     }
 
     #[test]
@@ -1050,14 +1232,27 @@ mod tests {
         let x86_digest_idx = keys
             .iter()
             .position(|k| {
-                k.contains(&release.artifacts[0].line.digest) && k.ends_with("flycod-linux-x86_64")
+                k.contains(&release.artifacts[0].flycod.line.digest)
+                    && k.ends_with("flycod-linux-x86_64")
             })
             .expect("x86 digest upload present");
+        let may_digest_idx = keys
+            .iter()
+            .position(|k| {
+                k.contains(&release.artifacts[0].may.line.digest)
+                    && k.ends_with("may-linux-x86_64.xz")
+            })
+            .expect("x86 May digest upload present");
         let x86_sha_idx = keys
             .iter()
             .position(|k| k.ends_with("flycod-linux-x86_64.sha256"))
             .expect("x86 sha256 upload present");
+        let may_sha_idx = keys
+            .iter()
+            .position(|k| k.ends_with("may-linux-x86_64.xz.sha256"))
+            .expect("x86 May sha256 upload present");
         assert!(x86_digest_idx < x86_sha_idx);
+        assert!(may_digest_idx < may_sha_idx);
         assert_eq!(
             keys.last().map(String::as_str),
             Some("releases/dev/flycod.sh")
@@ -1342,8 +1537,8 @@ mod tests {
         Release {
             channel: dev(),
             artifacts: [
-                ArchitectureArtifacts::stage(x86_64, stage, b"x86_64"),
-                ArchitectureArtifacts::stage(aarch64, stage, b"aarch64"),
+                ArchitectureArtifacts::stage(x86_64, stage, b"x86_64", b"may-x86_64"),
+                ArchitectureArtifacts::stage(aarch64, stage, b"aarch64", b"may-aarch64"),
             ],
             assets: ASSETS.map(|asset| ReleaseObject::staged(asset, stage)),
         }

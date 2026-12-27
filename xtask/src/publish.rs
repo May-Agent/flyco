@@ -22,15 +22,15 @@ use anyhow::{Context as _, Result, bail, ensure};
 use askama::Template as _;
 use cargo_metadata::MetadataCommand;
 use clap::Parser;
-use flyco_core::release::{ASSETS, BINARY_COUNT, INSTALLER};
+use flyco_core::release::{ASSETS, BINARY_COUNT};
 use serde::Deserialize;
 use tokio::fs;
 use tracing::info;
 use zenwave::{ResponseExt as _, header::CONTENT_TYPE};
 
 use crate::release::{
-    ARCHITECTURES, Architecture, ArchitectureArtifacts, CONTAINERFILE, Channel, ENTRYPOINT,
-    IMAGE_DIR, Invocation, Release, ReleaseObject, WireCheck, asset_source,
+    ARCHITECTURES, Architecture, ArchitectureArtifacts, BinaryPair, CONTAINERFILE, Channel,
+    ENTRYPOINT, IMAGE_DIR, Invocation, Release, ReleaseObject, WireCheck, asset_source,
 };
 
 /// An external program the publish runs, and how to install it.
@@ -183,11 +183,11 @@ impl PublishFlycod {
         let workspace = workspace().await?;
         run_to_completion(&Invocation::zigbuild_for(&[architecture]), &workspace.root).await?;
 
-        let artifact = stage_arch(self.channel, &workspace, architecture).await?;
+        let artifact = stage_arch(self.channel, &workspace, architecture, !self.dry_run).await?;
         info!(
-            object = artifact.binary.name(),
-            digest = artifact.line.digest,
-            file = %artifact.binary.file.display(),
+            object = artifact.flycod.binary.name(),
+            digest = artifact.flycod.line.digest,
+            file = %artifact.flycod.binary.file.display(),
             "built"
         );
 
@@ -264,12 +264,14 @@ impl PublishFlycod {
         let workspace = workspace().await?;
         let release = stage_finalize(self.channel, &workspace).await?;
         for artifact in &release.artifacts {
-            info!(
-                object = artifact.binary.name(),
-                digest = artifact.line.digest,
-                file = %artifact.binary.file.display(),
-                "verified staged binary"
-            );
+            for pair in [&artifact.flycod, &artifact.may] {
+                info!(
+                    object = pair.binary.name(),
+                    digest = pair.line.digest,
+                    file = %pair.binary.file.display(),
+                    "verified staged binary"
+                );
+            }
         }
         for asset in &release.assets {
             info!(
@@ -349,12 +351,12 @@ impl PublishFlycod {
         let workspace = workspace().await?;
         run_to_completion(&Invocation::zigbuild(), &workspace.root).await?;
 
-        let release = stage(self.channel, &workspace).await?;
+        let release = stage(self.channel, &workspace, !self.dry_run).await?;
         for artifact in &release.artifacts {
             info!(
-                object = artifact.binary.name(),
-                digest = artifact.line.digest,
-                file = %artifact.binary.file.display(),
+                object = artifact.flycod.binary.name(),
+                digest = artifact.flycod.line.digest,
+                file = %artifact.flycod.binary.file.display(),
                 "built"
             );
         }
@@ -473,6 +475,36 @@ async fn run_to_completion(invocation: &Invocation, directory: &Path) -> Result<
     Ok(())
 }
 
+/// Writes a pair's staged binary and checksum files.
+async fn stage_pair(pair: &BinaryPair, bytes: &[u8]) -> Result<()> {
+    fs::write(&pair.binary.file, bytes)
+        .await
+        .with_context(|| format!("writing {}", pair.binary.file.display()))?;
+    fs::write(&pair.checksum.file, pair.line.render()?)
+        .await
+        .with_context(|| format!("writing {}", pair.checksum.file.display()))?;
+    Ok(())
+}
+
+/// Writes a May pair's staged objects: the published archive name at the
+/// staging root plus the checksum beside the build's `may-bin/<arch>`
+/// output so the image's bind mount verifies what it installs.
+async fn stage_may_pair(
+    architecture: Architecture,
+    pair: &BinaryPair,
+    stage_dir: &Path,
+    bytes: &[u8],
+) -> Result<()> {
+    stage_pair(pair, bytes).await?;
+    let staged = architecture
+        .may_bin_dir(stage_dir)
+        .join(pair.checksum.published.name);
+    fs::write(&staged, pair.line.render()?)
+        .await
+        .with_context(|| format!("writing {}", staged.display()))?;
+    Ok(())
+}
+
 /// Writes `bytes` to `architecture.image_bin_path(stage_dir)` so the
 /// Containerfile's `COPY image-bin/${TARGETARCH}/flycod` reads it cleanly.
 async fn stage_image_bin(architecture: Architecture, stage_dir: &Path, bytes: &[u8]) -> Result<()> {
@@ -529,43 +561,60 @@ async fn stage_assets(
         .expect("one staged object per installer asset"))
 }
 
-/// Stages one architecture's binary, checksum, image binary path, `flycod.sh`,
-/// and Containerfile sources for a per-architecture native build.
+/// Stages everything the Containerfile's build context needs *before* any
+/// `docker buildx` run: the image sources (`stage_image_sources`) and the
+/// installer assets (`stage_assets`). The `may-build` stage bind-mounts
+/// `flycod.sh`, so it must already exist when `Invocation::may_build` runs —
+/// the assets come back for the caller that publishes them.
+async fn stage_build_context(
+    workspace_root: &Path,
+    stage_dir: &Path,
+) -> Result<[ReleaseObject; flyco_core::release::ASSET_COUNT]> {
+    stage_image_sources(workspace_root, stage_dir).await?;
+    stage_assets(workspace_root, stage_dir).await
+}
+
+/// Stages one architecture's binaries, checksums, image binary paths,
+/// `flycod.sh`, and Containerfile sources for a per-architecture native
+/// build. May compiles through the same `buildx --target` machinery as the
+/// session image — `cache` writes the registry layer cache, which only a
+/// real publish should do.
 async fn stage_arch(
     channel: Channel,
     workspace: &Workspace,
     architecture: Architecture,
+    cache: bool,
 ) -> Result<ArchitectureArtifacts> {
     let stage_dir = channel.stage_dir(&workspace.target);
     fs::create_dir_all(&stage_dir)
         .await
         .with_context(|| format!("creating {}", stage_dir.display()))?;
 
+    stage_build_context(&workspace.root, &stage_dir).await?;
+
+    let may = Invocation::may_build(architecture, &stage_dir, cache);
+    run_to_completion(&may, &workspace.root)
+        .await
+        .with_context(|| format!("building the {architecture} May archive"))?;
+    let may_bytes = fs::read(architecture.may_archive_path(&stage_dir))
+        .await
+        .with_context(|| {
+            format!(
+                "reading {}",
+                architecture.may_archive_path(&stage_dir).display()
+            )
+        })?;
+
     let built = architecture.built_binary(&workspace.target);
     let bytes = fs::read(&built)
         .await
         .with_context(|| format!("reading {}", built.display()))?;
 
-    let artifact = ArchitectureArtifacts::stage(architecture, &stage_dir, &bytes);
-    fs::write(&artifact.binary.file, &bytes)
-        .await
-        .with_context(|| format!("writing {}", artifact.binary.file.display()))?;
-    fs::write(&artifact.checksum.file, artifact.line.render()?)
-        .await
-        .with_context(|| format!("writing {}", artifact.checksum.file.display()))?;
+    let artifact = ArchitectureArtifacts::stage(architecture, &stage_dir, &bytes, &may_bytes);
+    stage_pair(&artifact.flycod, &bytes).await?;
+    stage_may_pair(architecture, &artifact.may, &stage_dir, &may_bytes).await?;
     stage_image_bin(architecture, &stage_dir, &bytes).await?;
 
-    // The Containerfile bind-mounts `flycod.sh` out of the staging directory.
-    let installer_staged = ReleaseObject::staged(INSTALLER, &stage_dir);
-    let installer_source = asset_source(&workspace.root, INSTALLER);
-    let installer_bytes = fs::read(&installer_source)
-        .await
-        .with_context(|| format!("reading {}", installer_source.display()))?;
-    fs::write(&installer_staged.file, &installer_bytes)
-        .await
-        .with_context(|| format!("writing {}", installer_staged.file.display()))?;
-
-    stage_image_sources(&workspace.root, &stage_dir).await?;
     Ok(artifact)
 }
 
@@ -577,21 +626,27 @@ async fn stage_finalize(channel: Channel, workspace: &Workspace) -> Result<Relea
     let mut staged_artifacts = Vec::with_capacity(BINARY_COUNT);
 
     for architecture in ARCHITECTURES {
-        let binary_path = stage_dir.join(architecture.published.binary.name);
-        let bytes = fs::read(&binary_path)
+        let published = architecture.published;
+        let flycod_bytes = fs::read(stage_dir.join(published.binary.name))
             .await
-            .with_context(|| format!("reading {}", binary_path.display()))?;
-        let artifact = ArchitectureArtifacts::stage(architecture, &stage_dir, &bytes);
-        let expected_checksum = artifact.line.render()?;
-        let actual_checksum = fs::read_to_string(&artifact.checksum.file)
+            .with_context(|| format!("reading {}", published.binary.name))?;
+        let may_bytes = fs::read(stage_dir.join(published.may_archive.name))
             .await
-            .with_context(|| format!("reading {}", artifact.checksum.file.display()))?;
-        ensure!(
-            actual_checksum == expected_checksum,
-            "{} does not match {}: expected {expected_checksum:?}, found {actual_checksum:?}",
-            artifact.checksum.file.display(),
-            binary_path.display(),
-        );
+            .with_context(|| format!("reading {}", published.may_archive.name))?;
+        let artifact =
+            ArchitectureArtifacts::stage(architecture, &stage_dir, &flycod_bytes, &may_bytes);
+        for pair in [&artifact.flycod, &artifact.may] {
+            let expected_checksum = pair.line.render()?;
+            let actual_checksum = fs::read_to_string(&pair.checksum.file)
+                .await
+                .with_context(|| format!("reading {}", pair.checksum.file.display()))?;
+            ensure!(
+                actual_checksum == expected_checksum,
+                "{} does not match {}: expected {expected_checksum:?}, found {actual_checksum:?}",
+                pair.checksum.file.display(),
+                pair.binary.file.display(),
+            );
+        }
         staged_artifacts.push(artifact);
     }
 
@@ -611,13 +666,26 @@ async fn stage_finalize(channel: Channel, workspace: &Workspace) -> Result<Relea
 ///
 /// Everything is uploaded from here, so a `--dry-run` leaves behind exactly
 /// the bytes a real publish would have sent.
-async fn stage(channel: Channel, workspace: &Workspace) -> Result<Release> {
+async fn stage(channel: Channel, workspace: &Workspace, write_cache: bool) -> Result<Release> {
     let stage_dir = channel.stage_dir(&workspace.target);
     fs::create_dir_all(&stage_dir)
         .await
         .with_context(|| format!("creating {}", stage_dir.display()))?;
 
+    let assets = stage_build_context(&workspace.root, &stage_dir).await?;
+
+    // May builds through buildx — one native `--platform` run per
+    // architecture — before the binaries stage, so the later image build
+    // bind-mounts the archives this loop writes.
+    for architecture in ARCHITECTURES {
+        let may = Invocation::may_build(architecture, &stage_dir, write_cache);
+        run_to_completion(&may, &workspace.root)
+            .await
+            .with_context(|| format!("building the {architecture} May archive"))?;
+    }
+
     let mut sources = Vec::with_capacity(BINARY_COUNT);
+    let mut may_sources = Vec::with_capacity(BINARY_COUNT);
     for architecture in ARCHITECTURES {
         let built = architecture.built_binary(&workspace.target);
         sources.push(
@@ -625,35 +693,43 @@ async fn stage(channel: Channel, workspace: &Workspace) -> Result<Release> {
                 .await
                 .with_context(|| format!("reading {}", built.display()))?,
         );
+        may_sources.push(
+            fs::read(architecture.may_archive_path(&stage_dir))
+                .await
+                .with_context(|| {
+                    format!(
+                        "reading {}",
+                        architecture.may_archive_path(&stage_dir).display()
+                    )
+                })?,
+        );
     }
 
     let mut sources = sources.into_iter();
+    let mut may_bytes_iter = may_sources.into_iter();
     let staged = ARCHITECTURES.map(|architecture| {
         let bytes = sources
             .next()
             .expect("one built binary per published architecture");
+        let may_bytes = may_bytes_iter
+            .next()
+            .expect("one built May archive per published architecture");
         (
-            ArchitectureArtifacts::stage(architecture, &stage_dir, &bytes),
+            ArchitectureArtifacts::stage(architecture, &stage_dir, &bytes, &may_bytes),
             bytes,
+            may_bytes,
         )
     });
 
-    for (artifact, bytes) in &staged {
-        fs::write(&artifact.binary.file, bytes)
-            .await
-            .with_context(|| format!("writing {}", artifact.binary.file.display()))?;
-        fs::write(&artifact.checksum.file, artifact.line.render()?)
-            .await
-            .with_context(|| format!("writing {}", artifact.checksum.file.display()))?;
+    for (artifact, bytes, may_bytes) in &staged {
+        stage_pair(&artifact.flycod, bytes).await?;
+        stage_may_pair(artifact.architecture, &artifact.may, &stage_dir, may_bytes).await?;
         stage_image_bin(artifact.architecture, &stage_dir, bytes).await?;
     }
 
-    let assets = stage_assets(&workspace.root, &stage_dir).await?;
-    stage_image_sources(&workspace.root, &stage_dir).await?;
-
     Ok(Release {
         channel,
-        artifacts: staged.map(|(artifact, _)| artifact),
+        artifacts: staged.map(|(artifact, _, _)| artifact),
         assets,
     })
 }
@@ -730,4 +806,203 @@ async fn verify(release: &Release, directory: &Path, wire_mismatch: bool) -> Res
         info!(object = object.name(), "verified as served");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::{Path, PathBuf};
+
+    use askama::Template as _;
+    use flyco_core::release::{ASSETS, INSTALLER};
+
+    use super::{ARCHITECTURES, Workspace, stage_build_context, stage_finalize};
+    use crate::release::{Channel, Checksum};
+
+    /// A scratch directory removed on drop.
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new() -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "xtask-publish-test-{}",
+                flyco_core::SessionId::generate()
+            ));
+            std::fs::create_dir_all(&path).expect("scratch dir");
+            Self(path)
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// A fake repository root with the exact files the build context
+    /// copies: the two image sources and the three installer assets.
+    fn fake_workspace_root() -> (Scratch, PathBuf, PathBuf) {
+        let scratch = Scratch::new();
+        let root = scratch.0.join("repo");
+        let target = scratch.0.join("target");
+        for (relative, bytes) in [
+            ("xtask/image/Containerfile", b"FROM scratch\n".as_slice()),
+            (
+                "xtask/image/flyco-session",
+                b"#!/bin/sh\nentry\n".as_slice(),
+            ),
+            (
+                "xtask/install/flycod.service",
+                b"[Unit]\nsession\n".as_slice(),
+            ),
+            (
+                "xtask/install/flycod-host.service",
+                b"[Unit]\nhost\n".as_slice(),
+            ),
+            (
+                "xtask/install/flycod.sh",
+                b"#!/bin/sh\ninstaller\n".as_slice(),
+            ),
+        ] {
+            let file = root.join(relative);
+            std::fs::create_dir_all(file.parent().expect("parent")).expect("mkdir");
+            std::fs::write(&file, bytes).expect("write");
+        }
+        (scratch, root, target)
+    }
+
+    /// Stages both architectures' binaries + checksums, with `may_tamper`
+    /// optionally corrupting the x86_64 May archive after its checksum is
+    /// written — the pair a finalize must catch.
+    async fn stage_complete_pairs(stage_dir: &Path, may_tamper: bool) {
+        for architecture in ARCHITECTURES {
+            let published = architecture.published;
+            let flycod = format!("flycod-bytes-{architecture}");
+            let may = format!("may-bytes-{architecture}");
+            tokio::fs::write(stage_dir.join(published.binary.name), &flycod)
+                .await
+                .expect("flycod bytes");
+            tokio::fs::write(
+                stage_dir.join(published.checksum.name),
+                Checksum::of(published.binary.name, flycod.as_bytes())
+                    .render()
+                    .expect("flycod checksum"),
+            )
+            .await
+            .expect("flycod checksum file");
+            let may_bytes: &[u8] = if may_tamper && architecture.published.uname == "x86_64" {
+                b"tampered-may"
+            } else {
+                may.as_bytes()
+            };
+            // The checksum attests the honest bytes — a tampered archive
+            // disagrees with it on purpose.
+            tokio::fs::write(
+                stage_dir.join(published.may_checksum.name),
+                Checksum::of(published.may_archive.name, may.as_bytes())
+                    .render()
+                    .expect("may checksum"),
+            )
+            .await
+            .expect("may checksum file");
+            tokio::fs::write(stage_dir.join(published.may_archive.name), may_bytes)
+                .await
+                .expect("may archive");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_build_context_stages_the_sources_the_containerfile_binds() {
+        let (scratch, root, _target) = fake_workspace_root();
+        let stage = scratch.0.join("stage");
+        std::fs::create_dir_all(&stage).expect("stage dir");
+
+        let assets = stage_build_context(&root, &stage)
+            .await
+            .expect("the build context stages");
+
+        // Byte-for-byte, not just present: the Containerfile's bind mounts
+        // read exactly the repository bytes.
+        for relative in [
+            "xtask/image/Containerfile",
+            "xtask/image/flyco-session",
+            "xtask/install/flycod.service",
+            "xtask/install/flycod-host.service",
+            "xtask/install/flycod.sh",
+        ] {
+            let name = Path::new(relative).file_name().expect("a file name");
+            let staged = tokio::fs::read(stage.join(name))
+                .await
+                .expect("staged file");
+            let source = std::fs::read(root.join(relative)).expect("source file");
+            assert_eq!(staged, source, "{relative} staged verbatim");
+        }
+        // flycod.sh is what `may-build` bind-mounts: it must be among the
+        // assets the helper returns.
+        assert_eq!(assets.len(), ASSETS.len());
+        assert!(
+            assets.iter().any(|a| a.name() == INSTALLER.name),
+            "the installer is in the build context"
+        );
+        assert_eq!(
+            assets.iter().map(|a| a.file.clone()).collect::<Vec<_>>(),
+            ASSETS
+                .iter()
+                .map(|a| stage.join(a.name))
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[tokio::test]
+    async fn stage_finalize_refuses_a_tampered_may_archive() {
+        let (_scratch, root, target) = fake_workspace_root();
+        let channel: Channel = "dev".parse().expect("a channel");
+        let workspace = Workspace { root, target };
+        let stage_dir = channel.stage_dir(&workspace.target);
+        std::fs::create_dir_all(&stage_dir).expect("stage dir");
+        stage_complete_pairs(&stage_dir, true).await;
+
+        let error = stage_finalize(channel, &workspace)
+            .await
+            .expect_err("a tampered May archive cannot finalize");
+        assert!(
+            error.to_string().contains("may-linux-x86_64.xz.sha256"),
+            "the refusal names the May pair, not flycod: {error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn stage_finalize_refuses_a_missing_checksum() {
+        let (_scratch, root, target) = fake_workspace_root();
+        let channel: Channel = "dev".parse().expect("a channel");
+        let workspace = Workspace { root, target };
+        let stage_dir = channel.stage_dir(&workspace.target);
+        std::fs::create_dir_all(&stage_dir).expect("stage dir");
+        stage_complete_pairs(&stage_dir, false).await;
+        std::fs::remove_file(stage_dir.join("may-linux-aarch64.xz.sha256"))
+            .expect("drop the checksum");
+
+        let error = stage_finalize(channel, &workspace)
+            .await
+            .expect_err("a missing checksum cannot finalize");
+        assert!(
+            error.to_string().contains("may-linux-aarch64.xz.sha256"),
+            "the refusal names the missing object: {error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn stage_finalize_accepts_complete_pairs() {
+        let (_scratch, root, target) = fake_workspace_root();
+        let channel: Channel = "dev".parse().expect("a channel");
+        let workspace = Workspace { root, target };
+        let stage_dir = channel.stage_dir(&workspace.target);
+        std::fs::create_dir_all(&stage_dir).expect("stage dir");
+        stage_complete_pairs(&stage_dir, false).await;
+
+        let release = stage_finalize(channel, &workspace)
+            .await
+            .expect("complete staged pairs finalize");
+        assert_eq!(release.artifacts.len(), ARCHITECTURES.len());
+        assert_eq!(release.assets.len(), ASSETS.len());
+    }
 }

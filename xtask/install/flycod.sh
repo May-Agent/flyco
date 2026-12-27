@@ -20,6 +20,7 @@ fi
 usage() {
   echo "usage: flycod.sh [--asset-base URL] [--control-plane URL]                     set this machine up as a flyco session VM" >&2
   echo "       flycod.sh [--asset-base URL] [--control-plane URL] image-runtime       install the session container base runtime without flycod" >&2
+  echo "       flycod.sh [--asset-base URL] [--control-plane URL] build-tools         install the hash-pinned tools a release build needs (bun)" >&2
   echo "       flycod.sh [--asset-base URL] [--control-plane URL] host enroll <token> enrol this machine as a flyco host" >&2
   exit 64
 }
@@ -134,6 +135,54 @@ install_flycod() {
   install -m 0755 "$scratch/$artifact" "$install_root/flycod"
 }
 
+# The hash-pinned Bun archive, downloaded and verified under
+# `$scratch/bun`. Shared by the session runtime (where the release build
+# drops it into the agent's home) and `build-tools` (where it lands on
+# PATH for May's embedded-UI build) — the pins above are the one table.
+fetch_bun() {
+  case "$artifact" in
+    flycod-linux-x86_64)
+      bun_archive=bun-linux-x64.zip
+      expected_bun_hash=$bun_sha256_x64
+      ;;
+    flycod-linux-aarch64)
+      bun_archive=bun-linux-aarch64.zip
+      expected_bun_hash=$bun_sha256_aarch64
+      ;;
+  esac
+  download "https://github.com/oven-sh/bun/releases/download/bun-v$bun_version/$bun_archive" "$scratch/$bun_archive"
+  printf '%s  %s\n' "$expected_bun_hash" "$scratch/$bun_archive" | sha256sum --check -
+  unzip -q "$scratch/$bun_archive" -d "$scratch/bun"
+}
+
+# The May archive — built by the same publish that ships `flycod`, served
+# under the same versioned names. Session images bind-mount the staged
+# archive and checksum (`FLYCO_MAY_ARCHIVE`/`FLYCO_MAY_CHECKSUM`) because
+# they build before the upload exists; every other machine downloads the
+# pair exactly the way install_flycod does. The decompressed binary is what
+# `$install_root/may` becomes.
+install_may() {
+  case "$artifact" in
+    flycod-linux-x86_64) may_artifact=may-linux-x86_64.xz ;;
+    flycod-linux-aarch64) may_artifact=may-linux-aarch64.xz ;;
+  esac
+  if [ -n "${FLYCO_MAY_ARCHIVE:-}" ] && [ -n "${FLYCO_MAY_CHECKSUM:-}" ]; then
+    cp "$FLYCO_MAY_ARCHIVE" "$scratch/$may_artifact"
+    cp "$FLYCO_MAY_CHECKSUM" "$scratch/$may_artifact.sha256"
+  else
+    download "$binary_base/$may_artifact.sha256" "$scratch/$may_artifact.sha256"
+    expected_may_sha256=$(awk '{ print $1; exit }' "$scratch/$may_artifact.sha256")
+    if [ -z "$expected_may_sha256" ]; then
+      echo "checksum file $may_artifact.sha256 is empty" >&2
+      exit 1
+    fi
+    download "$binary_base/$may_artifact?sha256=$expected_may_sha256" "$scratch/$may_artifact"
+  fi
+  (cd "$scratch" && sha256sum --check "$may_artifact.sha256")
+  xz -dc "$scratch/$may_artifact" > "$scratch/may"
+  install -m 0755 "$scratch/may" "$install_root/may"
+}
+
 # One systemd unit, downloaded and installed under its published name.
 install_unit() {
   download "$asset_base/$1" "$scratch/$1"
@@ -173,10 +222,6 @@ agy_build=1.5.16-5250855658717184
 agy_dist_base=https://storage.googleapis.com/antigravity-public/antigravity-cli
 agy_sha256_x64=9bdab234d06bad1a61be2321072652eb06be78baff1acbfae47331da5a090abc
 agy_sha256_aarch64=7ddeec790084e550af18adb04a5b6c5fdf2db3e1026854f49901a04cb4265c7e
-
-may_version=0.1.1
-may_sha256_x86_64=0ca9daaede868938420661c18afbdafe7fd9eb6199a78160b456df5d1ece655c
-may_sha256_aarch64=e5fd44d83f3cc111b74a6455d9d166bd311854d65eb107694bdbb1849acde82d
 
 pi_version=1.10.0
 pi_sha256_x64=9d3ab63c88f9974b74526b206592f50b2ef6e5858a5016d174a0234b28a6bd82
@@ -227,19 +272,7 @@ install_session_runtime() {
   install -d -o "$runtime_user" -g "$runtime_group" -m 0750 /var/lib/flyco/claude /var/lib/flyco/devin /var/lib/flyco/antigravity/antigravity-cli /var/lib/flyco/may-home /var/lib/flyco/pi-agent
 
   # Bun, kept for `bunx`/`npx`/`node` MCP server registrations.
-  case "$artifact" in
-    flycod-linux-x86_64)
-      bun_archive=bun-linux-x64.zip
-      expected_bun_hash=$bun_sha256_x64
-      ;;
-    flycod-linux-aarch64)
-      bun_archive=bun-linux-aarch64.zip
-      expected_bun_hash=$bun_sha256_aarch64
-      ;;
-  esac
-  download "https://github.com/oven-sh/bun/releases/download/bun-v$bun_version/$bun_archive" "$scratch/$bun_archive"
-  printf '%s  %s\n' "$expected_bun_hash" "$scratch/$bun_archive" | sha256sum --check -
-  unzip -q "$scratch/$bun_archive" -d "$scratch/bun"
+  fetch_bun
   install -d -o "$runtime_user" -g "$runtime_group" /home/flyco/.bun/bin
   install -m 0755 "$scratch/bun"/*/bun /home/flyco/.bun/bin/bun
   chown -R "$runtime_user:$runtime_group" /home/flyco/.bun
@@ -316,20 +349,7 @@ EOF
   install -m 0755 "$scratch/agy/antigravity" "$install_root/agy"
 
   # May — the session-local daemon `flycod` supervises over its unix socket.
-  case "$artifact" in
-    flycod-linux-x86_64)
-      may_target=x86_64
-      expected_may_hash=$may_sha256_x86_64
-      ;;
-    flycod-linux-aarch64)
-      may_target=aarch64
-      expected_may_hash=$may_sha256_aarch64
-      ;;
-  esac
-  download "https://github.com/May-Agent/may/releases/download/v$may_version/may-agent-$may_target-unknown-linux-gnu.tar.xz" "$scratch/may.tar.xz"
-  printf '%s  %s\n' "$expected_may_hash" "$scratch/may.tar.xz" | sha256sum --check -
-  tar xJf "$scratch/may.tar.xz" -C "$scratch" "may-agent-$may_target-unknown-linux-gnu/may"
-  install -m 0755 "$scratch/may-agent-$may_target-unknown-linux-gnu/may" "$install_root/may"
+  install_may
 
   # Pi — the whole release folder under /opt/flyco/pi, its binary linked
   # onto the daemon's PATH.
@@ -540,12 +560,25 @@ install_host() {
   systemctl is-active flycod-host.service >/dev/null
 }
 
+# The tools a release build of May needs that apt does not carry: bun on
+# `PATH` for the `ui` feature's web-ui build, verified against the same
+# hashes the session runtime uses.
+install_build_tools() {
+  fetch_bun
+  install -m 0755 "$scratch/bun"/*/bun "$install_root/bun"
+}
+
 case "${1:-}" in
   "") install_session ;;
   image-runtime)
     shift
     [ "$#" -eq 0 ] || usage
     install_image_runtime
+    ;;
+  build-tools)
+    shift
+    [ "$#" -eq 0 ] || usage
+    install_build_tools
     ;;
   host)
     shift

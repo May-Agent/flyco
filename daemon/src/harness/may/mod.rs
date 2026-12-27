@@ -19,8 +19,10 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
+use flyco_core::harness::ModelOption;
 use flyco_core::id::ApprovalId;
 use flyco_core::may::{MayAction, MayReply};
+use flyco_core::may::{MayExecution, MayModes};
 use flyco_core::{HarnessEvent, ModelChoice, PermissionMode};
 use futures_util::StreamExt as _;
 use serde::Serialize;
@@ -187,9 +189,13 @@ impl crate::harness::Harness for MayHarness {
             &client,
             &request,
             &model,
-            &home,
-            self.agent.as_ref(),
-            self.api.as_ref(),
+            self.config.effort.as_deref(),
+            &gateway.provider.models(),
+            RestoreHome {
+                home: &home,
+                agent: self.agent.as_ref(),
+                api: self.api.as_ref(),
+            },
         )
         .await?;
         // The stream subscribes before `Started` leaves — a turn that
@@ -217,6 +223,8 @@ impl crate::harness::Harness for MayHarness {
             approvals: HashMap::new(),
             seen_interactions: HashMap::new(),
             ask_user: None,
+            models: gateway.provider.models(),
+            last_modes: None,
             checkpoint_seq: None,
             checkpoint_digest: None,
             control_wait: None,
@@ -233,6 +241,7 @@ impl crate::harness::Harness for MayHarness {
                 actions: MayActions {
                     client,
                     session: session_id,
+                    models: gateway.provider.models(),
                 },
             },
             outputs: output_rx,
@@ -265,6 +274,9 @@ pub struct MayActions {
     client: MayClient,
     /// The daemon's own session id.
     session: String,
+    /// The models the bound account may run — the catalog companion
+    /// roles (`fusion`, `truman`) and model switches validate against.
+    models: Vec<ModelOption>,
 }
 
 impl MayActions {
@@ -273,6 +285,10 @@ impl MayActions {
     /// # Errors
     ///
     /// Returns [`MayError`] when the daemon refuses or fails the call.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "dispatches every MayAction variant's call in one match"
+    )]
     pub async fn perform(&self, action: &MayAction) -> Result<MayReply, MayError> {
         Ok(match action {
             MayAction::Btw { question } => MayReply::Btw {
@@ -341,8 +357,175 @@ impl MayActions {
                     summary: r.summary,
                 }
             }
+            MayAction::Modes => MayReply::Modes {
+                state: self.client.modes(&self.session).await?,
+            },
+            MayAction::SetPlan { plan } => MayReply::Modes {
+                state: self
+                    .patch_modes(client::SessionPatch {
+                        plan_state: Some(*plan),
+                        ..client::SessionPatch::default()
+                    })
+                    .await?,
+            },
+            MayAction::SetExecution { execution } => {
+                self.check_execution(execution)?;
+                MayReply::Modes {
+                    state: self
+                        .patch_modes(client::SessionPatch {
+                            execution_mode: Some(execution.clone()),
+                            ..client::SessionPatch::default()
+                        })
+                        .await?,
+                }
+            }
+            MayAction::SetTruman { truman } => {
+                if let Some(truman) = truman {
+                    self.check_truman(truman)?;
+                }
+                // disabling is `truman: null` — a blank premise is not it
+                MayReply::Modes {
+                    state: self
+                        .patch_modes(client::SessionPatch {
+                            truman: Some(truman.clone()),
+                            ..client::SessionPatch::default()
+                        })
+                        .await?,
+                }
+            }
+            MayAction::DisableMemory => MayReply::Modes {
+                state: self
+                    .patch_modes(client::SessionPatch {
+                        memory_off: Some(true),
+                        ..client::SessionPatch::default()
+                    })
+                    .await?,
+            },
+            // Unattended approvals are flyco's policy boundary: May
+            // grants them without asking, so the driver refuses before
+            // the wire. Disabling is state, never the boundary.
+            MayAction::SetYolo { enabled: true } => MayReply::Refused {
+                message: "unattended approvals are managed by flyco — this session always asks"
+                    .to_owned(),
+            },
+            MayAction::SetYolo { enabled: false } => MayReply::Modes {
+                state: self
+                    .patch_modes(client::SessionPatch {
+                        yolo: Some(false),
+                        ..client::SessionPatch::default()
+                    })
+                    .await?,
+            },
         })
     }
+
+    /// `PATCH`es the session, then answers the modes the patched
+    /// session's own response reports — the state actually in effect,
+    /// verified field-by-field against what was asked.
+    async fn patch_modes(&self, patch: client::SessionPatch) -> Result<MayModes, MayError> {
+        let patched = self.client.patch_session(&self.session, &patch).await?;
+        check_patch_readback(&patch, &patched)?;
+        let Some(runtime) = patched.runtime else {
+            return Err(MayError::Protocol(
+                "the session PATCH answered without a runtime — the modes cannot be read back"
+                    .to_owned(),
+            ));
+        };
+        Ok(runtime.modes())
+    }
+
+    /// A Fusion sidekick model must be one the bound account may run,
+    /// `flyco::<id>` qualified.
+    fn check_execution(&self, execution: &MayExecution) -> Result<(), MayError> {
+        if let MayExecution::Fusion { sidekick_model } = execution {
+            self.companion_model(sidekick_model)?;
+        }
+        Ok(())
+    }
+
+    /// A Truman model must be one the bound account may run; an effort,
+    /// one that model accepts.
+    fn check_truman(&self, truman: &flyco_core::may::MayTruman) -> Result<(), MayError> {
+        if truman.prompt.trim().is_empty() {
+            return Err(MayError::Protocol(
+                "a Truman premise must be a non-empty prompt".to_owned(),
+            ));
+        }
+        flyco_core::may::check_may_companion(&self.models, &truman.model, truman.effort.as_deref())
+            .map_err(|error| MayError::Protocol(error.to_string()))?;
+        Ok(())
+    }
+
+    /// The catalog row a `flyco::<id>` companion selector names.
+    fn companion_model(&self, selector: &str) -> Result<&ModelOption, MayError> {
+        flyco_core::may::check_may_companion(&self.models, selector, None)
+            .map_err(|error| MayError::Protocol(error.to_string()))
+    }
+}
+
+/// The session a PATCH answered is checked field-by-field against the
+/// patch that was sent — a daemon that silently kept an old value, or
+/// one too old to know the field, fails closed instead of reporting the
+/// previous state as the new one.
+fn check_patch_readback(
+    patch: &client::SessionPatch,
+    session: &client::ApiSession,
+) -> Result<(), MayError> {
+    let refused = |field: &str| {
+        MayError::Protocol(format!(
+            "the session PATCH left `{field}` on a different value than asked"
+        ))
+    };
+    if let Some(model) = &patch.model
+        && session.model != *model
+    {
+        return Err(refused("model"));
+    }
+    if let Some(effort) = &patch.reasoning_effort
+        && session.reasoning_effort != *effort
+    {
+        return Err(refused("reasoningEffort"));
+    }
+    let modes_fields = patch.plan_state.is_some()
+        || patch.execution_mode.is_some()
+        || patch.truman.is_some()
+        || patch.memory_off.is_some()
+        || patch.yolo.is_some();
+    if !modes_fields {
+        return Ok(());
+    }
+    let Some(runtime) = &session.runtime else {
+        return Err(MayError::Protocol(
+            "the session PATCH answered without a runtime — the modes cannot be read back"
+                .to_owned(),
+        ));
+    };
+    if let Some(plan) = patch.plan_state
+        && runtime.plan_state != plan
+    {
+        return Err(refused("planState"));
+    }
+    if let Some(execution) = &patch.execution_mode
+        && runtime.execution_mode != *execution
+    {
+        return Err(refused("executionMode"));
+    }
+    if let Some(truman) = &patch.truman
+        && runtime.truman != *truman
+    {
+        return Err(refused("truman"));
+    }
+    if let Some(memory) = patch.memory_off
+        && runtime.memory_off != memory
+    {
+        return Err(refused("memoryOff"));
+    }
+    if let Some(yolo) = patch.yolo
+        && runtime.yolo != yolo
+    {
+        return Err(refused("yolo"));
+    }
+    Ok(())
 }
 
 /// The `outputs/…` path a dump's location names — the only shape the
@@ -409,8 +592,7 @@ impl crate::harness::HarnessSession for MaySession {
     }
 
     async fn set_model(&self, model: ModelChoice) -> Result<(), MayError> {
-        let _ = model;
-        self.ask(|ack| Command::SetModel { ack }).await
+        self.ask(|ack| Command::SetModel { model, ack }).await
     }
 
     async fn set_permission_mode(&self, mode: PermissionMode) -> Result<(), MayError> {
@@ -446,6 +628,7 @@ enum Command {
         ack: oneshot::Sender<Result<(), MayError>>,
     },
     SetModel {
+        model: ModelChoice,
         ack: oneshot::Sender<Result<(), MayError>>,
     },
     SetPermissionMode {
@@ -497,6 +680,12 @@ struct Driver {
     /// sighting.
     seen_interactions: HashMap<String, ApprovalId>,
     ask_user: Option<AskUser>,
+    /// The models the bound account may run — the catalog `set_model`
+    /// and the companion roles validate against, frozen at launch.
+    models: Vec<ModelOption>,
+    /// The modes the last runtime snapshot carried — a `runtime.changed`
+    /// repeats them, so only a difference becomes a `MayModes` event.
+    last_modes: Option<MayModes>,
     /// Next batch number on the checkpoint stream — `None` until the
     /// stream's batch count seeds it on the first upload.
     checkpoint_seq: Option<u64>,
@@ -647,12 +836,9 @@ impl Driver {
                 .await;
                 let _ = ack.send(result);
             }
-            Command::SetModel { ack } => {
-                // The session's model is the account's selection; PATCH
-                // could not move it either.
-                let _ = ack.send(Err(MayError::Unsupported(
-                    "the session's model is bound to its model account",
-                )));
+            Command::SetModel { model, ack } => {
+                let result = self.set_model(&model).await;
+                let _ = ack.send(result);
             }
             Command::SetPermissionMode { mode, ack } => {
                 let _ = ack.send(match mode {
@@ -830,6 +1016,75 @@ impl Driver {
         if changed.runtime.waiting_ask_user.is_none() {
             self.ask_user = None;
         }
+
+        // Modes are state, not conversation: a changed snapshot is one
+        // `MayModes` event, and a checkpoint owes the next dump the new
+        // record — including a change made while the session idles.
+        let modes = changed.runtime.modes();
+        if self.last_modes.as_ref() != Some(&modes) {
+            self.last_modes = Some(modes.clone());
+            emit(
+                &self.outputs,
+                SessionOutput::Event {
+                    event: HarnessEvent::MayModes { state: modes },
+                },
+            )
+            .await;
+            self.checkpoint_dirty = true;
+        }
+        Ok(())
+    }
+
+    /// `PATCH` the session's model + effort, then read the session back:
+    /// the model in effect must be the one asked for, or the patch
+    /// silently did nothing and the caller hears it.
+    #[expect(
+        clippy::needless_pass_by_ref_mut,
+        reason = "&self is not Send-safe here — the driver is not Sync — so the command handler's &mut self receiver is the call shape"
+    )]
+    async fn set_model(&mut self, choice: &ModelChoice) -> Result<(), MayError> {
+        // The bound catalog is the authority — a model outside it, or an
+        // effort the model does not accept, is refused before the wire.
+        let offered = self
+            .models
+            .iter()
+            .find(|option| option.id == choice.model)
+            .ok_or_else(|| {
+                MayError::Protocol(format!(
+                    "the model `{}` is not one this session may run",
+                    choice.model
+                ))
+            })?;
+        if let Some(effort) = &choice.effort
+            && !offered.efforts.iter().any(|level| level == effort)
+        {
+            return Err(MayError::Protocol(format!(
+                "`{effort}` is not an effort `{}` accepts",
+                offered.id
+            )));
+        }
+        let qualified = format!("flyco::{}", choice.model);
+        // May answers the PATCH with the patched session — the response
+        // is the readback, checked on model *and* effort: a stale
+        // override (`null` asked, kept anyway) fails here, not later.
+        let patched = self
+            .client
+            .patch_session(
+                &self.session,
+                &client::SessionPatch {
+                    model: Some(qualified.clone()),
+                    // Tri-state: `null` clears a previous effort.
+                    reasoning_effort: Some(choice.effort.clone()),
+                    ..client::SessionPatch::default()
+                },
+            )
+            .await?;
+        if patched.model != qualified || patched.reasoning_effort != choice.effort {
+            return Err(MayError::Protocol(format!(
+                "the session runs `{}` at `{:?}`, not the selected `{qualified}` at `{:?}`",
+                patched.model, patched.reasoning_effort, choice.effort
+            )));
+        }
         Ok(())
     }
 
@@ -989,10 +1244,17 @@ impl Driver {
     /// elapses the next snapshot surfaces the exhaustion instead of
     /// spending the request.
     async fn snapshot_checkpoint(&mut self) -> Result<(), MayError> {
-        let Some(dump) = checkpoint::read(&self.home, &self.session, self.agent.as_ref()).await?
+        let Some(mut dump) =
+            checkpoint::read(&self.home, &self.session, self.agent.as_ref()).await?
         else {
             return Ok(());
         };
+        // The modes ride the dump as one more record, so the session a
+        // restore builds elsewhere is configured the same — a change
+        // with no transcript entries changes the digest and uploads.
+        if let Some(modes) = &self.last_modes {
+            checkpoint::append_modes(&mut dump.jsonl, modes);
+        }
         let digest = checkpoint::digest(&dump.jsonl);
         if self.checkpoint_digest == Some(digest) {
             self.checkpoint_dirty = false;
@@ -1246,32 +1508,32 @@ async fn wait_ready(client: &MayClient) -> Result<(), MayError> {
 /// cursor; a new machine gets a fresh native session restored from the
 /// checkpoint the control plane carries. Neither path throws an existing
 /// conversation away.
+/// The machine-local pieces a checkpoint restore needs — where
+/// `history.db` lives, who runs the helper scripts, and the stream the
+/// dump rides.
+struct RestoreHome<'a> {
+    /// The May data root the session provisions into.
+    home: &'a Path,
+    /// The session's agent user — the helper scripts' identity.
+    agent: Option<&'a AgentUser>,
+    /// The control plane the checkpoint stream speaks to.
+    api: Option<&'a HttpControlApi>,
+}
+
 async fn open_session(
     client: &MayClient,
     request: &StartRequest,
     model: &str,
-    home: &Path,
-    agent: Option<&AgentUser>,
-    api: Option<&HttpControlApi>,
+    effort: Option<&str>,
+    models: &[ModelOption],
+    restore: RestoreHome<'_>,
 ) -> Result<client::ApiSession, MayError> {
+    let RestoreHome { home, agent, api } = restore;
     let qualified = format!("flyco::{model}");
-    // A session the daemon already runs stays on the model it was
-    // created with — quietly continuing on another one would bill the
-    // wrong selection to the account.
-    let model_check = |session: &client::ApiSession| {
-        if session.model.is_empty() || session.model == qualified {
-            Ok(())
-        } else {
-            Err(MayError::Protocol(format!(
-                "the recorded session runs `{}`, not the selected `{qualified}`",
-                session.model
-            )))
-        }
-    };
     if let Some(recorded) = request.resume_session_id.as_deref() {
         if let Some(session) = client.get_session(recorded).await? {
-            model_check(&session)?;
-            return Ok(session);
+            let session = reconcile_model(client, session, &qualified, effort).await?;
+            return normalize_policy(client, session).await;
         }
         {
             // The id is unknown here — this is another machine. The
@@ -1293,21 +1555,123 @@ async fn open_session(
             };
             let fresh = client.create_session(&qualified, &request.workdir).await?;
             checkpoint::restore(home, &fresh, &dump, agent).await?;
-            let session = client.get_session(&fresh).await?.ok_or_else(|| {
-                MayError::Protocol(
-                    "the restored session vanished between create and read".to_owned(),
-                )
-            })?;
-            model_check(&session)?;
-            return Ok(session);
+            // The modes the dump carried are reapplied through the
+            // session PATCH — model and effort stay the config's, which
+            // is the account's authoritative selection, and a companion
+            // outside the bound catalog is never sent. Unattended
+            // approvals are flyco's policy, so `of_modes` never replays
+            // a recorded `yolo`.
+            // The modes PATCH's answer is the readback — checked
+            // field-by-field; only a dump with no modes needs the GET.
+            let session = if let Some(modes) = checkpoint::modes_record(&dump)? {
+                check_modes_companions(models, &modes)?;
+                let patch = client::SessionPatch::of_modes(&modes);
+                let actual = client.patch_session(&fresh, &patch).await?;
+                check_patch_readback(&patch, &actual)?;
+                actual
+            } else {
+                client.get_session(&fresh).await?.ok_or_else(|| {
+                    MayError::Protocol(
+                        "the restored session vanished between create and read".to_owned(),
+                    )
+                })?
+            };
+            let session = reconcile_model(client, session, &qualified, effort).await?;
+            return normalize_policy(client, session).await;
         }
     }
     let id = client.create_session(&qualified, &request.workdir).await?;
     let session = client.get_session(&id).await?.ok_or_else(|| {
         MayError::Protocol("the created session could not be read back".to_owned())
     })?;
-    model_check(&session)?;
-    Ok(session)
+    let session = reconcile_model(client, session, &qualified, effort).await?;
+    normalize_policy(client, session).await
+}
+
+/// A session May left running unattended approvals is normalized at
+/// open: the boundary is flyco's, not the runtime's — the flag is
+/// cleared and the readback checked before the session is offered.
+async fn normalize_policy(
+    client: &MayClient,
+    session: client::ApiSession,
+) -> Result<client::ApiSession, MayError> {
+    if !session.runtime.as_ref().is_some_and(|runtime| runtime.yolo) {
+        return Ok(session);
+    }
+    let patched = client
+        .patch_session(
+            &session.id,
+            &client::SessionPatch {
+                yolo: Some(false),
+                ..client::SessionPatch::default()
+            },
+        )
+        .await?;
+    if patched.runtime.as_ref().is_none_or(|runtime| runtime.yolo) {
+        return Err(MayError::Protocol(
+            "the session kept unattended approvals after they were cleared".to_owned(),
+        ));
+    }
+    Ok(patched)
+}
+
+/// A restored modes record's companions are checked against the bound
+/// catalog before the restore PATCH leaves — a selector the account
+/// does not run fails the resume, it is never sent upstream.
+fn check_modes_companions(catalog: &[ModelOption], record: &MayModes) -> Result<(), MayError> {
+    if let MayExecution::Fusion { sidekick_model } = &record.execution {
+        flyco_core::may::check_may_companion(catalog, sidekick_model, None)
+            .map_err(|error| MayError::Protocol(error.to_string()))?;
+    }
+    if let Some(truman) = &record.truman {
+        if truman.prompt.trim().is_empty() {
+            return Err(MayError::Protocol(
+                "the restored Truman premise is empty".to_owned(),
+            ));
+        }
+        flyco_core::may::check_may_companion(catalog, &truman.model, truman.effort.as_deref())
+            .map_err(|error| MayError::Protocol(error.to_string()))?;
+    }
+    Ok(())
+}
+
+/// A session the daemon already runs must sit on the account's selected
+/// model — quietly continuing on another one would bill the wrong
+/// selection to the account. A stale same-machine session whose model
+/// moved in the control plane while the daemon was away is reconciled
+/// back to the authoritative selection via PATCH rather than stranded
+/// on a mismatch error.
+async fn reconcile_model(
+    client: &MayClient,
+    session: client::ApiSession,
+    qualified: &str,
+    effort: Option<&str>,
+) -> Result<client::ApiSession, MayError> {
+    let effort = effort.map(str::to_owned);
+    if session.model == qualified && session.reasoning_effort == effort {
+        return Ok(session);
+    }
+    // Model and effort are one authoritative selection: a stale override
+    // the account no longer names is cleared (`null`) in the same
+    // PATCH — the response is the readback, checked against what was
+    // asked.
+    let after = client
+        .patch_session(
+            &session.id,
+            &client::SessionPatch {
+                model: Some(qualified.to_owned()),
+                reasoning_effort: Some(effort.clone()),
+                ..client::SessionPatch::default()
+            },
+        )
+        .await?;
+    if after.model != qualified || after.reasoning_effort != effort {
+        return Err(MayError::Protocol(format!(
+            "the recorded session runs `{}` at `{:?}`, not the selected `{qualified}` at `{effort:?}`",
+            after.model, after.reasoning_effort
+        )));
+    }
+    Ok(after)
 }
 
 async fn emit(outputs: &mpsc::Sender<SessionOutput>, output: SessionOutput) -> bool {

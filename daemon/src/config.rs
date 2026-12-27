@@ -590,6 +590,9 @@ pub struct MayGateway {
     pub key: String,
     /// The agent-owned `HOME` the `may` child runs under.
     pub home: PathBuf,
+    /// The subscription the session's models bill to — the catalog the
+    /// bound account authorizes.
+    pub provider: flyco_core::ModelProvider,
 }
 
 impl core::fmt::Debug for MayGateway {

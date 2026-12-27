@@ -842,16 +842,27 @@ async fn apply_session_update(
         // the session rather than taken from the caller: a body naming
         // a Codex model for a Claude session is a stale picker, and it
         // is refused with the model it named rather than accepted.
-        if session.summary.model_account_id.is_some() {
-            // The gateway is bound to the account and model its
-            // session was opened with — a PATCH cannot re-seat the
-            // pairing, only a new session may.
-            return Err(ApiError::InvalidModelSource(
-                "a session's model account and model cannot be changed",
-            ));
+        if let Some(account) = session.summary.model_account_id {
+            if session.summary.harness == HarnessKind::May {
+                // May's session PATCH moves the model live; the catalog
+                // is the bound account's provider, the same gate create
+                // ran.
+                let provider = model_accounts::provider_for(db, user.id, account).await?;
+                choice
+                    .validate(&provider.models())
+                    .map_err(ApiError::InvalidModel)?;
+            } else {
+                // Every other gateway is bound to the account and model
+                // its session was opened with — a PATCH cannot re-seat
+                // the pairing, only a new session may.
+                return Err(ApiError::InvalidModelSource(
+                    "a session's model account and model cannot be changed",
+                ));
+            }
+        } else {
+            let models = harness_accounts::models(db, user.id, session.summary.harness).await?;
+            choice.validate(&models).map_err(ApiError::InvalidModel)?;
         }
-        let models = harness_accounts::models(db, user.id, session.summary.harness).await?;
-        choice.validate(&models).map_err(ApiError::InvalidModel)?;
     }
     if let Some(mode) = update.permission_mode {
         let session = session.as_ref().expect("a mode names a session");
@@ -1931,12 +1942,26 @@ async fn run_may_action(
     db: &Db,
 ) -> Result<MayReply, ApiError> {
     let id = path_id::<SessionId>(params, "id")?;
-    sessions::require_active_may(db, user.id, id).await?;
+    let provider = sessions::require_active_may(db, user.id, id).await?;
     if let MayAction::Btw { question } = &action
         && question.trim().is_empty()
     {
         return Err(ApiError::InvalidMayQuestion);
     }
+    // Unattended approvals are flyco's own policy boundary — May grants
+    // yolo permissions without asking, so this session never gets asked
+    // to enable them: fail closed, whatever May would allow.
+    if matches!(action, MayAction::SetYolo { enabled: true }) {
+        return Err(ApiError::MayApprovalRequired);
+    }
+    if let MayAction::SetTruman {
+        truman: Some(truman),
+    } = &action
+        && truman.prompt.trim().is_empty()
+    {
+        return Err(ApiError::MayBlankTrumanPrompt);
+    }
+    check_may_companions(&action, provider)?;
     let request_id = flyco_core::WorkdirRequestId::generate();
     let command = ControlToDaemon::MayAction {
         id: request_id,
@@ -1964,6 +1989,52 @@ async fn run_may_action(
     Ok(reply)
 }
 
+/// Companion models are the bound account's catalog, `flyco::<id>`
+/// qualified — a selector that names anything else, or an effort the
+/// model does not accept, is refused here before the room is asked.
+fn check_may_companions(
+    action: &MayAction,
+    provider: Option<flyco_core::ModelProvider>,
+) -> Result<(), ApiError> {
+    // The catalog is materialized only when an action names a companion —
+    // a btw or a flag never pays `models()`.
+    let needs_check = matches!(
+        action,
+        MayAction::SetExecution {
+            execution: flyco_core::may::MayExecution::Fusion { .. },
+        } | MayAction::SetTruman { truman: Some(_) }
+    );
+    let catalog = needs_check
+        .then(|| provider.map(flyco_core::ModelProvider::models))
+        .flatten();
+    let check = |selector: &str, effort: Option<&str>| -> Result<(), ApiError> {
+        let Some(catalog) = &catalog else {
+            return Err(ApiError::MayCompanionModel {
+                model: selector.to_owned(),
+            });
+        };
+        flyco_core::may::check_may_companion(catalog, selector, effort)
+            .map(|_| ())
+            .map_err(|error| match error {
+                flyco_core::may::MayCompanionError::Model { model } => {
+                    ApiError::MayCompanionModel { model }
+                }
+                flyco_core::may::MayCompanionError::Effort { model, effort } => {
+                    ApiError::MayCompanionEffort { model, effort }
+                }
+            })
+    };
+    match action {
+        MayAction::SetExecution {
+            execution: flyco_core::may::MayExecution::Fusion { sidekick_model },
+        } => check(sidekick_model, None),
+        MayAction::SetTruman {
+            truman: Some(truman),
+        } => check(&truman.model, truman.effort.as_deref()),
+        _ => Ok(()),
+    }
+}
+
 /// Whether the reply is the action's own kind — a daemon that answers
 /// the wrong variant is a protocol fault, never a reply to hand back.
 const fn may_reply_matches(command: &ControlToDaemon, reply: &MayReply) -> bool {
@@ -1979,7 +2050,16 @@ const fn may_reply_matches(command: &ControlToDaemon, reply: &MayReply) -> bool 
         | (MayAction::Usage, MayReply::Usage { .. })
         | (MayAction::Context, MayReply::Context { .. })
         | (MayAction::ContextDump, MayReply::ContextDump { .. })
-        | (MayAction::Compact { .. }, MayReply::Compact { .. }) => true,
+        | (MayAction::Compact { .. }, MayReply::Compact { .. })
+        | (
+            MayAction::Modes
+            | MayAction::SetPlan { .. }
+            | MayAction::SetExecution { .. }
+            | MayAction::SetTruman { .. }
+            | MayAction::DisableMemory
+            | MayAction::SetYolo { .. },
+            MayReply::Modes { .. },
+        ) => true,
         _ => false,
     }
 }

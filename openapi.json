@@ -8404,6 +8404,122 @@
                         "description": "What the summary should keep in focus."
                       }
                     }
+                  },
+                  {
+                    "type": "object",
+                    "description": "The session's current modes — plan state, execution mode, Truman,\nmemory and unattended approvals.",
+                    "required": [
+                      "action"
+                    ],
+                    "properties": {
+                      "action": {
+                        "type": "string",
+                        "enum": [
+                          "modes"
+                        ]
+                      }
+                    }
+                  },
+                  {
+                    "type": "object",
+                    "description": "Puts the planning workflow in another state.",
+                    "required": [
+                      "plan",
+                      "action"
+                    ],
+                    "properties": {
+                      "action": {
+                        "type": "string",
+                        "enum": [
+                          "set_plan"
+                        ]
+                      },
+                      "plan": {
+                        "$ref": "#/components/schemas/MayPlan",
+                        "description": "The state it moves to."
+                      }
+                    }
+                  },
+                  {
+                    "type": "object",
+                    "description": "Puts the execution mode in another state — including the Fusion\npair's sidekick model.",
+                    "required": [
+                      "execution",
+                      "action"
+                    ],
+                    "properties": {
+                      "action": {
+                        "type": "string",
+                        "enum": [
+                          "set_execution"
+                        ]
+                      },
+                      "execution": {
+                        "$ref": "#/components/schemas/MayExecution",
+                        "description": "The mode it moves to."
+                      }
+                    }
+                  },
+                  {
+                    "type": "object",
+                    "description": "Enables or updates the Truman simulator; `None` turns it off.",
+                    "required": [
+                      "action"
+                    ],
+                    "properties": {
+                      "action": {
+                        "type": "string",
+                        "enum": [
+                          "set_truman"
+                        ]
+                      },
+                      "truman": {
+                        "oneOf": [
+                          {
+                            "type": "null"
+                          },
+                          {
+                            "$ref": "#/components/schemas/MayTruman",
+                            "description": "The Truman configuration, `None` to disable."
+                          }
+                        ]
+                      }
+                    }
+                  },
+                  {
+                    "type": "object",
+                    "description": "Turns memory off for the rest of the session. One-way: May\nrefuses to re-enable it, matching its own `/memory off`.",
+                    "required": [
+                      "action"
+                    ],
+                    "properties": {
+                      "action": {
+                        "type": "string",
+                        "enum": [
+                          "disable_memory"
+                        ]
+                      }
+                    }
+                  },
+                  {
+                    "type": "object",
+                    "description": "Turns unattended approvals (`yolo`) on or off.",
+                    "required": [
+                      "enabled",
+                      "action"
+                    ],
+                    "properties": {
+                      "action": {
+                        "type": "string",
+                        "enum": [
+                          "set_yolo"
+                        ]
+                      },
+                      "enabled": {
+                        "type": "boolean",
+                        "description": "Whether they run."
+                      }
+                    }
                   }
                 ],
                 "description": "One action a user runs on a May session, outside the conversation."
@@ -8630,6 +8746,26 @@
                             "null"
                           ],
                           "description": "The summary, when one was produced."
+                        }
+                      }
+                    },
+                    {
+                      "type": "object",
+                      "description": "The session's current modes — the answer to [`MayAction::Modes`]\nand the readback every mode action returns: what is actually in\neffect, never what was asked for.",
+                      "required": [
+                        "state",
+                        "kind"
+                      ],
+                      "properties": {
+                        "kind": {
+                          "type": "string",
+                          "enum": [
+                            "modes"
+                          ]
+                        },
+                        "state": {
+                          "$ref": "#/components/schemas/MayModes",
+                          "description": "The modes in effect."
                         }
                       }
                     },
@@ -13641,6 +13777,26 @@
                 "description": "The breakdown."
               }
             }
+          },
+          {
+            "type": "object",
+            "description": "A May session's modes changed — plan state, execution mode,\nTruman, memory or unattended approvals.\n\nState rather than conversation, like [`Models`](Self::Models):\nthe newest snapshot wins and it is what both clients' mode\ncontrols show as in effect — including changes made outside\nflyco's own `/modes` verbs, which a `runtime.changed` frame\nreports the same way. Never rendered as transcript text: it\ncarries settings, not words.",
+            "required": [
+              "state",
+              "type"
+            ],
+            "properties": {
+              "state": {
+                "$ref": "#/components/schemas/MayModes",
+                "description": "The modes now in effect."
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "may_modes"
+                ]
+              }
+            }
           }
         ],
         "description": "A normalized event extracted from either harness's native stream.\n\nThe daemon translates Claude Code stream-json / Codex `item/*`\nnotifications into this shape; everything upstream (relay, transcript\nstore, frontend) consumes only this."
@@ -14899,6 +15055,122 @@
                 "description": "What the summary should keep in focus."
               }
             }
+          },
+          {
+            "type": "object",
+            "description": "The session's current modes — plan state, execution mode, Truman,\nmemory and unattended approvals.",
+            "required": [
+              "action"
+            ],
+            "properties": {
+              "action": {
+                "type": "string",
+                "enum": [
+                  "modes"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Puts the planning workflow in another state.",
+            "required": [
+              "plan",
+              "action"
+            ],
+            "properties": {
+              "action": {
+                "type": "string",
+                "enum": [
+                  "set_plan"
+                ]
+              },
+              "plan": {
+                "$ref": "#/components/schemas/MayPlan",
+                "description": "The state it moves to."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Puts the execution mode in another state — including the Fusion\npair's sidekick model.",
+            "required": [
+              "execution",
+              "action"
+            ],
+            "properties": {
+              "action": {
+                "type": "string",
+                "enum": [
+                  "set_execution"
+                ]
+              },
+              "execution": {
+                "$ref": "#/components/schemas/MayExecution",
+                "description": "The mode it moves to."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Enables or updates the Truman simulator; `None` turns it off.",
+            "required": [
+              "action"
+            ],
+            "properties": {
+              "action": {
+                "type": "string",
+                "enum": [
+                  "set_truman"
+                ]
+              },
+              "truman": {
+                "oneOf": [
+                  {
+                    "type": "null"
+                  },
+                  {
+                    "$ref": "#/components/schemas/MayTruman",
+                    "description": "The Truman configuration, `None` to disable."
+                  }
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Turns memory off for the rest of the session. One-way: May\nrefuses to re-enable it, matching its own `/memory off`.",
+            "required": [
+              "action"
+            ],
+            "properties": {
+              "action": {
+                "type": "string",
+                "enum": [
+                  "disable_memory"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Turns unattended approvals (`yolo`) on or off.",
+            "required": [
+              "enabled",
+              "action"
+            ],
+            "properties": {
+              "action": {
+                "type": "string",
+                "enum": [
+                  "set_yolo"
+                ]
+              },
+              "enabled": {
+                "type": "boolean",
+                "description": "Whether they run."
+              }
+            }
           }
         ],
         "description": "One action a user runs on a May session, outside the conversation."
@@ -14968,6 +15240,61 @@
           "model_switched",
           "provider_dropped"
         ]
+      },
+      "MayExecution": {
+        "oneOf": [
+          {
+            "type": "object",
+            "description": "Default direct execution.",
+            "required": [
+              "mode"
+            ],
+            "properties": {
+              "mode": {
+                "type": "string",
+                "enum": [
+                  "standard"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Prompt-driven subagent delegation.",
+            "required": [
+              "mode"
+            ],
+            "properties": {
+              "mode": {
+                "type": "string",
+                "enum": [
+                  "orchestrator"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Frontier lead paired with a persistent companion sidekick.",
+            "required": [
+              "sidekickModel",
+              "mode"
+            ],
+            "properties": {
+              "mode": {
+                "type": "string",
+                "enum": [
+                  "fusion"
+                ]
+              },
+              "sidekickModel": {
+                "type": "string",
+                "description": "The sidekick's model, `flyco::<id>` qualified.\n\nMay's wire name is `sidekickModel` — spelled out because\n`rename_all_fields` is the one serde rename utoipa does not\nalways pick up, and the schema must say what the wire says."
+              }
+            }
+          }
+        ],
+        "description": "A session's execution mode — May's own `ExecutionMode`, serialized the\nsame way (`{\"mode\": \"fusion\", \"sidekickModel\": \"…\"}`)."
       },
       "MayMissCause": {
         "type": "object",
@@ -15082,6 +15409,61 @@
             "minimum": 0
           }
         }
+      },
+      "MayModes": {
+        "type": "object",
+        "description": "The modes a May session runs under — the readback every\n`runtime.changed` carries.",
+        "required": [
+          "plan",
+          "execution",
+          "memory_off",
+          "yolo"
+        ],
+        "properties": {
+          "execution": {
+            "$ref": "#/components/schemas/MayExecution",
+            "description": "The execution mode in effect."
+          },
+          "fusion_active_agent": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The Fusion member running a turn (`lead`/`sidekick`), when one is."
+          },
+          "memory_off": {
+            "type": "boolean",
+            "description": "Whether memory is off for the rest of the session."
+          },
+          "plan": {
+            "$ref": "#/components/schemas/MayPlan",
+            "description": "The planning workflow's state."
+          },
+          "truman": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/MayTruman",
+                "description": "The Truman simulator's configuration, when active."
+              }
+            ]
+          },
+          "yolo": {
+            "type": "boolean",
+            "description": "Whether unattended approvals run."
+          }
+        }
+      },
+      "MayPlan": {
+        "type": "string",
+        "description": "A session's planning workflow — orthogonal to its execution mode.",
+        "enum": [
+          "disabled",
+          "draft",
+          "approved"
+        ]
       },
       "MayReply": {
         "oneOf": [
@@ -15301,6 +15683,26 @@
           },
           {
             "type": "object",
+            "description": "The session's current modes — the answer to [`MayAction::Modes`]\nand the readback every mode action returns: what is actually in\neffect, never what was asked for.",
+            "required": [
+              "state",
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "modes"
+                ]
+              },
+              "state": {
+                "$ref": "#/components/schemas/MayModes",
+                "description": "The modes in effect."
+              }
+            }
+          },
+          {
+            "type": "object",
             "description": "The daemon would not run the action — paused session, unsupported\nharness, upstream refusal. `message` is the sanitized sentence a\nuser can read, never a raw upstream error.",
             "required": [
               "message",
@@ -15321,6 +15723,112 @@
           }
         ],
         "description": "The answer to a [`MayAction`].\n\nOne flat enum like [`crate::workdir::WorkdirReply`]: a refusal is a\n`kind` of its own rather than a transport error, so the control plane\ncan carry it to the waiting request without inventing a status."
+      },
+      "MayRoleUsage": {
+        "type": "object",
+        "description": "Provider usage attributed to one role inside a Fusion session —\n`lead` or `sidekick`.",
+        "required": [
+          "role",
+          "requests",
+          "prompt_tokens",
+          "completion_tokens",
+          "cache_read_tokens",
+          "cache_write_tokens",
+          "api_ms",
+          "keep_warm_requests",
+          "models"
+        ],
+        "properties": {
+          "api_ms": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Provider wall time across the role's requests, milliseconds.",
+            "minimum": 0
+          },
+          "cache_read_tokens": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Input tokens served from the provider cache.",
+            "minimum": 0
+          },
+          "cache_write_tokens": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Tokens written to the provider cache.",
+            "minimum": 0
+          },
+          "completion_tokens": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Completion tokens.",
+            "minimum": 0
+          },
+          "cost": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/Usd",
+                "description": "Cost when the role's models' pricing is known."
+              }
+            ]
+          },
+          "keep_warm_requests": {
+            "type": "integer",
+            "format": "int64",
+            "description": "How many requests refreshed the prompt cache via keep-warm.",
+            "minimum": 0
+          },
+          "models": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/MayModelUsage"
+            },
+            "description": "Per-model breakdown within this role, most input first."
+          },
+          "prompt_tokens": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Input tokens, cached ones included.",
+            "minimum": 0
+          },
+          "requests": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Requests the role made, keep-warm refreshes included.",
+            "minimum": 0
+          },
+          "role": {
+            "type": "string",
+            "description": "The role label."
+          }
+        }
+      },
+      "MayTruman": {
+        "type": "object",
+        "description": "The Truman simulator's configuration — `model` is `flyco::<id>`\nqualified; `effort` follows May's own rungs when absent.",
+        "required": [
+          "prompt",
+          "model"
+        ],
+        "properties": {
+          "effort": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Session-specific reasoning effort of the simulator, `None` for\nMay's default."
+          },
+          "model": {
+            "type": "string",
+            "description": "Model driving the simulator, `flyco::<id>` qualified."
+          },
+          "prompt": {
+            "type": "string",
+            "description": "The world-premise prompt."
+          }
+        }
       },
       "MayUsage": {
         "type": "object",
@@ -15361,6 +15869,13 @@
               "$ref": "#/components/schemas/MayCacheMiss"
             },
             "description": "The newest cache misses, newest first."
+          },
+          "roles": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/MayRoleUsage"
+            },
+            "description": "Per-role breakdown — `lead`/`sidekick` — on a Fusion session;\nempty otherwise."
           },
           "session_id": {
             "type": "string",

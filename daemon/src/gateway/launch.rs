@@ -60,6 +60,11 @@ pub async fn start_for(
         api.ok_or_else(|| config_error("a session on a model gateway requires a control plane"))?;
 
     let model = model_of(config, &selection)?;
+    // The bound account's catalog is the gateway's May scope: May's own
+    // model switching asks the gateway for any of these; every other
+    // gateway answers for `model.model` alone.
+    let may_models =
+        (selection.harness == Some(GatewayHarness::May)).then(|| selection.provider.models());
     #[cfg(test)]
     let gateway = match &selection.upstream {
         // A test seam only — `upstream` exists under `cfg(test)`, so no
@@ -71,6 +76,7 @@ pub async fn start_for(
                 config.session,
                 selection.provider,
                 model.clone(),
+                may_models.clone(),
                 upstream.clone(),
             )
             .await?
@@ -81,6 +87,7 @@ pub async fn start_for(
                 config.session,
                 selection.provider,
                 model.clone(),
+                may_models.clone(),
             )
             .await?
         }
@@ -91,6 +98,7 @@ pub async fn start_for(
         config.session,
         selection.provider,
         model.clone(),
+        may_models,
     )
     .await?;
     wire(config, &selection, &gateway, &model.model)?;
@@ -241,9 +249,13 @@ fn model_of(
                 return Err(mismatch("may"));
             }
             let may = config.may.as_mut().ok_or_else(|| mismatch("may"))?;
+            // May's effort is a session field, not a central gateway
+            // injection: the daemon applies it through the session PATCH
+            // so companion roles can run at their own levels — leave
+            // `may.effort` in place for the harness to read.
             Ok(ModelChoice {
                 model: may.model.clone().ok_or_else(|| missing_model("[may]"))?,
-                effort: may.effort.take(),
+                effort: None,
             })
         }
         // The operator's generic external `[acp]` configuration: only an
@@ -332,6 +344,7 @@ fn wire(
                 origin: gateway.origin(),
                 key: gateway.key().to_owned(),
                 home: PathBuf::from(flycod::MAY_HOME),
+                provider: selection.provider,
             });
         }
         None => {

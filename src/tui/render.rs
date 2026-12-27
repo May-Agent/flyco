@@ -731,6 +731,28 @@ fn draw_overlay(frame: &mut Frame<'_>, root: Rect, overlay: &Overlay, may: bool,
         Overlay::Repos(picker) => draw_picker_overlay(frame, root, picker),
         Overlay::Machines(picker) => draw_picker_overlay(frame, root, picker),
         Overlay::LinkAccounts(picker) => draw_picker_overlay(frame, root, picker),
+        Overlay::MayPicker(picker, _) => draw_picker_overlay(frame, root, picker),
+        Overlay::MayConfirm(confirm) => {
+            let area = centered_rect(52, 8, root);
+            let block = Block::default()
+                .title(format!(" May — {} ", confirm.title))
+                .title_bottom(
+                    Line::from(Span::styled(
+                        " Enter confirm   Esc cancel ",
+                        Style::default().fg(Color::DarkGray),
+                    ))
+                    .right_aligned(),
+                )
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(Color::Magenta));
+            frame.render_widget(Clear, area);
+            frame.render_widget(
+                Paragraph::new(confirm.prompt)
+                    .block(block)
+                    .wrap(Wrap { trim: true }),
+                area,
+            );
+        }
         Overlay::May(overlay) => {
             crate::tui::may::draw(frame, root, overlay, SPINNER[tick % SPINNER.len()]);
         }

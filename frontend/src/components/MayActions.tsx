@@ -13,9 +13,13 @@ import type { JSX } from "solid-js";
 import {
   mayAction,
   type MayAction,
+  type MayExecution,
+  type MayModes,
+  type MayPlan,
   type MayReply,
   type MayUsage,
   type ContextUsage,
+  type ModelOption,
 } from "../api/client";
 import { formatUsd } from "../lib/money";
 import { formatMs } from "../lib/duration";
@@ -29,6 +33,10 @@ export interface MayActionsProps {
   sessionId: string;
   /** No actions while the session is off or its daemon is away. */
   disabled?: boolean;
+  /** The bound account's model catalog — Fusion/Truman selects pick from it. */
+  models?: ModelOption[] | undefined;
+  /** Live modes from the relay's `may_modes` harness events, newest wins. */
+  modes?: MayModes | null;
 }
 
 /** One action button's wire body, and the panel label it answers under. */
@@ -153,6 +161,9 @@ function ReplyView(props: { reply: MayReply }): JSX.Element {
             <Show when={r.summary}>{(summary) => <p class={styles.summary}>{summary()}</p>}</Show>
           </div>
         );
+      case "modes":
+        // A modes reply is state on the modes view, never a reply card.
+        return null;
     }
   });
   return <>{view()}</>;
@@ -189,6 +200,13 @@ function ContextView(props: { usage: ContextUsage }) {
           </Metric>
         </Show>
       </dl>
+      <Show when={(usage().agents?.length ?? 0) > 0}>
+        <dl class={styles.metrics}>
+          <For each={usage().agents}>
+            {(row) => <Metric label={row.name}>{row.tokens.toLocaleString()}</Metric>}
+          </For>
+        </dl>
+      </Show>
       <Show when={(usage().categories?.length ?? 0) > 0}>
         <dl class={styles.metrics}>
           <For each={usage().categories}>
@@ -199,6 +217,13 @@ function ContextView(props: { usage: ContextUsage }) {
     </div>
   );
 }
+
+/** The Fusion pair's sidekick selector, typed — never cast to a shape
+ *  the wire does not carry (`sidekickModel` on the wire). */
+function sidekickOf(execution: MayExecution): string | undefined {
+  return execution.mode === "fusion" ? execution.sidekickModel : undefined;
+}
+
 
 /** The usage report: totals, then per-model sections, then cache misses. */
 function UsageView(props: { report: MayUsage }) {
@@ -250,11 +275,50 @@ function UsageView(props: { report: MayUsage }) {
           </section>
         )}
       </For>
+      <For each={report().roles ?? []}>
+        {(role) => (
+          <section class={styles.model}>
+            <p class={styles.groupTitle}>Role — {role.role}</p>
+            <dl class={styles.metrics}>
+              <Metric label="Requests">
+                {role.requests.toLocaleString()}
+                <Show when={role.keep_warm_requests > 0}>
+                  {" "}
+                  ({role.keep_warm_requests.toLocaleString()} keep-warm)
+                </Show>
+              </Metric>
+              <Metric label="Prompt tokens">{role.prompt_tokens.toLocaleString()}</Metric>
+              <Metric label="Completion tokens">
+                {role.completion_tokens.toLocaleString()}
+              </Metric>
+              <Metric label="Cache read">{role.cache_read_tokens.toLocaleString()}</Metric>
+              <Metric label="Cache written">
+                {role.cache_write_tokens.toLocaleString()}
+              </Metric>
+              <Metric label="API time">{formatMs(role.api_ms)}</Metric>
+              <Metric label="Cost">
+                {role.cost == null ? "—" : formatUsd(role.cost!)}
+              </Metric>
+            </dl>
+            <Show when={role.models.length > 0}>
+              <ul class={styles.group}>
+                <For each={role.models}>
+                  {(model) => (
+                    <li>
+                      {model.model} — {model.requests.toLocaleString()} requests
+                    </li>
+                  )}
+                </For>
+              </ul>
+            </Show>
+          </section>
+        )}
+      </For>
       <Show when={report().cache_miss_causes.length > 0}>
         <section class={styles.model}>
           <p class={styles.groupTitle}>Cache misses</p>
           <dl class={styles.metrics}>
-            <For each={report().cache_miss_causes}>
+      <For each={report().cache_miss_causes}>
               {(cause) => (
                 <Metric label={causeLabel(cause.cause)}>
                   <span>{cause.misses.toLocaleString()} misses</span>
@@ -296,12 +360,37 @@ export default function MayActions(props: MayActionsProps) {
   const [replyLabel, setReplyLabel] = createSignal("");
   const [pending, setPending] = createSignal<string | undefined>();
   const [error, setError] = createSignal<string | undefined>();
+  const [modesState, setModesState] = createSignal<MayModes | undefined>(
+    props.modes ?? undefined,
+  );
+  const [view, setView] = createSignal<"main" | "modes">("main");
+  const [confirming, setConfirming] = createSignal<string | undefined>();
+  const [fusionModel, setFusionModel] = createSignal("");
+  const [trumanPrompt, setTrumanPrompt] = createSignal("");
+  const [trumanModel, setTrumanModel] = createSignal("");
+  const [trumanEffort, setTrumanEffort] = createSignal("");
+
+  /** Newest modes known. Relay truth (`props.modes`) supersedes any
+   *  earlier request readback: it resyncs the panel whenever it changes,
+   *  and a reply only writes state under the props epoch it was asked in
+   *  — a relay snapshot emitted between ask and answer stays the answer. */
+  const modes = createMemo(() => modesState() ?? undefined);
+  /** The model id a `flyco::<id>` selector or bare catalog id resolves to. */
+  const bare = (selector: string) =>
+    selector.startsWith("flyco::") ? selector.slice(7) : selector;
+  /** Catalog row for the Truman model select's current value. */
+  const trumanCatalog = createMemo(() =>
+    (props.models ?? []).find(
+      (m) => m.id === bare(trumanModel() !== "" ? trumanModel() : (modes()?.truman?.model ?? "")),
+    ),
+  );
 
   // A request is written to this session's panel or nobody's: the
   // generation names the session at ask time, and a late answer that
   // arrives under another session's panel is dropped whole — including
   // its pending mark, which a newer request owns instead.
   let generation = 0;
+  let propsEpoch = 0;
 
   createEffect(
     on(
@@ -313,6 +402,26 @@ export default function MayActions(props: MayActionsProps) {
         setReply(undefined);
         setPending(undefined);
         setError(undefined);
+        setModesState(undefined);
+        setConfirming(undefined);
+        setFusionModel("");
+        setTrumanPrompt("");
+        setTrumanModel("");
+        setTrumanEffort("");
+        setView("main");
+      },
+    ),
+  );
+
+  // The room's relay is the newest truth there is: when it lands, the
+  // readback it supersedes is resynced away — a reply in flight keeps
+  // only what the relay has not covered yet.
+  createEffect(
+    on(
+      () => props.modes,
+      (latest) => {
+        propsEpoch += 1;
+        setModesState(latest ?? undefined);
       },
     ),
   );
@@ -322,6 +431,7 @@ export default function MayActions(props: MayActionsProps) {
       return;
     }
     const gen = ++generation;
+    const epoch = propsEpoch;
     setPending(label);
     setError(undefined);
     setReply(undefined);
@@ -331,7 +441,20 @@ export default function MayActions(props: MayActionsProps) {
         if (gen !== generation) {
           return;
         }
-        setReply(r);
+        // A refusal is an error everywhere — the modes view hides reply
+        // cards, never a refusal. A modes readback is state, not a reply
+        // card: it lands on the modes view (and only while the relay has
+        // not superseded it).
+        if (r.kind === "refused") {
+          setError(r.message);
+        } else if (r.kind === "modes") {
+          if (epoch === propsEpoch) {
+            setModesState(r.state);
+          }
+          setConfirming(undefined);
+        } else {
+          setReply(r);
+        }
         then?.(r);
       })
       .catch((cause: unknown) => {
@@ -375,6 +498,80 @@ export default function MayActions(props: MayActionsProps) {
     { label: "Export context", action: () => ({ action: "context_dump" }) },
   ];
 
+  /** The modes view is a destination, not an action card: opening it
+   *  refreshes the readback once and the panel shows the newest state —
+   *  the relay's or the reply's, whichever is later. */
+  const openModes = () => {
+    setConfirming(undefined);
+    setView("modes");
+    run("Modes", { action: "modes" });
+  };
+
+  const PLANS: { value: MayPlan; label: string }[] = [
+    { value: "disabled", label: "Disabled" },
+    { value: "draft", label: "Draft" },
+    { value: "approved", label: "Approved" },
+  ];
+
+  const setPlan = (plan: MayPlan) =>
+    run("Plan", { action: "set_plan", plan });
+  const setExecution = (execution: MayExecution) =>
+    run("Execution", { action: "set_execution", execution });
+  const disableMemory = () => run("Memory", { action: "disable_memory" });
+  const setYolo = (enabled: boolean) => run("Approvals", { action: "set_yolo", enabled });
+  const applyTruman = () => {
+    const prompt = trumanPrompt().trim() || modes()?.truman?.prompt || "";
+    const model = trumanModel() || modes()?.truman?.model || "";
+    if (prompt.length === 0 || model.length === 0) {
+      setError("a Truman prompt and model are required");
+      return;
+    }
+    // Effort: "" keeps what runs, "__clear" clears it explicitly — a
+    // prompt-only edit never loses the effort it already had.
+    const chosen = trumanEffort();
+    const effort =
+      chosen === "__clear"
+        ? null
+        : chosen !== ""
+          ? chosen
+          : (modes()?.truman?.effort ?? null);
+    run("Truman", {
+      action: "set_truman",
+      truman: { prompt, model, effort },
+    });
+  };
+
+  /** A Truman model change drops an effort the new model does not take —
+   *  sending it would be a wire the catalog refuses. */
+  const changeTrumanModel = (model: string) => {
+    setTrumanModel(model);
+    const effort = trumanEffort() || modes()?.truman?.effort || "";
+    const offered = (props.models ?? []).find((o) => `flyco::${o.id}` === model);
+    if (effort !== "" && offered != null && !offered.efforts.includes(effort)) {
+      setTrumanEffort("__clear");
+    }
+  };
+  const clearTruman = () => run("Truman", { action: "set_truman", truman: null });
+
+  /** Two-step confirm: first click arms, second runs. */
+  const confirmable = (key: string, label: string, act: () => void, armedLabel?: string) => (
+    <button
+      type="button"
+      class={styles.action}
+      disabled={pending() !== undefined}
+      onClick={() => {
+        if (confirming() === key) {
+          setConfirming(undefined);
+          act();
+        } else {
+          setConfirming(key);
+        }
+      }}
+    >
+      {confirming() === key ? (armedLabel ?? `Confirm ${label}?`) : label}
+    </button>
+  );
+
   return (
     <Popover
       label="May"
@@ -406,6 +603,7 @@ export default function MayActions(props: MayActionsProps) {
             }
           }}
         >
+          <Show when={view() === "main"}>
           <form
             class={styles.askRow}
             onSubmit={(event) => {
@@ -444,6 +642,14 @@ export default function MayActions(props: MayActionsProps) {
                 </button>
               )}
             </For>
+            <button
+              type="button"
+              class={styles.action}
+              disabled={pending() !== undefined}
+              onClick={openModes}
+            >
+              Modes
+            </button>
             <input
               class={styles.input}
               type="text"
@@ -462,6 +668,204 @@ export default function MayActions(props: MayActionsProps) {
               Compact
             </button>
           </div>
+          </Show>
+          <Show when={view() === "modes"}>
+            <button
+              type="button"
+              class={styles.action}
+              aria-label="Back to May actions"
+              onClick={() => {
+                setConfirming(undefined);
+                setView("main");
+              }}
+            >
+              Back
+            </button>
+            <Show when={modes()}>
+            {(m) => (
+              <section class={styles.modes} aria-label="May modes">
+                <dl class={styles.metrics}>
+                  <Metric label="Plan">{m().plan}</Metric>
+                  <Metric label="Execution">
+                    {m().execution.mode}
+                    <Show when={sidekickOf(m().execution) != null}>
+                      {" "}
+                      {bare(sidekickOf(m().execution) ?? "")}
+                    </Show>
+                  </Metric>
+                  <Metric label="Truman">
+                    {m().truman == null ? "off" : bare(m().truman!.model)}
+                  </Metric>
+                  <Show when={m().truman != null}>
+                    <Metric label="Truman premise">{m().truman!.prompt}</Metric>
+                    <Show when={m().truman!.effort != null}>
+                      <Metric label="Truman effort">{m().truman!.effort}</Metric>
+                    </Show>
+                  </Show>
+                  <Metric label="Memory">{m().memory_off ? "off" : "on"}</Metric>
+                  <Metric label="Unattended">{m().yolo ? "on" : "off"}</Metric>
+                  <Show when={m().fusion_active_agent != null}>
+                    <Metric label="Active member">{m().fusion_active_agent}</Metric>
+                  </Show>
+                </dl>
+                <div class={styles.actions} role="group" aria-label="Plan state">
+                  <For each={PLANS}>
+                    {(plan) => (
+                      <button
+                        type="button"
+                        class={styles.action}
+                        aria-pressed={m().plan === plan.value}
+                        disabled={pending() !== undefined || m().plan === plan.value}
+                        onClick={() => setPlan(plan.value)}
+                      >
+                        {plan.label}
+                      </button>
+                    )}
+                  </For>
+                </div>
+                <div class={styles.actions} role="group" aria-label="Execution mode">
+                  <button
+                    type="button"
+                    class={styles.action}
+                    aria-pressed={m().execution.mode === "standard"}
+                    disabled={pending() !== undefined || m().execution.mode === "standard"}
+                    onClick={() => setExecution({ mode: "standard" })}
+                  >
+                    Standard
+                  </button>
+                  <button
+                    type="button"
+                    class={styles.action}
+                    aria-pressed={m().execution.mode === "orchestrator"}
+                    disabled={
+                      pending() !== undefined || m().execution.mode === "orchestrator"
+                    }
+                    onClick={() => setExecution({ mode: "orchestrator" })}
+                  >
+                    Orchestrator
+                  </button>
+                  <select
+                    class={styles.input}
+                    aria-label="Fusion sidekick model"
+                    disabled={pending() !== undefined}
+                    value={fusionModel()}
+                    onChange={(event) => setFusionModel(event.currentTarget.value)}
+                  >
+                    <option value="">Sidekick model…</option>
+                    <For each={props.models ?? []}>
+                      {(model) => <option value={model.id}>{model.id}</option>}
+                    </For>
+                  </select>
+                  <button
+                    type="button"
+                    class={styles.action}
+                    disabled={pending() !== undefined || fusionModel().length === 0}
+                    onClick={() =>
+                      setExecution({
+                        mode: "fusion",
+                        sidekickModel: `flyco::${fusionModel()}`,
+                      })
+                    }
+                  >
+                    Fuse
+                  </button>
+                </div>
+                <div class={styles.actions} role="group" aria-label="Truman simulator">
+                  <input
+                    class={styles.input}
+                    type="text"
+                    value={trumanPrompt()}
+                    onInput={(event) => setTrumanPrompt(event.currentTarget.value)}
+                    placeholder={m().truman?.prompt ?? "Truman premise…"}
+                    aria-label="Truman premise"
+                    disabled={pending() !== undefined}
+                  />
+                  <select
+                    class={styles.input}
+                    aria-label="Truman model"
+                    disabled={pending() !== undefined}
+                    value={trumanModel() || m().truman?.model || ""}
+                    onChange={(event) => changeTrumanModel(event.currentTarget.value)}
+                  >
+                    <option value="">Model…</option>
+                    <For each={props.models ?? []}>
+                      {(model) => (
+                        <option value={`flyco::${model.id}`}>{model.id}</option>
+                      )}
+                    </For>
+                  </select>
+                  <select
+                    class={styles.input}
+                    aria-label="Truman effort"
+                    disabled={pending() !== undefined}
+                    value={trumanEffort() || m().truman?.effort || ""}
+                    onChange={(event) => setTrumanEffort(event.currentTarget.value)}
+                  >
+                    <option value="">Effort…</option>
+                    <For each={trumanCatalog()?.efforts ?? []}>
+                      {(level) => <option value={level}>{level}</option>}
+                    </For>
+                    <option value="__clear">Clear effort</option>
+                  </select>
+                  <Show
+                    when={m().truman != null}
+                    fallback={confirmable(
+                      "truman",
+                      "Enable Truman",
+                      applyTruman,
+                      "Enable Truman and turn memory off for this session?",
+                    )}
+                  >
+                    <button
+                      type="button"
+                      class={styles.action}
+                      disabled={pending() !== undefined}
+                      onClick={applyTruman}
+                    >
+                      Set
+                    </button>
+                  </Show>
+                  <Show when={m().truman != null}>
+                    <button
+                      type="button"
+                      class={styles.action}
+                      disabled={pending() !== undefined}
+                      onClick={clearTruman}
+                    >
+                      Off
+                    </button>
+                  </Show>
+                </div>
+                <div class={styles.actions} role="group" aria-label="Session flags">
+                  <Show when={!m().memory_off}>
+                    {confirmable("memory", "Turn memory off", disableMemory)}
+                  </Show>
+                  <Show when={m().yolo}>
+                    <button
+                      type="button"
+                      class={styles.action}
+                      disabled={pending() !== undefined}
+                      onClick={() => setYolo(false)}
+                    >
+                      Disable unattended approvals
+                    </button>
+                  </Show>
+                  <Show when={!m().yolo}>
+                    <button
+                      type="button"
+                      class={styles.action}
+                      disabled
+                      aria-label="Unattended approvals: managed by Flyco policy"
+                      title="Managed by Flyco policy"
+                    >
+                      Unattended approvals
+                    </button>
+                  </Show>
+                </div>
+              </section>
+            )}
+            </Show>
+          </Show>
           <Show when={pending() !== undefined}>
             <p class={styles.meta} aria-live="polite">
               {pending()}…
@@ -470,7 +874,9 @@ export default function MayActions(props: MayActionsProps) {
           <Show when={error()}>
             {(message) => <p class={styles.refused}>{message()}</p>}
           </Show>
-          <Show when={reply() !== undefined && pending() === undefined}>
+          <Show
+            when={view() === "main" && reply() !== undefined && pending() === undefined}
+          >
             <div class={styles.reply} aria-label={`${replyLabel()} result`}>
               <ReplyView reply={reply()!} />
             </div>

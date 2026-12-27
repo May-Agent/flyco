@@ -522,6 +522,10 @@ export function contextSession(id: string): Promise<void> {
 export type MayAction = Schemas["MayAction"];
 export type MayReply = Schemas["MayReply"];
 export type MayUsage = Schemas["MayUsage"];
+export type MayModes = Schemas["MayModes"];
+export type MayPlan = Schemas["MayPlan"];
+export type MayExecution = Schemas["MayExecution"];
+export type MayTruman = Schemas["MayTruman"];
 export type ContextUsage = Schemas["ContextUsage"];
 
 /**

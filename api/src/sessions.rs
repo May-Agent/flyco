@@ -865,16 +865,27 @@ pub async fn require_active(db: &Db, user: UserId, id: SessionId) -> Result<(), 
 /// belongs to somebody else, [`ApiError::NotAMaySession`] if it is not a
 /// May session, or [`ApiError::SessionNotActive`] if it is not
 /// [`SessionState::Active`].
-pub async fn require_active_may(db: &Db, user: UserId, id: SessionId) -> Result<(), ApiError> {
+/// The one row a May action needs: harness, state, and the bound model
+/// account's provider when one is bound (`LEFT JOIN` — the join asks the
+/// account, it never creates the requirement).
+pub async fn require_active_may(
+    db: &Db,
+    user: UserId,
+    id: SessionId,
+) -> Result<Option<flyco_core::ModelProvider>, ApiError> {
     #[derive(skyzen::FromRow)]
     struct HarnessState {
         harness: HarnessKind,
         state: SessionState,
+        provider: Option<flyco_core::ModelProvider>,
     }
 
     let row: Option<HarnessState> = sql!(
         db,
-        "SELECT harness, state FROM sessions WHERE id = {id} AND user_id = {user}"
+        "SELECT s.harness, s.state, a.provider FROM sessions s \
+         LEFT JOIN model_accounts a ON a.id = s.model_account_id \
+         AND a.user_id = s.user_id \
+         WHERE s.id = {id} AND s.user_id = {user}"
     )
     .fetch_optional()
     .await?;
@@ -887,7 +898,7 @@ pub async fn require_active_may(db: &Db, user: UserId, id: SessionId) -> Result<
     if row.state != SessionState::Active {
         return Err(ApiError::SessionNotActive { state: row.state });
     }
-    Ok(())
+    Ok(row.provider)
 }
 
 async fn load(db: &Db, user: UserId, id: SessionId) -> Result<SessionRow, ApiError> {

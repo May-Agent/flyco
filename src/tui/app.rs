@@ -16,7 +16,7 @@ use crossterm::execute;
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
-use flyco_core::may::{MayAction, MayReply};
+use flyco_core::may::{MayAction, MayExecution, MayPlan, MayReply, MayTruman};
 use flyco_core::wire::{ApprovalDecision, ClientEvent};
 use flyco_core::{
     ApprovalId, ApprovalView, CreateSession, DecideApproval, HarnessAccountView, HarnessKind,
@@ -118,6 +118,45 @@ pub enum Overlay {
     /// A May side action's private result (`/btw`, `/progress`, `/recap`,
     /// `/usage`, `/compact`, `/context dump`).
     May(Box<MayOverlay>),
+    /// A bound May mode picker — plan, Fusion model, Truman model or
+    /// effort — keyboard-navigable like every other selector.
+    MayPicker(Picker<MayModePick>, SessionId),
+    /// A May action that must be confirmed — `yolo` grants unattended
+    /// approvals, `/memory off` is one-way.
+    MayConfirm(MayConfirm),
+}
+
+/// The pick a [`Overlay::MayPicker`] entry stands for — translated to its
+/// `MayAction` on Enter.
+#[derive(Debug, Clone)]
+pub enum MayModePick {
+    /// A plan-mode state.
+    Plan(MayPlan),
+    /// An execution mode — `Fusion` carries the sidekick's `flyco::<id>`.
+    Execution(MayExecution),
+    /// The session model's effort — applied through the session PATCH,
+    /// same route as `/model`.
+    Effort(String),
+    /// The Truman simulator's model, `flyco::<id>` qualified.
+    TrumanModel(String),
+    /// The Truman simulator's effort.
+    /// `None` is the picker's Default entry — an explicit clear.
+    TrumanEffort(Option<String>),
+}
+
+/// A pending May action awaiting confirmation: its title and the action
+/// `Enter` fires.
+#[derive(Debug)]
+pub struct MayConfirm {
+    /// The action's name, in the frame.
+    pub title: &'static str,
+    /// What confirming does, as the modal states it.
+    pub prompt: &'static str,
+    /// The action confirming runs.
+    pub action: MayAction,
+    /// The session the confirmation was opened under — a session that
+    /// moved on makes the confirmation stale.
+    pub session: SessionId,
 }
 
 /// Value returned by the model picker.
@@ -1054,6 +1093,12 @@ async fn handle_bg_result<'a>(
             {
                 match result {
                     Ok(reply) => {
+                        if let MayReply::Modes { state } = &reply
+                            && let Some(live) = &mut app.session
+                            && live.id == session
+                        {
+                            live.may_modes = Some(state.clone());
+                        }
                         overlay.lines = crate::tui::may::reply_lines(&reply);
                         overlay.scroll = 0;
                         overlay.state = MayOverlayState::Done;
@@ -1189,63 +1234,30 @@ fn handle_overlay_key(
     // result's wrapped rows, and `Input` collects the `btw` question in
     // its own composer — the main prompt's editor, minus history.
     if matches!(app.overlay, Some(Overlay::May(_))) {
-        let Some(Overlay::May(overlay)) = &mut app.overlay else {
-            return;
-        };
+        handle_may_overlay_key(api, app, bg_tx, key);
+        return;
+    }
+
+    // A confirm answers one question: `Enter` runs its action, `Esc`
+    // or `n` leaves it alone.
+    if matches!(app.overlay, Some(Overlay::MayConfirm(_))) {
         match key.code {
-            KeyCode::Esc => {
-                app.overlay = None;
-            }
-            KeyCode::Down if overlay.state != MayOverlayState::Input => overlay.scroll_down(1),
-            KeyCode::Up if overlay.state != MayOverlayState::Input => overlay.scroll_up(1),
-            KeyCode::PageDown if overlay.state != MayOverlayState::Input => overlay.scroll_down(10),
-            KeyCode::PageUp if overlay.state != MayOverlayState::Input => overlay.scroll_up(10),
-            KeyCode::Left if overlay.state == MayOverlayState::Input => overlay.input.move_left(),
-            KeyCode::Right if overlay.state == MayOverlayState::Input => overlay.input.move_right(),
-            KeyCode::Home if overlay.state == MayOverlayState::Input => overlay.input.move_home(),
-            KeyCode::End if overlay.state == MayOverlayState::Input => overlay.input.move_end(),
-            KeyCode::Backspace if overlay.state == MayOverlayState::Input => {
-                overlay.input.backspace();
-            }
-            KeyCode::Delete if overlay.state == MayOverlayState::Input => overlay.input.delete(),
-            KeyCode::Char('u')
-                if overlay.state == MayOverlayState::Input
-                    && key.modifiers.contains(KeyModifiers::CONTROL) =>
-            {
-                overlay.input.kill_to_start();
-            }
-            KeyCode::Char('k')
-                if overlay.state == MayOverlayState::Input
-                    && key.modifiers.contains(KeyModifiers::CONTROL) =>
-            {
-                overlay.input.kill_to_end();
-            }
-            KeyCode::Char('w')
-                if overlay.state == MayOverlayState::Input
-                    && key.modifiers.contains(KeyModifiers::CONTROL) =>
-            {
-                overlay.input.delete_prev_word();
-            }
-            KeyCode::Char(ch)
-                if overlay.state == MayOverlayState::Input
-                    && !key.modifiers.contains(KeyModifiers::CONTROL) =>
-            {
-                overlay.input.insert_char(ch);
-            }
-            KeyCode::Enter if overlay.state == MayOverlayState::Input => {
-                let question = overlay.input.take_private().trim().to_owned();
-                // An empty line keeps the input open — the overlay stays
-                // put and the question is still owed.
-                if !question.is_empty() {
-                    overlay.state = MayOverlayState::Loading;
-                    spawn_may_action(
-                        api.clone(),
-                        overlay.session,
-                        MayAction::Btw { question },
-                        overlay.generation,
-                        bg_tx.clone(),
-                    );
+            KeyCode::Enter | KeyCode::Char('y') => {
+                let Some(Overlay::MayConfirm(confirm)) = app.overlay.take() else {
+                    return;
+                };
+                if app
+                    .session
+                    .as_ref()
+                    .is_none_or(|live| live.id != confirm.session)
+                {
+                    app.push_warning("the session changed — the confirmation is stale");
+                    return;
                 }
+                open_may_action(api, app, bg_tx, confirm.title, Some(confirm.action));
+            }
+            KeyCode::Esc | KeyCode::Char('n') => {
+                app.overlay = None;
             }
             _ => {}
         }
@@ -1277,6 +1289,76 @@ fn handle_overlay_key(
     }
 }
 
+/// The May overlay's own key table — scrolling, and the `btw` input's
+/// editing while it collects.
+fn handle_may_overlay_key(
+    api: &Api,
+    app: &mut AppState,
+    bg_tx: &mpsc::UnboundedSender<BgResult>,
+    key: KeyEvent,
+) {
+    let Some(Overlay::May(overlay)) = &mut app.overlay else {
+        return;
+    };
+    match key.code {
+        KeyCode::Esc => {
+            app.overlay = None;
+        }
+        KeyCode::Down if overlay.state != MayOverlayState::Input => overlay.scroll_down(1),
+        KeyCode::Up if overlay.state != MayOverlayState::Input => overlay.scroll_up(1),
+        KeyCode::PageDown if overlay.state != MayOverlayState::Input => overlay.scroll_down(10),
+        KeyCode::PageUp if overlay.state != MayOverlayState::Input => overlay.scroll_up(10),
+        KeyCode::Left if overlay.state == MayOverlayState::Input => overlay.input.move_left(),
+        KeyCode::Right if overlay.state == MayOverlayState::Input => overlay.input.move_right(),
+        KeyCode::Home if overlay.state == MayOverlayState::Input => overlay.input.move_home(),
+        KeyCode::End if overlay.state == MayOverlayState::Input => overlay.input.move_end(),
+        KeyCode::Backspace if overlay.state == MayOverlayState::Input => {
+            overlay.input.backspace();
+        }
+        KeyCode::Delete if overlay.state == MayOverlayState::Input => overlay.input.delete(),
+        KeyCode::Char('u')
+            if overlay.state == MayOverlayState::Input
+                && key.modifiers.contains(KeyModifiers::CONTROL) =>
+        {
+            overlay.input.kill_to_start();
+        }
+        KeyCode::Char('k')
+            if overlay.state == MayOverlayState::Input
+                && key.modifiers.contains(KeyModifiers::CONTROL) =>
+        {
+            overlay.input.kill_to_end();
+        }
+        KeyCode::Char('w')
+            if overlay.state == MayOverlayState::Input
+                && key.modifiers.contains(KeyModifiers::CONTROL) =>
+        {
+            overlay.input.delete_prev_word();
+        }
+        KeyCode::Char(ch)
+            if overlay.state == MayOverlayState::Input
+                && !key.modifiers.contains(KeyModifiers::CONTROL) =>
+        {
+            overlay.input.insert_char(ch);
+        }
+        KeyCode::Enter if overlay.state == MayOverlayState::Input => {
+            let question = overlay.input.take_private().trim().to_owned();
+            // An empty line keeps the input open — the overlay stays
+            // put and the question is still owed.
+            if !question.is_empty() {
+                overlay.state = MayOverlayState::Loading;
+                spawn_may_action(
+                    api.clone(),
+                    overlay.session,
+                    MayAction::Btw { question },
+                    overlay.generation,
+                    bg_tx.clone(),
+                );
+            }
+        }
+        _ => {}
+    }
+}
+
 fn with_overlay_picker_mut(app: &mut AppState, f: impl FnOnce(&mut dyn PickerControl)) {
     match &mut app.overlay {
         Some(Overlay::Sessions(p) | Overlay::Resume(p)) => f(p),
@@ -1286,7 +1368,8 @@ fn with_overlay_picker_mut(app: &mut AppState, f: impl FnOnce(&mut dyn PickerCon
         Some(Overlay::Repos(p)) => f(p),
         Some(Overlay::Machines(p)) => f(p),
         Some(Overlay::LinkAccounts(p)) => f(p),
-        Some(Overlay::May(_) | Overlay::Help) | None => {}
+        Some(Overlay::MayPicker(p, _)) => f(p),
+        Some(Overlay::May(_) | Overlay::MayConfirm(_) | Overlay::Help) | None => {}
     }
 }
 
@@ -1324,6 +1407,10 @@ impl<T> PickerControl for Picker<T> {
     }
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "dispatches every overlay's Enter in one match"
+)]
 fn confirm_overlay_selection(
     api: &Api,
     app: &mut AppState,
@@ -1382,6 +1469,14 @@ fn confirm_overlay_selection(
             if let Some(selection) = picker.take_selected() {
                 apply_model_selection(api, app, selection, bg_tx);
             }
+        }
+        Overlay::MayPicker(mut picker, session) => {
+            if let Some(pick) = picker.take_selected() {
+                apply_may_mode_pick(api, app, pick, session, bg_tx);
+            }
+        }
+        Overlay::MayConfirm(confirm) => {
+            app.overlay = Some(Overlay::MayConfirm(confirm));
         }
         Overlay::Providers(mut picker) => {
             if let Some(harness) = picker.take_selected() {
@@ -1715,6 +1810,18 @@ fn execute_slash(
     cmd: SlashCommand,
     args: &str,
 ) {
+    // A May-only verb typed out by hand is refused before it can open a
+    // picker, a confirmation, or an action — the palette's filter is a
+    // courtesy, this is the boundary.
+    if cmd.may_only()
+        && !app
+            .session
+            .as_ref()
+            .is_some_and(|session| session.harness == HarnessKind::May)
+    {
+        app.push_warning(format!("{} runs only on a May session", cmd.spec().name));
+        return;
+    }
     match cmd {
         SlashCommand::Sessions => trigger_sessions_picker(api, app, bg_tx),
         SlashCommand::Resume => trigger_resume_picker(api, app, bg_tx),
@@ -1831,6 +1938,46 @@ fn execute_slash(
         SlashCommand::Usage => {
             open_may_action(api, app, bg_tx, "Usage", Some(MayAction::Usage));
         }
+        SlashCommand::Effort => trigger_effort(api, app, args, bg_tx),
+        SlashCommand::Plan => trigger_plan(api, app, args, bg_tx),
+        SlashCommand::Orchestrator => trigger_orchestrator(api, app, args, bg_tx),
+        SlashCommand::Fusion => trigger_fusion(api, app, args, bg_tx),
+        SlashCommand::Truman => trigger_truman(api, app, args, bg_tx),
+        SlashCommand::Memory => {
+            if args.trim() == "off" {
+                let session = app.session.as_ref().expect("may-only command").id;
+                app.overlay = Some(Overlay::MayConfirm(MayConfirm {
+                    title: "Memory",
+                    prompt: "Turn memory off for the rest of this session? This cannot be undone.",
+                    action: MayAction::DisableMemory,
+                    session,
+                }));
+            } else {
+                app.push_warning("usage: /memory off");
+            }
+        }
+        SlashCommand::Yolo => {
+            if args.trim() == "off" {
+                open_may_action(
+                    api,
+                    app,
+                    bg_tx,
+                    "Unattended approvals",
+                    Some(MayAction::SetYolo { enabled: false }),
+                );
+            } else {
+                // Enabling unattended approvals is flyco's boundary,
+                // not a confirmation: May grants them without asking,
+                // so the session is told why there is no switch.
+                app.push_notice(
+                    "unattended approvals are managed by flyco — this session always asks"
+                        .to_owned(),
+                );
+            }
+        }
+        SlashCommand::Modes => {
+            open_may_action(api, app, bg_tx, "Modes", Some(MayAction::Modes));
+        }
         SlashCommand::Status => push_status_summary(app),
         SlashCommand::Help => {
             app.overlay = Some(Overlay::Help);
@@ -1940,13 +2087,13 @@ fn trigger_model_picker(
     query: &str,
     bg_tx: &mpsc::UnboundedSender<BgResult>,
 ) {
-    // A session running on a model account is fixed at creation — the
-    // API refuses the PATCH, so warn rather than offer a pick it will
-    // reject.
+    // A session running on a model account is fixed at creation —
+    // except May's, whose gateway serves the bound account's catalog
+    // and whose session PATCH moves the model live.
     if app
         .session
         .as_ref()
-        .is_some_and(|s| s.model_account.is_some())
+        .is_some_and(|s| s.model_account.is_some() && s.harness != HarnessKind::May)
     {
         app.push_warning("This session's model is fixed. Use /new to choose another model.");
         return;
@@ -2688,6 +2835,485 @@ fn models_for_harness(accounts: &[HarnessAccountView], harness: HarnessKind) -> 
     flyco_core::builtin_models(harness)
 }
 
+/// The bound account's model catalog for the attached May session —
+/// every mode verb that names a model checks against it, exactly as the
+/// API does.
+fn bound_may_catalog(app: &AppState) -> Vec<ModelOption> {
+    app.session
+        .as_ref()
+        .and_then(|session| session.model_account)
+        .and_then(|account| {
+            app.model_accounts
+                .iter()
+                .find(|entry| entry.id == account)
+                .map(|entry| entry.models.clone())
+        })
+        .unwrap_or_default()
+}
+
+/// `/effort [level]` — the session's own model at another effort,
+/// applied through the same session PATCH `/model` takes.
+fn trigger_effort(
+    api: &Api,
+    app: &mut AppState,
+    args: &str,
+    bg_tx: &mpsc::UnboundedSender<BgResult>,
+) {
+    let Some(session) = &app.session else {
+        app.push_warning("not attached to a session");
+        return;
+    };
+    let account = session.model_account;
+    let current = session.model.model.clone();
+    let efforts = bound_may_catalog(app)
+        .into_iter()
+        .find(|option| option.id == current)
+        .map_or_default(|option| option.efforts);
+    if efforts.is_empty() {
+        app.push_warning(format!("`{current}` accepts no effort setting"));
+        return;
+    }
+    let apply = |effort: String| ModelSelection {
+        model: current.clone(),
+        effort: Some(effort),
+        account,
+    };
+    let query = args.trim();
+    if !query.is_empty() {
+        if efforts.iter().any(|level| level == query) {
+            apply_model_selection(api, app, apply(query.to_owned()), bg_tx);
+        } else {
+            app.push_warning(format!("`{query}` is not an effort `{current}` accepts"));
+        }
+        return;
+    }
+    let current_effort = session.model.effort.clone();
+    let entries = efforts
+        .into_iter()
+        .map(|level| PickerEntry {
+            value: MayModePick::Effort(level.clone()),
+            badge: if current_effort.as_deref() == Some(level.as_str()) {
+                "CURRENT".to_owned()
+            } else {
+                "EFFORT".to_owned()
+            },
+            primary: level.clone(),
+            secondary: String::new(),
+            trailing: String::new(),
+            search_extra: level,
+        })
+        .collect();
+    may_picker(
+        app,
+        format!("Effort — {current}"),
+        entries,
+        "No effort levels for this model",
+    );
+}
+
+/// `/plan [disabled|draft|approved]` — direct with an argument, a picker
+/// without one.
+fn trigger_plan(
+    api: &Api,
+    app: &mut AppState,
+    args: &str,
+    bg_tx: &mpsc::UnboundedSender<BgResult>,
+) {
+    let query = args.trim().to_ascii_lowercase();
+    if !query.is_empty() {
+        let plan = match query.as_str() {
+            "off" | "disabled" => Some(MayPlan::Disabled),
+            "draft" => Some(MayPlan::Draft),
+            "approved" | "on" => Some(MayPlan::Approved),
+            _ => None,
+        };
+        match plan {
+            Some(plan) => {
+                open_may_action(api, app, bg_tx, "Plan", Some(MayAction::SetPlan { plan }));
+            }
+            None => app.push_warning("usage: /plan [disabled|draft|approved]"),
+        }
+        return;
+    }
+    let current = app
+        .session
+        .as_ref()
+        .and_then(|s| s.may_modes.as_ref())
+        .map(|m| m.plan);
+    let entries = [
+        (MayPlan::Disabled, "disabled", "Planning off"),
+        (MayPlan::Draft, "draft", "Draft a plan"),
+        (MayPlan::Approved, "approved", "Plan approved"),
+    ]
+    .into_iter()
+    .map(|(plan, name, label)| PickerEntry {
+        value: MayModePick::Plan(plan),
+        badge: if current == Some(plan) {
+            "CURRENT".to_owned()
+        } else {
+            "PLAN".to_owned()
+        },
+        primary: name.to_owned(),
+        secondary: label.to_owned(),
+        trailing: String::new(),
+        search_extra: name.to_owned(),
+    })
+    .collect();
+    may_picker(app, "Plan", entries, "No plan states");
+}
+
+/// `/orchestrator [off]` — direct execution; `off` returns to standard.
+fn trigger_orchestrator(
+    api: &Api,
+    app: &mut AppState,
+    args: &str,
+    bg_tx: &mpsc::UnboundedSender<BgResult>,
+) {
+    let execution = match args.trim() {
+        "" => Some(MayExecution::Orchestrator),
+        "off" | "standard" => Some(MayExecution::Standard),
+        _ => None,
+    };
+    match execution {
+        Some(execution) => {
+            open_may_action(
+                api,
+                app,
+                bg_tx,
+                "Orchestrator",
+                Some(MayAction::SetExecution { execution }),
+            );
+        }
+        None => app.push_warning("usage: /orchestrator [off]"),
+    }
+}
+
+/// `/fusion [model|off]` — `off` returns to standard; a model or the
+/// picker pairs the session with a sidekick on it.
+fn trigger_fusion(
+    api: &Api,
+    app: &mut AppState,
+    args: &str,
+    bg_tx: &mpsc::UnboundedSender<BgResult>,
+) {
+    let query = args.trim();
+    if query == "off" || query == "standard" {
+        open_may_action(
+            api,
+            app,
+            bg_tx,
+            "Fusion",
+            Some(MayAction::SetExecution {
+                execution: MayExecution::Standard,
+            }),
+        );
+        return;
+    }
+    let catalog = bound_may_catalog(app);
+    if catalog.is_empty() {
+        app.push_warning("the bound account's model list is not loaded — try /model first");
+        return;
+    }
+    if !query.is_empty() {
+        if catalog.iter().any(|option| option.id == query) {
+            open_may_action(
+                api,
+                app,
+                bg_tx,
+                "Fusion",
+                Some(MayAction::SetExecution {
+                    execution: MayExecution::Fusion {
+                        sidekick_model: format!("flyco::{query}"),
+                    },
+                }),
+            );
+        } else {
+            app.push_warning(format!("`{query}` is not a model this session may run"));
+        }
+        return;
+    }
+    let current = app
+        .session
+        .as_ref()
+        .and_then(|s| s.may_modes.as_ref())
+        .and_then(|modes| match &modes.execution {
+            MayExecution::Fusion { sidekick_model } => {
+                Some(sidekick_model.trim_start_matches("flyco::").to_owned())
+            }
+            _ => None,
+        });
+    let entries = catalog
+        .into_iter()
+        .map(|option| PickerEntry {
+            value: MayModePick::Execution(MayExecution::Fusion {
+                sidekick_model: format!("flyco::{}", option.id),
+            }),
+            badge: if current.as_deref() == Some(option.id.as_str()) {
+                "CURRENT".to_owned()
+            } else {
+                "FUSION".to_owned()
+            },
+            primary: option.id.clone(),
+            secondary: option.label.clone(),
+            trailing: String::new(),
+            search_extra: format!("{} {}", option.id, option.label),
+        })
+        .collect();
+    may_picker(
+        app,
+        "Fusion sidekick model (/fusion off to leave)",
+        entries,
+        "No models the bound account offers",
+    );
+}
+
+/// `/truman <prompt>|model|effort|off` — the simulator's premise, its
+/// model or effort through pickers, `off` clears it.
+fn trigger_truman(
+    api: &Api,
+    app: &mut AppState,
+    args: &str,
+    bg_tx: &mpsc::UnboundedSender<BgResult>,
+) {
+    let query = args.trim();
+    if query == "off" {
+        open_may_action(
+            api,
+            app,
+            bg_tx,
+            "Truman",
+            Some(MayAction::SetTruman { truman: None }),
+        );
+        return;
+    }
+    let truman = app
+        .session
+        .as_ref()
+        .and_then(|s| s.may_modes.as_ref())
+        .and_then(|modes| modes.truman.clone());
+    match query {
+        "model" | "effort" => {
+            let Some(truman) = &truman else {
+                app.push_warning("truman needs a prompt first — /truman <prompt>");
+                return;
+            };
+            let catalog = bound_may_catalog(app);
+            if catalog.is_empty() {
+                app.push_warning("the bound account's model list is not loaded — try /model first");
+                return;
+            }
+            let entries = truman_pick_entries(query, truman, &catalog);
+            may_picker(app, format!("Truman {query}"), entries, "Nothing to pick");
+        }
+        "" => app.push_warning("usage: /truman <prompt>|model|effort|off"),
+        prompt => {
+            let Some(session) = &app.session else {
+                app.push_warning("not attached to a session");
+                return;
+            };
+            // A fresh Truman rides the session's model; an existing one
+            // keeps its own — only the premise changes.
+            let model = truman.as_ref().map_or_else(
+                || format!("flyco::{}", session.model.model),
+                |t| t.model.clone(),
+            );
+            let effort = truman.as_ref().and_then(|t| t.effort.clone());
+            let action = MayAction::SetTruman {
+                truman: Some(MayTruman {
+                    prompt: prompt.to_owned(),
+                    model,
+                    effort,
+                }),
+            };
+            if truman.is_some() {
+                open_may_action(api, app, bg_tx, "Truman", Some(action));
+            } else {
+                // Enabling Truman turns memory off for the rest of the
+                // session — confirmed first, never implied by a prompt.
+                app.overlay = Some(Overlay::MayConfirm(MayConfirm {
+                    title: "Truman",
+                    prompt: "Enable Truman? Memory turns off for the rest of this session.",
+                    action,
+                    session: session.id,
+                }));
+            }
+        }
+    }
+}
+
+/// A mode picker bound to the session it was opened under.
+fn may_picker(
+    app: &mut AppState,
+    title: impl Into<String>,
+    entries: Vec<PickerEntry<MayModePick>>,
+    empty: &'static str,
+) {
+    let picker = Picker::new(title.into(), entries, "", empty);
+    match app.session.as_ref().map(|s| s.id) {
+        Some(session) => app.overlay = Some(Overlay::MayPicker(picker, session)),
+        None => app.push_warning("not attached to a session"),
+    }
+}
+
+/// The pick a mode overlay made → the action it stands for, fired.
+fn apply_may_mode_pick(
+    api: &Api,
+    app: &mut AppState,
+    pick: MayModePick,
+    session: SessionId,
+    bg_tx: &mpsc::UnboundedSender<BgResult>,
+) {
+    // A picker opened for one session applies to it alone — an attached
+    // session that moved on makes the pick nobody's.
+    if app.session.as_ref().is_none_or(|live| live.id != session) {
+        app.push_warning("the session changed — reopen the picker to act on this one");
+        return;
+    }
+    match pick {
+        MayModePick::Plan(plan) => {
+            open_may_action(api, app, bg_tx, "Plan", Some(MayAction::SetPlan { plan }));
+        }
+        MayModePick::Execution(execution) => {
+            open_may_action(
+                api,
+                app,
+                bg_tx,
+                "Fusion",
+                Some(MayAction::SetExecution { execution }),
+            );
+        }
+        MayModePick::Effort(effort) => {
+            let Some(session) = &app.session else {
+                return;
+            };
+            apply_model_selection(
+                api,
+                app,
+                ModelSelection {
+                    model: session.model.model.clone(),
+                    effort: Some(effort),
+                    account: session.model_account,
+                },
+                bg_tx,
+            );
+        }
+        MayModePick::TrumanModel(model) => {
+            let catalog = bound_may_catalog(app);
+            apply_truman_edit(api, app, bg_tx, |truman| {
+                truman_remodel(truman, model, &catalog);
+            });
+        }
+        MayModePick::TrumanEffort(effort) => {
+            apply_truman_edit(api, app, bg_tx, |truman| truman.effort = effort);
+        }
+    }
+}
+
+/// The pick entries for `/truman model|effort` — the effort list leads
+/// with a Default row that clears the override outright.
+fn truman_pick_entries(
+    query: &str,
+    truman: &MayTruman,
+    catalog: &[ModelOption],
+) -> Vec<PickerEntry<MayModePick>> {
+    if query == "model" {
+        let current = truman.model.trim_start_matches("flyco::").to_owned();
+        return catalog
+            .iter()
+            .map(|option| PickerEntry {
+                value: MayModePick::TrumanModel(format!("flyco::{}", option.id)),
+                badge: if option.id == current {
+                    "CURRENT".to_owned()
+                } else {
+                    "MODEL".to_owned()
+                },
+                primary: option.id.clone(),
+                secondary: option.label.clone(),
+                trailing: String::new(),
+                search_extra: format!("{} {}", option.id, option.label),
+            })
+            .collect();
+    }
+    let model = truman.model.trim_start_matches("flyco::");
+    let mut entries = vec![PickerEntry {
+        value: MayModePick::TrumanEffort(None),
+        badge: if truman.effort.is_none() {
+            "CURRENT".to_owned()
+        } else {
+            "DEFAULT".to_owned()
+        },
+        primary: "Default".to_owned(),
+        secondary: String::new(),
+        trailing: String::new(),
+        search_extra: "default".to_owned(),
+    }];
+    entries.extend(
+        catalog
+            .iter()
+            .find(|option| option.id == model)
+            .map_or_default(|option| option.efforts.clone())
+            .into_iter()
+            .map(|level| PickerEntry {
+                value: MayModePick::TrumanEffort(Some(level.clone())),
+                badge: if truman.effort.as_deref() == Some(level.as_str()) {
+                    "CURRENT".to_owned()
+                } else {
+                    "EFFORT".to_owned()
+                },
+                primary: level.clone(),
+                secondary: String::new(),
+                trailing: String::new(),
+                search_extra: level,
+            }),
+    );
+    entries
+}
+
+/// The Truman after a model pick: the model moves; an effort the new
+/// model does not take is dropped to `None` — the model's own default —
+/// rather than riding the switch as a stale override the catalog would
+/// refuse.
+fn truman_remodel(truman: &mut MayTruman, model: String, catalog: &[ModelOption]) {
+    truman.effort = truman.effort.take().filter(|level| {
+        catalog.iter().any(|option| {
+            Some(option.id.as_str()) == model.strip_prefix("flyco::")
+                && option.efforts.contains(level)
+        })
+    });
+    truman.model = model;
+}
+
+/// A Truman model/effort pick edits the running configuration — a pick
+/// before a prompt exists warns rather than inventing one.
+fn apply_truman_edit(
+    api: &Api,
+    app: &mut AppState,
+    bg_tx: &mpsc::UnboundedSender<BgResult>,
+    edit: impl FnOnce(&mut MayTruman),
+) {
+    let mut truman = app
+        .session
+        .as_ref()
+        .and_then(|s| s.may_modes.as_ref())
+        .and_then(|modes| modes.truman.clone());
+    match &mut truman {
+        Some(truman) => {
+            edit(truman);
+            let truman = truman.clone();
+            open_may_action(
+                api,
+                app,
+                bg_tx,
+                "Truman",
+                Some(MayAction::SetTruman {
+                    truman: Some(truman),
+                }),
+            );
+        }
+        None => app.push_warning("truman needs a prompt first — /truman <prompt>"),
+    }
+}
+
 fn session_picker_entry(session: SessionSummary) -> PickerEntry<SessionSummary> {
     let badge = format!(
         "{} {}",
@@ -3172,5 +3798,525 @@ mod tests {
             false,
         );
         assert!(transcript.latest_context.is_some());
+    }
+
+    fn bound_may_detail() -> SessionDetail {
+        let mut detail = may_detail();
+        detail.summary.model_account_id = Some(flyco_core::ModelAccountId::generate());
+        detail
+    }
+
+    fn catalog_account(id: flyco_core::ModelAccountId) -> ModelAccountView {
+        ModelAccountView {
+            id,
+            provider: ModelProvider::OpenAi,
+            label: "chatgpt".to_owned(),
+            linked_at_unix: 1,
+            expires_at_unix: 9,
+            models: vec![ModelOption {
+                id: "mock".to_owned(),
+                label: "mock".to_owned(),
+                description: String::new(),
+                is_default: true,
+                efforts: vec!["low".to_owned(), "high".to_owned()],
+                default_effort: Some("low".to_owned()),
+            }],
+            harnesses: vec![flyco_core::GatewayHarness::May],
+        }
+    }
+
+    fn warnings(app: &AppState) -> Vec<String> {
+        app.session.as_ref().map_or_default(|session| {
+            session
+                .entries
+                .iter()
+                .filter_map(|entry| match entry {
+                    Entry::Warning { text } => Some(text.clone()),
+                    _ => None,
+                })
+                .collect()
+        })
+    }
+
+    #[test]
+    fn the_mode_verbs_join_the_palette_only_on_may() {
+        for verb in [
+            SlashCommand::Effort,
+            SlashCommand::Plan,
+            SlashCommand::Orchestrator,
+            SlashCommand::Fusion,
+            SlashCommand::Truman,
+            SlashCommand::Memory,
+            SlashCommand::Yolo,
+            SlashCommand::Modes,
+        ] {
+            let spec = verb.spec_for(false);
+            assert!(spec.is_none(), "{verb:?} visible off May");
+            assert!(verb.spec_for(true).is_some(), "{verb:?} hidden on May");
+        }
+        let mut app = app();
+        app.composer.set_text("/m");
+        assert!(
+            !app.active_palette()
+                .iter()
+                .any(|spec| spec.command == SlashCommand::Modes)
+        );
+        app.session = Some(SessionTranscript::new(may_detail()));
+        assert!(
+            app.active_palette()
+                .iter()
+                .any(|spec| spec.command == SlashCommand::Modes)
+        );
+    }
+
+    #[tokio::test]
+    async fn yolo_is_a_managed_denial_not_a_confirmation() {
+        let api = Api::new("http://localhost".parse().expect("a url"), None);
+        let mut app = app();
+        app.session = Some(SessionTranscript::new(may_detail()));
+        let mut follow = None;
+        let (bg_tx, _bg_rx) = mpsc::unbounded_channel();
+
+        // `/yolo` cannot offer what flyco does not allow: the session is
+        // told who owns the boundary, and no overlay ever pretends a
+        // switch exists.
+        execute_slash(&api, &mut app, &mut follow, &bg_tx, SlashCommand::Yolo, "");
+        assert!(
+            !matches!(&app.overlay, Some(Overlay::MayConfirm(_))),
+            "enabling unattended approvals is never a confirm: {:?}",
+            app.overlay.is_some()
+        );
+        let notice = app
+            .session
+            .as_ref()
+            .and_then(|session| {
+                session.entries.iter().rev().find_map(|entry| match entry {
+                    Entry::Notice { text } => Some(text.clone()),
+                    _ => None,
+                })
+            })
+            .expect("the denial explains itself");
+        assert!(notice.contains("managed by flyco"), "{notice}");
+
+        // `/yolo off` needs no ceremony — straight to the action.
+        execute_slash(
+            &api,
+            &mut app,
+            &mut follow,
+            &bg_tx,
+            SlashCommand::Yolo,
+            "off",
+        );
+        assert!(
+            matches!(&app.overlay, Some(Overlay::May(overlay)) if overlay.title == "Unattended approvals"),
+            "/yolo off fires directly: {:?}",
+            app.overlay.is_some()
+        );
+    }
+
+    #[tokio::test]
+    async fn enabling_truman_asks_first_because_memory_goes_with_it() {
+        let api = Api::new("http://localhost".parse().expect("a url"), None);
+        let mut app = app();
+        app.session = Some(SessionTranscript::new(may_detail()));
+        let mut follow = None;
+        let (bg_tx, _bg_rx) = mpsc::unbounded_channel();
+
+        execute_slash(
+            &api,
+            &mut app,
+            &mut follow,
+            &bg_tx,
+            SlashCommand::Truman,
+            "argue both sides",
+        );
+        let Some(Overlay::MayConfirm(confirm)) = &app.overlay else {
+            panic!("enabling Truman confirms its memory cost first");
+        };
+        assert!(
+            confirm.prompt.contains("Memory turns off"),
+            "{:?}",
+            confirm.prompt
+        );
+        assert!(
+            matches!(&confirm.action, MayAction::SetTruman { truman: Some(t) } if t.prompt == "argue both sides"),
+            "the confirmed action carries the premise"
+        );
+
+        // `n` declines — nothing fires.
+        handle_overlay_key(
+            &api,
+            &mut app,
+            &mut follow,
+            &bg_tx,
+            KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE),
+        );
+        assert!(app.overlay.is_none());
+
+        // A session already running Truman skips the ceremony — a
+        // premise edit costs nothing more than the text.
+        app.session.as_mut().expect("the session").may_modes = Some(flyco_core::may::MayModes {
+            plan: flyco_core::may::MayPlan::Disabled,
+            execution: flyco_core::may::MayExecution::Standard,
+            truman: Some(flyco_core::may::MayTruman {
+                prompt: "be the sceptic".to_owned(),
+                model: "flyco::mock".to_owned(),
+                effort: None,
+            }),
+            memory_off: true,
+            yolo: false,
+            fusion_active_agent: None,
+        });
+        execute_slash(
+            &api,
+            &mut app,
+            &mut follow,
+            &bg_tx,
+            SlashCommand::Truman,
+            "a new premise",
+        );
+        assert!(
+            matches!(&app.overlay, Some(Overlay::May(overlay)) if overlay.title == "Truman"),
+            "an edit fires directly: {:?}",
+            app.overlay.is_some()
+        );
+    }
+
+    #[tokio::test]
+    async fn memory_off_asks_for_confirmation_and_plain_memory_is_usage() {
+        let api = Api::new("http://localhost".parse().expect("a url"), None);
+        let mut app = app();
+        app.session = Some(SessionTranscript::new(may_detail()));
+        let mut follow = None;
+        let (bg_tx, _bg_rx) = mpsc::unbounded_channel();
+
+        execute_slash(
+            &api,
+            &mut app,
+            &mut follow,
+            &bg_tx,
+            SlashCommand::Memory,
+            "off",
+        );
+        let Some(Overlay::MayConfirm(confirm)) = &app.overlay else {
+            panic!("disabling memory asks first");
+        };
+        assert!(confirm.prompt.contains("cannot be undone"));
+
+        execute_slash(
+            &api,
+            &mut app,
+            &mut follow,
+            &bg_tx,
+            SlashCommand::Memory,
+            "back on",
+        );
+        assert!(
+            warnings(&app)
+                .iter()
+                .any(|text| text.contains("/memory off")),
+            "the usage hint: {:?}",
+            warnings(&app)
+        );
+    }
+
+    #[tokio::test]
+    async fn plan_opens_a_picker_and_fusion_off_goes_straight() {
+        let api = Api::new("http://localhost".parse().expect("a url"), None);
+        let mut app = app();
+        app.session = Some(SessionTranscript::new(may_detail()));
+        let mut follow = None;
+        let (bg_tx, _bg_rx) = mpsc::unbounded_channel();
+
+        execute_slash(&api, &mut app, &mut follow, &bg_tx, SlashCommand::Plan, "");
+        assert!(
+            matches!(&app.overlay, Some(Overlay::MayPicker(..))),
+            "/plan without a state picks"
+        );
+        app.overlay = None;
+
+        execute_slash(
+            &api,
+            &mut app,
+            &mut follow,
+            &bg_tx,
+            SlashCommand::Plan,
+            "bogus",
+        );
+        assert!(
+            warnings(&app).iter().any(|text| text.contains("/plan")),
+            "the usage hint: {:?}",
+            warnings(&app)
+        );
+
+        execute_slash(
+            &api,
+            &mut app,
+            &mut follow,
+            &bg_tx,
+            SlashCommand::Fusion,
+            "off",
+        );
+        assert!(
+            matches!(&app.overlay, Some(Overlay::May(overlay)) if overlay.title == "Fusion"),
+            "/fusion off fires the standard-mode action"
+        );
+        app.overlay = None;
+
+        // A model the bound account does not carry never leaves.
+        app.session = Some(SessionTranscript::new(bound_may_detail()));
+        let account = app
+            .session
+            .as_ref()
+            .expect("a session")
+            .model_account
+            .expect("a bound account");
+        app.model_accounts = vec![catalog_account(account)];
+        execute_slash(
+            &api,
+            &mut app,
+            &mut follow,
+            &bg_tx,
+            SlashCommand::Fusion,
+            "foreign",
+        );
+        assert!(
+            warnings(&app).iter().any(|text| text.contains("foreign")),
+            "a foreign model is refused: {:?}",
+            warnings(&app)
+        );
+    }
+
+    #[tokio::test]
+    async fn truman_needs_a_prompt_before_its_pickers() {
+        let api = Api::new("http://localhost".parse().expect("a url"), None);
+        let mut app = app();
+        app.session = Some(SessionTranscript::new(bound_may_detail()));
+        let account = app
+            .session
+            .as_ref()
+            .expect("a session")
+            .model_account
+            .expect("a bound account");
+        app.model_accounts = vec![catalog_account(account)];
+        let mut follow = None;
+        let (bg_tx, _bg_rx) = mpsc::unbounded_channel();
+
+        // No Truman running: `model`/`effort` warn rather than guess.
+        execute_slash(
+            &api,
+            &mut app,
+            &mut follow,
+            &bg_tx,
+            SlashCommand::Truman,
+            "model",
+        );
+        assert!(
+            warnings(&app).iter().any(|text| text.contains("prompt")),
+            "a pick before a premise warns: {:?}",
+            warnings(&app)
+        );
+
+        // A premise names it — the session's own model backs a fresh one,
+        // but enabling confirms first because memory goes with it.
+        app.overlay = None;
+        execute_slash(
+            &api,
+            &mut app,
+            &mut follow,
+            &bg_tx,
+            SlashCommand::Truman,
+            "play the sceptic",
+        );
+        assert!(
+            matches!(&app.overlay, Some(Overlay::MayConfirm(confirm)) if confirm.title == "Truman"),
+            "the premise arms the enable: {:?}",
+            app.overlay.is_some()
+        );
+    }
+
+    #[tokio::test]
+    async fn the_effort_picker_list_the_bound_models_levels() {
+        let api = Api::new("http://localhost".parse().expect("a url"), None);
+        let mut app = app();
+        app.session = Some(SessionTranscript::new(bound_may_detail()));
+        let account = app
+            .session
+            .as_ref()
+            .expect("a session")
+            .model_account
+            .expect("a bound account");
+        app.model_accounts = vec![catalog_account(account)];
+        let mut follow = None;
+        let (bg_tx, _bg_rx) = mpsc::unbounded_channel();
+
+        execute_slash(
+            &api,
+            &mut app,
+            &mut follow,
+            &bg_tx,
+            SlashCommand::Effort,
+            "",
+        );
+        let Some(Overlay::MayPicker(picker, _)) = &app.overlay else {
+            panic!("the effort picker opened");
+        };
+        let levels: Vec<_> = picker
+            .visible()
+            .map(|entry| entry.primary.clone())
+            .collect();
+        assert_eq!(levels, ["low", "high"]);
+
+        // A level the model does not take is refused by name.
+        app.overlay = None;
+        execute_slash(
+            &api,
+            &mut app,
+            &mut follow,
+            &bg_tx,
+            SlashCommand::Effort,
+            "ultra",
+        );
+        assert!(
+            warnings(&app).iter().any(|text| text.contains("ultra")),
+            "a bad effort says so: {:?}",
+            warnings(&app)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_may_modes_event_lands_on_the_transcripts_state() {
+        let mut transcript = SessionTranscript::new(may_detail());
+        let session = transcript.id;
+        transcript.apply_item(
+            &crate::follow::Item::Live(flyco_core::wire::SessionEvent {
+                session,
+                seq: None,
+                at_unix: 0,
+                event: ClientEvent::Harness {
+                    event: flyco_core::HarnessEvent::MayModes {
+                        state: flyco_core::may::MayModes {
+                            plan: flyco_core::may::MayPlan::Approved,
+                            execution: flyco_core::may::MayExecution::Fusion {
+                                sidekick_model: "flyco::side".to_owned(),
+                            },
+                            truman: None,
+                            memory_off: true,
+                            yolo: false,
+                            fusion_active_agent: Some("sidekick".to_owned()),
+                        },
+                    },
+                },
+            }),
+            false,
+        );
+        let modes = transcript.may_modes.as_ref().expect("modes stored");
+        assert_eq!(modes.plan, flyco_core::may::MayPlan::Approved);
+        assert!(modes.memory_off);
+        // Modes are state, not conversation — nothing reaches entries.
+        assert!(
+            !transcript
+                .entries
+                .iter()
+                .any(|entry| matches!(entry, Entry::Notice { .. })),
+            "a modes event writes no transcript text"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_bound_may_session_keeps_its_model_picker() {
+        let api = Api::new("http://localhost".parse().expect("a url"), None);
+        let mut app = app();
+        app.session = Some(SessionTranscript::new(bound_may_detail()));
+        let (bg_tx, mut bg_rx) = mpsc::unbounded_channel();
+
+        // `/model` on May must not hit the fixed-model warning — the
+        // picker load runs.
+        trigger_model_picker(&api, &mut app, "", &bg_tx);
+        assert_eq!(app.busy_label.as_deref(), Some("loading models…"));
+        // The background fetch fails (no server) — the error path is
+        // still the picker's, never the refusal.
+        let Some(BgResult::ModelsLoaded { .. }) = bg_rx.recv().await else {
+            panic!("the picker asked for its lists");
+        };
+    }
+
+    /// A May verb typed out on a session May does not drive is refused
+    /// before any picker, confirmation or action can open — the palette
+    /// already hid it, this is what hides the keystroke.
+    #[tokio::test]
+    async fn a_may_verb_typed_on_another_harness_is_refused_outright() {
+        let api = Api::new("http://localhost".parse().expect("a url"), None);
+        let mut app = app();
+        let mut detail = may_detail();
+        detail.summary.harness = HarnessKind::Codex;
+        app.session = Some(SessionTranscript::new(detail));
+        let mut follow = None;
+        let (bg_tx, _bg_rx) = mpsc::unbounded_channel();
+
+        for (command, args) in [
+            (SlashCommand::Plan, "draft"),
+            (SlashCommand::Truman, "be the sceptic"),
+            (SlashCommand::Fusion, ""),
+            (SlashCommand::Memory, "off"),
+            (SlashCommand::Yolo, ""),
+            (SlashCommand::Modes, ""),
+        ] {
+            app.overlay = None;
+            execute_slash(&api, &mut app, &mut follow, &bg_tx, command, args);
+            assert!(
+                app.overlay.is_none(),
+                "{command:?} must not open anything on a non-May session"
+            );
+        }
+        assert!(
+            warnings(&app)
+                .iter()
+                .any(|text| text.contains("only on a May session")),
+            "the refusal says why: {:?}",
+            warnings(&app)
+        );
+    }
+
+    /// A model pick drops an effort the new model does not take — the
+    /// model's own default runs, not a stale override the catalog would
+    /// refuse.
+    #[test]
+    fn a_truman_model_pick_resets_an_effort_the_model_does_not_take() {
+        let catalog = vec![
+            ModelOption {
+                id: "gpt-a".to_owned(),
+                label: "a".to_owned(),
+                description: String::new(),
+                is_default: true,
+                efforts: vec!["low".to_owned(), "high".to_owned()],
+                default_effort: None,
+            },
+            ModelOption {
+                id: "gpt-b".to_owned(),
+                label: "b".to_owned(),
+                description: String::new(),
+                is_default: false,
+                efforts: vec!["low".to_owned()],
+                default_effort: None,
+            },
+        ];
+        let mut truman = MayTruman {
+            prompt: "be the sceptic".to_owned(),
+            model: "flyco::gpt-a".to_owned(),
+            effort: Some("high".to_owned()),
+        };
+        truman_remodel(&mut truman, "flyco::gpt-b".to_owned(), &catalog);
+        assert_eq!(truman.model, "flyco::gpt-b");
+        assert_eq!(truman.effort, None, "`high` is not a level gpt-b takes");
+        truman_remodel(&mut truman, "flyco::gpt-a".to_owned(), &catalog);
+        assert_eq!(truman.model, "flyco::gpt-a");
+        truman.effort = Some("low".to_owned());
+        truman_remodel(&mut truman, "flyco::gpt-b".to_owned(), &catalog);
+        assert_eq!(
+            truman.effort.as_deref(),
+            Some("low"),
+            "a level both take survives the switch"
+        );
     }
 }

@@ -4,7 +4,7 @@
 
 use std::cell::Cell;
 
-use flyco_core::may::{MayCacheMissCause, MayReply, MayUsage};
+use flyco_core::may::{MayCacheMissCause, MayExecution, MayModes, MayPlan, MayReply, MayUsage};
 use flyco_core::{ContextUsage, SessionId};
 use ratatui::Frame;
 use ratatui::layout::Rect;
@@ -171,8 +171,59 @@ pub fn reply_lines(reply: &MayReply) -> Vec<String> {
             }
             lines
         }
+        MayReply::Modes { state } => modes_lines(state),
         MayReply::Refused { message } => vec![message.clone()],
     }
+}
+
+/// The modes snapshot's lines — one labeled row per setting, the same
+/// readback `/modes` shows after every mode action.
+fn modes_lines(modes: &MayModes) -> Vec<String> {
+    let mut lines = vec![
+        format!(
+            "Plan              {}",
+            match modes.plan {
+                MayPlan::Disabled => "disabled",
+                MayPlan::Draft => "draft",
+                MayPlan::Approved => "approved",
+            }
+        ),
+        format!(
+            "Execution         {}",
+            match &modes.execution {
+                MayExecution::Standard => "standard".to_owned(),
+                MayExecution::Orchestrator => "orchestrator".to_owned(),
+                MayExecution::Fusion { sidekick_model } =>
+                    format!("fusion — {}", sidekick_model.trim_start_matches("flyco::")),
+            }
+        ),
+        format!(
+            "Truman            {}",
+            modes.truman.as_ref().map_or_else(
+                || "off".to_owned(),
+                |truman| truman.model.trim_start_matches("flyco::").to_owned(),
+            )
+        ),
+        format!(
+            "Memory            {}",
+            if modes.memory_off { "off" } else { "on" }
+        ),
+        format!(
+            "Unattended        {}",
+            if modes.yolo { "on" } else { "off" }
+        ),
+    ];
+    if let Some(truman) = &modes.truman {
+        if let Some(effort) = &truman.effort {
+            lines.push(format!("  Truman effort   {effort}"));
+        }
+        lines.push(String::new());
+        lines.extend(truman.prompt.lines().map(str::to_owned));
+    }
+    if let Some(agent) = &modes.fusion_active_agent {
+        lines.push(format!("Active member     {agent}"));
+    }
+    lines
 }
 
 /// The window breakdown's lines — model, totals, threshold, categories:
@@ -199,6 +250,12 @@ fn context_lines(usage: &ContextUsage) -> Vec<String> {
     if !usage.categories.is_empty() {
         lines.push(String::new());
         for row in &usage.categories {
+            lines.push(format!("{:<20} {}", row.name, row.tokens));
+        }
+    }
+    if !usage.agents.is_empty() {
+        lines.push(String::new());
+        for row in &usage.agents {
             lines.push(format!("{:<20} {}", row.name, row.tokens));
         }
     }
@@ -241,6 +298,26 @@ fn usage_lines(report: &MayUsage) -> Vec<String> {
         if model.cache_misses > 0 {
             lines.push(format!("  Misses          {}", model.cache_misses));
             lines.push(format!("  Tokens not read {}", model.cache_miss_tokens));
+        }
+    }
+    for role in &report.roles {
+        lines.push(String::new());
+        lines.push(format!("Role {}", role.role));
+        lines.push(format!(
+            "  Requests        {} ({} keep-warm)",
+            role.requests, role.keep_warm_requests
+        ));
+        lines.push(format!("  Prompt tokens   {}", role.prompt_tokens));
+        lines.push(format!("  Completion      {}", role.completion_tokens));
+        lines.push(format!("  Cache read      {}", role.cache_read_tokens));
+        lines.push(format!("  Cache written   {}", role.cache_write_tokens));
+        lines.push(format!("  API time        {}", fmt_ms(role.api_ms)));
+        lines.push(format!(
+            "  Cost            {}",
+            role.cost.map_or_else(|| "—".to_owned(), |c| c.to_string())
+        ));
+        for model in &role.models {
+            lines.push(format!("    {} — {} requests", model.model, model.requests));
         }
     }
     if !report.cache_miss_causes.is_empty() {
@@ -370,4 +447,39 @@ pub fn draw(frame: &mut Frame<'_>, root: Rect, overlay: &MayOverlay, spinner: &s
     overlay.view_rows.set(inner.height as usize);
     let scroll = u16::try_from(overlay.scroll.min(overlay.scroll_max())).unwrap_or(0);
     frame.render_widget(paragraph.scroll((scroll, 0)), inner);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use flyco_core::harness::ContextCost;
+
+    #[test]
+    fn context_lines_lists_each_companion_roles_tokens() {
+        let usage = ContextUsage {
+            model: Some("mock-model".to_owned()),
+            window: None,
+            auto_compact: None,
+            categories: vec![ContextCost {
+                name: "system".to_owned(),
+                tokens: 3_000,
+                deferred: false,
+            }],
+            mcp_tools: Vec::new(),
+            memory_files: Vec::new(),
+            agents: vec![ContextCost {
+                name: "sidekick".to_owned(),
+                tokens: 1_500,
+                deferred: false,
+            }],
+            skills: Vec::new(),
+        };
+        let lines = context_lines(&usage);
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("sidekick") && line.contains("1500")),
+            "the companion role's tokens are visible: {lines:?}"
+        );
+    }
 }

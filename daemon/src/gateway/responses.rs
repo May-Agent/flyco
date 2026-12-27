@@ -9,8 +9,8 @@ use hyper::{Response, StatusCode};
 use serde_json::value::RawValue;
 
 use super::{
-    Body, Core, Failure, ModelProvider, assemble, bad, field_str, json, raw_member, stream,
-    top_level,
+    Body, Core, Failure, ModelProvider, assemble, bad, check_may_effort, check_model, field_str,
+    json, raw_member, stream, top_level,
 };
 
 /// `ChatGPT`'s backend drops requests carrying these; Grok accepts them.
@@ -29,17 +29,9 @@ const CHATGPT_OMITTED: &[&str] = &[
 pub async fn create(core: &Core, body: Bytes) -> Result<Response<Body>, Failure> {
     let mut fields = top_level(&body)?;
     let model = field_str(&fields, "model")?;
-    match model.as_deref() {
-        Some(model) if model == core.model.model.as_str() => {}
-        Some(model) => {
-            return Err(Failure::new(
-                StatusCode::BAD_REQUEST,
-                "invalid_request_error",
-                format!("unknown model `{model}`"),
-            ));
-        }
-        None => return Err(bad("`model` is required")),
-    }
+    let model = model.as_deref().ok_or_else(|| bad("`model` is required"))?;
+    check_model(core, model)?;
+    check_may_effort(core, &fields, model)?;
     if fields.contains_key("previous_response_id") || fields.contains_key("conversation") {
         return Err(Failure::new(
             StatusCode::BAD_REQUEST,
@@ -217,17 +209,11 @@ fn normalize_system(input: &RawValue) -> Box<RawValue> {
 pub async fn compact(core: &Core, body: Bytes) -> Result<Response<Body>, Failure> {
     let fields = top_level(&body)?;
     let model = field_str(&fields, "model")?;
-    match model.as_deref() {
-        Some(model) if model == core.model.model.as_str() => {}
-        Some(model) => {
-            return Err(Failure::new(
-                StatusCode::BAD_REQUEST,
-                "invalid_request_error",
-                format!("unknown model `{model}`"),
-            ));
-        }
-        None => return Err(bad("`model` is required")),
-    }
+    let model = model.as_deref().ok_or_else(|| bad("`model` is required"))?;
+    check_model(core, model)?;
+    // Compaction is another generation route — a May session's chosen
+    // effort binds it the same way it binds `/responses`.
+    check_may_effort(core, &fields, model)?;
     if fields
         .get("input")
         .is_none_or(|raw| checked_input(raw).is_err())
