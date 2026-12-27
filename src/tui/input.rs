@@ -70,10 +70,7 @@ impl Composer {
 
     /// Submits and returns the current buffer, pushing non-empty entries into history.
     pub fn take(&mut self) -> String {
-        let taken = std::mem::take(&mut self.buffer);
-        self.cursor = 0;
-        self.history_pos = None;
-        self.saved_draft.clear();
+        let taken = self.take_private();
         let trimmed = taken.trim();
         if !trimmed.is_empty() && self.history.last().map(String::as_str) != Some(trimmed) {
             self.history.push(trimmed.to_owned());
@@ -81,6 +78,16 @@ impl Composer {
                 self.history.remove(0);
             }
         }
+        taken
+    }
+
+    /// Submits and returns the current buffer without writing history —
+    /// a private command's arguments are not the next `↑` away.
+    pub fn take_private(&mut self) -> String {
+        let taken = std::mem::take(&mut self.buffer);
+        self.cursor = 0;
+        self.history_pos = None;
+        self.saved_draft.clear();
         taken
     }
 

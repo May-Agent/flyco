@@ -36,3 +36,11 @@ export function formatDuration(seconds: number): string {
   const minutes = Math.floor((total % HOUR) / MINUTE);
   return minutes === 0 ? `${hours}h` : `${hours}h ${minutes}m`;
 }
+
+/**
+ * A duration that starts in milliseconds — the provider times May's
+ * usage report carries — rounded the way [`formatDuration`] says it.
+ */
+export function formatMs(ms: number): string {
+  return formatDuration(ms / 1000);
+}

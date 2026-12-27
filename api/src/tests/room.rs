@@ -1313,6 +1313,216 @@ async fn a_workdir_question_that_outlives_its_deadline_times_out() {
 }
 
 #[skyzen::test]
+async fn a_may_action_is_answered_to_the_one_who_asked() {
+    let mut room = Room::open().await;
+    room.greet().await;
+
+    // A `btw` carries private text — the question and its answer belong
+    // to the one request that asked, and nothing else hears either.
+    let id = flyco_core::WorkdirRequestId::generate();
+    let question = "what is the token only I typed";
+    let response = room
+        .post_streaming(
+            "/internal/workdir",
+            Some(
+                serde_json::to_vec(&ControlToDaemon::MayAction {
+                    id,
+                    action: flyco_core::may::MayAction::Btw {
+                        question: question.to_owned(),
+                    },
+                })
+                .expect("serialize"),
+            ),
+        )
+        .await;
+    assert_eq!(
+        response.status().as_u16(),
+        200,
+        "a question for a live daemon is held open"
+    );
+    let mut waiting = response.into_body().into_sse();
+
+    let asked = room.next_command().await;
+    assert_eq!(
+        asked.command,
+        ControlToDaemon::MayAction {
+            id,
+            action: flyco_core::may::MayAction::Btw {
+                question: question.to_owned(),
+            },
+        }
+    );
+
+    let reply = flyco_core::may::MayReply::Btw {
+        answer: "the private answer".to_owned(),
+    };
+    let emitted = room
+        .deliver(&DaemonToControl::MayReply {
+            id,
+            reply: reply.clone(),
+        })
+        .await;
+    assert_eq!(
+        emitted.events,
+        vec![],
+        "a May reply is addressed, not fanned out"
+    );
+
+    // The reply arrives on the request that asked — a `reply` event —
+    // and the stream ends behind it.
+    let event = tokio_select_quiet(&mut waiting, PATIENCE)
+        .await
+        .expect("the held request was answered in time")
+        .expect("the stream is still open")
+        .expect("a decodable SSE frame");
+    assert_eq!(event.event(), Some(WORKDIR_REPLY_EVENT));
+    let answered: flyco_core::may::MayReply = event.data().expect("a May reply");
+    assert_eq!(answered, reply);
+    match tokio_select_quiet(&mut waiting, PATIENCE).await {
+        Some(None) => {}
+        other => panic!("the stream ended with its answer, then produced {other:?}"),
+    }
+
+    // Single use: the row went with the answer.
+    let key = id.to_string();
+    let db = DurableDb::new(room.db.clone());
+    let left: Option<String> =
+        skyzen::sql!(db, "SELECT json FROM workdir_replies WHERE id = {key}")
+            .fetch_scalar_optional()
+            .await
+            .expect("the reply table reads");
+    assert!(left.is_none(), "a served reply is gone");
+}
+
+/// The May action rows behind held asks, by `seq` — test plumbing
+/// watching what the epoch claim does to the table.
+async fn may_command_rows(db: &InMemoryDurableDb) -> Vec<u64> {
+    #[derive(skyzen::FromRow)]
+    struct Row {
+        seq: u64,
+    }
+    let db = DurableDb::new(db.clone());
+    skyzen::sql!(
+        db,
+        "SELECT seq FROM daemon_commands \
+         WHERE json_extract(json, '$.may_epoch') IS NOT NULL"
+    )
+    .fetch_all::<Row>()
+    .await
+    .expect("the command table reads")
+    .into_iter()
+    .map(|row| row.seq)
+    .collect()
+}
+
+#[skyzen::test]
+async fn a_may_command_left_by_an_old_attach_is_never_rerun() {
+    let mut room = Room::open().await;
+    room.attach().await;
+
+    // The action lands while a daemon is present but its command stream
+    // is not open — the row sits, unclaimed, under this epoch.
+    let response = room
+        .post_streaming(
+            "/internal/workdir",
+            Some(
+                serde_json::to_vec(&ControlToDaemon::MayAction {
+                    id: flyco_core::WorkdirRequestId::generate(),
+                    action: flyco_core::may::MayAction::Usage,
+                })
+                .expect("serialize"),
+            ),
+        )
+        .await;
+    assert_eq!(response.status().as_u16(), 200);
+    assert_eq!(
+        may_command_rows(&room.db).await.len(),
+        1,
+        "the May action is queued for this attach"
+    );
+
+    // A new attach — another epoch — never runs what the old one's
+    // stream never read: the new stream claims the stale row and
+    // discards it, handing nothing over.
+    room.attach().await;
+    room.open_commands().await;
+    room.expect_quiet().await;
+    assert!(
+        may_command_rows(&room.db).await.is_empty(),
+        "the stale May action was swept by the new attach's stream"
+    );
+}
+
+#[skyzen::test]
+async fn a_may_command_past_its_deadline_is_consumed_not_emitted() {
+    let mut room = Room::open().await;
+    room.attach().await;
+
+    // The daemon is present but its stream is not open — the row sits.
+    let response = room
+        .post_streaming(
+            "/internal/workdir",
+            Some(
+                serde_json::to_vec(&ControlToDaemon::MayAction {
+                    id: flyco_core::WorkdirRequestId::generate(),
+                    action: flyco_core::may::MayAction::Progress,
+                })
+                .expect("serialize"),
+            ),
+        )
+        .await;
+    assert_eq!(response.status().as_u16(), 200);
+    assert_eq!(may_command_rows(&room.db).await.len(), 1);
+
+    // Age the row past the real 70s deadline — expiry is a feed-side
+    // decision, so a row too old when the stream finally opens is
+    // consumed without ever being handed over, and no timeout watcher
+    // has to be there for the sweep to happen.
+    let db = DurableDb::new(room.db.clone());
+    skyzen::sql!(db, "UPDATE daemon_commands SET at_unix = 0")
+        .execute()
+        .await
+        .expect("the command row ages");
+    room.open_commands().await;
+    room.expect_quiet().await;
+    assert!(
+        may_command_rows(&room.db).await.is_empty(),
+        "an expired May action left no row to run later"
+    );
+}
+
+#[skyzen::test]
+async fn a_may_command_is_emitted_once_under_its_epoch() {
+    let mut room = Room::open().await;
+    room.greet().await;
+
+    let response = room
+        .post_streaming(
+            "/internal/workdir",
+            Some(
+                serde_json::to_vec(&ControlToDaemon::MayAction {
+                    id: flyco_core::WorkdirRequestId::generate(),
+                    action: flyco_core::may::MayAction::Usage,
+                })
+                .expect("serialize"),
+            ),
+        )
+        .await;
+    assert_eq!(response.status().as_u16(), 200);
+
+    // The stream hands it over once — the claim deletes the row, so a
+    // second stream opened under the same epoch sees nothing to run.
+    let asked = room.next_command().await;
+    assert!(matches!(asked.command, ControlToDaemon::MayAction { .. }));
+    assert!(
+        may_command_rows(&room.db).await.is_empty(),
+        "a claimed May action leaves no row"
+    );
+    room.open_commands().await;
+    room.expect_quiet().await;
+}
+
+#[skyzen::test]
 async fn a_workdir_reply_lands_while_the_question_is_held_open() {
     // The same flow the way `skyzen dev` reaches it — through the
     // namespace, which holds an object's dispatch lock only until a

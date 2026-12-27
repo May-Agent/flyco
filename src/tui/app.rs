@@ -16,6 +16,7 @@ use crossterm::execute;
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
+use flyco_core::may::{MayAction, MayReply};
 use flyco_core::wire::{ApprovalDecision, ClientEvent};
 use flyco_core::{
     ApprovalId, ApprovalView, CreateSession, DecideApproval, HarnessAccountView, HarnessKind,
@@ -35,6 +36,7 @@ use crate::local_sessions::{self, LocalSession, harness_label};
 use crate::tui::commands::{CommandSpec, SlashCommand, parse_slash};
 use crate::tui::input::Composer;
 use crate::tui::link::{self, LinkCapture, LinkTarget};
+use crate::tui::may::{MayOverlay, MayOverlayState};
 use crate::tui::picker::{Picker, PickerEntry};
 use crate::tui::render;
 use crate::tui::transcript::{Entry, PendingApproval, SessionTranscript, format_model_choice};
@@ -113,6 +115,9 @@ pub enum Overlay {
     Machines(Picker<MachineCatalogEntry>),
     /// Account link target selector (`/link`).
     LinkAccounts(Picker<LinkTarget>),
+    /// A May side action's private result (`/btw`, `/progress`, `/recap`,
+    /// `/usage`, `/compact`, `/context dump`).
+    May(Box<MayOverlay>),
 }
 
 /// Value returned by the model picker.
@@ -156,6 +161,9 @@ pub struct AppState {
     pub lobby_log: Vec<Entry>,
     /// Non-empty while a background REST or upload operation is in flight.
     pub busy_label: Option<String>,
+    /// Which May overlay open this is — bumps on every open so a late
+    /// reply can be told stale.
+    pub may_generation: u64,
     /// Spinner animation frame index.
     pub spinner_tick: usize,
     /// Set to exit the main loop cleanly.
@@ -201,6 +209,7 @@ impl AppState {
             scroll_from_bottom: 0,
             lobby_log: Vec::new(),
             busy_label: None,
+            may_generation: 0,
             spinner_tick: 0,
             should_quit: false,
         }
@@ -222,7 +231,12 @@ impl AppState {
         if !text.starts_with('/') || text.contains(char::is_whitespace) {
             return Vec::new();
         }
-        SlashCommand::filter(text)
+        SlashCommand::filter_for(
+            text,
+            self.session
+                .as_ref()
+                .is_some_and(|s| s.harness == HarnessKind::May),
+        )
     }
 
     /// Active harness (the attached session's harness, or the lobby's).
@@ -259,6 +273,7 @@ impl AppState {
 
     fn is_spinning(&self) -> bool {
         self.busy_label.is_some()
+            || matches!(&self.overlay, Some(Overlay::May(overlay)) if overlay.state == MayOverlayState::Loading)
             || self
                 .session
                 .as_ref()
@@ -336,6 +351,14 @@ pub(crate) enum BgResult {
         action: &'static str,
         draft: Option<String>,
         result: Outcome<()>,
+    },
+    MayReply {
+        /// Session the action ran on — dropped when the answer lands on
+        /// another session or on a reopened overlay.
+        session: SessionId,
+        /// Which overlay open the answer belongs to.
+        generation: u64,
+        result: Outcome<MayReply>,
     },
     DetailRefreshed {
         session_id: SessionId,
@@ -582,10 +605,21 @@ async fn handle_bg_result<'a>(
                 app.storage_usage = storage_usage;
             }
             if let Some(accounts) = accounts {
-                // If the initial harness has no linked account, select the first linked one.
-                if !accounts.iter().any(|a| a.harness == app.lobby.harness)
-                    && let Some(first) = accounts.first()
-                {
+                // If the initial harness has nothing to drive it — no
+                // native account row, and no gateway account whose
+                // catalog reaches it — select the first linked one. A
+                // harness with only gateway credentials (May) keeps its
+                // choice instead of being replaced with the first
+                // natively-linked harness.
+                let driven = accounts.iter().any(|a| a.harness == app.lobby.harness)
+                    || flyco_core::GatewayHarness::for_harness(app.lobby.harness).is_some_and(
+                        |gateway| {
+                            app.model_accounts
+                                .iter()
+                                .any(|a| a.harnesses.contains(&gateway))
+                        },
+                    );
+                if !driven && let Some(first) = accounts.first() {
                     app.lobby.harness = first.harness;
                 }
                 if app.lobby.model.is_none()
@@ -1007,6 +1041,31 @@ async fn handle_bg_result<'a>(
                 }
             }
         }
+        BgResult::MayReply {
+            session,
+            generation,
+            result,
+        } => {
+            // Stale answers are dropped: a session switch or a reopened
+            // overlay makes the waiting one nobody's.
+            if let Some(Overlay::May(overlay)) = &mut app.overlay
+                && overlay.session == session
+                && overlay.generation == generation
+            {
+                match result {
+                    Ok(reply) => {
+                        overlay.lines = crate::tui::may::reply_lines(&reply);
+                        overlay.scroll = 0;
+                        overlay.state = MayOverlayState::Done;
+                    }
+                    Err(error) => {
+                        overlay.lines = vec![error.text];
+                        overlay.scroll = 0;
+                        overlay.state = MayOverlayState::Failed;
+                    }
+                }
+            }
+        }
         BgResult::DetailRefreshed { session_id, result } => {
             if let Ok(detail) = result
                 && let Some(session) = &mut app.session
@@ -1088,11 +1147,13 @@ fn handle_terminal_event(
                 handle_main_key(api, app, active_follow, bg_tx, key);
             }
         }
-        Event::Paste(text) => {
-            if app.overlay.is_none() {
-                app.composer.insert_str(&text);
+        Event::Paste(text) => match &mut app.overlay {
+            Some(Overlay::May(overlay)) if overlay.state == MayOverlayState::Input => {
+                overlay.input.insert_str(&text);
             }
-        }
+            Some(_) => {}
+            None => app.composer.insert_str(&text),
+        },
         Event::Mouse(mouse) if app.overlay.is_none() && app.session.is_some() => match mouse.kind {
             MouseEventKind::ScrollUp => {
                 app.follow_tail = false;
@@ -1120,6 +1181,73 @@ fn handle_overlay_key(
     if matches!(app.overlay, Some(Overlay::Help)) {
         if matches!(key.code, KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q')) {
             app.overlay = None;
+        }
+        return;
+    }
+
+    // The May overlay is not a picker: Escape discards, arrows scroll the
+    // result's wrapped rows, and `Input` collects the `btw` question in
+    // its own composer — the main prompt's editor, minus history.
+    if matches!(app.overlay, Some(Overlay::May(_))) {
+        let Some(Overlay::May(overlay)) = &mut app.overlay else {
+            return;
+        };
+        match key.code {
+            KeyCode::Esc => {
+                app.overlay = None;
+            }
+            KeyCode::Down if overlay.state != MayOverlayState::Input => overlay.scroll_down(1),
+            KeyCode::Up if overlay.state != MayOverlayState::Input => overlay.scroll_up(1),
+            KeyCode::PageDown if overlay.state != MayOverlayState::Input => overlay.scroll_down(10),
+            KeyCode::PageUp if overlay.state != MayOverlayState::Input => overlay.scroll_up(10),
+            KeyCode::Left if overlay.state == MayOverlayState::Input => overlay.input.move_left(),
+            KeyCode::Right if overlay.state == MayOverlayState::Input => overlay.input.move_right(),
+            KeyCode::Home if overlay.state == MayOverlayState::Input => overlay.input.move_home(),
+            KeyCode::End if overlay.state == MayOverlayState::Input => overlay.input.move_end(),
+            KeyCode::Backspace if overlay.state == MayOverlayState::Input => {
+                overlay.input.backspace();
+            }
+            KeyCode::Delete if overlay.state == MayOverlayState::Input => overlay.input.delete(),
+            KeyCode::Char('u')
+                if overlay.state == MayOverlayState::Input
+                    && key.modifiers.contains(KeyModifiers::CONTROL) =>
+            {
+                overlay.input.kill_to_start();
+            }
+            KeyCode::Char('k')
+                if overlay.state == MayOverlayState::Input
+                    && key.modifiers.contains(KeyModifiers::CONTROL) =>
+            {
+                overlay.input.kill_to_end();
+            }
+            KeyCode::Char('w')
+                if overlay.state == MayOverlayState::Input
+                    && key.modifiers.contains(KeyModifiers::CONTROL) =>
+            {
+                overlay.input.delete_prev_word();
+            }
+            KeyCode::Char(ch)
+                if overlay.state == MayOverlayState::Input
+                    && !key.modifiers.contains(KeyModifiers::CONTROL) =>
+            {
+                overlay.input.insert_char(ch);
+            }
+            KeyCode::Enter if overlay.state == MayOverlayState::Input => {
+                let question = overlay.input.take_private().trim().to_owned();
+                // An empty line keeps the input open — the overlay stays
+                // put and the question is still owed.
+                if !question.is_empty() {
+                    overlay.state = MayOverlayState::Loading;
+                    spawn_may_action(
+                        api.clone(),
+                        overlay.session,
+                        MayAction::Btw { question },
+                        overlay.generation,
+                        bg_tx.clone(),
+                    );
+                }
+            }
+            _ => {}
         }
         return;
     }
@@ -1158,7 +1286,7 @@ fn with_overlay_picker_mut(app: &mut AppState, f: impl FnOnce(&mut dyn PickerCon
         Some(Overlay::Repos(p)) => f(p),
         Some(Overlay::Machines(p)) => f(p),
         Some(Overlay::LinkAccounts(p)) => f(p),
-        Some(Overlay::Help) | None => {}
+        Some(Overlay::May(_) | Overlay::Help) | None => {}
     }
 }
 
@@ -1205,6 +1333,9 @@ fn confirm_overlay_selection(
 ) {
     match overlay {
         Overlay::Help => {}
+        // Enter is handled inside the May overlay itself; reaching here
+        // just puts it back rather than closing it empty-handed.
+        Overlay::May(overlay) => app.overlay = Some(Overlay::May(overlay)),
         Overlay::Sessions(mut picker) => {
             if let Some(summary) = picker.take_selected() {
                 app.busy_label = Some(format!("attaching to {}…", summary.title));
@@ -1449,7 +1580,16 @@ fn handle_main_key(
                 execute_slash(api, app, active_follow, bg_tx, chosen, "");
                 return;
             }
-            let raw = app.composer.take();
+            // `/btw` collects private text — a side question never enters
+            // the conversation, so its words never enter history either.
+            let raw = if matches!(
+                parse_slash(app.composer.text()),
+                Some((SlashCommand::Btw, _))
+            ) {
+                app.composer.take_private()
+            } else {
+                app.composer.take()
+            };
             app.palette_selected = 0;
             submit_line(api, app, active_follow, bg_tx, raw);
         }
@@ -1563,6 +1703,10 @@ fn submit_line(
     }
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "dispatches every slash command's trigger in one match"
+)]
 fn execute_slash(
     api: &Api,
     app: &mut AppState,
@@ -1608,7 +1752,18 @@ fn execute_slash(
             }
         }
         SlashCommand::Compact => {
-            if let Some(session) = &app.session {
+            if matches!(app.active_harness(), HarnessKind::May) {
+                let focus = args.trim().to_owned();
+                open_may_action(
+                    api,
+                    app,
+                    bg_tx,
+                    "Compact",
+                    Some(MayAction::Compact {
+                        focus: (!focus.is_empty()).then_some(focus),
+                    }),
+                );
+            } else if let Some(session) = &app.session {
                 let id = session.id;
                 app.push_notice("requesting compaction…");
                 spawn_simple_post(
@@ -1622,7 +1777,23 @@ fn execute_slash(
             }
         }
         SlashCommand::Context => {
-            if let Some(session) = &app.session {
+            // `/context` is the window breakdown on every harness — for
+            // May it is a typed action, so the breakdown is reachable
+            // before the session reports any of its own; `/context dump`
+            // is May's export of the assembled context to a file.
+            if matches!(app.active_harness(), HarnessKind::May) {
+                if args.trim() == "dump" {
+                    open_may_action(
+                        api,
+                        app,
+                        bg_tx,
+                        "Context dump",
+                        Some(MayAction::ContextDump),
+                    );
+                } else {
+                    open_may_action(api, app, bg_tx, "Context", Some(MayAction::Context));
+                }
+            } else if let Some(session) = &app.session {
                 let id = session.id;
                 spawn_simple_post(
                     api.clone(),
@@ -1633,6 +1804,32 @@ fn execute_slash(
             } else {
                 app.push_warning("not attached to a session");
             }
+        }
+        SlashCommand::Btw => {
+            // With a question it goes straight away; without one the
+            // overlay itself collects it — both paths reach the same
+            // private answer.
+            let question = args.trim().to_owned();
+            open_may_action(
+                api,
+                app,
+                bg_tx,
+                "Side question",
+                if question.is_empty() {
+                    None
+                } else {
+                    Some(MayAction::Btw { question })
+                },
+            );
+        }
+        SlashCommand::Progress => {
+            open_may_action(api, app, bg_tx, "Progress", Some(MayAction::Progress));
+        }
+        SlashCommand::Recap => {
+            open_may_action(api, app, bg_tx, "Recap", Some(MayAction::Recap));
+        }
+        SlashCommand::Usage => {
+            open_may_action(api, app, bg_tx, "Usage", Some(MayAction::Usage));
         }
         SlashCommand::Status => push_status_summary(app),
         SlashCommand::Help => {
@@ -1788,6 +1985,7 @@ fn trigger_provider_switch(
             "codex" => Some(HarnessKind::Codex),
             "devin" => Some(HarnessKind::Devin),
             "agy" | "antigravity" => Some(HarnessKind::Antigravity),
+            "may" => Some(HarnessKind::May),
             _ => None,
         };
         if let Some(harness) = parsed {
@@ -1801,22 +1999,48 @@ fn trigger_provider_switch(
         (HarnessKind::Codex, "Codex"),
         (HarnessKind::Devin, "Devin"),
         (HarnessKind::Antigravity, "Antigravity"),
+        (HarnessKind::May, "May"),
     ];
     let entries = all
         .into_iter()
         .map(|(harness, display)| {
+            // May has no native account row — what links it is a model
+            // account whose gateway admits it.
+            let gateway_linked =
+                flyco_core::GatewayHarness::for_harness(harness).is_some_and(|gateway| {
+                    app.model_accounts
+                        .iter()
+                        .any(|a| a.harnesses.contains(&gateway))
+                });
             let linked = app.harness_accounts.iter().find(|a| a.harness == harness);
-            let badge = if linked.is_some_and(|a| a.model_account_id.is_some()) {
+            let badge = if harness == HarnessKind::May {
+                if gateway_linked { "LINKED" } else { "UNLINKED" }.to_owned()
+            } else if linked.is_some_and(|a| a.model_account_id.is_some()) {
                 "CHATGPT".to_owned()
             } else if linked.is_some() {
                 "LINKED".to_owned()
             } else {
                 "UNLINKED".to_owned()
             };
-            let secondary = linked.map_or_else(
-                || "not linked".to_owned(),
-                |a| format!("{} ({} models)", a.label, a.models.len()),
-            );
+            let secondary = if harness == HarnessKind::May {
+                let account = flyco_core::GatewayHarness::May;
+                let names: Vec<_> = app
+                    .model_accounts
+                    .iter()
+                    .filter(|a| a.harnesses.contains(&account))
+                    .map(|a| a.label.clone())
+                    .collect();
+                if names.is_empty() {
+                    "not linked".to_owned()
+                } else {
+                    names.join(", ")
+                }
+            } else {
+                linked.map_or_else(
+                    || "not linked".to_owned(),
+                    |a| format!("{} ({} models)", a.label, a.models.len()),
+                )
+            };
             PickerEntry {
                 value: harness,
                 primary: if harness == current {
@@ -2118,6 +2342,10 @@ fn apply_provider_selection(
 ) {
     let was_attached_other = app.session.as_ref().is_some_and(|s| s.harness != harness);
     app.lobby.harness = harness;
+    // May runs no permission mode — the next session spec carries none.
+    if harness == HarnessKind::May {
+        app.lobby.permission_mode = None;
+    }
     // A model-account pick survives a harness switch only while the account
     // can drive the harness it landed on.
     if let Some(account_id) = app.lobby.model_account_id {
@@ -2284,6 +2512,59 @@ fn push_status_summary(app: &mut AppState) {
         );
         app.push_notice(summary);
     }
+}
+
+/// Opens the private May overlay and fires the action, unless the
+/// session is not attached or is not May — the two ways a May command
+/// on the wrong session says so rather than timing out.
+fn open_may_action(
+    api: &Api,
+    app: &mut AppState,
+    bg_tx: &mpsc::UnboundedSender<BgResult>,
+    title: &'static str,
+    action: Option<MayAction>,
+) {
+    let Some(session) = &app.session else {
+        app.push_warning("not attached to a session");
+        return;
+    };
+    if !matches!(session.harness, HarnessKind::May) {
+        app.push_warning("May actions exist only on May sessions");
+        return;
+    }
+    let session = session.id;
+    app.may_generation += 1;
+    let generation = app.may_generation;
+    app.overlay = Some(Overlay::May(Box::new(MayOverlay::new(
+        title,
+        session,
+        generation,
+        action.is_none(),
+    ))));
+    if let Some(action) = action {
+        spawn_may_action(api.clone(), session, action, generation, bg_tx.clone());
+    }
+}
+
+/// The held request behind the overlay — one `POST /v1/sessions/{id}/may`
+/// that the control plane answers with the daemon's typed reply.
+fn spawn_may_action(
+    api: Api,
+    session: SessionId,
+    action: MayAction,
+    generation: u64,
+    tx: mpsc::UnboundedSender<BgResult>,
+) {
+    tokio::spawn(async move {
+        let result = api
+            .post::<_, MayReply>(&format!("/v1/sessions/{session}/may"), &action)
+            .await;
+        let _ = tx.send(BgResult::MayReply {
+            session,
+            generation,
+            result,
+        });
+    });
 }
 
 fn spawn_simple_post(
@@ -2590,5 +2871,306 @@ mod tests {
                 .iter()
                 .any(|entry| entry.value.account.is_some() && entry.badge == "CHATGPT")
         );
+    }
+
+    fn app() -> AppState {
+        AppState::new(&LaunchOptions {
+            initial_harness: None,
+            initial_session: None,
+            initial_resume_history: false,
+            open_picker: None,
+            spec: SessionSpec::default(),
+        })
+    }
+
+    fn may_detail() -> SessionDetail {
+        SessionDetail {
+            summary: SessionSummary {
+                id: SessionId::generate(),
+                title: "may session".to_owned(),
+                machine_origin: flyco_core::MachineOrigin::Auto,
+                harness: HarnessKind::May,
+                repos: vec![flyco_core::SessionRepo {
+                    slug: "o/r".parse().expect("a slug"),
+                    branch: None,
+                    dir: "r".to_owned(),
+                    added_by: flyco_core::RepoAddedBy::User,
+                }],
+                state: SessionState::Active,
+                activity: flyco_core::SessionActivity::Idle,
+                interrupted_reason: None,
+                paused_reason: None,
+                created_at_unix: 0,
+                last_active_unix: 0,
+                model: ModelChoice {
+                    model: "mock".to_owned(),
+                    effort: None,
+                },
+                model_account_id: None,
+                permission_mode: flyco_core::PermissionMode::PRODUCT_DEFAULT,
+                awake_until_unix: None,
+                computer_use: false,
+            },
+            budget: flyco_core::BudgetView {
+                limit: Usd::from_dollars(10),
+                spent: Usd::ZERO,
+                remaining: Usd::from_dollars(10),
+                stage: flyco_core::BudgetStage::Ok,
+            },
+            failure: None,
+            usage_limit: None,
+        }
+    }
+
+    #[test]
+    fn the_provider_picker_offers_may_by_its_gateway_accounts() {
+        let mut app = app();
+        app.model_accounts = vec![model_account(
+            ModelProvider::OpenAi,
+            vec![option("gpt-5.3-codex")],
+        )];
+        let mut follow = None;
+        trigger_provider_switch(&mut app, &mut follow, "");
+        let Some(Overlay::Providers(picker)) = &app.overlay else {
+            panic!("the provider picker opened");
+        };
+        let may: Vec<_> = picker
+            .visible()
+            .filter(|entry| entry.value == HarnessKind::May)
+            .collect();
+        assert_eq!(may.len(), 1);
+        assert_eq!(may[0].badge, "LINKED");
+    }
+
+    #[test]
+    fn provider_may_switches_and_drops_the_permission_mode() {
+        let mut app = app();
+        app.lobby.permission_mode = Some(flyco_core::PermissionMode::PRODUCT_DEFAULT);
+        let mut follow = None;
+        trigger_provider_switch(&mut app, &mut follow, "may");
+        assert_eq!(app.lobby.harness, HarnessKind::May);
+        assert_eq!(app.lobby.permission_mode, None);
+    }
+
+    #[test]
+    fn the_may_verbs_leave_the_palette_of_another_harness() {
+        let mut app = app();
+        app.composer.set_text("/b");
+        let labels: Vec<_> = app
+            .active_palette()
+            .iter()
+            .map(|spec| spec.command)
+            .collect();
+        assert!(labels.contains(&SlashCommand::Budget));
+        assert!(!labels.contains(&SlashCommand::Btw));
+
+        // Attached to a May session, they come back — with `dump` and
+        // `focus` on `/context` and `/compact`.
+        app.session = Some(SessionTranscript::new(may_detail()));
+        assert!(
+            app.active_palette()
+                .iter()
+                .any(|spec| spec.command == SlashCommand::Btw)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_blank_enter_in_the_may_input_keeps_it_open() {
+        let api = Api::new("http://localhost".parse().expect("a url"), None);
+        let mut app = app();
+        let mut follow = None;
+        let (bg_tx, _bg_rx) = mpsc::unbounded_channel();
+        let session = SessionId::generate();
+        app.overlay = Some(Overlay::May(Box::new(crate::tui::may::MayOverlay::new(
+            "Side question",
+            session,
+            1,
+            true,
+        ))));
+
+        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        handle_overlay_key(&api, &mut app, &mut follow, &bg_tx, enter);
+        let Some(Overlay::May(overlay)) = &app.overlay else {
+            panic!("a blank Enter keeps the input open");
+        };
+        assert_eq!(overlay.state, MayOverlayState::Input);
+
+        // The composer the input rides edits like the prompt — type,
+        // edit, move — and an Enter with text finally sends it.
+        let key = |code: KeyCode| KeyEvent::new(code, KeyModifiers::NONE);
+        handle_overlay_key(&api, &mut app, &mut follow, &bg_tx, key(KeyCode::Char('h')));
+        handle_overlay_key(&api, &mut app, &mut follow, &bg_tx, key(KeyCode::Char('i')));
+        handle_overlay_key(&api, &mut app, &mut follow, &bg_tx, key(KeyCode::Backspace));
+        handle_overlay_key(&api, &mut app, &mut follow, &bg_tx, key(KeyCode::Char('i')));
+        handle_overlay_key(&api, &mut app, &mut follow, &bg_tx, enter);
+        let Some(Overlay::May(overlay)) = &app.overlay else {
+            panic!("the overlay is still open");
+        };
+        assert_eq!(overlay.input.text(), "");
+        assert_eq!(overlay.state, MayOverlayState::Loading);
+    }
+
+    #[test]
+    fn a_btw_question_never_reaches_the_prompt_history() {
+        let api = Api::new("http://localhost".parse().expect("a url"), None);
+        let mut app = app();
+        let mut follow = None;
+        let (bg_tx, _bg_rx) = mpsc::unbounded_channel();
+
+        // `/btw` holds private text — recalling the last line must not
+        // hand the question back.
+        app.composer.set_text("/btw my private question");
+        handle_main_key(
+            &api,
+            &mut app,
+            &mut follow,
+            &bg_tx,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        );
+        app.composer.history_prev();
+        assert!(
+            !app.composer.text().contains("private question"),
+            "the private question was recalled: {}",
+            app.composer.text()
+        );
+
+        // An ordinary line, by contrast, is recalled — history itself
+        // is not broken.
+        app.composer.set_text("/frobnicate xyzzy");
+        handle_main_key(
+            &api,
+            &mut app,
+            &mut follow,
+            &bg_tx,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        );
+        app.composer.history_prev();
+        assert_eq!(app.composer.text(), "/frobnicate xyzzy");
+    }
+
+    #[tokio::test]
+    async fn a_may_reply_from_another_generation_is_dropped() {
+        let api = Api::new("http://localhost".parse().expect("a url"), None);
+        let mut app = app();
+        let mut follow = None;
+        let (bg_tx, _bg_rx) = mpsc::unbounded_channel();
+        let session = SessionId::generate();
+        app.overlay = Some(Overlay::May(Box::new(crate::tui::may::MayOverlay::new(
+            "Usage", session, 7, false,
+        ))));
+
+        // A reply for an older open — same session, stale generation —
+        // lands nowhere.
+        handle_bg_result(
+            &api,
+            &mut app,
+            &mut follow,
+            &bg_tx,
+            BgResult::MayReply {
+                session,
+                generation: 6,
+                result: Ok(MayReply::Btw {
+                    answer: "the old answer".to_owned(),
+                }),
+            },
+        )
+        .await;
+        let Some(Overlay::May(overlay)) = &app.overlay else {
+            panic!("the overlay is still open");
+        };
+        assert_eq!(overlay.state, MayOverlayState::Loading);
+        assert_eq!(overlay.lines, Vec::<String>::new());
+
+        // A reply for another session is nobody's either.
+        handle_bg_result(
+            &api,
+            &mut app,
+            &mut follow,
+            &bg_tx,
+            BgResult::MayReply {
+                session: SessionId::generate(),
+                generation: 7,
+                result: Ok(MayReply::Btw {
+                    answer: "someone else's".to_owned(),
+                }),
+            },
+        )
+        .await;
+        let Some(Overlay::May(overlay)) = &app.overlay else {
+            panic!("the overlay is still open");
+        };
+        assert_eq!(overlay.state, MayOverlayState::Loading);
+
+        // Its own generation's answer lands.
+        handle_bg_result(
+            &api,
+            &mut app,
+            &mut follow,
+            &bg_tx,
+            BgResult::MayReply {
+                session,
+                generation: 7,
+                result: Ok(MayReply::Btw {
+                    answer: "the answer".to_owned(),
+                }),
+            },
+        )
+        .await;
+        let Some(Overlay::May(overlay)) = &app.overlay else {
+            panic!("the overlay is still open");
+        };
+        assert_eq!(overlay.state, MayOverlayState::Done);
+        assert_eq!(overlay.lines, vec!["the answer".to_owned()]);
+    }
+
+    #[test]
+    fn a_recap_card_lands_as_a_notice_in_the_transcript() {
+        // `session_recap` reaches the TUI as local command output — the
+        // transcript shows it rather than dropping it.
+        let mut transcript = SessionTranscript::new(may_detail());
+        let session = transcript.id;
+        let item = |event: ClientEvent| {
+            crate::follow::Item::Live(flyco_core::wire::SessionEvent {
+                session,
+                seq: None,
+                at_unix: 0,
+                event,
+            })
+        };
+        transcript.apply_item(
+            &item(ClientEvent::Harness {
+                event: flyco_core::HarnessEvent::LocalCommandOutput {
+                    content: "halfway there".to_owned(),
+                },
+            }),
+            false,
+        );
+        assert!(
+            transcript.entries.iter().any(|entry| matches!(
+                entry,
+                Entry::Notice { text } if text.contains("halfway there")
+            )),
+            "the recap card became a notice"
+        );
+
+        // A context report lands on the transcript's slot, not a notice.
+        transcript.apply_item(
+            &item(ClientEvent::Harness {
+                event: flyco_core::HarnessEvent::ContextUsage {
+                    usage: flyco_core::ContextUsage {
+                        model: Some("mock".to_owned()),
+                        window: None,
+                        auto_compact: None,
+                        categories: Vec::new(),
+                        mcp_tools: Vec::new(),
+                        memory_files: Vec::new(),
+                        agents: Vec::new(),
+                        skills: Vec::new(),
+                    },
+                },
+            }),
+            false,
+        );
+        assert!(transcript.latest_context.is_some());
     }
 }

@@ -489,7 +489,14 @@ impl SessionTranscript {
             HarnessEvent::ContextCompactionFailed { error } => {
                 self.push_warning(format!("compaction failed: {error}"));
             }
-            _ => {}
+            HarnessEvent::ContextUsage { usage } => {
+                self.latest_context = Some(usage.clone());
+            }
+            HarnessEvent::LocalCommandOutput { content } => {
+                // Harness output that is not the conversation — a recap
+                // card, a warning — lands as a notice, session-scoped.
+                self.push_notice(content.clone());
+            }
         }
     }
 

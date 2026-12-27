@@ -774,9 +774,34 @@ impl Rooms {
         request: WorkdirRequest,
     ) -> Result<WorkdirReply, ApiError> {
         let id = WorkdirRequestId::generate();
-        let command = ControlToDaemon::InspectWorkdir { id, request };
+        self.ask(session, id, ControlToDaemon::InspectWorkdir { id, request })
+            .await
+    }
+
+    /// Asks a session's daemon a typed question and waits for the typed
+    /// answer — the shared transport of [`Self::inspect_workdir`] and the
+    /// May side channel.
+    ///
+    /// The room holds the HTTP request open until the daemon's reply
+    /// lands or its deadline passes: one room call per browser request,
+    /// whichever command went down. `503` means no daemon is connected —
+    /// the caller maps it to its own "offline" signal.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ApiError::SessionDaemonOffline`] if no daemon is
+    /// connected, [`ApiError::WorkdirTimeout`] if one is but did not
+    /// answer before the room's deadline, or [`ApiError::Room`] if the
+    /// room could not be reached or the answer did not parse.
+    pub async fn ask<T: serde::de::DeserializeOwned>(
+        &self,
+        session: SessionId,
+        id: WorkdirRequestId,
+        command: ControlToDaemon,
+    ) -> Result<T, ApiError> {
+        let is_may = matches!(command, ControlToDaemon::MayAction { .. });
         let encoded = serde_json::to_vec(&command)
-            .map_err(|_| ApiError::CorruptRecord("a workdir question failed to encode"))?;
+            .map_err(|_| ApiError::CorruptRecord("a daemon question failed to encode"))?;
 
         let response = self
             .rooms
@@ -810,13 +835,20 @@ impl Rooms {
             })?;
             match event.event() {
                 Some(WORKDIR_REPLY_EVENT) => {
-                    return event.data::<WorkdirReply>().map_err(|error| {
-                        ApiError::Room(format!("a workdir answer did not parse: {error}"))
+                    return event.data::<T>().map_err(|error| {
+                        ApiError::Room(format!("a daemon answer did not parse: {error}"))
                     });
                 }
                 Some(WORKDIR_TIMEOUT_EVENT) => {
-                    tracing::warn!(%session, %id, "a daemon did not answer a workdir question in time");
-                    return Err(ApiError::WorkdirTimeout);
+                    tracing::warn!(%session, %id, may = is_may, "a daemon did not answer an addressed question in time");
+                    return Err(if is_may {
+                        // A May generation may still land after the hold
+                        // ends — the timeout is its own problem type so
+                        // the client can say so honestly.
+                        ApiError::MayTimeout
+                    } else {
+                        ApiError::WorkdirTimeout
+                    });
                 }
                 _ => {}
             }

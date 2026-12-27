@@ -38,6 +38,14 @@ pub enum SlashCommand {
     Compact,
     /// Query context window usage on the active session.
     Context,
+    /// Ask the May session a side question (`/btw <question>`).
+    Btw,
+    /// May remaining-work report, grouped by what blocks it.
+    Progress,
+    /// May catch-up card — where the work stands.
+    Recap,
+    /// May provider usage report — times, tokens, cost.
+    Usage,
     /// Print detailed session, machine, budget, and swarm status.
     Status,
     /// Detach from the current session back to the lobby.
@@ -63,7 +71,7 @@ pub struct CommandSpec {
 
 impl SlashCommand {
     /// Ordered table of all TUI slash commands.
-    pub const ALL: [Self; 20] = [
+    pub const ALL: [Self; 24] = [
         Self::Sessions,
         Self::Resume,
         Self::Model,
@@ -80,6 +88,10 @@ impl SlashCommand {
         Self::Interrupt,
         Self::Compact,
         Self::Context,
+        Self::Btw,
+        Self::Progress,
+        Self::Recap,
+        Self::Usage,
         Self::Status,
         Self::Detach,
         Self::Help,
@@ -104,8 +116,12 @@ impl SlashCommand {
             Self::Budget => ("/budget", "<usd>", "Set budget limit"),
             Self::New => ("/new", "", "New session lobby"),
             Self::Interrupt => ("/interrupt", "", "Interrupt current turn"),
-            Self::Compact => ("/compact", "", "Compact conversation"),
-            Self::Context => ("/context", "", "Context window usage"),
+            Self::Compact => ("/compact", "[focus]", "Compact conversation"),
+            Self::Context => ("/context", "[dump]", "Context window usage"),
+            Self::Btw => ("/btw", "[question]", "Ask a side question"),
+            Self::Progress => ("/progress", "", "Work remaining"),
+            Self::Recap => ("/recap", "", "Catch-up card"),
+            Self::Usage => ("/usage", "", "Provider usage report"),
             Self::Status => ("/status", "", "Session & swarm status"),
             Self::Detach => ("/detach", "", "Detach to lobby"),
             Self::Help => ("/help", "", "Commands & keybindings"),
@@ -131,6 +147,29 @@ impl SlashCommand {
         Self::ALL.into_iter().find(|cmd| cmd.name() == name)
     }
 
+    /// `true` for the verbs that exist only while a May session drives —
+    /// the palette and help omit them under any other harness.
+    #[must_use]
+    pub const fn may_only(self) -> bool {
+        matches!(self, Self::Btw | Self::Progress | Self::Recap | Self::Usage)
+    }
+
+    /// The spec as the harness at hand sees it: May-only verbs and
+    /// May-only argument hints appear only under a May session.
+    #[must_use]
+    pub fn spec_for(self, may: bool) -> Option<CommandSpec> {
+        (!self.may_only() || may).then(|| {
+            let mut spec = self.spec();
+            if !may {
+                match self {
+                    Self::Context | Self::Compact => spec.args = "",
+                    _ => {}
+                }
+            }
+            spec
+        })
+    }
+
     /// Commands matching `query` (with or without leading `/`), prefix hits
     /// ranked ahead of substring hits.
     #[must_use]
@@ -150,6 +189,16 @@ impl SlashCommand {
         }
         prefix_hits.extend(other_hits);
         prefix_hits
+    }
+
+    /// [`Self::filter`] shaped for the harness at hand — the palette's
+    /// view of the registry.
+    #[must_use]
+    pub fn filter_for(query: &str, may: bool) -> Vec<CommandSpec> {
+        Self::filter(query)
+            .into_iter()
+            .filter_map(|spec| spec.command.spec_for(may))
+            .collect()
     }
 }
 
@@ -214,5 +263,30 @@ mod tests {
             Some((SlashCommand::ResumeCodex, "01a1a85c"))
         );
         assert_eq!(parse_slash("plain prompt"), None);
+    }
+
+    #[test]
+    fn the_may_verbs_parse_with_their_arguments() {
+        assert_eq!(
+            parse_slash("/btw how big is the diff"),
+            Some((SlashCommand::Btw, "how big is the diff"))
+        );
+        assert_eq!(parse_slash("/btw"), Some((SlashCommand::Btw, "")));
+        assert_eq!(parse_slash("/progress"), Some((SlashCommand::Progress, "")));
+        assert_eq!(parse_slash("/recap"), Some((SlashCommand::Recap, "")));
+        assert_eq!(parse_slash("/usage"), Some((SlashCommand::Usage, "")));
+        assert_eq!(
+            parse_slash("/context dump"),
+            Some((SlashCommand::Context, "dump"))
+        );
+        assert_eq!(
+            parse_slash("/compact keep the relay"),
+            Some((SlashCommand::Compact, "keep the relay"))
+        );
+        // The palette names them too.
+        for name in ["/btw", "/progress", "/recap", "/usage"] {
+            let matches = SlashCommand::filter(name);
+            assert_eq!(matches[0].command.name(), name, "{name} filters to itself");
+        }
     }
 }

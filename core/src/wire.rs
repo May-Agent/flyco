@@ -26,6 +26,7 @@ use serde::{Deserialize, Serialize};
 use crate::budget::BudgetSignal;
 use crate::harness::{HarnessEvent, UsageReport};
 use crate::id::{ApprovalId, SessionId, ShellRunId, WorkdirRequestId};
+use crate::may::{MayAction, MayReply};
 use crate::repo::{BranchName, RepoSlug};
 use crate::session::SessionState;
 use crate::swarm::{SwarmBoardMessage, SwarmSnapshot};
@@ -611,6 +612,18 @@ pub enum DaemonToControl {
         /// The listing, the file, the diff, or the refusal.
         reply: WorkdirReply,
     },
+    /// The answer to one [`MayAction`](ControlToDaemon::MayAction).
+    ///
+    /// Addressed like [`Self::WorkdirReply`]: no browser sees it on the
+    /// event stream, because the browser that asked is waiting on the
+    /// held HTTP request, and the room collects it under `id`. Never
+    /// history, never broadcast — a May action is private to who asked.
+    MayReply {
+        /// The request this answers.
+        id: WorkdirRequestId,
+        /// The action's result or its refusal.
+        reply: MayReply,
+    },
     /// Where the session's desktop is: coming up, ready, in use, or failed.
     ///
     /// Reported on change only — a daemon that reports nothing yet has a
@@ -957,6 +970,20 @@ pub enum ControlToDaemon {
         /// What is being asked.
         request: WorkdirRequest,
     },
+    /// Run one May side action on the session and answer with a
+    /// [`MayReply`](DaemonToControl::MayReply) carrying the same `id`.
+    ///
+    /// The `btw`/`progress`/`recap`/`usage`/`context-dump`/`compact`
+    /// verbs of May's own daemon, carried typed end to end — same
+    /// addressed-request pattern as
+    /// [`InspectWorkdir`](Self::InspectWorkdir), and dropped rather than
+    /// held on the same reasoning: a browser is waiting on the answer.
+    MayAction {
+        /// Identifier the reply must echo.
+        id: WorkdirRequestId,
+        /// The action to run.
+        action: MayAction,
+    },
     /// Run the session on this model, and at this effort, from here on.
     ///
     /// Applied to the conversation already in progress rather than to the
@@ -1124,6 +1151,7 @@ impl ControlToDaemon {
             Self::DesktopTakeover { .. } => "desktop_takeover",
             Self::DesktopInput { .. } => "desktop_input",
             Self::InspectWorkdir { .. } => "inspect_workdir",
+            Self::MayAction { .. } => "may_action",
             Self::AddRepo { .. } => "add_repo",
             Self::Archive { .. } => "archive",
             Self::Superseded => "superseded",
@@ -1604,7 +1632,9 @@ impl ClientEvent {
     #[must_use]
     pub fn from_daemon(frame: DaemonToControl) -> Option<Self> {
         match frame {
-            DaemonToControl::WorkdirReply { .. } | DaemonToControl::DesktopChunk { .. } => None,
+            DaemonToControl::WorkdirReply { .. }
+            | DaemonToControl::MayReply { .. }
+            | DaemonToControl::DesktopChunk { .. } => None,
             DaemonToControl::Started { harness_session_id } => {
                 Some(Self::Started { harness_session_id })
             }
@@ -1691,6 +1721,7 @@ mod tests {
     use crate::harness::{ContextWindow, HarnessEvent, UsageReport};
     use crate::id::{ApprovalId, ShellRunId, WorkdirRequestId};
     use crate::machine::BillingMinimum;
+    use crate::may::{MayAction, MayReply};
     use crate::money::Usd;
     use crate::session::SessionState;
     use crate::swarm::{SwarmBoardMessage, SwarmSnapshot};
@@ -1927,6 +1958,21 @@ mod tests {
                     bytes: 9_000_000,
                 }),
             },
+            DaemonToControl::MayReply {
+                id: WorkdirRequestId::generate(),
+                reply: MayReply::Progress {
+                    done: 2,
+                    total: 5,
+                    waiting_to_land: vec!["merge the PR".to_owned()],
+                    waiting_on_other: vec![],
+                    not_started: vec!["write the docs".to_owned()],
+                    waiting_on_user: vec!["pick the icon".to_owned()],
+                },
+            },
+            DaemonToControl::MayReply {
+                id: WorkdirRequestId::generate(),
+                reply: MayReply::refused("the session is paused"),
+            },
         ]
     }
 
@@ -2055,6 +2101,22 @@ mod tests {
                 id: WorkdirRequestId::generate(),
                 request: WorkdirRequest::Diff {
                     repo: Some("flyco".to_owned()),
+                },
+            },
+            ControlToDaemon::MayAction {
+                id: WorkdirRequestId::generate(),
+                action: MayAction::Btw {
+                    question: "what is left to do?".to_owned(),
+                },
+            },
+            ControlToDaemon::MayAction {
+                id: WorkdirRequestId::generate(),
+                action: MayAction::Progress,
+            },
+            ControlToDaemon::MayAction {
+                id: WorkdirRequestId::generate(),
+                action: MayAction::Compact {
+                    focus: Some("keep the deploy steps".to_owned()),
                 },
             },
             ControlToDaemon::AddRepo {
@@ -2473,7 +2535,10 @@ mod tests {
             // The one frame nobody watching the session is meant to see:
             // an answer addressed to the one HTTP request that asked for
             // it.
-            let hidden = matches!(frame, DaemonToControl::WorkdirReply { .. });
+            let hidden = matches!(
+                frame,
+                DaemonToControl::WorkdirReply { .. } | DaemonToControl::MayReply { .. }
+            );
             assert_eq!(ClientEvent::from_daemon(frame).is_none(), hidden);
         }
     }

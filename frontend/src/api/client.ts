@@ -519,6 +519,26 @@ export function contextSession(id: string): Promise<void> {
   return requestVoid("POST", apiPath`/v1/sessions/${id}/context`);
 }
 
+export type MayAction = Schemas["MayAction"];
+export type MayReply = Schemas["MayReply"];
+export type MayUsage = Schemas["MayUsage"];
+export type ContextUsage = Schemas["ContextUsage"];
+
+/**
+ * Runs one typed side action on a May session; see the module doc
+ * comment above.
+ *
+ * The reply is addressed to this request alone — it never reaches the
+ * event stream — and a `"refused"` kind is the action's own answer,
+ * not an HTTP error.
+ */
+export function mayAction(
+  id: string,
+  body: JsonBody<"flyco_api::app::may_action">,
+): Promise<MayReply> {
+  return requestJson("POST", apiPath`/v1/sessions/${id}/may`, { json: body });
+}
+
 // --- /v1/sessions/{id}/desktop ------------------------------------------------
 
 export type DesktopTakeoverRequest = Schemas["DesktopTakeoverRequest"];

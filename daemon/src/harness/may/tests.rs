@@ -7,6 +7,7 @@ use std::convert::Infallible;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+use flyco_core::may::{MayAction, MayReply};
 use flyco_core::{HarnessEvent, PermissionMode};
 use http_body_util::{BodyExt as _, StreamBody, combinators::UnsyncBoxBody};
 use hyper::body::Frame as HyperFrame;
@@ -58,6 +59,11 @@ struct MockMay {
     models: Mutex<std::collections::HashMap<String, String>>,
     /// The `cwd`/`model` `POST /api/sessions` last carried.
     created: Mutex<Vec<(String, String)>>,
+    /// Action names the mock answers `409` for — a busy session's answer.
+    conflicts: Mutex<std::collections::HashSet<String>>,
+    /// The `sessionId` the usage report echoes, when the test wants a
+    /// report naming someone else's session.
+    usage_session: Mutex<Option<String>>,
 }
 
 impl MockMay {
@@ -70,6 +76,8 @@ impl MockMay {
             known: Mutex::new(Vec::new()),
             models: Mutex::new(std::collections::HashMap::new()),
             created: Mutex::new(Vec::new()),
+            conflicts: Mutex::new(std::collections::HashSet::new()),
+            usage_session: Mutex::new(None),
         })
     }
 
@@ -82,6 +90,20 @@ impl MockMay {
             .into_iter()
             .filter(|r| r.method == method && r.path.starts_with(prefix))
             .collect()
+    }
+
+    /// Marks `action` (`btw`, `progress`, …) to answer `409` — the
+    /// daemon's word for "the session is busy".
+    fn conflict(&self, action: &str) {
+        let mut conflicts = self.conflicts.lock().expect("conflicts lock");
+        conflicts.insert(action.to_owned());
+    }
+
+    /// Makes the usage report name `session` — the wrong-session answer
+    /// the caller must refuse.
+    fn usage_for(&self, session: &str) {
+        let mut usage_session = self.usage_session.lock().expect("usage lock");
+        *usage_session = Some(session.to_owned());
     }
 
     /// Queues a frame every open subscriber receives when it drains.
@@ -212,6 +234,10 @@ fn create_session(mock: &MockMay, body: &[u8], json: &ToJson) -> JsonResponse {
 
 /// One request's dispatch — every answer is bounded JSON except the
 /// `/events` stream.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one match is the whole mock router table"
+)]
 async fn route(
     mock: Arc<MockMay>,
     request: Request<Incoming>,
@@ -250,6 +276,23 @@ async fn route(
     let response = match (method.as_str(), path.as_str(), session_id, rest) {
         ("GET", "/api/sessions", None, "") => json(serde_json::json!([])),
         ("POST", "/api/sessions", None, "") => create_session(&mock, &body, &json),
+        ("POST", _, Some(_), "actions")
+            if segments.get(4).is_some_and(|action| {
+                mock.conflicts
+                    .lock()
+                    .expect("conflicts lock")
+                    .contains(*action)
+            }) =>
+        {
+            Response::builder()
+                .status(409)
+                .body(
+                    http_body_util::Full::new(Bytes::from("busy"))
+                        .map_err(|never: Infallible| match never {})
+                        .boxed_unsync(),
+                )
+                .expect("a 409 response builds")
+        }
         ("GET", _, Some(id), "") => {
             let known = mock.known.lock().expect("known lock");
             if known.iter().any(|k| k == id) {
@@ -276,8 +319,83 @@ async fn route(
             // `mode` is read back from the recorded bytes, no second row.
             json(serde_json::json!({"accepted": true}))
         }
-        ("DELETE", _, Some(_), "turns/current" | "turns")
-        | ("POST", _, Some(_), "actions/compact") => json(serde_json::json!({})),
+        ("DELETE", _, Some(_), "turns/current" | "turns") => json(serde_json::json!({})),
+        ("POST", _, Some(_), "actions") if segments.get(4) == Some(&"compact") => {
+            json(serde_json::json!({
+                "compacted": true,
+                "messagesCompacted": 12,
+                "messagesRemaining": 3,
+                "summary": "the relay, replayed",
+            }))
+        }
+        ("POST", _, Some(_), "actions") if segments.get(4) == Some(&"btw") => {
+            json(serde_json::json!({"answer": "fourteen files"}))
+        }
+        ("POST", _, Some(_), "actions") if segments.get(4) == Some(&"progress") => {
+            json(serde_json::json!({
+                "done": 2,
+                "total": 5,
+                "waitingToLand": ["relay patch"],
+                "waitingOnOther": ["merge queue"],
+                "notStarted": ["rollout"],
+                "waitingOnUser": ["sign-off"],
+            }))
+        }
+        ("POST", _, Some(_), "actions") if segments.get(4) == Some(&"recap") => {
+            json(serde_json::json!({"started": true}))
+        }
+        ("POST", _, Some(_), "actions") if segments.get(4) == Some(&"context-dump") => {
+            json(serde_json::json!({
+                "path": "~/.may/outputs/mock-session-1/context.md",
+                "messageCount": 17,
+            }))
+        }
+        ("GET", _, Some(_), "outputs") if segments.get(4) == Some(&"preview") => {
+            // The preview route serves raw bytes — the dump as text, not JSON.
+            Response::new(
+                http_body_util::Full::new(Bytes::from(
+                    "# Assembled context\n\nsystem prompt\n\n14 messages\n",
+                ))
+                .map_err(|never: Infallible| match never {})
+                .boxed_unsync(),
+            )
+        }
+        ("GET", _, Some(id), "usage") => json(serde_json::json!({
+            "sessionId": mock
+                .usage_session
+                .lock()
+                .expect("usage lock")
+                .clone()
+                .unwrap_or_else(|| id.to_owned()),
+            "apiMs": 12_000u64,
+            "wallMs": 60_000u64,
+            "split": {"apiMs": 12_000u64, "toolsMs": 8_000u64, "userWaitMs": 20_000u64, "idleMs": 20_000u64},
+            "totalCostUsd": 1.25,
+            "models": [{
+                "model": "mock-model",
+                "requests": 4u64,
+                "promptTokens": 30_000u64,
+                "completionTokens": 2_000u64,
+                "cacheReadTokens": 20_000u64,
+                "cacheWriteTokens": 10_000u64,
+                "apiMs": 12_000u64,
+                "cacheHitRate": 0.5,
+                "cacheMisses": 1u64,
+                "cacheMissTokens": 4_000u64,
+                "costUsd": 1.25,
+                "keepWarmRequests": 1u64,
+            }],
+            "cacheMissCauses": [{"cause": "compaction", "misses": 1u64, "missedTokens": 4_000u64}],
+            "recentCacheMisses": [{
+                "timestamp": "2026-03-01T12:00:00Z",
+                "model": "mock-model",
+                "cause": "compaction",
+                "missedTokens": 4_000u64,
+                "gapMs": 3_000_000u64,
+                "divergedKind": "summary",
+                "divergedIndex": 2u64,
+            }],
+        })),
         ("GET", _, Some(_), "context-report") => json(serde_json::json!({
             "model_id": "flyco::mock-model",
             "window_tokens": 100_000u32,
@@ -1600,4 +1718,260 @@ async fn may_checkpoint_upload_continues_the_stream_count() {
     assert_eq!(puts.len(), 1, "an unchanged dump uploads once: {puts:?}");
 
     session.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one pass exercises every action's request and reply"
+)]
+async fn may_actions_run_against_the_session_daemon() {
+    let dir = ScratchDir::new();
+    let (mock, started, _listener) = started(&dir).await;
+    let session = started.session;
+    let mut outputs = started.outputs;
+
+    wait_for(&mut outputs, |output| match output {
+        SessionOutput::Started { .. } => Some(()),
+        _ => None,
+    })
+    .await;
+
+    let actions = session
+        .may_actions()
+        .expect("a May session offers its actions");
+
+    // btw — the question rides the shape the May daemon documents.
+    let reply = actions
+        .perform(&MayAction::Btw {
+            question: "how many files?".to_owned(),
+        })
+        .await
+        .expect("btw answers");
+    assert!(
+        matches!(&reply, MayReply::Btw { answer } if answer == "fourteen files"),
+        "btw answered: {reply:?}"
+    );
+    let posts = mock.requests_to("POST", "/api/sessions/mock-session-1/actions/btw");
+    assert_eq!(posts.len(), 1);
+    let body: serde_json::Value = serde_json::from_slice(&posts[0].body).expect("btw body");
+    assert_eq!(
+        body,
+        serde_json::json!({"messages": [{"role": "user", "content": "how many files?"}]})
+    );
+
+    // progress — the four groups map onto the wire's snake_case.
+    let reply = actions
+        .perform(&MayAction::Progress)
+        .await
+        .expect("progress answers");
+    assert_eq!(
+        reply,
+        MayReply::Progress {
+            done: 2,
+            total: 5,
+            waiting_to_land: vec!["relay patch".to_owned()],
+            waiting_on_other: vec!["merge queue".to_owned()],
+            not_started: vec!["rollout".to_owned()],
+            waiting_on_user: vec!["sign-off".to_owned()],
+        }
+    );
+
+    // recap — the POST only starts it; the card itself arrives as a
+    // `session_recap` frame and surfaces as a notice.
+    let reply = actions
+        .perform(&MayAction::Recap)
+        .await
+        .expect("recap answers");
+    assert_eq!(reply, MayReply::Recap { started: true });
+    mock.push(
+        "session_recap",
+        &serde_json::json!({
+            "requestId": "r1",
+            "sessionId": "mock-session-1",
+            "state": "ready",
+            "summary": "halfway there",
+            "nextAction": "land the patch",
+        }),
+    );
+    let notice = wait_for(&mut outputs, |output| match output {
+        SessionOutput::Event {
+            event: HarnessEvent::LocalCommandOutput { content },
+        } => Some(content.clone()),
+        _ => None,
+    })
+    .await;
+    assert!(
+        notice.contains("halfway there") && notice.contains("land the patch"),
+        "the recap card: {notice}"
+    );
+
+    // usage — floats land as exact microdollars on the wire type.
+    let reply = actions
+        .perform(&MayAction::Usage)
+        .await
+        .expect("usage answers");
+    match reply {
+        MayReply::Usage { report } => {
+            assert_eq!(report.api_ms, 12_000);
+            assert_eq!(
+                report.total_cost,
+                Some(flyco_core::Usd::from_micros(1_250_000))
+            );
+            assert_eq!(report.models.len(), 1);
+            assert_eq!(report.models[0].keep_warm_requests, 1);
+            assert_eq!(
+                report.cache_miss_causes[0].cause,
+                flyco_core::may::MayCacheMissCause::Compaction
+            );
+        }
+        other => panic!("usage answered {other:?}"),
+    }
+
+    // context-dump — the reply carries the text the preview route
+    // served, not only the path a browser could not reach.
+    let reply = actions
+        .perform(&MayAction::ContextDump)
+        .await
+        .expect("context dump answers");
+    match &reply {
+        MayReply::ContextDump {
+            path,
+            message_count,
+            text,
+        } => {
+            assert_eq!(*message_count, 17);
+            assert!(path.contains("context.md"), "dump path: {path}");
+            assert!(text.contains("Assembled context"), "dump text: {text}");
+        }
+        other => panic!("dump answered {other:?}"),
+    }
+    let preview = mock.requests_to("GET", "/api/sessions/mock-session-1/outputs/preview");
+    assert_eq!(preview.len(), 1);
+    let reply = actions
+        .perform(&MayAction::Compact {
+            focus: Some("keep the tests".to_owned()),
+        })
+        .await
+        .expect("compact answers");
+    assert!(
+        matches!(&reply, MayReply::Compact { compacted, summary, .. } if *compacted && summary.is_some()),
+        "compact answered: {reply:?}"
+    );
+    let posts = mock.requests_to("POST", "/api/sessions/mock-session-1/actions/compact");
+    let body: serde_json::Value = serde_json::from_slice(&posts[0].body).expect("compact body");
+    assert_eq!(body, serde_json::json!({"focus": "keep the tests"}));
+
+    session.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_busy_may_session_refuses_the_action_not_the_session() {
+    let dir = ScratchDir::new();
+    let (mock, started, _listener) = started(&dir).await;
+    let session = started.session;
+    let mut outputs = started.outputs;
+
+    wait_for(&mut outputs, |output| match output {
+        SessionOutput::Started { .. } => Some(()),
+        _ => None,
+    })
+    .await;
+
+    let actions = session
+        .may_actions()
+        .expect("a May session offers its actions");
+    mock.conflict("btw");
+
+    // A `409` is the action's answer — an error the caller maps to a
+    // readable refusal — never the session's death.
+    let error = actions
+        .perform(&MayAction::Btw {
+            question: "are you busy?".to_owned(),
+        })
+        .await
+        .expect_err("a busy daemon does not answer");
+    assert!(
+        matches!(
+            error,
+            MayError::Upstream { status, .. } if status == hyper::StatusCode::CONFLICT
+        ),
+        "a 409 surfaces as its status: {error}"
+    );
+
+    // The session took no damage: the next action still runs.
+    let reply = actions
+        .perform(&MayAction::Progress)
+        .await
+        .expect("progress answers after a refused btw");
+    assert!(matches!(reply, MayReply::Progress { .. }));
+
+    session.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_usage_report_naming_another_session_is_refused() {
+    let dir = ScratchDir::new();
+    let (mock, started, _listener) = started(&dir).await;
+    let session = started.session;
+    let mut outputs = started.outputs;
+
+    wait_for(&mut outputs, |output| match output {
+        SessionOutput::Started { .. } => Some(()),
+        _ => None,
+    })
+    .await;
+
+    let actions = session
+        .may_actions()
+        .expect("a May session offers its actions");
+    mock.usage_for("someone-else's-session");
+
+    // A report that names another session is a routing slip — a
+    // protocol error the caller refuses, never numbers it reports.
+    let error = actions
+        .perform(&MayAction::Usage)
+        .await
+        .expect_err("a report for another session is not an answer");
+    assert!(matches!(error, MayError::Protocol(_)), "{error}");
+
+    session.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn may_recap_for_another_session_is_dropped() {
+    let dir = ScratchDir::new();
+    let (mock, started, _listener) = started(&dir).await;
+    let session = started.session;
+    let mut outputs = started.outputs;
+
+    wait_for(&mut outputs, |output| match output {
+        SessionOutput::Started { .. } => Some(()),
+        _ => None,
+    })
+    .await;
+
+    // A card naming a session this driver does not own is a protocol
+    // error, not a notice somebody else asked for.
+    mock.push(
+        "session_recap",
+        &serde_json::json!({
+            "requestId": "r1",
+            "sessionId": "someone-else",
+            "state": "ready",
+            "summary": "not yours",
+        }),
+    );
+    let fatal = wait_for(&mut outputs, |output| match output {
+        SessionOutput::Fatal { error } => Some(error.clone()),
+        _ => None,
+    })
+    .await;
+    assert!(
+        fatal.contains("session_recap") || fatal.contains("another session"),
+        "the protocol error says why: {fatal}"
+    );
+
+    // The protocol error ended the driver; shutdown reports it stopped.
+    let _ = session.shutdown().await;
 }

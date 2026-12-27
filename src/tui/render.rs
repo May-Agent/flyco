@@ -69,7 +69,11 @@ pub fn draw(frame: &mut Frame<'_>, app: &AppState) {
     draw_composer(frame, chunks[4], app);
 
     if let Some(overlay) = &app.overlay {
-        draw_overlay(frame, root, overlay);
+        let may = app
+            .session
+            .as_ref()
+            .is_some_and(|s| s.harness == HarnessKind::May);
+        draw_overlay(frame, root, overlay, may, app.spinner_tick);
     }
 }
 
@@ -711,12 +715,12 @@ fn draw_composer(frame: &mut Frame<'_>, area: Rect, app: &AppState) {
     }
 }
 
-fn draw_overlay(frame: &mut Frame<'_>, root: Rect, overlay: &Overlay) {
+fn draw_overlay(frame: &mut Frame<'_>, root: Rect, overlay: &Overlay, may: bool, tick: usize) {
     match overlay {
         Overlay::Help => {
             let area = centered_rect(82, 74, root);
             frame.render_widget(Clear, area);
-            draw_help_modal(frame, area);
+            draw_help_modal(frame, area, may);
         }
         Overlay::Sessions(picker) | Overlay::Resume(picker) => {
             draw_picker_overlay(frame, root, picker);
@@ -727,6 +731,9 @@ fn draw_overlay(frame: &mut Frame<'_>, root: Rect, overlay: &Overlay) {
         Overlay::Repos(picker) => draw_picker_overlay(frame, root, picker),
         Overlay::Machines(picker) => draw_picker_overlay(frame, root, picker),
         Overlay::LinkAccounts(picker) => draw_picker_overlay(frame, root, picker),
+        Overlay::May(overlay) => {
+            crate::tui::may::draw(frame, root, overlay, SPINNER[tick % SPINNER.len()]);
+        }
     }
 }
 
@@ -899,7 +906,7 @@ fn draw_picker_modal<T>(frame: &mut Frame<'_>, area: Rect, picker: &Picker<T>) {
     frame.render_widget(List::new(items), chunks[1]);
 }
 
-fn draw_help_modal(frame: &mut Frame<'_>, area: Rect) {
+fn draw_help_modal(frame: &mut Frame<'_>, area: Rect, may: bool) {
     let block = Block::default()
         .title(" flyco Help ")
         .title_bottom(
@@ -921,8 +928,8 @@ fn draw_help_modal(frame: &mut Frame<'_>, area: Rect) {
 
     let cmd_lines: Vec<Line<'_>> = SlashCommand::ALL
         .into_iter()
-        .map(|cmd| {
-            let spec = cmd.spec();
+        .filter_map(|cmd| cmd.spec_for(may))
+        .map(|spec| {
             let left = if spec.args.is_empty() {
                 spec.name.to_owned()
             } else {
@@ -991,7 +998,7 @@ const fn harness_color(harness: HarnessKind) -> Color {
     }
 }
 
-fn centered_rect(percent_x: u16, percent_y: u16, area: Rect) -> Rect {
+pub(crate) fn centered_rect(percent_x: u16, percent_y: u16, area: Rect) -> Rect {
     let vert = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
