@@ -231,6 +231,7 @@ impl crate::harness::Harness for MayHarness {
             cursor,
             running: false,
             active_turn: None,
+            turn_stats: events::TurnStats::default(),
             approvals: HashMap::new(),
             seen_interactions: HashMap::new(),
             questions_sig: None,
@@ -773,6 +774,10 @@ struct Driver {
     running: bool,
     /// The turn `session_turn` frames belong to, while one is open.
     active_turn: Option<String>,
+    /// The open turn's usage so far — the latest `RequestEnded`'s stats
+    /// and the daemon's context window; reset at every start and
+    /// terminal, read only while `active_turn` matches.
+    turn_stats: events::TurnStats,
     /// Interaction id → the approval that was minted for it.
     approvals: HashMap<ApprovalId, PendingWait>,
     /// Interaction ids already minted — `runtime.changed` repeats its
@@ -1326,10 +1331,12 @@ impl Driver {
                     HarnessEvent::TurnStarted { turn_id } => {
                         self.running = true;
                         self.active_turn = Some(turn_id.clone());
+                        self.turn_stats = events::TurnStats::default();
                     }
                     HarnessEvent::TurnCompleted { .. } | HarnessEvent::TurnFailed { .. } => {
                         self.running = false;
                         self.active_turn = None;
+                        self.turn_stats = events::TurnStats::default();
                     }
                     _ => {}
                 }
@@ -1384,20 +1391,26 @@ impl Driver {
                     .get_or_insert_with(|| tokio::time::Instant::now() + WORK_DEBOUNCE);
                 // `end` is the daemon's own close — a turn that already
                 // produced `done`/`error`/`paused` has its ending, and
-                // only one still open owes the transcript a failure.
+                // only one still open owes the transcript its terminal.
+                // A queued follow-up runs without `done`: `completed`
+                // lands it a TurnCompleted carrying the usage the
+                // session_agent frames collected for it.
                 if self.active_turn.as_deref() == Some(turn_id.as_str()) {
                     self.active_turn = None;
                     self.running = false;
-                    emit(
-                        &self.outputs,
-                        SessionOutput::Event {
-                            event: HarnessEvent::TurnFailed {
-                                turn_id,
-                                error: format!("the turn ended {outcome}"),
-                            },
-                        },
-                    )
-                    .await;
+                    let event = if outcome == "completed" {
+                        HarnessEvent::TurnCompleted {
+                            turn_id,
+                            usage: std::mem::take(&mut self.turn_stats).into(),
+                        }
+                    } else {
+                        self.turn_stats = events::TurnStats::default();
+                        HarnessEvent::TurnFailed {
+                            turn_id,
+                            error: format!("the turn ended {outcome}"),
+                        }
+                    };
+                    emit(&self.outputs, SessionOutput::Event { event }).await;
                     self.checkpoint_dirty = true;
                     self.checkpoint_if_dirty().await?;
                 }
@@ -1409,6 +1422,20 @@ impl Driver {
                 return Err(MayError::Protocol(
                     "the session's daemon reset its event stream".to_owned(),
                 ));
+            }
+            // Usage belongs to the turn it names — a report for the
+            // turn that is not open (a stale frame, another run's
+            // leftovers) changes nothing.
+            Frame::RequestUsage { turn_id, stats } => {
+                if self.active_turn.as_deref() == Some(turn_id.as_str()) {
+                    self.turn_stats.prompt_tokens = stats.prompt_tokens;
+                    self.turn_stats.completion_tokens = stats.completion_tokens;
+                }
+            }
+            Frame::ContextWindow { turn_id, tokens } => {
+                if self.active_turn.as_deref() == Some(turn_id.as_str()) {
+                    self.turn_stats.context_window = Some(tokens);
+                }
             }
             Frame::Work(event) => self.mark_work(&event),
             Frame::Ignored => {}

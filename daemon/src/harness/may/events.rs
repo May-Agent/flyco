@@ -95,13 +95,40 @@ struct DoneAssistant {
 
 #[derive(Debug, Default, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct TurnStats {
+pub(super) struct TurnStats {
+    /// `done` names it `promptTokens`; `session_agent`'s usage objects
+    /// carry aither's own `prompt_tokens`.
+    #[serde(default, alias = "prompt_tokens")]
+    pub(super) prompt_tokens: Option<u64>,
+    #[serde(default, alias = "completion_tokens")]
+    pub(super) completion_tokens: Option<u64>,
     #[serde(default)]
-    prompt_tokens: Option<u64>,
-    #[serde(default)]
-    completion_tokens: Option<u64>,
-    #[serde(default)]
-    context_window: Option<u64>,
+    pub(super) context_window: Option<u64>,
+}
+
+/// A turn's collected accounting → its completion report: input and
+/// output tokens, plus the context window when the daemon reported one.
+/// The window's usage is the prompt the request actually sent — the
+/// latest one, which `session_agent` resends whole each time.
+impl From<TurnStats> for UsageReport {
+    fn from(stats: TurnStats) -> Self {
+        let used = stats
+            .prompt_tokens
+            .unwrap_or(0)
+            .saturating_add(stats.completion_tokens.unwrap_or(0));
+        Self {
+            input_tokens: stats.prompt_tokens.unwrap_or(0),
+            output_tokens: stats.completion_tokens.unwrap_or(0),
+            context: stats
+                .context_window
+                .filter(|window| *window > 0)
+                .map(|window| ContextWindow {
+                    used_tokens: used,
+                    size_tokens: window,
+                }),
+            estimated_cost: None,
+        }
+    }
 }
 
 /// `session_turn`/`end` — the run's close, carrying its outcome.
@@ -305,8 +332,25 @@ pub enum Frame {
     /// stable marker each row carries (`key`/`marker`; a `None` marker
     /// is a removal, a `None` key is never deduplicated).
     Work(WorkEvent),
-    /// A kind the driver does not consume (`artifact.*`,
-    /// `session_agent`, heartbeats).
+    /// `session_agent`/`agent` — the usage the main agent's latest
+    /// `RequestEnded` reported; May resends the whole footprint each
+    /// request, so the last one wins.
+    RequestUsage {
+        /// The turn the request belonged to.
+        turn_id: String,
+        /// That request's stats.
+        stats: TurnStats,
+    },
+    /// `session_agent`/`context_window` — the model's window as the
+    /// daemon resolved it, so the turn's usage can be shown against it.
+    ContextWindow {
+        /// The turn the report belongs to.
+        turn_id: String,
+        /// The window, in tokens.
+        tokens: u64,
+    },
+    /// A kind the driver does not consume (`artifact.*`, heartbeats and
+    /// the `session_agent` bodies that are not usage).
     Ignored,
 }
 
@@ -421,6 +465,7 @@ pub fn translate(session: &str, event: &Event) -> Result<Frame, MayError> {
                 ))),
             }
         }
+        "session_agent" => translate_agent(session, event),
         "reset" => Ok(Frame::Reset),
         "job.upserted" | "job.removed" | "subagent.upserted" | "subagent.removed"
         | "pipeline.upserted" | "pipeline.removed" => translate_work(session, event),
@@ -431,11 +476,81 @@ pub fn translate(session: &str, event: &Event) -> Result<Frame, MayError> {
     }
 }
 
+/// `session_agent`'s outer envelope — session, turn and the tagged
+/// body; `at` is the daemon's own clock and nothing reads it here.
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AgentFrame {
+    session_id: String,
+    turn_id: String,
+    body: AgentBody,
+}
+
+/// The `session_agent` bodies the turn accounting reads — every other
+/// kind (cards, answers, readings, translations) is `Other`, its
+/// payload never typed and never logged.
+#[derive(Debug, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum AgentBody {
+    /// An aither `TimedEvent` — only its `RequestEnded` is read, and
+    /// only by object lookup, so anything else inside stays opaque.
+    Agent {
+        #[serde(default)]
+        event: serde_json::Value,
+    },
+    /// The model's context window as the daemon resolved it.
+    ContextWindow { tokens: u64 },
+    /// Every body that is not usage.
+    #[serde(other)]
+    Other,
+}
+
+/// One `session_agent` frame → the usage signal it carries, or
+/// [`Frame::Ignored`].
+fn translate_agent(session: &str, event: &Event) -> Result<Frame, MayError> {
+    let frame: AgentFrame = parse(&event.data, "session_agent")?;
+    if frame.session_id != session {
+        return Err(MayError::Protocol(
+            "a `session_agent` frame named another session".to_owned(),
+        ));
+    }
+    match frame.body {
+        AgentBody::ContextWindow { tokens } => Ok(Frame::ContextWindow {
+            turn_id: frame.turn_id,
+            tokens,
+        }),
+        AgentBody::Agent { event } => {
+            // The main agent only: a subagent's forwarded report must
+            // never write the main turn's numbers.
+            if event
+                .get("agent")
+                .and_then(serde_json::Value::as_array)
+                .is_none_or(|agent| !agent.is_empty())
+            {
+                return Ok(Frame::Ignored);
+            }
+            // Only `RequestEnded`'s usage — a request that ended without
+            // one, and every other agent event, changes nothing.
+            let Some(usage) = event
+                .get("event")
+                .and_then(|event| event.get("RequestEnded"))
+                .and_then(|ended| ended.get("usage"))
+            else {
+                return Ok(Frame::Ignored);
+            };
+            match serde_json::from_value::<TurnStats>(usage.clone()) {
+                Ok(stats) => Ok(Frame::RequestUsage {
+                    turn_id: frame.turn_id,
+                    stats,
+                }),
+                Err(_) => Ok(Frame::Ignored),
+            }
+        }
+        AgentBody::Other => Ok(Frame::Ignored),
+    }
+}
+
 /// One `session_turn` frame → its [`HarnessEvent`].
-#[expect(
-    clippy::too_many_lines,
-    reason = "the turn frame's whole table in one place"
-)]
 fn translate_turn(session: &str, event: &Event) -> Result<Frame, MayError> {
     let frame: TurnFrame = parse(&event.data, "session_turn")?;
     if frame.session_id != session {
@@ -490,22 +605,9 @@ fn translate_turn(session: &str, event: &Event) -> Result<Frame, MayError> {
         }
         "done" => {
             let done: DoneData = parse_value(data, "done")?;
-            let stats = done.assistant.stats.unwrap_or_default();
             HarnessEvent::TurnCompleted {
                 turn_id: done.turn_id,
-                usage: UsageReport {
-                    input_tokens: stats.prompt_tokens.unwrap_or(0),
-                    output_tokens: stats.completion_tokens.unwrap_or(0),
-                    context: stats
-                        .context_window
-                        .filter(|window| *window > 0)
-                        .map(|window| ContextWindow {
-                            used_tokens: stats.prompt_tokens.unwrap_or(0)
-                                + stats.completion_tokens.unwrap_or(0),
-                            size_tokens: window,
-                        }),
-                    estimated_cost: None,
-                },
+                usage: done.assistant.stats.unwrap_or_default().into(),
             }
         }
         "error" => {

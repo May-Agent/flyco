@@ -1301,6 +1301,252 @@ async fn may_turn_error_fails_the_turn() {
     session.shutdown().await.expect("shutdown");
 }
 
+/// A `session_agent` envelope — session, turn and the tagged body May's
+/// daemon publishes (`client::SessionAgentFrame`'s wire shape).
+fn agent_frame(turn_id: &str, body: &serde_json::Value) -> serde_json::Value {
+    serde_json::json!({
+        "sessionId": SESSION,
+        "turnId": turn_id,
+        "at": "2026-01-01T00:00:00Z",
+        "body": body,
+    })
+}
+
+/// A queued follow-up ends with `end`/`completed` and no `done` — the
+/// turn completes with the usage its `session_agent` frames reported:
+/// the LATEST request's numbers (each resends the whole footprint), the
+/// main agent only, and the window the daemon sent with them.
+#[expect(
+    clippy::too_many_lines,
+    reason = "every push is one ignored-or-counted frame — the table stays readable whole"
+)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn may_end_completes_queued_turn_with_latest_usage() {
+    let dir = ScratchDir::new();
+    let (mock, started, _listener) = started(&dir).await;
+    let session = started.session;
+    let mut outputs = started.outputs;
+
+    wait_for(&mut outputs, |output| match output {
+        SessionOutput::Started { .. } => Some(()),
+        _ => None,
+    })
+    .await;
+    session
+        .send_user_message("hello".to_owned())
+        .await
+        .expect("the turn posts");
+    mock.push(
+        "session_turn",
+        &turn_frame("start", &serde_json::json!({"turnId": "t1"})),
+    );
+
+    let request_ended = |prompt: u64, completion: u64| {
+        serde_json::json!({
+            "kind": "agent",
+            "event": {
+                "at": "2026-01-01T00:00:00Z",
+                "agent": [],
+                "event": {"RequestEnded": {
+                    "request": 1,
+                    "usage": {"prompt_tokens": prompt, "completion_tokens": completion},
+                    "outcome": "Completed",
+                }},
+            },
+        })
+    };
+    // An earlier request — the latest one replaces it whole.
+    mock.push("session_agent", &agent_frame("t1", &request_ended(100, 7)));
+    // A subagent's forwarded report — the nonempty agent path keeps it
+    // out of the main turn's accounting.
+    mock.push(
+        "session_agent",
+        &agent_frame(
+            "t1",
+            &serde_json::json!({
+                "kind": "agent",
+                "event": {
+                    "agent": ["subagent-1"],
+                    "event": {"RequestEnded": {
+                        "usage": {"prompt_tokens": 999, "completion_tokens": 999},
+                        "outcome": "Completed",
+                    }},
+                },
+            }),
+        ),
+    );
+    // Bodies that are not usage — a card with a private answer in it —
+    // are ignored whole, never parsed into anything.
+    mock.push(
+        "session_agent",
+        &agent_frame(
+            "t1",
+            &serde_json::json!({
+                "kind": "tool_card",
+                "callId": "x",
+                "card": {"kind": "ask_user", "answer": "a secret"},
+            }),
+        ),
+    );
+    // The window the daemon resolved.
+    mock.push(
+        "session_agent",
+        &agent_frame(
+            "t1",
+            &serde_json::json!({"kind": "context_window", "tokens": 1000}),
+        ),
+    );
+    // The latest request — 40+5 wins over 100+7.
+    mock.push("session_agent", &agent_frame("t1", &request_ended(40, 5)));
+    // A request that ended with no usage, and another turn's report —
+    // neither may write t1's numbers.
+    mock.push(
+        "session_agent",
+        &agent_frame(
+            "t1",
+            &serde_json::json!({
+                "kind": "agent",
+                "event": {"agent": [], "event": {"RequestEnded": {
+                    "usage": null, "outcome": "Completed",
+                }}},
+            }),
+        ),
+    );
+    mock.push("session_agent", &agent_frame("t9", &request_ended(500, 50)));
+    // The queued turn's close — `completed`, no `done`.
+    mock.push(
+        "session_turn",
+        &turn_frame(
+            "end",
+            &serde_json::json!({"turnId": "t1", "outcome": "completed"}),
+        ),
+    );
+
+    let (input, output, window) = wait_for(&mut outputs, |output| match output {
+        SessionOutput::Event {
+            event: HarnessEvent::TurnCompleted { turn_id, usage },
+        } if turn_id == "t1" => Some((
+            usage.input_tokens,
+            usage.output_tokens,
+            usage
+                .context
+                .map(|context| (context.used_tokens, context.size_tokens)),
+        )),
+        _ => None,
+    })
+    .await;
+    assert_eq!((input, output), (40, 5), "the latest request's usage");
+    assert_eq!(window, Some((45, 1000)), "the daemon's own window");
+
+    // One terminal only — a stray second `end` names a turn that is no
+    // longer open and produces nothing.
+    mock.push(
+        "session_turn",
+        &turn_frame(
+            "end",
+            &serde_json::json!({"turnId": "t1", "outcome": "completed"}),
+        ),
+    );
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let mut terminals = Vec::new();
+    while let Ok(output) = outputs.try_recv() {
+        if let SessionOutput::Event {
+            event:
+                HarnessEvent::TurnCompleted { turn_id, .. } | HarnessEvent::TurnFailed { turn_id, .. },
+        } = &output
+        {
+            terminals.push(turn_id.clone());
+        }
+    }
+    assert!(terminals.is_empty(), "no double terminal: {terminals:?}");
+
+    session.shutdown().await.expect("shutdown");
+}
+
+/// A `completed` close with no usage reports in it completes with an
+/// empty report — the previous turn's numbers never bleed across.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn may_end_completes_queued_turn_with_no_usage() {
+    let dir = ScratchDir::new();
+    let (mock, started, _listener) = started(&dir).await;
+    let session = started.session;
+    let mut outputs = started.outputs;
+
+    wait_for(&mut outputs, |output| match output {
+        SessionOutput::Started { .. } => Some(()),
+        _ => None,
+    })
+    .await;
+    session
+        .send_user_message("hello".to_owned())
+        .await
+        .expect("the turn posts");
+
+    // Turn t1 with usage, then t2 — opened by its own `start` — ends
+    // `completed` having reported nothing.
+    mock.push(
+        "session_turn",
+        &turn_frame("start", &serde_json::json!({"turnId": "t1"})),
+    );
+    mock.push(
+        "session_agent",
+        &agent_frame(
+            "t1",
+            &serde_json::json!({
+                "kind": "agent",
+                "event": {"agent": [], "event": {"RequestEnded": {
+                    "usage": {"prompt_tokens": 40, "completion_tokens": 5},
+                    "outcome": "Completed",
+                }}},
+            }),
+        ),
+    );
+    mock.push(
+        "session_turn",
+        &turn_frame(
+            "end",
+            &serde_json::json!({"turnId": "t1", "outcome": "completed"}),
+        ),
+    );
+    wait_for(&mut outputs, |output| match output {
+        SessionOutput::Event {
+            event: HarnessEvent::TurnCompleted { turn_id, .. },
+        } if turn_id == "t1" => Some(()),
+        _ => None,
+    })
+    .await;
+
+    mock.push(
+        "session_turn",
+        &turn_frame("start", &serde_json::json!({"turnId": "t2"})),
+    );
+    mock.push(
+        "session_turn",
+        &turn_frame(
+            "end",
+            &serde_json::json!({"turnId": "t2", "outcome": "completed"}),
+        ),
+    );
+    let (input, output, window) = wait_for(&mut outputs, |output| match output {
+        SessionOutput::Event {
+            event: HarnessEvent::TurnCompleted { turn_id, usage },
+        } if turn_id == "t2" => Some((
+            usage.input_tokens,
+            usage.output_tokens,
+            usage.context.map(|context| context.size_tokens),
+        )),
+        _ => None,
+    })
+    .await;
+    assert_eq!(
+        (input, output, window),
+        (0, 0, None),
+        "t2 inherited nothing"
+    );
+
+    session.shutdown().await.expect("shutdown");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn may_interrupt_deletes_the_current_turn() {
     let dir = ScratchDir::new();
