@@ -14,11 +14,38 @@
 
 use serde::{Deserialize, Serialize};
 
+use super::{MayAcpAgent, MayAcpDraft, MayDetectedAgent, MayMcpServer};
+
 /// Private tools opened from the profile picker. Home memory deliberately
 /// has no profile parameter: it is shared across the May home.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum MayWorkspaceRequest {
+    /// Live state of this session's mounted servers.
+    Mcp,
+    /// Reconnect a registered server with its original source.
+    ReconnectMcp {
+        /// Revision of the loaded mount listing.
+        revision: String,
+        /// Mounted server name.
+        name: String,
+    },
+    /// List connected and available ACP subagents.
+    Acp,
+    /// Trial and save a new ACP connection.
+    ConnectAcp {
+        /// Revision of the connected agents.
+        revision: String,
+        /// Private trial parameters.
+        draft: Box<MayAcpDraft>,
+    },
+    /// Disconnect a previously listed agent.
+    DisconnectAcp {
+        /// Revision of the connected agents.
+        revision: String,
+        /// Subagent type to remove.
+        name: String,
+    },
     /// Read the home's memory index.
     HomeMemory,
     /// An explicit user save, including clearing the entire index.
@@ -77,6 +104,22 @@ impl std::fmt::Debug for MaySkill {
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum MayWorkspaceView {
+    /// The provisioned MCP servers in this session.
+    Mcp {
+        /// Bound to the current open and server sources.
+        revision: String,
+        /// No process arguments, URLs or environment.
+        servers: Vec<MayMcpServer>,
+    },
+    /// May's home-wide ACP subagent connections.
+    Acp {
+        /// Bound to the current open and saved definitions.
+        revision: String,
+        /// Saved subagent types.
+        connected: Vec<MayAcpAgent>,
+        /// Known commands detected by May.
+        detected: Vec<MayDetectedAgent>,
+    },
     /// The home's shared memory index.
     HomeMemory {
         /// Bound to the session open and index contents.
@@ -102,7 +145,12 @@ impl MayWorkspaceRequest {
     #[must_use]
     pub fn accepts(&self, view: &MayWorkspaceView) -> bool {
         match (self, view) {
-            (
+            (Self::Mcp | Self::ReconnectMcp { .. }, MayWorkspaceView::Mcp { .. })
+            | (
+                Self::Acp | Self::ConnectAcp { .. } | Self::DisconnectAcp { .. },
+                MayWorkspaceView::Acp { .. },
+            )
+            | (
                 Self::HomeMemory | Self::SaveHomeMemory { .. },
                 MayWorkspaceView::HomeMemory { .. },
             ) => true,

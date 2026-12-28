@@ -1,6 +1,7 @@
 import { fireEvent, render } from "@solidjs/testing-library";
 import { createSignal } from "solid-js";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import type { MayWorkspaceRequest } from "../api/client";
 import MayActions from "./MayActions";
 
 const SESSION = "0190e8c6-0000-7000-8000-000000000001";
@@ -101,6 +102,100 @@ afterEach(() => {
 });
 
 describe("MayProfiles", () => {
+  it("reconnects only an available mounted server and shows the authoritative tool count", async () => {
+    mockMay((body) => {
+      if (body.action === "profiles") return { kind: "profiles", view: profilesView() };
+      const request = body.request as MayWorkspaceRequest;
+      return { kind: "workspace", view: { kind: "mcp", revision: "mount", servers: [
+        { name: "flyco", status: request.kind === "reconnect_mcp"
+          ? { state: "connected", tool_count: 3 } : { state: "error" } },
+        { name: "changed", status: { state: "unavailable" } },
+      ] } };
+    });
+    const mount = await openProfiles();
+    await vi.waitFor(() => expect(mount.getByText("MCP servers")).toBeEnabled());
+    fireEvent.click(mount.getByText("MCP servers"));
+    await vi.waitFor(() => expect(mount.getByText("Reconnect flyco")).toBeEnabled());
+    expect(mount.getByText("Reconnect changed")).toBeDisabled();
+    expect(mount.getByText("Manage registry")).toHaveAttribute("href", "/settings/tools");
+    fireEvent.click(mount.getByText("Reconnect flyco"));
+    await mount.findByText("3 tools");
+    expect(mayCalls().at(-1)).toEqual({
+      action: "workspace", request: { kind: "reconnect_mcp", name: "flyco", revision: "mount" },
+    });
+  });
+
+  it("keeps the ACP command and selected model across choices, then disarms disconnect on refresh", async () => {
+    let connected = false;
+    mockMay((body) => {
+      if (body.action === "profiles") return { kind: "profiles", view: profilesView() };
+      const request = body.request as MayWorkspaceRequest;
+      if (request.kind === "connect_acp") {
+        if (!request.draft.model) return { kind: "acp_choice", choice: { code: "model_required", valid: ["small", "large"] } };
+        if (!request.draft.mode) return { kind: "acp_choice", choice: { code: "mode_required", valid: ["review"] } };
+        connected = true;
+      }
+      if (request.kind === "disconnect_acp") connected = false;
+      return { kind: "workspace", view: { kind: "acp", revision: connected ? "saved" : "empty",
+        connected: connected ? [{ name: "agent", model: "large", mode: "review" }] : [],
+        detected: [{ name: "Example", command: "agent", args: ["arg with spaces"], version: "1", connectedAs: connected ? "agent" : null }],
+      } };
+    });
+    const mount = await openProfiles();
+    const click = async (label: string) => {
+      await vi.waitFor(() => expect(mount.getByText(label)).toBeEnabled());
+      fireEvent.click(mount.getByText(label));
+    };
+    await click("ACP agents");
+    await click("Set up Example");
+    expect(mount.getByLabelText("Argument 1")).toHaveValue("arg with spaces");
+    await click("Connect agent");
+    await click("large");
+    await click("review");
+    await mount.findByText("Mode: review");
+    expect(mayCalls().at(-1)).toEqual({ action: "workspace", request: {
+      kind: "connect_acp", revision: "empty",
+      draft: { name: "agent", command: "agent", args: ["arg with spaces"], model: "large", mode: "review" },
+    } });
+    await click("Disconnect agent");
+    expect(mount.getByText("Confirm disconnect agent")).toBeInTheDocument();
+    await click("Refresh");
+    await vi.waitFor(() => expect(mount.queryByText("Confirm disconnect agent")).toBeNull());
+    await click("Disconnect agent");
+    await click("Confirm disconnect agent");
+    await mount.findByText("No connected agents");
+    expect(mayCalls().at(-1)).toEqual({ action: "workspace", request: {
+      kind: "disconnect_acp", name: "agent", revision: "saved",
+    } });
+  });
+
+  it("drops an ACP choice when the custom command changes or the popover closes", async () => {
+    mockMay((body) => {
+      if (body.action === "profiles") return { kind: "profiles", view: profilesView() };
+      if ((body.request as MayWorkspaceRequest).kind === "acp") {
+        return { kind: "workspace", view: { kind: "acp", revision: "fresh", connected: [], detected: [] } };
+      }
+      return { kind: "acp_choice", choice: { code: "model_required", valid: ["offered"] } };
+    });
+    const mount = await openProfiles();
+    await vi.waitFor(() => expect(mount.getByText("ACP agents")).toBeEnabled());
+    fireEvent.click(mount.getByText("ACP agents"));
+    await vi.waitFor(() => expect(mount.getByText("Custom agent")).toBeEnabled());
+    fireEvent.click(mount.getByText("Custom agent"));
+    const input = (label: string, value: string) => fireEvent.input(mount.getByLabelText(label), { target: { value } });
+    input("Connection name", "my-agent");
+    input("Agent command", "private-command");
+    fireEvent.click(mount.getByText("Add argument"));
+    input("Argument 1", "two words");
+    fireEvent.click(mount.getByText("Connect agent"));
+    await vi.waitFor(() => expect(mount.getByText("offered")).toBeEnabled());
+    input("Agent command", "replacement");
+    expect(mount.queryByText("offered")).toBeNull();
+    fireEvent.click(mount.getByRole("button", { name: "May" }));
+    expect(mount.queryByDisplayValue("replacement")).toBeNull();
+    expect(mayCalls()).toHaveLength(3);
+  });
+
   it("coalesces reconnects during a skills read and refreshes the same profile", async () => {
     const [live, setLive] = createSignal(true);
     const first = pendingReply<Record<string, unknown>>();

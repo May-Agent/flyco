@@ -12,6 +12,7 @@
 
 mod checkpoint;
 mod client;
+mod connections;
 mod events;
 mod profiles;
 mod turns;
@@ -347,6 +348,7 @@ impl crate::harness::Harness for MayHarness {
                 daemon_session: session_id.clone(),
                 actions: MayActions {
                     client,
+                    mounted: connections::Mounted::new(&self.mount),
                     session: session_id,
                     models: gateway.provider.models(),
                     instance: uuid::Uuid::new_v4().to_string(),
@@ -383,6 +385,8 @@ pub struct MaySession {
 /// plane is holding open, not work the session must serialize with.
 #[derive(Debug, Clone)]
 pub struct MayActions {
+    /// Source identities only, not the mounted server credentials.
+    mounted: connections::Mounted,
     /// The session-local daemon client.
     client: MayClient,
     /// The daemon's own session id.
@@ -604,7 +608,9 @@ impl MayActions {
             MayAction::Profiles { profile } => {
                 profiles::view(&self.work(), profile.as_deref()).await?
             }
-            MayAction::Workspace { request } => workspace::perform(&self.work(), request).await?,
+            MayAction::Workspace { request } => {
+                workspace::perform(&self.work(), &self.mounted, request).await?
+            }
             MayAction::EditProfiles {
                 profile,
                 revision,
@@ -2522,7 +2528,8 @@ async fn provision_home(
         })?;
     }
 
-    let config = may_config_toml(&gateway.origin, &gateway.key, model)?;
+    let saved = connections::saved(home, agent).await?;
+    let config = may_config_toml(&gateway.origin, &gateway.key, model, &saved)?;
     write_agent_file(
         &home.join(".may/config.toml"),
         config.as_bytes(),
@@ -2550,7 +2557,12 @@ async fn provision_home(
 
 /// `~/.may/config.toml`, rendered typed — the gateway's loopback origin
 /// and local key are the whole "credential" May ever sees.
-fn may_config_toml(origin: &str, key: &str, model: &str) -> Result<String, MayError> {
+fn may_config_toml(
+    origin: &str,
+    key: &str,
+    model: &str,
+    saved: &connections::SavedConnections,
+) -> Result<String, MayError> {
     #[derive(Serialize)]
     struct Daemon {
         port: u16,
@@ -2576,6 +2588,8 @@ fn may_config_toml(origin: &str, key: &str, model: &str) -> Result<String, MayEr
     }
     #[derive(Serialize)]
     struct Config<'a> {
+        #[serde(flatten)]
+        saved: &'a connections::SavedConnections,
         daemon: Daemon,
         provider: BTreeMap<&'a str, Provider<'a>>,
         models: Models<'a>,
@@ -2584,6 +2598,7 @@ fn may_config_toml(origin: &str, key: &str, model: &str) -> Result<String, MayEr
 
     let qualified = format!("flyco::{model}");
     let config = Config {
+        saved,
         daemon: Daemon { port: 0 },
         provider: BTreeMap::from([(
             "flyco",

@@ -8,8 +8,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use flyco_core::may::{
-    MayAction, MayAnswer, MayAttachmentInput, MayDelivery, MayProfileChange, MayReply,
-    MaySecretScope, MayWorkSection, MayWorkspaceRequest as WorkspaceRequest, MayWorkspaceView,
+    MayAcpChoiceKind, MayAcpDraft, MayAction, MayAnswer, MayAttachmentInput, MayDelivery,
+    MayMcpStatus, MayProfileChange, MayReply, MaySecretScope, MayWorkSection,
+    MayWorkspaceRequest as WorkspaceRequest, MayWorkspaceView,
 };
 use flyco_core::{HarnessEvent, PermissionMode};
 use http_body_util::{BodyExt as _, StreamBody, combinators::UnsyncBoxBody};
@@ -126,6 +127,8 @@ struct MockMay {
     profiles: Mutex<Vec<serde_json::Value>>,
     memory: Mutex<String>,
     skills: Mutex<Vec<serde_json::Value>>,
+    servers: Mutex<Vec<serde_json::Value>>,
+    agents: Mutex<Vec<serde_json::Value>>,
     /// `GET /api/profiles/{id}/sessions` — the listings, per profile
     /// id: `{pinned, regular, archived}` — rows the folder routes and
     /// the session PATCH move.
@@ -192,6 +195,8 @@ impl MockMay {
             profiles: Mutex::new(Vec::new()),
             memory: Mutex::default(),
             skills: Mutex::default(),
+            servers: Mutex::default(),
+            agents: Mutex::default(),
             listings: Mutex::new(serde_json::json!({})),
             session_profiles: Mutex::new(std::collections::HashMap::new()),
             hold_writes: Mutex::new(false),
@@ -636,6 +641,44 @@ async fn route(
     let rest = segments.get(3).copied().unwrap_or("");
 
     let response = match (method.as_str(), path.as_str(), session_id, rest) {
+        ("GET", "/api/mcp", _, _) => {
+            json(serde_json::json!(*mock.servers.lock().expect("servers")))
+        }
+        ("POST", "/api/mcp/flyco/reconnect", _, _) => {
+            mock.servers.lock().expect("servers")[0]["status"] =
+                serde_json::json!({"state":"connected","tool_count":3});
+            json(serde_json::json!({"ok": true}))
+        }
+        ("GET", "/api/config", _, _) => json(serde_json::json!({
+            "acpAgents": *mock.agents.lock().expect("agents"),
+            "fullConfig": {"provider":"private-provider"}
+        })),
+        ("GET", "/api/acp-agents", _, _) => json(serde_json::json!({
+            "connected": *mock.agents.lock().expect("agents"),
+            "detected":[{"command":"agent","args":["acp"],"name":"Agent","version":"1","connectedAs":null}]
+        })),
+        ("POST", "/api/acp-agents", _, _) => {
+            let mut draft = json_body(&body);
+            if draft["model"].is_null() || draft["mode"].is_null() {
+                let (code, valid) = if draft["model"].is_null() {
+                    ("model_required", "small")
+                } else {
+                    ("mode_required", "review")
+                };
+                let mut choice =
+                    json(serde_json::json!({"code":code,"error":"private-error","valid":[valid]}));
+                *choice.status_mut() = StatusCode::UNPROCESSABLE_ENTITY;
+                choice
+            } else {
+                draft["description"] = "private-description".into();
+                mock.agents.lock().expect("agents").push(draft);
+                json(serde_json::json!({"ok":true}))
+            }
+        }
+        ("DELETE", "/api/acp-agents/reviewer", _, _) => {
+            mock.agents.lock().expect("agents").clear();
+            json(serde_json::json!({"ok":true}))
+        }
         ("GET", "/api/memory", _, _) => {
             json(serde_json::json!({"content": *mock.memory.lock().expect("memory lock")}))
         }
@@ -8470,6 +8513,238 @@ fn seed_profiles(mock: &MockMay) {
         .lock()
         .expect("session profiles lock")
         .insert("mock-session-1".to_owned(), "prof-1".to_owned());
+}
+
+#[tokio::test]
+async fn may_workspace_mcp_reconnect_checks_exact_mount_and_redacts_the_source() {
+    let dir = ScratchDir::new();
+    let (mock, mut started, _listener) = started(&dir).await;
+    await_started(&mut started.outputs).await;
+    let actions = started.session.may_actions().expect("May handle");
+    let source = serde_json::json!({
+        "kind":"process","command":std::env::current_exe().expect("exe"),
+        "args":["mcp","--socket",dir.path().join("broker.sock")]
+    });
+    *mock.servers.lock().expect("servers") = vec![
+        serde_json::json!({"name":"flyco","source":source,"status":{"state":"error","message":"private-error"}}),
+        serde_json::json!({"name":"extra","source":{"kind":"url","url":"https://example.org/private"},"status":{"state":"disconnected"}}),
+    ];
+    let result = workspace_request(&actions, WorkspaceRequest::Mcp)
+        .await
+        .expect("read");
+    let encoded = serde_json::to_string(&result).expect("encode");
+    for excluded in ["private", "broker.sock", "extra"] {
+        assert!(!encoded.contains(excluded));
+    }
+    let MayReply::Workspace {
+        view: MayWorkspaceView::Mcp { revision, servers },
+    } = result
+    else {
+        panic!("MCP view")
+    };
+    assert_eq!(servers[0].status, MayMcpStatus::Error);
+    let reconnect = |name: &str| WorkspaceRequest::ReconnectMcp {
+        name: name.to_owned(),
+        revision: revision.clone(),
+    };
+    assert!(
+        workspace_request(&actions, reconnect("extra"))
+            .await
+            .is_err()
+    );
+    mock.servers.lock().expect("servers")[0]["source"]["args"] = serde_json::json!(["other"]);
+    assert!(
+        workspace_request(&actions, reconnect("flyco"))
+            .await
+            .is_err()
+    );
+    let MayReply::Workspace {
+        view: MayWorkspaceView::Mcp {
+            revision: changed,
+            servers,
+        },
+    } = workspace_request(&actions, WorkspaceRequest::Mcp)
+        .await
+        .expect("changed listing")
+    else {
+        panic!("MCP view")
+    };
+    assert_eq!(servers[0].status, MayMcpStatus::Unavailable);
+    assert!(
+        workspace_request(
+            &actions,
+            WorkspaceRequest::ReconnectMcp {
+                name: "flyco".to_owned(),
+                revision: changed
+            }
+        )
+        .await
+        .is_err()
+    );
+    mock.servers.lock().expect("servers")[0]["source"] = source;
+    let reply = workspace_request(&actions, reconnect("flyco"))
+        .await
+        .expect("reconnect");
+    assert!(
+        matches!(reply, MayReply::Workspace { view: MayWorkspaceView::Mcp { servers, .. } } if servers[0].status == MayMcpStatus::Connected { tool_count: 3 })
+    );
+    let calls = mock.requests_to("POST", "/api/mcp");
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].path, "/api/mcp/flyco/reconnect");
+}
+
+async fn choose_acp_options(actions: &MayActions, revision: &str) -> MayAcpDraft {
+    let mut draft = MayAcpDraft {
+        name: "reviewer".to_owned(),
+        command: "agent".to_owned(),
+        args: vec!["acp".to_owned(), "private argument".to_owned()],
+        model: None,
+        mode: None,
+    };
+    let connect = |draft: &MayAcpDraft| WorkspaceRequest::ConnectAcp {
+        revision: revision.to_owned(),
+        draft: Box::new(draft.clone()),
+    };
+    for kind in [
+        MayAcpChoiceKind::ModelRequired,
+        MayAcpChoiceKind::ModeRequired,
+    ] {
+        let reply = workspace_request(actions, connect(&draft))
+            .await
+            .expect("choice");
+        assert!(
+            !serde_json::to_string(&reply)
+                .expect("encode")
+                .contains("private")
+        );
+        let MayReply::AcpChoice { choice } = reply else {
+            panic!("choice")
+        };
+        assert_eq!(choice.code, kind);
+        match kind {
+            MayAcpChoiceKind::ModelRequired => draft.model = choice.valid.first().cloned(),
+            MayAcpChoiceKind::ModeRequired => draft.mode = choice.valid.first().cloned(),
+        }
+    }
+    draft
+}
+
+#[tokio::test]
+async fn may_workspace_acp_choices_are_private_and_disconnect_is_revision_bound() {
+    let dir = ScratchDir::new();
+    let (mock, mut started, _listener) = started(&dir).await;
+    await_started(&mut started.outputs).await;
+    let actions = started.session.may_actions().expect("May handle");
+    let MayReply::Workspace {
+        view: MayWorkspaceView::Acp {
+            revision, detected, ..
+        },
+    } = workspace_request(&actions, WorkspaceRequest::Acp)
+        .await
+        .expect("discovery")
+    else {
+        panic!("ACP view")
+    };
+    assert_eq!(detected[0].command, "agent");
+    let draft = choose_acp_options(&actions, &revision).await;
+    let reply = workspace_request(
+        &actions,
+        WorkspaceRequest::ConnectAcp {
+            revision: revision.clone(),
+            draft: Box::new(draft.clone()),
+        },
+    )
+    .await
+    .expect("connect");
+    assert!(
+        !serde_json::to_string(&reply)
+            .expect("encode")
+            .contains("private")
+    );
+    let MayReply::Workspace {
+        view:
+            MayWorkspaceView::Acp {
+                revision: next,
+                connected,
+                ..
+            },
+    } = reply
+    else {
+        panic!("connected")
+    };
+    assert_eq!(connected[0].name, "reviewer");
+    let posts = mock.requests_to("POST", "/api/acp-agents");
+    assert_eq!(posts.len(), 3);
+    assert_eq!(
+        json_body(&posts[2].body),
+        serde_json::json!({"name":"reviewer","command":"agent","args":["acp","private argument"],"model":"small","mode":"review"})
+    );
+    let disconnect = |rev: &str| WorkspaceRequest::DisconnectAcp {
+        revision: rev.to_owned(),
+        name: "reviewer".to_owned(),
+    };
+    assert!(
+        workspace_request(&actions, disconnect(&revision))
+            .await
+            .is_err()
+    );
+    assert!(matches!(
+        workspace_request(
+            &actions,
+            WorkspaceRequest::ConnectAcp {
+                revision: next.clone(),
+                draft: Box::new(draft)
+            }
+        )
+        .await
+        .expect("duplicate"),
+        MayReply::Refused { .. }
+    ));
+    let reply = workspace_request(&actions, disconnect(&next))
+        .await
+        .expect("disconnect");
+    assert!(
+        matches!(reply, MayReply::Workspace { view: MayWorkspaceView::Acp { connected, .. } } if connected.is_empty())
+    );
+    assert_eq!(
+        mock.requests_to("DELETE", "/api/acp-agents/reviewer").len(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn may_workspace_acp_config_refuses_symlinks_on_restart() {
+    let dir = ScratchDir::new();
+    let home = dir.path();
+    let other = home.join("outside.toml");
+    std::fs::write(&other, "").expect("valid empty TOML");
+    std::fs::create_dir_all(home.join(".may")).expect("home");
+    std::os::unix::fs::symlink(&other, home.join(".may/config.toml")).expect("link");
+    assert!(connections::saved(home, None).await.is_err());
+}
+
+#[tokio::test]
+async fn may_workspace_acp_restart_preserves_connections_but_not_grants_or_provider() {
+    let dir = ScratchDir::new();
+    let home = dir.path();
+    let path = home.join(".may/config.toml");
+    std::fs::create_dir_all(home.join(".may")).expect("home");
+    let previous = serde_json::json!({
+        "provider":{"unmanaged":{"api_key":"old-key"}},
+        "acp_agents":{"reviewer":{"command":"agent","args":["a b"],"model":"small","mode":"review",
+            "description":"Review patches", "env":{"TOKEN":"private"}, "grants":["/secret"]}},
+    });
+    std::fs::write(&path, toml::to_string(&previous).expect("config")).expect("write");
+    let (_mock, mut started, _listener) = started(&dir).await;
+    await_started(&mut started.outputs).await;
+    let config: toml::Value =
+        toml::from_str(&std::fs::read_to_string(path).expect("config")).expect("toml");
+    let saved = &config["acp_agents"]["reviewer"];
+    assert_eq!(saved["args"][0].as_str(), Some("a b"));
+    assert_eq!(saved["mode"].as_str(), Some("review"));
+    assert!(saved.get("grants").is_none() && saved.get("env").is_none());
+    assert!(config["provider"].get("unmanaged").is_none());
+    assert!(config["provider"].get("flyco").is_some());
 }
 
 async fn workspace_request(

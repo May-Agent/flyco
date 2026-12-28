@@ -233,6 +233,7 @@ which = { version = "8", default-features = false, features = ["real-sys"] }
 
 [dependencies]
 flyco-core.workspace = true
+shlex = { version = "2.0.1", default-features = false }
 # Job/stage output deltas cross the May action wire base64-encoded.
 base64.workspace = true
 serde.workspace = true

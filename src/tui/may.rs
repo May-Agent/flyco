@@ -114,6 +114,7 @@ pub fn reply_lines(reply: &MayReply) -> Vec<String> {
     match reply {
         MayReply::Btw { answer } => answer.lines().map(str::to_owned).collect(),
         MayReply::Workspace { .. } => vec!["Private workspace".to_owned()],
+        MayReply::AcpChoice { .. } => vec!["ACP choice required".to_owned()],
         MayReply::Profiles { view } => vec![format!(
             "{} profiles — {} selected",
             view.profiles.len(),

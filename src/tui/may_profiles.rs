@@ -23,7 +23,9 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 
 use crate::tui::input::Composer;
+use crate::tui::may_connections::Launch;
 use crate::tui::may_workspace::Workspace;
+use crate::tui::mcp_registry::{Registry, RegistryAction, RegistryReply};
 use crate::tui::render::centered_rect;
 
 /// One navigable row — a profile, one of its folders, or the live
@@ -100,7 +102,7 @@ struct Confirm {
 
 /// What one key produced — the app dispatches the reads and writes.
 #[derive(Debug)]
-pub enum ProfilesOutcome {
+pub(super) enum ProfilesOutcome {
     /// Handled inside the overlay.
     None,
     /// Esc asked for the transcript.
@@ -111,6 +113,8 @@ pub enum ProfilesOutcome {
     Edit(Box<MayProfileChange>),
     /// An explicit workspace read or edit.
     Workspace(MayWorkspaceRequest),
+    /// The user's account registry is never sent over the May wire.
+    Registry(Box<RegistryAction>),
 }
 
 /// Where the overlay is on a refresh — an in-flight read queues at most
@@ -137,6 +141,8 @@ pub struct MayProfilesOverlay {
     /// The last loaded view — `None` until the first reply lands.
     view: Option<MayProfileView>,
     workspace: Option<Workspace>,
+    registry: Option<Registry>,
+    launch: Option<Launch>,
     /// Cursor over `rows`.
     cursor: usize,
     /// Row cache — rebuilt from the view.
@@ -172,6 +178,8 @@ impl MayProfilesOverlay {
             loading: true,
             view: None,
             workspace: None,
+            registry: None,
+            launch: None,
             cursor: 0,
             rows: Vec::new(),
             scroll: 0,
@@ -185,12 +193,19 @@ impl MayProfilesOverlay {
         }
     }
 
+    /// Direct `/mcp` or `/connect` entry. Keep the first request for retries.
+    pub fn open_tool(&mut self, request: MayWorkspaceRequest, args: &str) {
+        self.launch = Some(Launch::new(request, args));
+    }
+
     /// Paste — into the open editor only, never mid-flight.
     pub fn paste(&mut self, text: &str) {
         if self.loading {
             return;
         }
-        if let Some(workspace) = &mut self.workspace {
+        if let Some(registry) = &mut self.registry {
+            registry.paste(text);
+        } else if let Some(workspace) = &mut self.workspace {
             workspace.paste(text);
         } else if let Some(edit) = &mut self.editor {
             edit.composer.insert_str(text);
@@ -200,6 +215,9 @@ impl MayProfilesOverlay {
     /// An event-driven refresh — coalesced while a request is in
     /// flight, blocked after a failure until the user asks.
     pub fn wants_refresh(&mut self) -> bool {
+        if self.registry.is_some() {
+            return false;
+        }
         if matches!(self.refresh, Refresh::Blocked) {
             return false;
         }
@@ -212,12 +230,20 @@ impl MayProfilesOverlay {
                 Some("Workspace changed. Ctrl+R reloads and discards this draft.".to_owned());
             return false;
         }
+        if let Some(tool) = &mut self.workspace {
+            tool.disarm();
+        }
         true
     }
 
     /// A refresh targets the open tool, not its parent picker.
     #[must_use]
     pub fn refresh_action(&self) -> MayAction {
+        if let Some(launch) = &self.launch {
+            return MayAction::Workspace {
+                request: launch.request.clone(),
+            };
+        }
         self.workspace.as_ref().map_or_else(
             || MayAction::Profiles {
                 profile: self.view().map(|view| view.selected.clone()),
@@ -257,8 +283,22 @@ impl MayProfilesOverlay {
     pub fn apply(&mut self, reply: &MayReply) {
         self.loading = false;
         match reply {
+            MayReply::AcpChoice { choice } => {
+                if let Some(tool) = &mut self.workspace {
+                    tool.choose(choice.clone());
+                }
+                self.refresh = Refresh::Blocked;
+                self.notice = None;
+            }
             MayReply::Workspace { view } => {
-                self.workspace = Some(Workspace::new(view));
+                let mut tool = Workspace::new(view);
+                if let Some(launch) = self.launch.take() {
+                    tool.prefill(launch);
+                }
+                if tool.dirty() {
+                    self.refresh = Refresh::Now;
+                }
+                self.workspace = Some(tool);
                 self.notice = None;
                 self.failed = None;
                 if self.refresh == Refresh::Blocked {
@@ -300,12 +340,28 @@ impl MayProfilesOverlay {
                 };
             }
             MayReply::Refused { message } => {
+                if self.launch.is_some() {
+                    self.fail(message, None);
+                    return;
+                }
                 // A refusal blocks auto-refresh until the user asks —
                 // the stale view stays exactly as read.
                 self.notice = Some(message.clone());
                 self.refresh = Refresh::Blocked;
             }
             _ => {}
+        }
+    }
+
+    pub(super) fn apply_registry(&mut self, result: crate::Outcome<RegistryReply>) {
+        self.loading = false;
+        self.refresh = Refresh::Now;
+        match result {
+            Ok(reply) => self
+                .registry
+                .get_or_insert_with(Registry::default)
+                .apply(reply),
+            Err(error) => self.notice = Some(error.text),
         }
     }
 
@@ -612,6 +668,8 @@ fn action_key(
     }
     match key.code {
         KeyCode::Char('h') => ProfilesOutcome::Workspace(MayWorkspaceRequest::HomeMemory),
+        KeyCode::Char('c') => ProfilesOutcome::Workspace(MayWorkspaceRequest::Acp),
+        KeyCode::Char('t') => ProfilesOutcome::Workspace(MayWorkspaceRequest::Mcp),
         KeyCode::Char('s') => ProfilesOutcome::Workspace(MayWorkspaceRequest::Skills {
             profile: view.selected.clone(),
         }),
@@ -688,6 +746,9 @@ fn failed_key(overlay: &mut MayProfilesOverlay, key: KeyEvent) -> ProfilesOutcom
             } else {
                 overlay.failed = None;
                 overlay.refresh = Refresh::Now;
+                if let Some(launch) = &overlay.launch {
+                    return ProfilesOutcome::Workspace(launch.request.clone());
+                }
                 ProfilesOutcome::Load(overlay.view.as_ref().map(|view| view.selected.clone()))
             }
         }
@@ -783,7 +844,7 @@ fn confirm_key(overlay: &mut MayProfilesOverlay, key: KeyEvent) -> ProfilesOutco
 }
 
 /// One key → an outcome for the app to dispatch.
-pub fn key(overlay: &mut MayProfilesOverlay, key: KeyEvent) -> ProfilesOutcome {
+pub(super) fn key(overlay: &mut MayProfilesOverlay, key: KeyEvent) -> ProfilesOutcome {
     // The notice clears on the next key — the key still acts.
     overlay.notice = None;
 
@@ -800,10 +861,22 @@ pub fn key(overlay: &mut MayProfilesOverlay, key: KeyEvent) -> ProfilesOutcome {
     if overlay.failed.is_some() {
         return failed_key(overlay, key);
     }
+    if let Some(registry) = &mut overlay.registry {
+        return match registry.key(key) {
+            ProfilesOutcome::Close => {
+                overlay.registry = None;
+                ProfilesOutcome::Workspace(MayWorkspaceRequest::Mcp)
+            }
+            action => action,
+        };
+    }
     if let Some(workspace) = &mut overlay.workspace {
         return match workspace.key(key) {
             ProfilesOutcome::Close => {
                 overlay.workspace = None;
+                if overlay.view().is_none() {
+                    return ProfilesOutcome::Close;
+                }
                 ProfilesOutcome::Load(overlay.view().map(|v| v.selected.clone()))
             }
             action => action,
@@ -865,6 +938,15 @@ pub fn key(overlay: &mut MayProfilesOverlay, key: KeyEvent) -> ProfilesOutcome {
 pub fn draw(frame: &mut Frame, root: Rect, overlay: &MayProfilesOverlay, spinner: &str) {
     let area = centered_rect(84, 72, root);
     frame.render_widget(Clear, area);
+    if let Some(registry) = &overlay.registry {
+        registry.draw(
+            frame,
+            area,
+            overlay.notice.as_deref(),
+            overlay.loading.then_some(spinner),
+        );
+        return;
+    }
     if let Some(workspace) = &overlay.workspace {
         workspace.draw(
             frame,
@@ -1016,7 +1098,7 @@ fn footer_hint(overlay: &MayProfilesOverlay) -> Vec<&'static str> {
                 vec!["Enter view  n new profile  R refresh"]
             }
             _ => vec![
-                "h home memory  s skills",
+                "h home memory  s skills  t MCP  c ACP",
                 "n new  f folder  r name  i icon  l location",
                 "[/] order  d delete  R refresh  Esc close",
             ],
@@ -1040,7 +1122,10 @@ fn cursor_scroll(overlay: &MayProfilesOverlay, height: u16) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use flyco_core::may::{MayFolder, MayProfileSession, MaySkill, MayWorkspaceView};
+    use flyco_core::may::{
+        MayAcpAgent, MayAcpChoice, MayAcpChoiceKind, MayFolder, MayMcpServer, MayMcpStatus,
+        MayProfileSession, MaySkill, MayWorkspaceView,
+    };
     use ratatui::{Terminal, backend::TestBackend};
 
     fn id() -> SessionId {
@@ -1095,6 +1180,127 @@ mod tests {
 
     fn press(overlay: &mut MayProfilesOverlay, code: KeyCode) -> ProfilesOutcome {
         key(overlay, KeyEvent::new(code, KeyModifiers::NONE))
+    }
+
+    #[test]
+    fn acp_trial_holds_quoted_arguments_and_prior_choices_without_history() {
+        let mut overlay = MayProfilesOverlay::new(id(), 1);
+        overlay.open_tool(MayWorkspaceRequest::Acp, "agent 'private argument' ''");
+        assert!(!format!("{overlay:?}").contains("private argument"));
+        assert!(!overlay.wants_refresh());
+        overlay.apply(&MayReply::Workspace {
+            view: MayWorkspaceView::Acp {
+                revision: "original".to_owned(),
+                connected: vec![],
+                detected: vec![],
+            },
+        });
+        assert!(!overlay.take_queued_refresh());
+        assert!(!overlay.wants_refresh());
+        let submit = |overlay: &mut MayProfilesOverlay| {
+            let ProfilesOutcome::Workspace(MayWorkspaceRequest::ConnectAcp { revision, draft }) =
+                press(overlay, KeyCode::Enter)
+            else {
+                panic!("connect")
+            };
+            assert_eq!(revision, "original");
+            assert_eq!(draft.name, "agent");
+            assert_eq!(draft.args, ["private argument", ""]);
+            draft
+        };
+        assert_eq!(submit(&mut overlay).model, None);
+        overlay.apply(&MayReply::AcpChoice {
+            choice: MayAcpChoice {
+                code: MayAcpChoiceKind::ModelRequired,
+                valid: vec!["small".to_owned(), "large".to_owned()],
+            },
+        });
+        press(&mut overlay, KeyCode::Down);
+        assert_eq!(submit(&mut overlay).model.as_deref(), Some("large"));
+        overlay.apply(&MayReply::AcpChoice {
+            choice: MayAcpChoice {
+                code: MayAcpChoiceKind::ModeRequired,
+                valid: vec!["review".to_owned()],
+            },
+        });
+        let draft = submit(&mut overlay);
+        assert_eq!(draft.mode.as_deref(), Some("review"));
+        assert_eq!(draft.model.as_deref(), Some("large"));
+        let listing = MayReply::Workspace {
+            view: MayWorkspaceView::Acp {
+                revision: "next".to_owned(),
+                connected: vec![MayAcpAgent {
+                    name: "agent".to_owned(),
+                    model: draft.model,
+                    mode: draft.mode,
+                }],
+                detected: vec![],
+            },
+        };
+        overlay.apply(&listing);
+        press(&mut overlay, KeyCode::Char('d'));
+        overlay.apply(&listing);
+        assert!(matches!(
+            press(&mut overlay, KeyCode::Char('y')),
+            ProfilesOutcome::None
+        ));
+        press(&mut overlay, KeyCode::Char('d'));
+        assert!(
+            matches!(press(&mut overlay, KeyCode::Char('y')), ProfilesOutcome::Workspace(MayWorkspaceRequest::DisconnectAcp { name, revision }) if name=="agent" && revision=="next")
+        );
+    }
+
+    #[test]
+    fn mcp_reconnect_only_targets_a_loaded_mount_and_the_registry_is_separate() {
+        let mut overlay = MayProfilesOverlay::new(id(), 1);
+        overlay.open_tool(MayWorkspaceRequest::Mcp, "");
+        overlay.apply(&MayReply::refused("unreachable"));
+        assert!(matches!(
+            press(&mut overlay, KeyCode::Char('R')),
+            ProfilesOutcome::Workspace(MayWorkspaceRequest::Mcp)
+        ));
+        overlay.apply(&MayReply::Workspace {
+            view: MayWorkspaceView::Mcp {
+                revision: "mount".to_owned(),
+                servers: vec![
+                    MayMcpServer {
+                        name: "changed".to_owned(),
+                        status: MayMcpStatus::Unavailable,
+                    },
+                    MayMcpServer {
+                        name: "flyco".to_owned(),
+                        status: MayMcpStatus::Error,
+                    },
+                ],
+            },
+        });
+        assert!(matches!(
+            press(&mut overlay, KeyCode::Char('r')),
+            ProfilesOutcome::None
+        ));
+        press(&mut overlay, KeyCode::Down);
+        assert!(
+            matches!(press(&mut overlay, KeyCode::Char('r')), ProfilesOutcome::Workspace(MayWorkspaceRequest::ReconnectMcp { name,revision }) if name=="flyco" && revision=="mount")
+        );
+        assert!(
+            matches!(press(&mut overlay, KeyCode::Char('g')), ProfilesOutcome::Registry(request) if matches!(*request, RegistryAction::List))
+        );
+        overlay.apply_registry(Ok(RegistryReply::Rows(vec![])));
+        assert!(!overlay.wants_refresh());
+        press(&mut overlay, KeyCode::Char('a'));
+        overlay.paste("local");
+        press(&mut overlay, KeyCode::Tab);
+        overlay.paste("launch 'two words'");
+        let ProfilesOutcome::Registry(request) = press(&mut overlay, KeyCode::Enter) else {
+            panic!("account request")
+        };
+        let RegistryAction::Create(body) = *request else {
+            panic!("create")
+        };
+        assert_eq!(body.name, "local");
+        assert!(
+            matches!(body.config, flyco_core::McpServerConfig::Stdio { command,args,.. } if command=="launch" && args==["two words"])
+        );
     }
 
     #[test]

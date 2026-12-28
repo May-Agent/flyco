@@ -1,10 +1,13 @@
 import { For, Show, createSignal } from "solid-js";
-import type { MayWorkspaceRequest, MayWorkspaceView } from "../api/client";
+import type { MayAcpChoice, MayWorkspaceRequest, MayWorkspaceView } from "../api/client";
+import { AcpAgents, McpServers } from "./MayConnections";
 import actions from "./MayActions.module.css";
 import styles from "./MayProfiles.module.css";
 
 interface Props {
   tool: MayWorkspaceView;
+  choice: MayAcpChoice | undefined;
+  clearChoice: () => void;
   pending: boolean;
   notice: string | undefined;
   dirty: boolean;
@@ -40,7 +43,12 @@ export default function MayWorkspace(props: Props) {
       <Show when={props.notice}>
         <div role="alert" class={styles.notice}>{props.notice}</div>
       </Show>
-      {tool.kind === "home_memory" ? (
+      {tool.kind === "mcp" ? (
+        <McpServers view={tool} pending={props.pending} onRequest={props.onRequest} />
+      ) : tool.kind === "acp" ? (
+        <AcpAgents view={tool} pending={props.pending} onRequest={props.onRequest}
+          choice={props.choice} clearChoice={props.clearChoice} onDirty={props.onDirty} />
+      ) : tool.kind === "home_memory" ? (
         <>
           <label class={styles.view}>
             Home memory (all profiles)

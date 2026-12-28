@@ -2547,8 +2547,8 @@ export interface paths {
          *
          *     Cost per call: 1 D1 read (a two-column row, not the session's whole
          *     detail), then 1 Durable Object call held open until the daemon
-         *     answers or the room's May deadline (~70 s, covering the model
-         *     generation May bounds at 60 s) passes; the object queues one command
+         *     answers or the room's May deadline (110 s for ACP connection trials,
+         *     70 s otherwise) passes; the object queues one command
          *     or private marker. Replies stay in memory. No KV, no R2, no outbound
          *     subrequests.
          */
@@ -5845,6 +5845,40 @@ export interface components {
             /** @description The GitHub repository, `owner/name`. */
             repo: string;
         };
+        /** @description An ACP connection already configured in the May home. */
+        MayAcpAgent: {
+            /** @description Mode id selected for this agent. */
+            mode?: string | null;
+            /** @description Model id selected for this agent. */
+            model?: string | null;
+            /** @description Subagent type. */
+            name: string;
+        };
+        /** @description A typed projection of May's 422 response. */
+        MayAcpChoice: {
+            /** @description Which selector to show. */
+            code: components["schemas"]["MayAcpChoiceKind"];
+            /** @description The ids the agent accepts. */
+            valid: string[];
+        };
+        /**
+         * @description The field the ACP trial still requires.
+         * @enum {string}
+         */
+        MayAcpChoiceKind: "model_required" | "mode_required";
+        /** @description One explicit ACP trial. Arguments are separate values, never a shell line. */
+        MayAcpDraft: {
+            /** @description Ordered arguments. */
+            args: string[];
+            /** @description Program on the session machine. */
+            command: string;
+            /** @description Agent-advertised mode id. */
+            mode?: string | null;
+            /** @description Agent-advertised model id. */
+            model?: string | null;
+            /** @description Subagent type to create. */
+            name: string;
+        };
         /** @description One action a user runs on a May session, outside the conversation. */
         MayAction: {
             /** @enum {string} */
@@ -6141,6 +6175,19 @@ export interface components {
          * @enum {string}
          */
         MayDelivery: "start" | "steer" | "queue";
+        /** @description A known installed agent that answered May's initialization probe. */
+        MayDetectedAgent: {
+            /** @description Catalog arguments for ACP mode. */
+            args: string[];
+            /** @description Program from May's known-agent catalog. */
+            command: string;
+            /** @description Existing subagent type for this candidate, if any. */
+            connectedAs?: string | null;
+            /** @description Reported display name. */
+            name: string;
+            /** @description Reported version. */
+            version: string;
+        };
         /**
          * @description A session's execution mode — May's own `ExecutionMode`, serialized the
          *     same way (`{"mode": "fusion", "sidekickModel": "…"}`).
@@ -6295,6 +6342,32 @@ export interface components {
              * @description The job's process id inside the session's environment.
              */
             pid: number;
+        };
+        /** @description A server provisioned into this session. */
+        MayMcpServer: {
+            /** @description Registry key. */
+            name: string;
+            /** @description May's observed state, or a managed mount mismatch. */
+            status: components["schemas"]["MayMcpStatus"];
+        };
+        /** @description The raw connection error may contain credentials and is never forwarded. */
+        MayMcpStatus: {
+            /** @enum {string} */
+            state: "disconnected";
+        } | {
+            /** @enum {string} */
+            state: "connecting";
+        } | {
+            /** @enum {string} */
+            state: "connected";
+            /** @description Tool count advertised by May. */
+            tool_count: number;
+        } | {
+            /** @enum {string} */
+            state: "error";
+        } | {
+            /** @enum {string} */
+            state: "unavailable";
         };
         /** @description The cache misses of one cause inside a session. */
         MayMissCause: {
@@ -6904,6 +6977,11 @@ export interface components {
             /** @description The requested scope only. */
             view: components["schemas"]["MayWorkspaceView"];
         } | {
+            /** @description Only the choice type and ids, never an upstream error. */
+            choice: components["schemas"]["MayAcpChoice"];
+            /** @enum {string} */
+            kind: "acp_choice";
+        } | {
             /** @enum {string} */
             kind: "answered";
         } | {
@@ -7175,6 +7253,33 @@ export interface components {
          */
         MayWorkspaceRequest: {
             /** @enum {string} */
+            kind: "mcp";
+        } | {
+            /** @enum {string} */
+            kind: "reconnect_mcp";
+            /** @description Mounted server name. */
+            name: string;
+            /** @description Revision of the loaded mount listing. */
+            revision: string;
+        } | {
+            /** @enum {string} */
+            kind: "acp";
+        } | {
+            /** @description Private trial parameters. */
+            draft: components["schemas"]["MayAcpDraft"];
+            /** @enum {string} */
+            kind: "connect_acp";
+            /** @description Revision of the connected agents. */
+            revision: string;
+        } | {
+            /** @enum {string} */
+            kind: "disconnect_acp";
+            /** @description Subagent type to remove. */
+            name: string;
+            /** @description Revision of the connected agents. */
+            revision: string;
+        } | {
+            /** @enum {string} */
             kind: "home_memory";
         } | {
             /** @description Complete replacement text. */
@@ -7209,6 +7314,22 @@ export interface components {
         };
         /** @description One requested workspace view, never included in ordinary profile reads. */
         MayWorkspaceView: {
+            /** @enum {string} */
+            kind: "mcp";
+            /** @description Bound to the current open and server sources. */
+            revision: string;
+            /** @description No process arguments, URLs or environment. */
+            servers: components["schemas"]["MayMcpServer"][];
+        } | {
+            /** @description Saved subagent types. */
+            connected: components["schemas"]["MayAcpAgent"][];
+            /** @description Known commands detected by May. */
+            detected: components["schemas"]["MayDetectedAgent"][];
+            /** @enum {string} */
+            kind: "acp";
+            /** @description Bound to the current open and saved definitions. */
+            revision: string;
+        } | {
             /** @description The full index, with line breaks. */
             content: string;
             /** @enum {string} */
@@ -14330,6 +14451,11 @@ export interface operations {
                         kind: "workspace";
                         /** @description The requested scope only. */
                         view: components["schemas"]["MayWorkspaceView"];
+                    } | {
+                        /** @description Only the choice type and ids, never an upstream error. */
+                        choice: components["schemas"]["MayAcpChoice"];
+                        /** @enum {string} */
+                        kind: "acp_choice";
                     } | {
                         /** @enum {string} */
                         kind: "answered";

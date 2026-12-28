@@ -8270,7 +8270,7 @@
     "/v1/sessions/{id}/may": {
       "post": {
         "summary": "Runs one typed May side action on the session.",
-        "description": "Runs one typed May side action on the session.\n\nThe verbs of May's own daemon — a side question (`btw`), the\nremaining-work report (`progress`), the catch-up card (`recap`), the\nprovider usage report (`usage`), the context window's spend, a\ncontext dump and a compaction — carried typed end to end rather than\nproxied as raw JSON. The reply is addressed to this request alone: it\nnever enters the transcript, the event stream or any history — the\nsame addressed-request shape as the checkout's `workdir` route — and\n`NoStore` keeps a bearer-authenticated answer out of any cache.\n\nCost per call: 1 D1 read (a two-column row, not the session's whole\ndetail), then 1 Durable Object call held open until the daemon\nanswers or the room's May deadline (~70 s, covering the model\ngeneration May bounds at 60 s) passes; the object queues one command\nor private marker. Replies stay in memory. No KV, no R2, no outbound\nsubrequests.",
+        "description": "Runs one typed May side action on the session.\n\nThe verbs of May's own daemon — a side question (`btw`), the\nremaining-work report (`progress`), the catch-up card (`recap`), the\nprovider usage report (`usage`), the context window's spend, a\ncontext dump and a compaction — carried typed end to end rather than\nproxied as raw JSON. The reply is addressed to this request alone: it\nnever enters the transcript, the event stream or any history — the\nsame addressed-request shape as the checkout's `workdir` route — and\n`NoStore` keeps a bearer-authenticated answer out of any cache.\n\nCost per call: 1 D1 read (a two-column row, not the session's whole\ndetail), then 1 Durable Object call held open until the daemon\nanswers or the room's May deadline (110 s for ACP connection trials,\n70 s otherwise) passes; the object queues one command\nor private marker. Replies stay in memory. No KV, no R2, no outbound\nsubrequests.",
         "operationId": "flyco_api::app::may_action",
         "parameters": [
           {
@@ -9483,6 +9483,26 @@
                         "view": {
                           "$ref": "#/components/schemas/MayWorkspaceView",
                           "description": "The requested scope only."
+                        }
+                      }
+                    },
+                    {
+                      "type": "object",
+                      "description": "The submitted connection needs an explicit choice before retrying.",
+                      "required": [
+                        "choice",
+                        "kind"
+                      ],
+                      "properties": {
+                        "choice": {
+                          "$ref": "#/components/schemas/MayAcpChoice",
+                          "description": "Only the choice type and ids, never an upstream error."
+                        },
+                        "kind": {
+                          "type": "string",
+                          "enum": [
+                            "acp_choice"
+                          ]
                         }
                       }
                     },
@@ -15783,6 +15803,103 @@
           }
         }
       },
+      "MayAcpAgent": {
+        "type": "object",
+        "description": "An ACP connection already configured in the May home.",
+        "required": [
+          "name"
+        ],
+        "properties": {
+          "mode": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Mode id selected for this agent."
+          },
+          "model": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Model id selected for this agent."
+          },
+          "name": {
+            "type": "string",
+            "description": "Subagent type."
+          }
+        }
+      },
+      "MayAcpChoice": {
+        "type": "object",
+        "description": "A typed projection of May's 422 response.",
+        "required": [
+          "code",
+          "valid"
+        ],
+        "properties": {
+          "code": {
+            "$ref": "#/components/schemas/MayAcpChoiceKind",
+            "description": "Which selector to show."
+          },
+          "valid": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The ids the agent accepts."
+          }
+        }
+      },
+      "MayAcpChoiceKind": {
+        "type": "string",
+        "description": "The field the ACP trial still requires.",
+        "enum": [
+          "model_required",
+          "mode_required"
+        ]
+      },
+      "MayAcpDraft": {
+        "type": "object",
+        "description": "One explicit ACP trial. Arguments are separate values, never a shell line.",
+        "required": [
+          "name",
+          "command",
+          "args"
+        ],
+        "properties": {
+          "args": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Ordered arguments."
+          },
+          "command": {
+            "type": "string",
+            "description": "Program on the session machine."
+          },
+          "mode": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Agent-advertised mode id."
+          },
+          "model": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Agent-advertised model id."
+          },
+          "name": {
+            "type": "string",
+            "description": "Subagent type to create."
+          }
+        },
+        "additionalProperties": false
+      },
       "MayAction": {
         "oneOf": [
           {
@@ -16739,6 +16856,44 @@
           "queue"
         ]
       },
+      "MayDetectedAgent": {
+        "type": "object",
+        "description": "A known installed agent that answered May's initialization probe.",
+        "required": [
+          "name",
+          "version",
+          "command",
+          "args"
+        ],
+        "properties": {
+          "args": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Catalog arguments for ACP mode."
+          },
+          "command": {
+            "type": "string",
+            "description": "Program from May's known-agent catalog."
+          },
+          "connectedAs": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Existing subagent type for this candidate, if any."
+          },
+          "name": {
+            "type": "string",
+            "description": "Reported display name."
+          },
+          "version": {
+            "type": "string",
+            "description": "Reported version."
+          }
+        }
+      },
       "MayExecution": {
         "oneOf": [
           {
@@ -17123,6 +17278,110 @@
           }
         },
         "additionalProperties": false
+      },
+      "MayMcpServer": {
+        "type": "object",
+        "description": "A server provisioned into this session.",
+        "required": [
+          "name",
+          "status"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "Registry key."
+          },
+          "status": {
+            "$ref": "#/components/schemas/MayMcpStatus",
+            "description": "May's observed state, or a managed mount mismatch."
+          }
+        }
+      },
+      "MayMcpStatus": {
+        "oneOf": [
+          {
+            "type": "object",
+            "description": "Not connected.",
+            "required": [
+              "state"
+            ],
+            "properties": {
+              "state": {
+                "type": "string",
+                "enum": [
+                  "disconnected"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "May is establishing a connection.",
+            "required": [
+              "state"
+            ],
+            "properties": {
+              "state": {
+                "type": "string",
+                "enum": [
+                  "connecting"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Connected and exposing tools.",
+            "required": [
+              "tool_count",
+              "state"
+            ],
+            "properties": {
+              "state": {
+                "type": "string",
+                "enum": [
+                  "connected"
+                ]
+              },
+              "tool_count": {
+                "type": "integer",
+                "description": "Tool count advertised by May.",
+                "minimum": 0
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Last attempt failed.",
+            "required": [
+              "state"
+            ],
+            "properties": {
+              "state": {
+                "type": "string",
+                "enum": [
+                  "error"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "No matching source in May, so reconnect is unavailable.",
+            "required": [
+              "state"
+            ],
+            "properties": {
+              "state": {
+                "type": "string",
+                "enum": [
+                  "unavailable"
+                ]
+              }
+            }
+          }
+        ],
+        "description": "The raw connection error may contain credentials and is never forwarded."
       },
       "MayMissCause": {
         "type": "object",
@@ -18659,6 +18918,26 @@
           },
           {
             "type": "object",
+            "description": "The submitted connection needs an explicit choice before retrying.",
+            "required": [
+              "choice",
+              "kind"
+            ],
+            "properties": {
+              "choice": {
+                "$ref": "#/components/schemas/MayAcpChoice",
+                "description": "Only the choice type and ids, never an upstream error."
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "acp_choice"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
             "description": "The answers were delivered — the answer to\n[`MayAction::AnswerQuestions`]. Carries nothing: the daemon's\nown reply is never returned through.",
             "required": [
               "kind"
@@ -19223,6 +19502,111 @@
         "oneOf": [
           {
             "type": "object",
+            "description": "Live state of this session's mounted servers.",
+            "required": [
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "mcp"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Reconnect a registered server with its original source.",
+            "required": [
+              "revision",
+              "name",
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "reconnect_mcp"
+                ]
+              },
+              "name": {
+                "type": "string",
+                "description": "Mounted server name."
+              },
+              "revision": {
+                "type": "string",
+                "description": "Revision of the loaded mount listing."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "List connected and available ACP subagents.",
+            "required": [
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "acp"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Trial and save a new ACP connection.",
+            "required": [
+              "revision",
+              "draft",
+              "kind"
+            ],
+            "properties": {
+              "draft": {
+                "$ref": "#/components/schemas/MayAcpDraft",
+                "description": "Private trial parameters."
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "connect_acp"
+                ]
+              },
+              "revision": {
+                "type": "string",
+                "description": "Revision of the connected agents."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Disconnect a previously listed agent.",
+            "required": [
+              "revision",
+              "name",
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "disconnect_acp"
+                ]
+              },
+              "name": {
+                "type": "string",
+                "description": "Subagent type to remove."
+              },
+              "revision": {
+                "type": "string",
+                "description": "Revision of the connected agents."
+              }
+            }
+          },
+          {
+            "type": "object",
             "description": "Read the home's memory index.",
             "required": [
               "kind"
@@ -19346,6 +19730,70 @@
       },
       "MayWorkspaceView": {
         "oneOf": [
+          {
+            "type": "object",
+            "description": "The provisioned MCP servers in this session.",
+            "required": [
+              "revision",
+              "servers",
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "mcp"
+                ]
+              },
+              "revision": {
+                "type": "string",
+                "description": "Bound to the current open and server sources."
+              },
+              "servers": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/MayMcpServer"
+                },
+                "description": "No process arguments, URLs or environment."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "May's home-wide ACP subagent connections.",
+            "required": [
+              "revision",
+              "connected",
+              "detected",
+              "kind"
+            ],
+            "properties": {
+              "connected": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/MayAcpAgent"
+                },
+                "description": "Saved subagent types."
+              },
+              "detected": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/MayDetectedAgent"
+                },
+                "description": "Known commands detected by May."
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "acp"
+                ]
+              },
+              "revision": {
+                "type": "string",
+                "description": "Bound to the current open and saved definitions."
+              }
+            }
+          },
           {
             "type": "object",
             "description": "The home's shared memory index.",

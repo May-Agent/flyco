@@ -23,7 +23,6 @@ import {
   listSkills,
   updateMcpServer,
   uploadSkill,
-  type McpServerConfig,
   type McpServerView,
   type SkillView,
 } from "../../api/client";
@@ -33,12 +32,6 @@ import styles from "./Settings.module.css";
 
 const MCP_CATALOG = "/settings/tools/mcp-catalog";
 const SKILL_CATALOG = "/settings/tools/skill-catalog";
-
-function describeConfig(config: McpServerConfig): string {
-  return config.transport === "stdio"
-    ? `${config.command} ${config.args.join(" ")}`.trim()
-    : config.url;
-}
 
 export default function ToolsSection() {
   const [subview, setSubview] = createSignal<"mcp" | "skills" | null>(null);
@@ -81,11 +74,13 @@ function McpServers(props: { onOpenCatalog: () => void }) {
   const [servers, { refetch }] = createQuery(listMcpServers);
   const listed = (): McpServerView[] => servers() ?? [];
   const [editing, setEditing] = createSignal<string | null>(null);
+  const [removing, setRemoving] = createSignal<McpServerView>();
   const [adding, setAdding] = createSignal(false);
   const [busy, setBusy] = createSignal<string | null>(null);
   const [error, setError] = createSignal<unknown>(null);
 
   async function setEnabled(server: McpServerView, enabled: boolean): Promise<void> {
+    setRemoving(undefined);
     setBusy(server.id);
     setError(null);
     try {
@@ -99,6 +94,7 @@ function McpServers(props: { onOpenCatalog: () => void }) {
   }
 
   async function remove(id: string): Promise<void> {
+    setRemoving(undefined);
     setBusy(id);
     setError(null);
     try {
@@ -125,7 +121,10 @@ function McpServers(props: { onOpenCatalog: () => void }) {
               <LibraryBig size={14} aria-hidden="true" />
               Add from catalog
             </A>
-            <button type="button" class={styles.pill} onClick={() => setAdding(true)}>
+            <button type="button" class={styles.pill} onClick={() => {
+              setRemoving(undefined);
+              setAdding(true);
+            }}>
               <Plus size={14} aria-hidden="true" />
               Add server
             </button>
@@ -143,7 +142,7 @@ function McpServers(props: { onOpenCatalog: () => void }) {
                   <div class={styles.insetRowBar}>
                     <div class={styles.identity}>
                       <span class={styles.cardTitle}>{server.name}</span>
-                      <span class={styles.mono}>{describeConfig(server.config)}</span>
+                      <span class={styles.mono}>{server.config.transport === "stdio" ? "Local process" : "HTTP endpoint"}</span>
                     </div>
                     <div class={styles.actions}>
                       <Toggle
@@ -155,7 +154,11 @@ function McpServers(props: { onOpenCatalog: () => void }) {
                       <button
                         type="button"
                         class={styles.pill}
-                        onClick={() => setEditing(server.id)}
+                        disabled={busy() === server.id}
+                        onClick={() => {
+                          setRemoving(undefined);
+                          setEditing(server.id);
+                        }}
                       >
                         Edit
                       </button>
@@ -163,10 +166,15 @@ function McpServers(props: { onOpenCatalog: () => void }) {
                         type="button"
                         class={styles.pillDanger}
                         disabled={busy() === server.id}
-                        onClick={() => void remove(server.id)}
+                        onClick={() => removing() === server ? void remove(server.id) : setRemoving(server)}
                       >
-                        Remove
+                        {removing() === server ? `Confirm removal of ${server.name}` : "Remove"}
                       </button>
+                      <Show when={removing() === server}>
+                        <button type="button" class={styles.pill} onClick={() => setRemoving(undefined)}>
+                          Cancel
+                        </button>
+                      </Show>
                     </div>
                   </div>
                 </div>

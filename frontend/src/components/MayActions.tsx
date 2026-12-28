@@ -13,6 +13,7 @@ import type { JSX } from "solid-js";
 import {
   mayAction,
   type MayAction,
+  type MayAcpChoice,
   type MayBackground,
   type MayBoard,
   type MayClone,
@@ -459,8 +460,10 @@ export default function MayActions(props: MayActionsProps) {
   const [profilesNotice, setProfilesNotice] = createSignal<string>();
   const [workspace, setWorkspace] = createSignal<MayWorkspaceView>();
   const [workspaceDirty, setWorkspaceDirty] = createSignal(false);
+  const [acpChoice, setAcpChoice] = createSignal<MayAcpChoice>();
 
   function clearWorkspace() {
+    setAcpChoice(undefined);
     setWorkspace(undefined);
     setWorkspaceDirty(false);
   }
@@ -758,7 +761,11 @@ export default function MayActions(props: MayActionsProps) {
         } else if (r.kind === "questions") {
           setQuestionsNotice(undefined);
           setQuestionsData(r.requests);
+        } else if (r.kind === "acp_choice") {
+          refreshQueued = false;
+          setAcpChoice(r.choice);
         } else if (r.kind === "workspace") {
+          setAcpChoice(undefined);
           setProfilesNotice(undefined);
           setWorkspaceDirty(false);
           setWorkspace(r.view);
@@ -1130,9 +1137,11 @@ export default function MayActions(props: MayActionsProps) {
   }
 
   function reloadTool(tool: MayWorkspaceView) {
-    runTool(tool.kind === "skills"
-      ? { kind: "skills", profile: tool.profile }
-      : { kind: "home_memory" });
+    if (tool.kind === "skills") {
+      runTool({ kind: "skills", profile: tool.profile });
+    } else {
+      runTool({ kind: tool.kind });
+    }
   }
 
   /** Selecting another profile re-reads it — never a live switch. */
@@ -2064,6 +2073,8 @@ export default function MayActions(props: MayActionsProps) {
             {(tool) => (
               <MayWorkspace
                 tool={tool}
+                choice={acpChoice()}
+                clearChoice={() => setAcpChoice(undefined)}
                 pending={pending() !== undefined}
                 notice={profilesNotice()}
                 dirty={workspaceDirty()}

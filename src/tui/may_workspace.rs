@@ -3,7 +3,9 @@
 use std::fmt;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use flyco_core::may::{MaySkill, MayWorkspaceRequest as Request, MayWorkspaceView as View};
+use flyco_core::may::{
+    MayAcpChoice, MaySkill, MayWorkspaceRequest as Request, MayWorkspaceView as View,
+};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::Stylize as _;
@@ -12,6 +14,7 @@ use ratatui::widgets::{Block, Paragraph, Wrap};
 use unicode_width::UnicodeWidthStr as _;
 
 use super::input::Composer;
+use super::may_connections::{Connections, Launch};
 use super::may_profiles::ProfilesOutcome as Outcome;
 
 enum SkillMode {
@@ -25,6 +28,7 @@ pub(super) struct Workspace {
     editor: Composer,
     cursor: usize,
     mode: SkillMode,
+    connections: Connections,
 }
 
 impl fmt::Debug for Workspace {
@@ -45,11 +49,14 @@ impl Workspace {
             editor,
             cursor: 0,
             mode: SkillMode::Browse,
+            connections: Connections::default(),
         }
     }
 
     pub(super) fn read(&self) -> Request {
         match &self.view {
+            View::Mcp { .. } => Request::Mcp,
+            View::Acp { .. } => Request::Acp,
             View::HomeMemory { .. } => Request::HomeMemory,
             View::Skills { profile, .. } => Request::Skills {
                 profile: profile.clone(),
@@ -59,6 +66,7 @@ impl Workspace {
 
     pub(super) fn dirty(&self) -> bool {
         match &self.view {
+            View::Mcp { .. } | View::Acp { .. } => self.connections.editing(),
             View::HomeMemory { content, .. } => self.editor.text() != content,
             View::Skills { .. } => {
                 matches!(self.mode, SkillMode::Install) && !self.editor.is_empty()
@@ -68,6 +76,7 @@ impl Workspace {
 
     pub(super) fn paste(&mut self, text: &str) {
         match self.view {
+            View::Mcp { .. } | View::Acp { .. } => self.connections.paste(text),
             View::HomeMemory { .. } => self.editor.insert_raw_str(text),
             View::Skills { .. } if matches!(self.mode, SkillMode::Install) => {
                 self.editor.insert_str(text);
@@ -76,11 +85,26 @@ impl Workspace {
         }
     }
 
+    pub(super) fn prefill(&mut self, launch: Launch) {
+        if !launch.args.is_empty() && matches!(self.view, View::Acp { .. }) {
+            self.connections.edit(launch.args);
+        }
+    }
+
+    pub(super) fn choose(&mut self, choice: MayAcpChoice) {
+        self.connections.choose(choice);
+    }
+
+    pub(super) fn disarm(&mut self) {
+        self.connections.disarm();
+    }
+
     pub(super) fn key(&mut self, key: KeyEvent) -> Outcome {
         if key.modifiers == KeyModifiers::CONTROL && key.code == KeyCode::Char('r') {
+            self.disarm();
             return Outcome::Workspace(self.read());
         }
-        if key.code == KeyCode::Esc {
+        if key.code == KeyCode::Esc && !matches!(self.view, View::Mcp { .. } | View::Acp { .. }) {
             if matches!(self.mode, SkillMode::Browse) {
                 return Outcome::Close;
             }
@@ -89,6 +113,7 @@ impl Workspace {
             return Outcome::None;
         }
         match &self.view {
+            View::Mcp { .. } | View::Acp { .. } => return self.connections.key(&self.view, key),
             View::HomeMemory { revision, .. } => {
                 if key.modifiers == KeyModifiers::CONTROL
                     && key.code == KeyCode::Char('s')
@@ -158,6 +183,8 @@ impl Workspace {
         spinner: Option<&str>,
     ) {
         let title = match &self.view {
+            View::Mcp { .. } => "MCP servers (managed)".to_owned(),
+            View::Acp { .. } => "ACP agents".to_owned(),
             View::HomeMemory { .. } => "Home memory (all profiles)".to_owned(),
             View::Skills { name, .. } => format!("Skills: {name}"),
         };
@@ -176,6 +203,7 @@ impl Workspace {
             frame.render_widget(Paragraph::new(text).yellow(), status);
         }
         let hint = match &self.view {
+            View::Mcp { .. } | View::Acp { .. } => self.connections.draw(frame, body, &self.view),
             View::HomeMemory { .. } => {
                 draw_document(frame, body, &self.editor);
                 "Ctrl+S save  Ctrl+R reload  Esc discard & back"
@@ -237,7 +265,7 @@ fn draw_skills(frame: &mut Frame, area: Rect, skills: &[MaySkill], cursor: usize
     );
 }
 
-fn draw_document(frame: &mut Frame, area: Rect, editor: &Composer) {
+pub(super) fn draw_document(frame: &mut Frame, area: Rect, editor: &Composer) {
     if area.is_empty() {
         return;
     }

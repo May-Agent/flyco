@@ -13,11 +13,16 @@
 
 use serde::{Deserialize, Serialize};
 
+pub mod connections;
 pub mod profiles;
 pub mod questions;
 pub mod turns;
 pub mod work;
 
+pub use connections::{
+    MayAcpAgent, MayAcpChoice, MayAcpChoiceKind, MayAcpDraft, MayDetectedAgent, MayMcpServer,
+    MayMcpStatus,
+};
 pub use profiles::{
     MayFolder, MayProfileChange, MayProfileEnvironment, MayProfileRow, MayProfileSession,
     MayProfileView, MaySkill, MayWorkspaceRequest, MayWorkspaceView,
@@ -493,6 +498,11 @@ pub enum MayReply {
     Workspace {
         /// The requested scope only.
         view: MayWorkspaceView,
+    },
+    /// The submitted connection needs an explicit choice before retrying.
+    AcpChoice {
+        /// Only the choice type and ids, never an upstream error.
+        choice: MayAcpChoice,
     },
     /// The answers were delivered — the answer to
     /// [`MayAction::AnswerQuestions`]. Carries nothing: the daemon's

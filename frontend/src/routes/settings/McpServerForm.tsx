@@ -10,6 +10,7 @@
  * `id="mcp-name"` on a page silently breaks every label.
  */
 import { Show, createSignal, createUniqueId } from "solid-js";
+import CommandArguments from "../../components/CommandArguments";
 import ProblemNotice from "../../components/ProblemNotice";
 import {
   registerMcpServer,
@@ -40,7 +41,7 @@ export default function McpServerForm(props: McpServerFormProps) {
     existing?.config.transport === "stdio" ? existing.config.command : "",
   );
   const [args, setArgs] = createSignal(
-    existing?.config.transport === "stdio" ? existing.config.args.join(" ") : "",
+    existing?.config.transport === "stdio" ? existing.config.args : [],
   );
   const [url, setUrl] = createSignal(
     existing?.config.transport === "http" ? existing.config.url : "",
@@ -57,9 +58,7 @@ export default function McpServerForm(props: McpServerFormProps) {
       return {
         transport: "stdio",
         command: command(),
-        args: args()
-          .split(/\s+/)
-          .filter((token) => token !== ""),
+        args: args(),
         env: existing?.config.transport === "stdio" ? existing.config.env : [],
       };
     }
@@ -144,16 +143,9 @@ export default function McpServerForm(props: McpServerFormProps) {
               required
             />
           </div>
-          <div class={styles.field}>
-            <label for={`${ids}-args`}>Arguments</label>
-            <input
-              id={`${ids}-args`}
-              value={args()}
-              onInput={(event) => setArgs(event.currentTarget.value)}
-              placeholder="-y @playwright/mcp@latest"
-            />
-          </div>
         </div>
+        <CommandArguments args={args()} disabled={submitting()} onChange={setArgs}
+          row={styles.fieldRow} field={styles.argument} button={styles.pill} />
       </Show>
 
       <ProblemNotice error={error()} />

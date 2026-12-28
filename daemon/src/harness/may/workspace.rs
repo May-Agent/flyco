@@ -10,6 +10,7 @@ use serde_json::json;
 
 use super::MayError;
 use super::client::REQUEST_BUDGET;
+use super::connections::{self, Mounted};
 use super::profiles::{ApiOk, notify_changed, profile_rows};
 use super::work::{WorkContext, identity_of};
 
@@ -49,8 +50,21 @@ impl From<SkillListing> for View {
     }
 }
 
-pub(super) async fn perform(ctx: &WorkContext, request: &Request) -> Result<MayReply, MayError> {
+pub(super) async fn perform(
+    ctx: &WorkContext,
+    mounted: &Mounted,
+    request: &Request,
+) -> Result<MayReply, MayError> {
     let view = match request {
+        Request::Mcp => mounted.read(ctx).await?,
+        Request::ReconnectMcp { name, revision } => mounted.reconnect(ctx, name, revision).await?,
+        Request::Acp => connections::agents(ctx).await?,
+        Request::ConnectAcp { revision, draft } => {
+            return connections::connect(ctx, revision, draft).await;
+        }
+        Request::DisconnectAcp { name, revision } => {
+            connections::disconnect(ctx, revision, name).await?
+        }
         Request::HomeMemory => memory(ctx).await?.into_view(ctx),
         Request::SaveHomeMemory { revision, content } => {
             let _gate = ctx.write_gate.lock().await;

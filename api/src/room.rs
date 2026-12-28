@@ -2688,6 +2688,15 @@ async fn ask(
     // read and a May action — and the deadline each deserves.
     let (id, deadline_seconds) = match command {
         ControlToDaemon::InspectWorkdir { id, .. } => (*id, WORKDIR_DEADLINE_SECONDS),
+        // A connection adds a 10s probe, a preflight and a discovery
+        // readback to May's 60s trial. Other actions keep their own deadline.
+        ControlToDaemon::MayAction {
+            id,
+            action:
+                flyco_core::may::MayAction::Workspace {
+                    request: flyco_core::may::MayWorkspaceRequest::ConnectAcp { .. },
+                },
+        } => (*id, MAY_DEADLINE_SECONDS + 40),
         ControlToDaemon::MayAction { id, .. } => (*id, MAY_DEADLINE_SECONDS),
         _ => {
             return Err(ApiError::Room(

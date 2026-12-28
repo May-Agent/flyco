@@ -1959,8 +1959,8 @@ pub(crate) const MAY_COMMAND_BYTES_MAX: usize = 1024 * 1024;
 ///
 /// Cost per call: 1 D1 read (a two-column row, not the session's whole
 /// detail), then 1 Durable Object call held open until the daemon
-/// answers or the room's May deadline (~70 s, covering the model
-/// generation May bounds at 60 s) passes; the object queues one command
+/// answers or the room's May deadline (110 s for ACP connection trials,
+/// 70 s otherwise) passes; the object queues one command
 /// or private marker. Replies stay in memory. No KV, no R2, no outbound
 /// subrequests.
 #[skyzen::openapi]
@@ -2120,6 +2120,12 @@ fn may_reply_matches(command: &ControlToDaemon, reply: &MayReply) -> bool {
         | (MayAction::Repositories, MayReply::Repositories { .. })
         | (MayAction::Swarm, MayReply::Swarm { .. }) => true,
         (MayAction::Workspace { request }, MayReply::Workspace { view }) => request.accepts(view),
+        (
+            MayAction::Workspace {
+                request: flyco_core::may::MayWorkspaceRequest::ConnectAcp { .. },
+            },
+            MayReply::AcpChoice { choice },
+        ) => !choice.valid.is_empty(),
         // An output reply is the read's own when it echoes the target
         // asked for — bytes of another row are not an answer.
         (MayAction::ReadOutput { target: asked, .. }, MayReply::Output { target: got, .. }) => {

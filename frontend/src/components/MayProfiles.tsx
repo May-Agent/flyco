@@ -587,6 +587,14 @@ export default function MayProfiles(props: MayProfilesProps) {
               >
                 Skills
               </button>
+              <button type="button" class={actions.action} disabled={props.pending !== undefined}
+                onClick={() => props.onTool({ kind: "mcp" })}>
+                MCP servers
+              </button>
+              <button type="button" class={actions.action} disabled={props.pending !== undefined}
+                onClick={() => props.onTool({ kind: "acp" })}>
+                ACP agents
+              </button>
             </>
           )}
         </Show>
