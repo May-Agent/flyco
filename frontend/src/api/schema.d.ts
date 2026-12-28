@@ -5948,6 +5948,20 @@ export interface components {
             request: string;
         } | {
             /** @enum {string} */
+            action: "profiles";
+            /** @description The profile to view — `None` is the session's own. */
+            profile?: string | null;
+        } | {
+            /** @enum {string} */
+            action: "edit_profiles";
+            /** @description The write itself. */
+            change: components["schemas"]["MayProfileChange"];
+            /** @description The profile the change names. */
+            profile: string;
+            /** @description The view revision it was made under. */
+            revision: string;
+        } | {
+            /** @enum {string} */
             action: "queue";
         } | {
             /** @enum {string} */
@@ -6143,6 +6157,18 @@ export interface components {
              *     always pick up, and the schema must say what the wire says.
              */
             sidekickModel: string;
+        };
+        /** @description One folder in the selected profile. */
+        MayFolder: {
+            /** @description Folder id — opaque, echoed back to move or edit it. */
+            id: string;
+            /** @description Display name. */
+            name: string;
+            /**
+             * Format: int32
+             * @description Display order within the pinned section.
+             */
+            sortOrder: number;
         };
         /**
          * @description One row of the session's stored conversation.
@@ -6492,6 +6518,148 @@ export interface components {
             /** @description When (RFC 3339). */
             time: string;
         };
+        /**
+         * @description One write against the profiles surface — every variant names its
+         *     target inside the view and `EditProfiles` carries the revision it
+         *     was read under.
+         */
+        MayProfileChange: {
+            /** @enum {string} */
+            kind: "create_profile";
+            /** @description Its display name. */
+            name: string;
+        } | {
+            /** @enum {string} */
+            kind: "rename_profile";
+            /** @description The new name. */
+            name: string;
+        } | {
+            /** @description The new icon identifier. */
+            icon: string;
+            /** @enum {string} */
+            kind: "set_icon";
+        } | {
+            /** @description The new flag. */
+            enabled: boolean;
+            /** @enum {string} */
+            kind: "set_location_aware";
+        } | {
+            /** @enum {string} */
+            kind: "set_profile_order";
+            /**
+             * Format: int32
+             * @description The new sort order.
+             */
+            order: number;
+        } | {
+            /** @enum {string} */
+            kind: "delete_profile";
+        } | {
+            /** @enum {string} */
+            kind: "create_folder";
+            /** @description Its display name. */
+            name: string;
+        } | {
+            /** @description The folder id. */
+            folder: string;
+            /** @enum {string} */
+            kind: "rename_folder";
+            /** @description The new name. */
+            name: string;
+        } | {
+            /** @description The folder id. */
+            folder: string;
+            /** @enum {string} */
+            kind: "set_folder_order";
+            /**
+             * Format: int32
+             * @description The new sort order.
+             */
+            order: number;
+        } | {
+            /** @description The folder id. */
+            folder: string;
+            /** @enum {string} */
+            kind: "delete_folder";
+        } | {
+            /** @enum {string} */
+            kind: "rename_session";
+            /** @description The new title. */
+            title: string;
+        } | {
+            /** @description Target folder, or `None` for top level. */
+            folder?: string | null;
+            /** @enum {string} */
+            kind: "place_session";
+            /** @description Pinned or not. */
+            pinned: boolean;
+        };
+        /**
+         * @description A profile's home environment — only the kind reaches a client, never
+         *     container ids or mount details.
+         * @enum {string}
+         */
+        MayProfileEnvironment: "local" | "container";
+        /** @description One profile row — the id and the fields the UI lists. */
+        MayProfileRow: {
+            /** @description Where its agents run. */
+            environment: components["schemas"]["MayProfileEnvironment"];
+            /** @description Icon identifier, if any. */
+            icon?: string | null;
+            /** @description Profile id — an opaque May id, only ever echoed back. */
+            id: string;
+            /** @description Whether location context is injected. */
+            locationAware: boolean;
+            /** @description Display name. */
+            name: string;
+            /**
+             * Format: int32
+             * @description Maximum pinned items.
+             */
+            pinnedLimit: number;
+            /** @description Built-in slug (`daily`/`build`/`work`) — `None` on user profiles. */
+            slug?: string | null;
+            /**
+             * Format: int32
+             * @description Display order among profiles.
+             */
+            sortOrder: number;
+        };
+        /**
+         * @description The live session's own row — title, pin and placement — present only
+         *     while the selected profile is the session's own.
+         */
+        MayProfileSession: {
+            /** @description Whether it is archived. */
+            archived: boolean;
+            /** @description The folder holding it — `None` is top level. */
+            folderId?: string | null;
+            /** @description Whether it is pinned in the profile. */
+            pinned: boolean;
+            /** @description The session's display title, once assigned. */
+            title?: string | null;
+        };
+        /**
+         * @description The profiles surface of one open — a whole view whose `revision` is
+         *     the identity the open and the listing were read under. A write
+         *     quoting a stale revision is refused, never merged.
+         */
+        MayProfileView: {
+            /**
+             * @description The profile the live session runs under — `current == selected`
+             *     is the only way `session` is populated.
+             */
+            current: string;
+            /** @description The selected profile's folders, in display order. */
+            folders: components["schemas"]["MayFolder"][];
+            /** @description Every profile, in display order. */
+            profiles: components["schemas"]["MayProfileRow"][];
+            /** @description The view's identity — minted by the daemon, opaque to clients. */
+            revision: string;
+            /** @description The profile this view describes. */
+            selected: string;
+            session?: null | components["schemas"]["MayProfileSession"];
+        };
         /** @description One question inside a request. */
         MayQuestion: {
             /** @description Whether several options may be chosen. */
@@ -6720,6 +6888,11 @@ export interface components {
              *     one.
              */
             revision: string;
+        } | {
+            /** @enum {string} */
+            kind: "profiles";
+            /** @description The view itself. */
+            view: components["schemas"]["MayProfileView"];
         } | {
             /** @enum {string} */
             kind: "answered";
@@ -6974,7 +7147,7 @@ export interface components {
          *     reconnect sweep: any panel may be stale.
          * @enum {string}
          */
-        MayWorkSection: "background" | "tasks" | "repositories" | "swarm" | "queue" | "history" | "all";
+        MayWorkSection: "background" | "tasks" | "repositories" | "swarm" | "queue" | "history" | "profiles" | "all";
         /** @description One page of `GET /v1/catalog/mcp-servers`. */
         McpCatalogPage: {
             /** @description Cursor for the next page, absent on the last. */
@@ -13840,6 +14013,20 @@ export interface operations {
                     request: string;
                 } | {
                     /** @enum {string} */
+                    action: "profiles";
+                    /** @description The profile to view — `None` is the session's own. */
+                    profile?: string | null;
+                } | {
+                    /** @enum {string} */
+                    action: "edit_profiles";
+                    /** @description The write itself. */
+                    change: components["schemas"]["MayProfileChange"];
+                    /** @description The profile the change names. */
+                    profile: string;
+                    /** @description The view revision it was made under. */
+                    revision: string;
+                } | {
+                    /** @enum {string} */
                     action: "queue";
                 } | {
                     /** @enum {string} */
@@ -14049,6 +14236,11 @@ export interface operations {
                          *     one.
                          */
                         revision: string;
+                    } | {
+                        /** @enum {string} */
+                        kind: "profiles";
+                        /** @description The view itself. */
+                        view: components["schemas"]["MayProfileView"];
                     } | {
                         /** @enum {string} */
                         kind: "answered";

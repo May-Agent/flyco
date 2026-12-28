@@ -810,6 +810,9 @@ fn draw_overlay(frame: &mut Frame<'_>, root: Rect, overlay: &Overlay, may: bool,
         Overlay::MayQuestions(overlay) => {
             crate::tui::may_questions::draw(frame, root, overlay);
         }
+        Overlay::MayProfiles(overlay) => {
+            crate::tui::may_profiles::draw(frame, root, overlay, SPINNER[tick % SPINNER.len()]);
+        }
         Overlay::MayTurns(overlay) => {
             crate::tui::may_turns::draw(frame, root, overlay);
         }

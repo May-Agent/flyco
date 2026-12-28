@@ -113,6 +113,14 @@ impl MayOverlay {
 pub fn reply_lines(reply: &MayReply) -> Vec<String> {
     match reply {
         MayReply::Btw { answer } => answer.lines().map(str::to_owned).collect(),
+        MayReply::Profiles { view } => vec![format!(
+            "{} profiles — {} selected",
+            view.profiles.len(),
+            view.profiles
+                .iter()
+                .find(|row| row.id == view.selected)
+                .map_or("?", |row| row.name.as_str())
+        )],
         MayReply::Progress {
             done,
             total,

@@ -8,7 +8,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use flyco_core::may::{
-    MayAction, MayAnswer, MayAttachmentInput, MayDelivery, MayReply, MaySecretScope,
+    MayAction, MayAnswer, MayAttachmentInput, MayDelivery, MayProfileChange, MayReply,
+    MaySecretScope, MayWorkSection,
 };
 use flyco_core::{HarnessEvent, PermissionMode};
 use http_body_util::{BodyExt as _, StreamBody, combinators::UnsyncBoxBody};
@@ -120,6 +121,18 @@ struct MockMay {
     prs: Mutex<serde_json::Value>,
     /// `GET /repo-clones`.
     clones: Mutex<serde_json::Value>,
+    /// `GET /api/profiles` — the profile rows, mutated by the write
+    /// routes like May's own db.
+    profiles: Mutex<Vec<serde_json::Value>>,
+    /// `GET /api/profiles/{id}/sessions` — the listings, per profile
+    /// id: `{pinned, regular, archived}` — rows the folder routes and
+    /// the session PATCH move.
+    listings: Mutex<serde_json::Value>,
+    /// The `profileId` `GET /api/sessions/{id}` echoes.
+    session_profiles: Mutex<std::collections::HashMap<String, String>>,
+    /// When set, the profile/folder PUTs answer 200 but apply nothing —
+    /// a write that never lands.
+    hold_writes: Mutex<bool>,
     /// `GET /api/peers/swarm/state` — `snake_case` as May sends it.
     swarm: Mutex<serde_json::Value>,
     /// `POST /api/peers/swarm/read`'s canned answer.
@@ -174,6 +187,10 @@ impl MockMay {
             issues: Mutex::new(serde_json::json!({"issues": []})),
             prs: Mutex::new(serde_json::json!([])),
             clones: Mutex::new(serde_json::json!([])),
+            profiles: Mutex::new(Vec::new()),
+            listings: Mutex::new(serde_json::json!({})),
+            session_profiles: Mutex::new(std::collections::HashMap::new()),
+            hold_writes: Mutex::new(false),
             swarm: Mutex::new(serde_json::json!({
                 "machine": "mock-machine",
                 "sessions": [],
@@ -384,6 +401,157 @@ type ToJson = dyn Fn(serde_json::Value) -> JsonResponse;
 
 /// The `POST /api/sessions` arm: mint an id, record the model and cwd,
 /// answer the session doc.
+///
+/// The request body as JSON — an empty one is `{}`.
+fn json_body(body: &[u8]) -> serde_json::Value {
+    serde_json::from_slice(body).unwrap_or_else(|_| serde_json::json!({}))
+}
+
+/// The folder row `id` names, wherever it sits — mutable, for the
+/// folder write routes.
+fn find_folder<'a>(
+    listings: &'a mut serde_json::Value,
+    id: &str,
+) -> Option<&'a mut serde_json::Value> {
+    for listing in listings.as_object_mut()?.values_mut() {
+        let pinned = listing["pinned"].as_array_mut()?;
+        if let Some(folder) = pinned
+            .iter_mut()
+            .find(|item| item["type"] == "folder" && item["id"] == id)
+        {
+            return Some(folder);
+        }
+    }
+    None
+}
+
+/// A session PATCH's placement effect on the listings — the row moves
+/// between pinned, folder, regular and archived buckets like May's db
+/// moves it. `folderId` is tri-state: absent leaves it, `null` clears.
+fn apply_session_patch(listings: &mut serde_json::Value, id: &str, patch: &serde_json::Value) {
+    let Some(map) = listings.as_object_mut() else {
+        return;
+    };
+    // Pull the row out of wherever it sits.
+    let mut row: Option<serde_json::Value> = None;
+    for listing in map.values_mut() {
+        let pinned = listing["pinned"].as_array_mut().expect("pinned array");
+        pinned.retain(|item| {
+            let owned = match item["type"].as_str() {
+                Some("session") => item["id"] == id,
+                _ => false,
+            };
+            if owned {
+                row = Some(item.clone());
+            }
+            !owned
+        });
+        for item in pinned.iter_mut() {
+            if item["type"] == "folder" {
+                let sessions = item["sessions"].as_array_mut().expect("sessions array");
+                sessions.retain(|session| {
+                    if session["id"] == id {
+                        row = Some(session.clone());
+                        false
+                    } else {
+                        true
+                    }
+                });
+            }
+        }
+        for key in ["regular", "archived"] {
+            let bucket = listing[key].as_array_mut().expect("bucket array");
+            bucket.retain(|session| {
+                if session["id"] == id {
+                    row = Some(session.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+    }
+    let Some(mut session) = row else {
+        return;
+    };
+    // Apply the patch and re-seat the row.
+    if let Some(title) = patch.get("title") {
+        session["title"] = title.clone();
+    }
+    let pinned_flag = patch
+        .get("pinned")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or_else(|| session["pinned"].as_bool().unwrap_or(false));
+    let archived_flag = patch
+        .get("archived")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or_else(|| session["archived"].as_bool().unwrap_or(false));
+    let folder = match patch.get("folderId") {
+        Some(serde_json::Value::Null) => None,
+        Some(value) => value.as_str().map(str::to_owned),
+        None => session["folder_id"].as_str().map(str::to_owned),
+    };
+    session["pinned"] = serde_json::json!(pinned_flag);
+    session["archived"] = serde_json::json!(archived_flag);
+    session["folder_id"] = folder
+        .as_ref()
+        .map_or(serde_json::Value::Null, |folder| serde_json::json!(folder));
+    let profile = session["profile_id"].as_str().unwrap_or("").to_owned();
+    let Some(listing) = map.get_mut(&profile) else {
+        return;
+    };
+    reseat(
+        listing,
+        session,
+        pinned_flag,
+        archived_flag,
+        folder.as_deref(),
+    );
+}
+
+/// The patched row lands in the bucket its flags name — a folder's own
+/// array when one is set, the pinned items, regular or archived.
+fn reseat(
+    listing: &mut serde_json::Value,
+    session: serde_json::Value,
+    pinned: bool,
+    archived: bool,
+    folder: Option<&str>,
+) {
+    if archived {
+        listing["archived"]
+            .as_array_mut()
+            .expect("archived array")
+            .push(session);
+    } else if pinned && let Some(folder_id) = folder {
+        for item in listing["pinned"]
+            .as_array_mut()
+            .expect("pinned array")
+            .iter_mut()
+        {
+            if item["type"] == "folder" && item["id"] == *folder_id {
+                item["sessions"]
+                    .as_array_mut()
+                    .expect("sessions array")
+                    .push(session.clone());
+            }
+        }
+    } else if pinned {
+        let mut item = serde_json::json!({"type": "session"});
+        item.as_object_mut()
+            .expect("item object")
+            .extend(session.as_object().expect("session object").clone());
+        listing["pinned"]
+            .as_array_mut()
+            .expect("pinned array")
+            .push(item);
+    } else {
+        listing["regular"]
+            .as_array_mut()
+            .expect("regular array")
+            .push(session);
+    }
+}
 fn create_session(mock: &MockMay, body: &[u8], json: &ToJson) -> JsonResponse {
     let posted: serde_json::Value = serde_json::from_slice(body).unwrap_or(serde_json::Value::Null);
     let id = {
@@ -511,6 +679,14 @@ async fn route(
                 });
                 if let Some(effort) = effort {
                     body["reasoningEffort"] = serde_json::json!(effort);
+                }
+                if let Some(profile) = mock
+                    .session_profiles
+                    .lock()
+                    .expect("session profiles lock")
+                    .get(id)
+                {
+                    body["profileId"] = serde_json::json!(profile);
                 }
                 json(body)
             } else {
@@ -866,6 +1042,19 @@ async fn route(
                     .expect("efforts lock")
                     .insert(id.to_owned(), effort.as_str().map(str::to_owned));
             }
+            // A placement write — title, pin, folder, archive — moves
+            // the row through the listing it belongs to, like May's db.
+            if update.get("title").is_some()
+                || update.get("pinned").is_some()
+                || update.get("archived").is_some()
+                || update.get("folderId").is_some()
+            {
+                apply_session_patch(
+                    &mut mock.listings.lock().expect("listings lock"),
+                    id,
+                    &update,
+                );
+            }
             // PATCH answers the patched session, like May's own route —
             // the readback the driver checks against.
             let model = mock
@@ -976,6 +1165,146 @@ async fn route(
         }
         ("GET", _, Some(_id), "repo-clones") => {
             json(mock.clones.lock().expect("clones lock").clone())
+        }
+        // The profile routes carry no session segment — `profiles` /
+        // `folders` sit where the session id would, so match literal
+        // prefixes.
+        ("GET", "/api/profiles", _, _) => json(serde_json::Value::Array(
+            mock.profiles.lock().expect("profiles lock").clone(),
+        )),
+        ("POST", "/api/profiles", _, _) => {
+            let name = json_body(&body)["name"].as_str().unwrap_or("?").to_owned();
+            let mut profiles = mock.profiles.lock().expect("profiles lock");
+            let id = format!("prof-{}", profiles.len() + 100);
+            let row = serde_json::json!({
+                "id": id,
+                "name": name,
+                "environment": {"type": "local"},
+                "locationAware": false,
+                "pinnedLimit": 10,
+                "sortOrder": profiles.len(),
+            });
+            profiles.push(row.clone());
+            drop(profiles);
+            mock.listings
+                .lock()
+                .expect("listings lock")
+                .as_object_mut()
+                .expect("listings object")
+                .insert(
+                    id,
+                    serde_json::json!({"pinned": [], "regular": [], "archived": []}),
+                );
+            json(row)
+        }
+        ("PUT", path, Some(id), _) if path.starts_with("/api/profiles/") && rest.is_empty() => {
+            let update_doc = json_body(&body);
+            let mut profiles = mock.profiles.lock().expect("profiles lock");
+            let Some(row) = profiles.iter_mut().find(|row| row["id"] == *id) else {
+                return Ok(not_found());
+            };
+            if !*mock.hold_writes.lock().expect("hold writes lock") {
+                for key in ["name", "icon", "sortOrder", "locationAware"] {
+                    if let Some(value) = update_doc.get(key) {
+                        row[key] = value.clone();
+                    }
+                }
+            }
+            let updated = row.clone();
+            drop(profiles);
+            json(updated)
+        }
+        ("DELETE", path, Some(id), _) if path.starts_with("/api/profiles/") && rest.is_empty() => {
+            let mut profiles = mock.profiles.lock().expect("profiles lock");
+            profiles.retain(|row| row["id"] != *id);
+            drop(profiles);
+            mock.listings
+                .lock()
+                .expect("listings lock")
+                .as_object_mut()
+                .expect("listings object")
+                .remove(id);
+            json(serde_json::json!({"ok": true}))
+        }
+        ("GET", path, Some(id), "sessions") if path.starts_with("/api/profiles/") => {
+            let row = mock
+                .profiles
+                .lock()
+                .expect("profiles lock")
+                .iter()
+                .find(|row| row["id"] == *id)
+                .cloned();
+            let Some(profile) = row else {
+                return Ok(not_found());
+            };
+            let listings = mock.listings.lock().expect("listings lock");
+            let listing = listings.get(id).cloned().unwrap_or_else(
+                || serde_json::json!({"pinned": [], "regular": [], "archived": []}),
+            );
+            drop(listings);
+            json(serde_json::json!({
+                "profile": profile,
+                "pinned": listing["pinned"],
+                "regular": listing["regular"],
+                "archived": listing["archived"],
+            }))
+        }
+        ("POST", path, Some(id), "folders") if path.starts_with("/api/profiles/") => {
+            let name = json_body(&body)["name"].as_str().unwrap_or("?").to_owned();
+            let mut listings = mock.listings.lock().expect("listings lock");
+            let listing = listings
+                .as_object_mut()
+                .expect("listings object")
+                .entry(id.to_owned())
+                .or_insert_with(
+                    || serde_json::json!({"pinned": [], "regular": [], "archived": []}),
+                );
+            let pinned = listing["pinned"].as_array_mut().expect("pinned array");
+            let folder_id = format!("fold-{}", pinned.len() + 100);
+            let row = serde_json::json!({
+                "type": "folder",
+                "id": folder_id,
+                "name": name,
+                "sort_order": pinned.len(),
+                "sessions": [],
+            });
+            pinned.push(row);
+            let created = serde_json::json!({
+                "id": folder_id,
+                "profileId": id,
+                "name": name,
+                "sortOrder": pinned.len() - 1,
+            });
+            drop(listings);
+            json(created)
+        }
+        ("PUT", path, Some(id), _) if path.starts_with("/api/folders/") => {
+            let update_doc = json_body(&body);
+            let mut listings = mock.listings.lock().expect("listings lock");
+            let Some(folder) = find_folder(&mut listings, id) else {
+                return Ok(not_found());
+            };
+            if let Some(name) = update_doc.get("name") {
+                folder["name"] = name.clone();
+            }
+            if let Some(order) = update_doc.get("sortOrder") {
+                folder["sort_order"] = serde_json::json!(order.as_i64().unwrap_or(0));
+            }
+            drop(listings);
+            json(serde_json::json!({"ok": true}))
+        }
+        ("DELETE", path, Some(id), _) if path.starts_with("/api/folders/") => {
+            let mut listings = mock.listings.lock().expect("listings lock");
+            for listing in listings
+                .as_object_mut()
+                .expect("listings object")
+                .values_mut()
+            {
+                let pinned = listing["pinned"].as_array_mut().expect("pinned array");
+                pinned.retain(|item| !(item["type"] == "folder" && item["id"] == *id));
+            }
+            drop(listings);
+            json(serde_json::json!({"ok": true}))
         }
         // The peers routes carry no session segment — `peers` sits where
         // the session id would, so match the literal paths.
@@ -6330,12 +6659,15 @@ async fn may_archive_and_reopen_through_the_native_patch() {
     };
     assert_eq!(archived, &true);
 
-    // The PATCH named the flag and nothing else — one field on the
-    // session's own route.
+    // The PATCH named the flag and the folder clear — archiving lifts
+    // the session out of any folder on the session's own route.
     let patches = mock.requests_to("PATCH", "/api/sessions/mock-session-1");
     assert_eq!(patches.len(), 1, "{patches:?}");
     let patch: serde_json::Value = serde_json::from_slice(&patches[0].body).expect("patch body");
-    assert_eq!(patch, serde_json::json!({"archived": true}));
+    assert_eq!(
+        patch,
+        serde_json::json!({"archived": true, "folderId": null})
+    );
     // The native side effects are visible in the row itself: archived,
     // unpinned, unfoldered.
     let row = history_rows(
@@ -8027,4 +8359,692 @@ async fn may_import_a_missing_transcript_never_posts() {
     // Empty stream, no upload: the transcript GET answers 404.
     let control = control_fake_with_handoff(0, Bytes::new(), None);
     rejected_handoff(&dir, &control, &mock).await;
+}
+
+// ── Profiles ────────────────────────────────────────────────
+
+/// Seeds the profile store the session sits in: two local profiles
+/// (`prof-1` the session's own, `prof-2` another) plus a container
+/// `prof-3`, one folder on `prof-1` and the session in `regular`.
+fn seed_profiles(mock: &MockMay) {
+    *mock.profiles.lock().expect("profiles lock") = vec![
+        serde_json::json!({
+            "id": "prof-1",
+            "name": "Daily",
+            "slug": "daily",
+            "icon": "🏠",
+            "environment": {"type": "local"},
+            "locationAware": false,
+            "pinnedLimit": 10,
+            "sortOrder": 0,
+        }),
+        serde_json::json!({
+            "id": "prof-2",
+            "name": "Other",
+            "environment": {"type": "local"},
+            "locationAware": true,
+            "pinnedLimit": 10,
+            "sortOrder": 1,
+        }),
+        serde_json::json!({
+            "id": "prof-3",
+            "name": "Isolated",
+            "environment": {"type": "container", "containerId": "ctr-9"},
+            "locationAware": false,
+            "pinnedLimit": 10,
+            "sortOrder": 2,
+        }),
+    ];
+    *mock.listings.lock().expect("listings lock") = serde_json::json!({
+        "prof-1": {
+            "pinned": [{
+                "type": "folder",
+                "id": "fold-1",
+                "name": "reviews",
+                "sort_order": 0,
+                "sessions": [{
+                    "id": "foreign-9",
+                    "title": "someone else",
+                    "pinned": true,
+                    "archived": false,
+                    "folder_id": "fold-1",
+                    "profile_id": "prof-1",
+                    "content_preview": "hidden preview text",
+                }]
+            }],
+            "regular": [{
+                "id": "mock-session-1",
+                "title": "the live one",
+                "pinned": false,
+                "archived": false,
+                "folder_id": null,
+                "profile_id": "prof-1",
+            }],
+            "archived": [],
+        },
+        "prof-2": {
+            "pinned": [],
+            "regular": [{
+                "id": "foreign-2",
+                "title": "another user row",
+                "pinned": false,
+                "archived": false,
+                "folder_id": null,
+                "profile_id": "prof-2",
+            }],
+            "archived": [],
+        },
+    });
+    mock.session_profiles
+        .lock()
+        .expect("session profiles lock")
+        .insert("mock-session-1".to_owned(), "prof-1".to_owned());
+}
+
+/// The profile view a handle reads.
+async fn profile_view(h: &MayActions, profile: Option<&str>) -> MayReply {
+    h.perform(&MayAction::Profiles {
+        profile: profile.map(str::to_owned),
+    })
+    .await
+    .expect("the profiles call answers")
+}
+
+/// One edit against the profiles surface.
+async fn profile_edit(
+    h: &MayActions,
+    profile: &str,
+    revision: &str,
+    change: MayProfileChange,
+) -> Result<MayReply, MayError> {
+    h.perform(&MayAction::EditProfiles {
+        profile: profile.to_owned(),
+        revision: revision.to_owned(),
+        change: Box::new(change),
+    })
+    .await
+}
+
+/// A write that answers 200 without landing is a protocol failure —
+/// the readback refuses, and the mock holds no stray mutation.
+#[tokio::test]
+async fn may_profiles_a_noop_write_fails_the_readback() {
+    let dir = ScratchDir::new();
+    let (mock, started, _listener) = started(&dir).await;
+    let session = started.session;
+    let mut outputs = started.outputs;
+    await_started(&mut outputs).await;
+    seed_profiles(&mock);
+
+    let actions = session.may_actions().expect("a May session offers actions");
+    let MayReply::Profiles { view } = profile_view(&actions, None).await else {
+        panic!("profiles answers Profiles");
+    };
+    *mock.hold_writes.lock().expect("hold writes lock") = true;
+    let reply = profile_edit(
+        &actions,
+        "prof-1",
+        &view.revision,
+        MayProfileChange::RenameProfile {
+            name: "Renamed".to_owned(),
+        },
+    )
+    .await;
+    assert!(
+        reply.is_err(),
+        "a write that never lands is refused: {reply:?}"
+    );
+    let error = format!("{}", reply.expect_err("the readback refused"));
+    assert!(
+        error.contains("read back") || error.contains("profile write"),
+        "the refusal is sanitized: {error}"
+    );
+    // The row itself stayed untouched.
+    let name = mock
+        .profiles
+        .lock()
+        .expect("profiles lock")
+        .iter()
+        .find(|row| row["id"] == "prof-1")
+        .and_then(|row| row["name"].as_str())
+        .map(str::to_owned);
+    assert_eq!(name.as_deref(), Some("Daily"));
+    session.shutdown().await.expect("shutdown");
+}
+
+/// The view the session organizes: the rows, the selected profile's
+/// folders, the session's own row — and no foreign session fields.
+#[tokio::test]
+async fn may_profiles_lists_rows_and_only_the_own_session() {
+    let dir = ScratchDir::new();
+    let (mock, started, _listener) = started(&dir).await;
+    let session = started.session;
+    let mut outputs = started.outputs;
+    await_started(&mut outputs).await;
+    seed_profiles(&mock);
+
+    let actions = session.may_actions().expect("a May session offers actions");
+    let MayReply::Profiles { view } = profile_view(&actions, None).await else {
+        panic!("profiles answers Profiles");
+    };
+    assert_eq!(view.selected, "prof-1");
+    assert_eq!(view.current, "prof-1");
+    assert_eq!(view.profiles.len(), 3);
+    assert_eq!(view.profiles[0].name, "Daily");
+    assert_eq!(
+        view.profiles[2].environment,
+        flyco_core::may::MayProfileEnvironment::Container
+    );
+    assert_eq!(view.folders.len(), 1);
+    assert_eq!(view.folders[0].name, "reviews");
+    let own = view.session.clone().expect("the session row is present");
+    assert_eq!(own.title.as_deref(), Some("the live one"));
+    assert!(!own.pinned);
+    assert!(!own.archived);
+    assert_eq!(own.folder_id, None);
+    // A foreign row never crosses — no other session's id or text.
+    let encoded = serde_json::to_string(&view).expect("the view serializes");
+    assert!(!encoded.contains("foreign-9"));
+    assert!(!encoded.contains("someone else"));
+    assert!(!encoded.contains("hidden preview"));
+
+    session.shutdown().await.expect("shutdown");
+}
+
+/// Selecting another profile shows its folders but never the session
+/// row — and a container profile never triggers a sessions read.
+#[tokio::test]
+async fn may_profiles_selection_and_container_views() {
+    let dir = ScratchDir::new();
+    let (mock, started, _listener) = started(&dir).await;
+    let session = started.session;
+    let mut outputs = started.outputs;
+    await_started(&mut outputs).await;
+    seed_profiles(&mock);
+
+    let actions = session.may_actions().expect("a May session offers actions");
+    let MayReply::Profiles { view } = profile_view(&actions, Some("prof-2")).await else {
+        panic!("profiles answers Profiles");
+    };
+    assert_eq!(view.selected, "prof-2");
+    assert_eq!(view.current, "prof-1");
+    assert!(view.session.is_none(), "another profile carries no session");
+
+    let before = mock.requests_to("GET", "/api/profiles").len();
+    let MayReply::Profiles { view } = profile_view(&actions, Some("prof-3")).await else {
+        panic!("profiles answers Profiles");
+    };
+    assert_eq!(view.selected, "prof-3");
+    assert!(view.session.is_none());
+    assert_eq!(view.folders, [] as [flyco_core::may::MayFolder; 0]);
+    // A container profile is never listed — its runtime must not start.
+    assert!(
+        mock.requests_to("GET", "/api/profiles/prof-3/sessions")
+            .is_empty(),
+        "the container profile's sessions were never read"
+    );
+    assert_eq!(mock.requests_to("GET", "/api/profiles").len(), before + 1);
+
+    session.shutdown().await.expect("shutdown");
+}
+
+/// A write quoting a stale revision is refused before it reaches the
+/// wire — the second client's read moved the view.
+#[tokio::test]
+async fn may_profiles_a_stale_revision_is_refused() {
+    let dir = ScratchDir::new();
+    let (mock, started, _listener) = started(&dir).await;
+    let session = started.session;
+    let mut outputs = started.outputs;
+    await_started(&mut outputs).await;
+    seed_profiles(&mock);
+
+    let actions = session.may_actions().expect("a May session offers actions");
+    let MayReply::Profiles { view } = profile_view(&actions, None).await else {
+        panic!("profiles answers Profiles");
+    };
+    // Another read moved the world: the listing gained a folder.
+    mock.listings.lock().expect("listings lock")["prof-1"]["pinned"]
+        .as_array_mut()
+        .expect("pinned array")
+        .push(serde_json::json!({
+            "type": "folder",
+            "id": "fold-2",
+            "name": "new",
+            "sort_order": 1,
+            "sessions": [],
+        }));
+    let reply = profile_edit(
+        &actions,
+        "prof-1",
+        &view.revision,
+        MayProfileChange::RenameProfile {
+            name: "Renamed".to_owned(),
+        },
+    )
+    .await
+    .expect("the edit answers");
+    assert!(
+        matches!(reply, MayReply::Refused { .. }),
+        "stale revises refuse"
+    );
+    assert!(
+        mock.requests_to("PUT", "/api/profiles/prof-1").is_empty(),
+        "the refused write never reached the wire"
+    );
+
+    session.shutdown().await.expect("shutdown");
+}
+
+/// A rename writes one field and the fresh view echoes it — and a
+/// `MayWorkChanged` for `profiles` follows the write.
+#[tokio::test]
+async fn may_profiles_rename_posts_and_rereads() {
+    let dir = ScratchDir::new();
+    let (mock, started, _listener) = started(&dir).await;
+    let session = started.session;
+    let mut outputs = started.outputs;
+    await_started(&mut outputs).await;
+    seed_profiles(&mock);
+
+    let actions = session.may_actions().expect("a May session offers actions");
+    let MayReply::Profiles { view } = profile_view(&actions, None).await else {
+        panic!("profiles answers Profiles");
+    };
+    let MayReply::Profiles { view: after } = profile_edit(
+        &actions,
+        "prof-1",
+        &view.revision,
+        MayProfileChange::RenameProfile {
+            name: "Home Base".to_owned(),
+        },
+    )
+    .await
+    .expect("the rename lands") else {
+        panic!("a rename answers the fresh view");
+    };
+    assert_eq!(after.profiles[0].name, "Home Base");
+    let puts = mock.requests_to("PUT", "/api/profiles/prof-1");
+    assert_eq!(puts.len(), 1);
+    assert_eq!(json_body(&puts[0].body)["name"], "Home Base");
+    // The invalidation is the profiles section — emitted after the write.
+    wait_for(&mut outputs, |output| {
+        matches!(
+            output,
+            SessionOutput::Event {
+                event: HarnessEvent::MayWorkChanged {
+                    section: MayWorkSection::Profiles
+                },
+                ..
+            }
+        )
+        .then_some(())
+    })
+    .await;
+
+    session.shutdown().await.expect("shutdown");
+}
+
+/// Creating a profile selects it; deleting refuses the session's own
+/// and a profile still holding sessions, and deletes an empty one.
+#[tokio::test]
+async fn may_profiles_create_and_delete_rules() {
+    let dir = ScratchDir::new();
+    let (mock, started, _listener) = started(&dir).await;
+    let session = started.session;
+    let mut outputs = started.outputs;
+    await_started(&mut outputs).await;
+    seed_profiles(&mock);
+
+    let actions = session.may_actions().expect("a May session offers actions");
+    let MayReply::Profiles { view } = profile_view(&actions, None).await else {
+        panic!("profiles answers Profiles");
+    };
+
+    // Create → the reply's selected is the new profile.
+    let MayReply::Profiles { view: created } = profile_edit(
+        &actions,
+        "prof-1",
+        &view.revision,
+        MayProfileChange::CreateProfile {
+            name: "Fresh".to_owned(),
+        },
+    )
+    .await
+    .expect("the create lands") else {
+        panic!("a create answers the fresh view");
+    };
+    assert_eq!(created.profiles.len(), 4);
+    let new_id = created.selected.clone();
+    assert_ne!(new_id, "prof-1");
+    assert!(
+        created.session.is_none(),
+        "a new profile carries no session row"
+    );
+
+    // The session's own profile is never deleted.
+    let MayReply::Profiles { view: own } = profile_view(&actions, None).await else {
+        panic!("profiles answers Profiles");
+    };
+    let refused_own = profile_edit(
+        &actions,
+        "prof-1",
+        &own.revision,
+        MayProfileChange::DeleteProfile,
+    )
+    .await
+    .expect("the edit answers");
+    assert!(matches!(refused_own, MayReply::Refused { .. }));
+    assert!(
+        mock.requests_to("DELETE", "/api/profiles/")
+            .iter()
+            .all(|r| r.path != "/api/profiles/prof-1"),
+        "the live profile was never deleted"
+    );
+
+    // A profile still holding sessions is refused.
+    let MayReply::Profiles { view: other } = profile_view(&actions, Some("prof-2")).await else {
+        panic!("profiles answers Profiles");
+    };
+    let refused_full = profile_edit(
+        &actions,
+        "prof-2",
+        &other.revision,
+        MayProfileChange::DeleteProfile,
+    )
+    .await
+    .expect("the edit answers");
+    assert!(matches!(refused_full, MayReply::Refused { .. }));
+    assert!(
+        mock.requests_to("DELETE", "/api/profiles/")
+            .iter()
+            .all(|r| r.path != "/api/profiles/prof-2"),
+        "a profile holding sessions is never deleted"
+    );
+
+    // An empty profile deletes and the view returns to the session's own.
+    let MayReply::Profiles { view: fresh } = profile_view(&actions, Some(&new_id)).await else {
+        panic!("profiles answers Profiles");
+    };
+    let MayReply::Profiles { view: after } = profile_edit(
+        &actions,
+        &new_id,
+        &fresh.revision,
+        MayProfileChange::DeleteProfile,
+    )
+    .await
+    .expect("the delete lands") else {
+        panic!("a delete answers the fresh view");
+    };
+    assert_eq!(
+        after.selected, "prof-1",
+        "deleting returns to the session's own"
+    );
+    assert_eq!(after.profiles.len(), 3);
+    assert_eq!(mock.requests_to("DELETE", "/api/profiles").len(), 1);
+
+    session.shutdown().await.expect("shutdown");
+}
+
+/// Folder create/rename/order/delete — a folder still grouping
+/// sessions refuses, an unknown folder id is refused before the wire.
+#[tokio::test]
+async fn may_profiles_folder_edits_and_guards() {
+    let dir = ScratchDir::new();
+    let (mock, started, _listener) = started(&dir).await;
+    let session = started.session;
+    let mut outputs = started.outputs;
+    await_started(&mut outputs).await;
+    seed_profiles(&mock);
+
+    let actions = session.may_actions().expect("a May session offers actions");
+    let MayReply::Profiles { view } = profile_view(&actions, None).await else {
+        panic!("profiles answers Profiles");
+    };
+
+    // Create folder → the fresh view lists it.
+    let MayReply::Profiles { view: with_new } = profile_edit(
+        &actions,
+        "prof-1",
+        &view.revision,
+        MayProfileChange::CreateFolder {
+            name: "archive".to_owned(),
+        },
+    )
+    .await
+    .expect("the create lands") else {
+        panic!("a create answers the fresh view");
+    };
+    assert_eq!(with_new.folders.len(), 2);
+    let new_folder = with_new
+        .folders
+        .iter()
+        .find(|f| f.name == "archive")
+        .expect("the folder")
+        .id
+        .clone();
+
+    // Rename + reorder it — the write echoes in the fresh view.
+    let MayReply::Profiles { view: renamed } = profile_edit(
+        &actions,
+        "prof-1",
+        &with_new.revision,
+        MayProfileChange::RenameFolder {
+            folder: new_folder.clone(),
+            name: "done".to_owned(),
+        },
+    )
+    .await
+    .expect("the rename lands") else {
+        panic!("a rename answers the fresh view");
+    };
+    assert!(
+        renamed.folders.iter().any(|f| f.name == "done"),
+        "the rename read back"
+    );
+    let puts = mock.requests_to("PUT", "/api/folders/");
+    assert_eq!(puts.len(), 1);
+    assert_eq!(json_body(&puts[0].body)["name"], "done");
+
+    // A forged folder id refuses — nothing reaches the wire.
+    let forged = profile_edit(
+        &actions,
+        "prof-1",
+        &renamed.revision,
+        MayProfileChange::DeleteFolder {
+            folder: "not-a-folder".to_owned(),
+        },
+    )
+    .await
+    .expect_err("a forged id never writes");
+    assert!(matches!(forged, MayError::Protocol(_)));
+    assert!(mock.requests_to("DELETE", "/api/folders/").is_empty());
+
+    // A folder still grouping sessions refuses the delete.
+    let refused = profile_edit(
+        &actions,
+        "prof-1",
+        &renamed.revision,
+        MayProfileChange::DeleteFolder {
+            folder: "fold-1".to_owned(),
+        },
+    )
+    .await
+    .expect("the edit answers");
+    assert!(matches!(refused, MayReply::Refused { .. }));
+    assert!(mock.requests_to("DELETE", "/api/folders/").is_empty());
+
+    // The empty folder deletes.
+    let MayReply::Profiles { view: after } = profile_edit(
+        &actions,
+        "prof-1",
+        &renamed.revision,
+        MayProfileChange::DeleteFolder { folder: new_folder },
+    )
+    .await
+    .expect("the delete lands") else {
+        panic!("a delete answers the fresh view");
+    };
+    assert_eq!(after.folders.len(), 1);
+    assert_eq!(mock.requests_to("DELETE", "/api/folders/").len(), 1);
+
+    session.shutdown().await.expect("shutdown");
+}
+
+/// Renaming and placing the session — one PATCH carrying pin + folder;
+/// unpinning clears to top level with an explicit null; an archived
+/// session never takes a placement.
+#[tokio::test]
+async fn may_profiles_session_rename_pin_and_place() {
+    let dir = ScratchDir::new();
+    let (mock, started, _listener) = started(&dir).await;
+    let session = started.session;
+    let mut outputs = started.outputs;
+    await_started(&mut outputs).await;
+    seed_profiles(&mock);
+
+    let actions = session.may_actions().expect("a May session offers actions");
+    let MayReply::Profiles { view } = profile_view(&actions, None).await else {
+        panic!("profiles answers Profiles");
+    };
+
+    // Rename the session — one PATCH naming only the title.
+    let MayReply::Profiles { view: titled } = profile_edit(
+        &actions,
+        "prof-1",
+        &view.revision,
+        MayProfileChange::RenameSession {
+            title: "call it done".to_owned(),
+        },
+    )
+    .await
+    .expect("the rename lands") else {
+        panic!("a rename answers the fresh view");
+    };
+    assert_eq!(
+        titled.session.as_ref().and_then(|s| s.title.as_deref()),
+        Some("call it done"),
+        "the title read back"
+    );
+    let patches = mock.requests_to("PATCH", "/api/sessions/mock-session-1");
+    assert_eq!(patches.len(), 1);
+    assert_eq!(json_body(&patches[0].body)["title"], "call it done");
+
+    // Pin + place in the folder — one PATCH carrying both.
+    let MayReply::Profiles { view: placed } = profile_edit(
+        &actions,
+        "prof-1",
+        &titled.revision,
+        MayProfileChange::PlaceSession {
+            pinned: true,
+            folder: Some("fold-1".to_owned()),
+        },
+    )
+    .await
+    .expect("the place lands") else {
+        panic!("a place answers the fresh view");
+    };
+    let own = placed.session.expect("the session row");
+    assert!(own.pinned);
+    assert_eq!(own.folder_id.as_deref(), Some("fold-1"));
+    let patches = mock.requests_to("PATCH", "/api/sessions/mock-session-1");
+    assert_eq!(patches.len(), 2);
+    let body = json_body(&patches[1].body);
+    assert_eq!(body["pinned"], true);
+    assert_eq!(body["folderId"], "fold-1");
+
+    // Unpin — the PATCH clears the folder explicitly.
+    let MayReply::Profiles { view: freed } = profile_edit(
+        &actions,
+        "prof-1",
+        &placed.revision,
+        MayProfileChange::PlaceSession {
+            pinned: false,
+            folder: None,
+        },
+    )
+    .await
+    .expect("the unpin lands") else {
+        panic!("an unpin answers the fresh view");
+    };
+    let own = freed.session.expect("the session row");
+    assert!(!own.pinned);
+    assert_eq!(own.folder_id, None);
+    let patches = mock.requests_to("PATCH", "/api/sessions/mock-session-1");
+    let body = json_body(&patches[2].body);
+    assert_eq!(body["pinned"], false);
+    assert!(
+        body.get("folderId").is_some_and(serde_json::Value::is_null),
+        "unpin sends folderId:null"
+    );
+
+    session.shutdown().await.expect("shutdown");
+}
+
+/// An archived session never takes a placement; a foreign folder or a
+/// session row on another profile is refused.
+#[tokio::test]
+async fn may_profiles_archived_placement_and_foreign_targets() {
+    let dir = ScratchDir::new();
+    let (mock, started, _listener) = started(&dir).await;
+    let session = started.session;
+    let mut outputs = started.outputs;
+    await_started(&mut outputs).await;
+    seed_profiles(&mock);
+
+    let actions = session.may_actions().expect("a May session offers actions");
+    let MayReply::Profiles { view } = profile_view(&actions, None).await else {
+        panic!("profiles answers Profiles");
+    };
+
+    // Placing into a folder of ANOTHER profile refuses — the folder is
+    // not in this view.
+    let foreign = profile_edit(
+        &actions,
+        "prof-1",
+        &view.revision,
+        MayProfileChange::PlaceSession {
+            pinned: true,
+            folder: Some("fold-x".to_owned()),
+        },
+    )
+    .await;
+    assert!(
+        matches!(foreign, Err(MayError::Protocol(_))),
+        "an unknown folder never writes"
+    );
+    assert!(mock.requests_to("PATCH", "/api/sessions/").is_empty());
+
+    // Archive the session — every placement refuses while archived.
+    {
+        let mut listings = mock.listings.lock().expect("listings lock");
+        let regular = listings["prof-1"]["regular"]
+            .as_array_mut()
+            .expect("regular array");
+        regular[0]["archived"] = serde_json::json!(true);
+        let row = regular.remove(0);
+        listings["prof-1"]["archived"]
+            .as_array_mut()
+            .expect("archived array")
+            .push(row);
+    }
+    let MayReply::Profiles { view } = profile_view(&actions, None).await else {
+        panic!("profiles answers Profiles");
+    };
+    assert!(view.session.as_ref().is_some_and(|s| s.archived));
+    let refused = profile_edit(
+        &actions,
+        "prof-1",
+        &view.revision,
+        MayProfileChange::PlaceSession {
+            pinned: true,
+            folder: None,
+        },
+    )
+    .await
+    .expect("the edit answers");
+    assert!(matches!(refused, MayReply::Refused { .. }));
+    assert!(mock.requests_to("PATCH", "/api/sessions/").is_empty());
+
+    session.shutdown().await.expect("shutdown");
 }

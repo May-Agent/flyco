@@ -12,6 +12,7 @@ pub mod commands;
 pub mod input;
 pub mod link;
 pub mod may;
+pub mod may_profiles;
 pub mod may_questions;
 pub mod may_timeline;
 pub mod may_turns;

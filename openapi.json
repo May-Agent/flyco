@@ -8718,6 +8718,58 @@
                   },
                   {
                     "type": "object",
+                    "description": "The profiles surface — `profile` selects the one the view\ndescribes; `None` describes the session's own. Selecting never\nswitches the live session's profile.",
+                    "required": [
+                      "action"
+                    ],
+                    "properties": {
+                      "action": {
+                        "type": "string",
+                        "enum": [
+                          "profiles"
+                        ]
+                      },
+                      "profile": {
+                        "type": [
+                          "string",
+                          "null"
+                        ],
+                        "description": "The profile to view — `None` is the session's own."
+                      }
+                    }
+                  },
+                  {
+                    "type": "object",
+                    "description": "One write against the profiles surface — `profile` names the\nview it applies to, `revision` the view it was read under. Both\ncome from a `Profiles` reply; a stale or foreign one is refused.\n\nPrivate like `Btw`: a typed name or title is content, so the\npayload rides the volatile per-activation map, never the\npersisted command stream.",
+                    "required": [
+                      "profile",
+                      "revision",
+                      "change",
+                      "action"
+                    ],
+                    "properties": {
+                      "action": {
+                        "type": "string",
+                        "enum": [
+                          "edit_profiles"
+                        ]
+                      },
+                      "change": {
+                        "$ref": "#/components/schemas/MayProfileChange",
+                        "description": "The write itself."
+                      },
+                      "profile": {
+                        "type": "string",
+                        "description": "The profile the change names."
+                      },
+                      "revision": {
+                        "type": "string",
+                        "description": "The view revision it was made under."
+                      }
+                    }
+                  },
+                  {
+                    "type": "object",
                     "description": "Read the session's pending-message queue — what `steer` would\ninterrupt and what `queue` would wait behind.",
                     "required": [
                       "action"
@@ -9371,6 +9423,26 @@
                         "revision": {
                           "type": "string",
                           "description": "The view's opaque identity — bound to this open and the\nstate the page was read under; `SetArchived` and rewind must\necho it back so a stale panel can never write over a newer\none."
+                        }
+                      }
+                    },
+                    {
+                      "type": "object",
+                      "description": "The profiles surface — one whole view, revisioned as it was\nread.",
+                      "required": [
+                        "view",
+                        "kind"
+                      ],
+                      "properties": {
+                        "kind": {
+                          "type": "string",
+                          "enum": [
+                            "profiles"
+                          ]
+                        },
+                        "view": {
+                          "$ref": "#/components/schemas/MayProfileView",
+                          "description": "The view itself."
                         }
                       }
                     },
@@ -16103,6 +16175,58 @@
           },
           {
             "type": "object",
+            "description": "The profiles surface — `profile` selects the one the view\ndescribes; `None` describes the session's own. Selecting never\nswitches the live session's profile.",
+            "required": [
+              "action"
+            ],
+            "properties": {
+              "action": {
+                "type": "string",
+                "enum": [
+                  "profiles"
+                ]
+              },
+              "profile": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "The profile to view — `None` is the session's own."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "One write against the profiles surface — `profile` names the\nview it applies to, `revision` the view it was read under. Both\ncome from a `Profiles` reply; a stale or foreign one is refused.\n\nPrivate like `Btw`: a typed name or title is content, so the\npayload rides the volatile per-activation map, never the\npersisted command stream.",
+            "required": [
+              "profile",
+              "revision",
+              "change",
+              "action"
+            ],
+            "properties": {
+              "action": {
+                "type": "string",
+                "enum": [
+                  "edit_profiles"
+                ]
+              },
+              "change": {
+                "$ref": "#/components/schemas/MayProfileChange",
+                "description": "The write itself."
+              },
+              "profile": {
+                "type": "string",
+                "description": "The profile the change names."
+              },
+              "revision": {
+                "type": "string",
+                "description": "The view revision it was made under."
+              }
+            }
+          },
+          {
+            "type": "object",
             "description": "Read the session's pending-message queue — what `steer` would\ninterrupt and what `queue` would wait behind.",
             "required": [
               "action"
@@ -16609,6 +16733,31 @@
           }
         ],
         "description": "A session's execution mode — May's own `ExecutionMode`, serialized the\nsame way (`{\"mode\": \"fusion\", \"sidekickModel\": \"…\"}`)."
+      },
+      "MayFolder": {
+        "type": "object",
+        "description": "One folder in the selected profile.",
+        "required": [
+          "id",
+          "name",
+          "sortOrder"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "Folder id — opaque, echoed back to move or edit it."
+          },
+          "name": {
+            "type": "string",
+            "description": "Display name."
+          },
+          "sortOrder": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Display order within the pinned section."
+          }
+        },
+        "additionalProperties": false
       },
       "MayHistoryEntry": {
         "oneOf": [
@@ -17375,6 +17524,412 @@
           }
         }
       },
+      "MayProfileChange": {
+        "oneOf": [
+          {
+            "type": "object",
+            "description": "Create a profile — becomes the selected one.",
+            "required": [
+              "name",
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "create_profile"
+                ]
+              },
+              "name": {
+                "type": "string",
+                "description": "Its display name."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Rename the selected profile.",
+            "required": [
+              "name",
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "rename_profile"
+                ]
+              },
+              "name": {
+                "type": "string",
+                "description": "The new name."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Set the selected profile's icon.",
+            "required": [
+              "icon",
+              "kind"
+            ],
+            "properties": {
+              "icon": {
+                "type": "string",
+                "description": "The new icon identifier."
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "set_icon"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Toggle location awareness on the selected profile.",
+            "required": [
+              "enabled",
+              "kind"
+            ],
+            "properties": {
+              "enabled": {
+                "type": "boolean",
+                "description": "The new flag."
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "set_location_aware"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Reorder the selected profile.",
+            "required": [
+              "order",
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "set_profile_order"
+                ]
+              },
+              "order": {
+                "type": "integer",
+                "format": "int32",
+                "description": "The new sort order."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Delete the selected profile — refused while it holds sessions or\nis the session's own or a built-in.",
+            "required": [
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "delete_profile"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Create a folder on the selected profile.",
+            "required": [
+              "name",
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "create_folder"
+                ]
+              },
+              "name": {
+                "type": "string",
+                "description": "Its display name."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Rename one folder of the selected profile.",
+            "required": [
+              "folder",
+              "name",
+              "kind"
+            ],
+            "properties": {
+              "folder": {
+                "type": "string",
+                "description": "The folder id."
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "rename_folder"
+                ]
+              },
+              "name": {
+                "type": "string",
+                "description": "The new name."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Reorder one folder of the selected profile.",
+            "required": [
+              "folder",
+              "order",
+              "kind"
+            ],
+            "properties": {
+              "folder": {
+                "type": "string",
+                "description": "The folder id."
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "set_folder_order"
+                ]
+              },
+              "order": {
+                "type": "integer",
+                "format": "int32",
+                "description": "The new sort order."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Delete one empty folder of the selected profile.",
+            "required": [
+              "folder",
+              "kind"
+            ],
+            "properties": {
+              "folder": {
+                "type": "string",
+                "description": "The folder id."
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "delete_folder"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Rename the session — selected must be current.",
+            "required": [
+              "title",
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "rename_session"
+                ]
+              },
+              "title": {
+                "type": "string",
+                "description": "The new title."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Pin, unpin or place the session — `folder: None` is top level;\n`folder` must belong to the selected (= current) profile.",
+            "required": [
+              "pinned",
+              "kind"
+            ],
+            "properties": {
+              "folder": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "Target folder, or `None` for top level."
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "place_session"
+                ]
+              },
+              "pinned": {
+                "type": "boolean",
+                "description": "Pinned or not."
+              }
+            }
+          }
+        ],
+        "description": "One write against the profiles surface — every variant names its\ntarget inside the view and `EditProfiles` carries the revision it\nwas read under."
+      },
+      "MayProfileEnvironment": {
+        "type": "string",
+        "description": "A profile's home environment — only the kind reaches a client, never\ncontainer ids or mount details.",
+        "enum": [
+          "local",
+          "container"
+        ]
+      },
+      "MayProfileRow": {
+        "type": "object",
+        "description": "One profile row — the id and the fields the UI lists.",
+        "required": [
+          "id",
+          "name",
+          "environment",
+          "locationAware",
+          "pinnedLimit",
+          "sortOrder"
+        ],
+        "properties": {
+          "environment": {
+            "$ref": "#/components/schemas/MayProfileEnvironment",
+            "description": "Where its agents run."
+          },
+          "icon": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Icon identifier, if any."
+          },
+          "id": {
+            "type": "string",
+            "description": "Profile id — an opaque May id, only ever echoed back."
+          },
+          "locationAware": {
+            "type": "boolean",
+            "description": "Whether location context is injected."
+          },
+          "name": {
+            "type": "string",
+            "description": "Display name."
+          },
+          "pinnedLimit": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Maximum pinned items."
+          },
+          "slug": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Built-in slug (`daily`/`build`/`work`) — `None` on user profiles."
+          },
+          "sortOrder": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Display order among profiles."
+          }
+        },
+        "additionalProperties": false
+      },
+      "MayProfileSession": {
+        "type": "object",
+        "description": "The live session's own row — title, pin and placement — present only\nwhile the selected profile is the session's own.",
+        "required": [
+          "pinned",
+          "archived"
+        ],
+        "properties": {
+          "archived": {
+            "type": "boolean",
+            "description": "Whether it is archived."
+          },
+          "folderId": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The folder holding it — `None` is top level."
+          },
+          "pinned": {
+            "type": "boolean",
+            "description": "Whether it is pinned in the profile."
+          },
+          "title": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The session's display title, once assigned."
+          }
+        },
+        "additionalProperties": false
+      },
+      "MayProfileView": {
+        "type": "object",
+        "description": "The profiles surface of one open — a whole view whose `revision` is\nthe identity the open and the listing were read under. A write\nquoting a stale revision is refused, never merged.",
+        "required": [
+          "revision",
+          "profiles",
+          "selected",
+          "current",
+          "folders"
+        ],
+        "properties": {
+          "current": {
+            "type": "string",
+            "description": "The profile the live session runs under — `current == selected`\nis the only way `session` is populated."
+          },
+          "folders": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/MayFolder"
+            },
+            "description": "The selected profile's folders, in display order."
+          },
+          "profiles": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/MayProfileRow"
+            },
+            "description": "Every profile, in display order."
+          },
+          "revision": {
+            "type": "string",
+            "description": "The view's identity — minted by the daemon, opaque to clients."
+          },
+          "selected": {
+            "type": "string",
+            "description": "The profile this view describes."
+          },
+          "session": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/MayProfileSession",
+                "description": "The session's own row — `None` unless `selected == current`."
+              }
+            ]
+          }
+        },
+        "additionalProperties": false
+      },
       "MayQuestion": {
         "type": "object",
         "description": "One question inside a request.",
@@ -18004,6 +18559,26 @@
           },
           {
             "type": "object",
+            "description": "The profiles surface — one whole view, revisioned as it was\nread.",
+            "required": [
+              "view",
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "profiles"
+                ]
+              },
+              "view": {
+                "$ref": "#/components/schemas/MayProfileView",
+                "description": "The view itself."
+              }
+            }
+          },
+          {
+            "type": "object",
             "description": "The answers were delivered — the answer to\n[`MayAction::AnswerQuestions`]. Carries nothing: the daemon's\nown reply is never returned through.",
             "required": [
               "kind"
@@ -18532,6 +19107,7 @@
           "swarm",
           "queue",
           "history",
+          "profiles",
           "all"
         ]
       },

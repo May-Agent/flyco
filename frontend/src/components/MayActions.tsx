@@ -21,6 +21,8 @@ import {
   type MayAnswer,
   type MayModes,
   type MayOutputTarget,
+  type MayProfileChange,
+  type MayProfileView,
   type MayQuestionSet,
   type MayDelivery,
   type MayAttachmentInput,
@@ -51,6 +53,7 @@ import {
   jobStatusLabel,
   stageStatusLabel,
 } from "./MayWork";
+import MayProfiles from "./MayProfiles";
 import MayQuestions from "./MayQuestions";
 import MayTurns from "./MayTurns";
 
@@ -432,6 +435,7 @@ export default function MayActions(props: MayActionsProps) {
     | "swarm"
     | "output"
     | "questions"
+    | "profiles"
     | "queue"
     | "history"
   >("main");
@@ -446,6 +450,10 @@ export default function MayActions(props: MayActionsProps) {
   // The questions surface — the last `questions` reply, refreshed by
   // `may_questions_changed` events while its view is open.
   const [questionsData, setQuestionsData] = createSignal<MayQuestionSet[]>();
+  // The profiles surface — the last `profiles` reply; selecting
+  // another profile re-reads it under that id.
+  const [profilesData, setProfilesData] = createSignal<MayProfileView>();
+  const [profilesNotice, setProfilesNotice] = createSignal<string>();
   // The turns surface — the last `queue` reply and the paged history.
   const [queueData, setQueueData] = createSignal<MayQueuedEntry[]>();
   const [historyData, setHistoryData] = createSignal<MayHistoryEntry[]>();
@@ -567,6 +575,8 @@ export default function MayActions(props: MayActionsProps) {
         setBoards(undefined);
         setQuestionsData(undefined);
         setQuestionsNotice(undefined);
+        setProfilesData(undefined);
+        setProfilesNotice(undefined);
         answeringRequest = undefined;
         setQueueData(undefined);
         setHistoryData(undefined);
@@ -665,6 +675,8 @@ export default function MayActions(props: MayActionsProps) {
           } else if (action.action === "questions" || action.action === "answer_questions") {
             answeringRequest = undefined;
             setQuestionsNotice(r.message);
+          } else if (action.action === "profiles" || action.action === "edit_profiles") {
+            setProfilesNotice(r.message);
           } else {
             setError(r.message);
           }
@@ -734,6 +746,11 @@ export default function MayActions(props: MayActionsProps) {
         } else if (r.kind === "questions") {
           setQuestionsNotice(undefined);
           setQuestionsData(r.requests);
+        } else if (r.kind === "profiles") {
+          // A write's reply is the post-write view — it replaces the
+          // one the write was made under.
+          setProfilesNotice(undefined);
+          setProfilesData(r.view);
         } else if (r.kind === "answered") {
           setQuestionsNotice(undefined);
           const done = answeringRequest;
@@ -894,8 +911,14 @@ export default function MayActions(props: MayActionsProps) {
 
   /** One work view's refresh — the panel's only automatic read. */
   function refreshView(
-    which: "jobs" | "tasks" | "repos" | "swarm" | "queue" | "history",
+    which: "jobs" | "tasks" | "repos" | "swarm" | "queue" | "history" | "profiles",
   ) {
+    if (which === "profiles") {
+      return run("Profiles", {
+        action: "profiles",
+        profile: profilesData()?.selected ?? null,
+      });
+    }
     return run("Refresh", viewAction(which));
   }
 
@@ -1061,6 +1084,41 @@ export default function MayActions(props: MayActionsProps) {
     void run("Questions", { action: "questions" });
   }
 
+  /** Opens the profiles surface with its first read. */
+  function openProfiles() {
+    setConfirming(undefined);
+    setPager(undefined);
+    decoder = undefined;
+    refreshQueued = false;
+    setProfilesData(undefined);
+    setProfilesNotice(undefined);
+    setView("profiles");
+    setWorkOpen(true);
+    autosBlocked = false;
+    void run("Profiles", { action: "profiles" });
+  }
+
+  /** Selecting another profile re-reads it — never a live switch. */
+  function selectProfile(id: string) {
+    setProfilesNotice(undefined);
+    void run("Profiles", { action: "profiles", profile: id });
+  }
+
+  /** One profiles write — signed with the view's own revision. */
+  function editProfiles(change: MayProfileChange) {
+    const view = profilesData();
+    if (view === undefined) {
+      return;
+    }
+    setProfilesNotice(undefined);
+    void run("Profiles", {
+      action: "edit_profiles",
+      profile: view.selected,
+      revision: view.revision,
+      change,
+    });
+  }
+
   /** A confirmed submit — the set's own request, its own order. */
   function submitAnswers(request: string, answers: MayAnswer[]) {
     answeringRequest = request;
@@ -1155,7 +1213,7 @@ export default function MayActions(props: MayActionsProps) {
   /** A `may_work` section → the view it concerns — `all` the open one. */
   function sectionView(
     section: MayWorkSection,
-  ): "jobs" | "tasks" | "repos" | "swarm" | "queue" | "history" | undefined {
+  ): "jobs" | "tasks" | "repos" | "swarm" | "queue" | "history" | "profiles" | undefined {
     if (section === "all") {
       const v = view();
       return v === "output"
@@ -1165,9 +1223,13 @@ export default function MayActions(props: MayActionsProps) {
             v === "repos" ||
             v === "swarm" ||
             v === "queue" ||
-            v === "history"
+            v === "history" ||
+            v === "profiles"
           ? v
           : undefined;
+    }
+    if (section === "profiles") {
+      return view() === "profiles" ? "profiles" : undefined;
     }
     const which =
       section === "background"
@@ -1426,6 +1488,8 @@ export default function MayActions(props: MayActionsProps) {
           setQuestionsData(undefined);
           setQuestionsNotice(undefined);
           answeringRequest = undefined;
+          setProfilesData(undefined);
+          setProfilesNotice(undefined);
         }
       }}
       trigger={(attrs) => (
@@ -1509,6 +1573,14 @@ export default function MayActions(props: MayActionsProps) {
                   {props.questionsEvent!.pending}
                 </span>
               </Show>
+            </button>
+            <button
+              type="button"
+              class={styles.action}
+              disabled={pending() !== undefined}
+              onClick={openProfiles}
+            >
+              Profiles
             </button>
             <button
               type="button"
@@ -1944,6 +2016,34 @@ export default function MayActions(props: MayActionsProps) {
               onCancelRewind={cancelRewind}
               onSend={sendTurn}
               onRemove={removeQueued}
+            />
+          </Show>
+          <Show when={view() === "profiles"}>
+            <MayProfiles
+              view={profilesData()}
+              pending={pending()}
+              notice={profilesNotice()}
+              onBack={() => {
+                setConfirming(undefined);
+                setProfilesData(undefined);
+                setProfilesNotice(undefined);
+                setView("main");
+              }}
+              onRefresh={() => {
+                autosBlocked = false;
+                void run("Profiles", {
+                  action: "profiles",
+                  profile: profilesData()?.selected ?? null,
+                });
+              }}
+              onSelect={selectProfile}
+              onEdit={editProfiles}
+              onCreateProfile={(name) =>
+                editProfiles({ kind: "create_profile", name })
+              }
+              onCreateFolder={(name) =>
+                editProfiles({ kind: "create_folder", name })
+              }
             />
           </Show>
           <Show when={view() === "questions"}>

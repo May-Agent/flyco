@@ -1616,6 +1616,56 @@ async fn a_private_may_command_never_rests_its_payload() {
     room.expect_quiet().await;
 }
 
+/// An `EditProfiles` write is private too — a typed profile name is
+/// content, so the row at rest is the marker alone.
+#[skyzen::test]
+async fn an_edit_profiles_command_never_rests_its_payload() {
+    let mut room = Room::open().await;
+    room.attach().await;
+
+    let typed = "a private profile name";
+    let id = flyco_core::WorkdirRequestId::generate();
+    let response = room
+        .post_streaming(
+            "/internal/workdir",
+            Some(
+                serde_json::to_vec(&ControlToDaemon::MayAction {
+                    id,
+                    action: flyco_core::may::MayAction::EditProfiles {
+                        profile: "prof-1".to_owned(),
+                        revision: "rev-1".to_owned(),
+                        change: Box::new(flyco_core::may::MayProfileChange::RenameProfile {
+                            name: typed.to_owned(),
+                        }),
+                    },
+                })
+                .expect("serialize"),
+            ),
+        )
+        .await;
+    assert_eq!(response.status().as_u16(), 200);
+
+    let rows: Vec<PrivateMarkerRow> = skyzen::sql!(
+        DurableDb::new(room.db.clone()),
+        "SELECT json FROM daemon_commands WHERE json_extract(json, '$.may_epoch') IS NOT NULL"
+    )
+    .fetch_all::<PrivateMarkerRow>()
+    .await
+    .expect("the command table reads");
+    assert_eq!(rows.len(), 1);
+    assert!(!rows[0].json.contains(typed), "{}", rows[0].json);
+    assert!(!rows[0].json.contains("rev-1"), "{}", rows[0].json);
+    let stored: serde_json::Value = serde_json::from_str(&rows[0].json).expect("the row is JSON");
+    let mut keys = stored
+        .as_object()
+        .expect("an object")
+        .keys()
+        .cloned()
+        .collect::<Vec<_>>();
+    keys.sort();
+    assert_eq!(keys, ["may_epoch", "may_private"]);
+}
+
 /// A private ask dropped before the daemon's stream claims its marker
 /// takes its payload with it — the claimed marker resolves to nothing
 /// and emits nothing, not even a placeholder.

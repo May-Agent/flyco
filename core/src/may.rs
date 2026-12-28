@@ -13,10 +13,15 @@
 
 use serde::{Deserialize, Serialize};
 
+pub mod profiles;
 pub mod questions;
 pub mod turns;
 pub mod work;
 
+pub use profiles::{
+    MayFolder, MayProfileChange, MayProfileEnvironment, MayProfileRow, MayProfileSession,
+    MayProfileView,
+};
 pub use questions::{MayAnswer, MayQuestion, MayQuestionSet, MaySecretRequest, MaySecretScope};
 pub use turns::{
     MayAttachmentInput, MayDelivery, MayHistoryEntry, MayQueueState, MayQueuedEntry,
@@ -230,6 +235,28 @@ pub enum MayAction {
         /// One answer per question, in the set's own order.
         answers: Vec<MayAnswer>,
     },
+    /// The profiles surface — `profile` selects the one the view
+    /// describes; `None` describes the session's own. Selecting never
+    /// switches the live session's profile.
+    Profiles {
+        /// The profile to view — `None` is the session's own.
+        profile: Option<String>,
+    },
+    /// One write against the profiles surface — `profile` names the
+    /// view it applies to, `revision` the view it was read under. Both
+    /// come from a `Profiles` reply; a stale or foreign one is refused.
+    ///
+    /// Private like `Btw`: a typed name or title is content, so the
+    /// payload rides the volatile per-activation map, never the
+    /// persisted command stream.
+    EditProfiles {
+        /// The profile the change names.
+        profile: String,
+        /// The view revision it was made under.
+        revision: String,
+        /// The write itself.
+        change: Box<MayProfileChange>,
+    },
     /// Read the session's pending-message queue — what `steer` would
     /// interrupt and what `queue` would wait behind.
     Queue,
@@ -276,6 +303,21 @@ pub enum MayAction {
         /// The opaque History view revision the read carried.
         revision: String,
     },
+}
+
+impl MayAction {
+    /// Actions whose payload is content the user typed — they ride the
+    /// room's volatile private map, never the persisted command queue.
+    #[must_use]
+    pub const fn is_private(&self) -> bool {
+        matches!(
+            self,
+            Self::Btw { .. }
+                | Self::AnswerQuestions { .. }
+                | Self::SendTurn { .. }
+                | Self::EditProfiles { .. }
+        )
+    }
 }
 
 /// The answer to a [`MayAction`].
@@ -434,6 +476,12 @@ pub enum MayReply {
         /// echo it back so a stale panel can never write over a newer
         /// one.
         revision: String,
+    },
+    /// The profiles surface — one whole view, revisioned as it was
+    /// read.
+    Profiles {
+        /// The view itself.
+        view: MayProfileView,
     },
     /// The answers were delivered — the answer to
     /// [`MayAction::AnswerQuestions`]. Carries nothing: the daemon's

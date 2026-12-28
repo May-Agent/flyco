@@ -1580,13 +1580,7 @@ async fn dispatch_command(
         // A private May action never queues through the generic path:
         // `ask` keeps its payload volatile, and a command here would
         // rest it in the persisted queue.
-        ControlToDaemon::MayAction {
-            action:
-                flyco_core::may::MayAction::AnswerQuestions { .. }
-                | flyco_core::may::MayAction::Btw { .. }
-                | flyco_core::may::MayAction::SendTurn { .. },
-            ..
-        } => {
+        ControlToDaemon::MayAction { action, .. } if action.is_private() => {
             return Err(ApiError::RoomRefused(Box::new(Problem::of_type(
                 "may-command-private",
                 400,
@@ -2698,13 +2692,7 @@ async fn ask(
     // queued, so the stream that reads the marker always finds it — and
     // the queue row carries `may_private` alone, never the command.
     let private = match command {
-        ControlToDaemon::MayAction {
-            action:
-                flyco_core::may::MayAction::AnswerQuestions { .. }
-                | flyco_core::may::MayAction::Btw { .. }
-                | flyco_core::may::MayAction::SendTurn { .. },
-            ..
-        } => {
+        ControlToDaemon::MayAction { action, .. } if action.is_private() => {
             if !signals.private.register(id, command.clone()) {
                 return Err(ApiError::Room(
                     "a private command is already pending for this request".to_owned(),

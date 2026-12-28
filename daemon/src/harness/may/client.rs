@@ -954,6 +954,20 @@ pub struct SessionPatch {
     /// route (unpinning and folder cleanup are its side effects).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub archived: Option<bool>,
+    /// The session's display title.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// Pinned in its profile.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pinned: Option<bool>,
+    /// Folder placement — `Some(None)` clears to top level,
+    /// `Some(Some(_))` places.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[expect(
+        clippy::option_option,
+        reason = "the wire needs all three: absent leaves it, null clears it, an id places"
+    )]
+    pub folder_id: Option<Option<String>>,
 }
 
 impl SessionPatch {
@@ -1132,6 +1146,10 @@ pub struct ApiSession {
     /// The cursor `/api/sessions/{id}/events` resumes after.
     #[serde(default)]
     pub cursor: Option<String>,
+    /// The profile the session belongs to — absent on a profile-less
+    /// row.
+    #[serde(default)]
+    pub profile_id: Option<String>,
     /// The runtime snapshot — `waitingPermission`/`waitingWorkspace`/
     /// `waitingAskUser` and the coarse state, exactly as
     /// `runtime.changed` carries them.

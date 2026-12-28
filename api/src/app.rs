@@ -2107,6 +2107,10 @@ fn may_reply_matches(command: &ControlToDaemon, reply: &MayReply) -> bool {
         | (MayAction::KillJob { .. } | MayAction::CancelSubagent { .. }, MayReply::Stopped)
         | (MayAction::Tasks | MayAction::SaveTasks { .. }, MayReply::Tasks { .. })
         | (MayAction::Questions, MayReply::Questions { .. })
+        | (
+            MayAction::Profiles { .. } | MayAction::EditProfiles { .. },
+            MayReply::Profiles { .. },
+        )
         | (MayAction::AnswerQuestions { .. }, MayReply::Answered)
         | (
             MayAction::Queue | MayAction::SendTurn { .. } | MayAction::RemoveQueued { .. },
@@ -4787,6 +4791,34 @@ mod tests {
             &MayReply::Refused {
                 message: "paused".to_owned(),
             },
+        ));
+
+        // The profiles surface — both verbs answer a view.
+        let profiles = MayReply::Profiles {
+            view: flyco_core::may::MayProfileView {
+                revision: "r".to_owned(),
+                profiles: vec![],
+                selected: "p".to_owned(),
+                current: "p".to_owned(),
+                folders: vec![],
+                session: None,
+            },
+        };
+        assert!(may_reply_matches(
+            &may_command(MayAction::Profiles { profile: None }),
+            &profiles,
+        ));
+        assert!(may_reply_matches(
+            &may_command(MayAction::EditProfiles {
+                profile: "p".to_owned(),
+                revision: "r".to_owned(),
+                change: Box::new(flyco_core::may::MayProfileChange::DeleteProfile),
+            }),
+            &profiles,
+        ));
+        assert!(!may_reply_matches(
+            &may_command(MayAction::Profiles { profile: None }),
+            &tasks
         ));
 
         // The rewind accepts only the echo of the exact row it named.
