@@ -2548,8 +2548,8 @@ export interface paths {
          *     Cost per call: 1 D1 read (a two-column row, not the session's whole
          *     detail), then 1 Durable Object call held open until the daemon
          *     answers or the room's May deadline (~70 s, covering the model
-         *     generation May bounds at 60 s) passes; the object writes the command
-         *     and reply rows the queue carries. No KV, no R2, no outbound
+         *     generation May bounds at 60 s) passes; the object queues one command
+         *     or private marker. Replies stay in memory. No KV, no R2, no outbound
          *     subrequests.
          */
         post: operations["flyco_api::app::may_action"];
@@ -5953,6 +5953,11 @@ export interface components {
             profile?: string | null;
         } | {
             /** @enum {string} */
+            action: "workspace";
+            /** @description The read or revision-bound edit. */
+            request: components["schemas"]["MayWorkspaceRequest"];
+        } | {
+            /** @enum {string} */
             action: "edit_profiles";
             /** @description The write itself. */
             change: components["schemas"]["MayProfileChange"];
@@ -6895,6 +6900,11 @@ export interface components {
             view: components["schemas"]["MayProfileView"];
         } | {
             /** @enum {string} */
+            kind: "workspace";
+            /** @description The requested scope only. */
+            view: components["schemas"]["MayWorkspaceView"];
+        } | {
+            /** @enum {string} */
             kind: "answered";
         } | {
             /** @description The recovered attachments' handles. */
@@ -6994,6 +7004,17 @@ export interface components {
          * @enum {string}
          */
         MaySecretScope: "session" | "global";
+        /** @description Skill metadata as listed by May. Never includes the skill body. */
+        MaySkill: {
+            /** @description What the skill does. */
+            description: string;
+            /** @description Directory within this profile. */
+            dirName: string;
+            /** @description Display name from the skill's frontmatter. */
+            name: string;
+            /** @description Canonical forge binding or origin kind. */
+            source: string;
+        };
         /** @description One pipeline stage's execution state. */
         MayStageStatus: {
             /** @enum {string} */
@@ -7148,6 +7169,64 @@ export interface components {
          * @enum {string}
          */
         MayWorkSection: "background" | "tasks" | "repositories" | "swarm" | "queue" | "history" | "profiles" | "all";
+        /**
+         * @description Private tools opened from the profile picker. Home memory deliberately
+         *     has no profile parameter: it is shared across the May home.
+         */
+        MayWorkspaceRequest: {
+            /** @enum {string} */
+            kind: "home_memory";
+        } | {
+            /** @description Complete replacement text. */
+            content: string;
+            /** @enum {string} */
+            kind: "save_home_memory";
+            /** @description Revision of the loaded index. */
+            revision: string;
+        } | {
+            /** @enum {string} */
+            kind: "skills";
+            /** @description Profile id from the picker. */
+            profile: string;
+        } | {
+            /** @enum {string} */
+            kind: "install_skills";
+            /** @description Selected profile id. */
+            profile: string;
+            /** @description May forge repository spec. */
+            repo: string;
+            /** @description Revision of that profile's skill listing. */
+            revision: string;
+        } | {
+            /** @description Directory from that listing. */
+            directory: string;
+            /** @enum {string} */
+            kind: "remove_skill";
+            /** @description Selected profile id. */
+            profile: string;
+            /** @description Revision of that profile's skill listing. */
+            revision: string;
+        };
+        /** @description One requested workspace view, never included in ordinary profile reads. */
+        MayWorkspaceView: {
+            /** @description The full index, with line breaks. */
+            content: string;
+            /** @enum {string} */
+            kind: "home_memory";
+            /** @description Bound to the session open and index contents. */
+            revision: string;
+        } | {
+            /** @enum {string} */
+            kind: "skills";
+            /** @description The target's display name. */
+            name: string;
+            /** @description Profile id to echo on writes. */
+            profile: string;
+            /** @description Bound to this open, profile and listing. */
+            revision: string;
+            /** @description Installed skills in May's order. */
+            skills: components["schemas"]["MaySkill"][];
+        };
         /** @description One page of `GET /v1/catalog/mcp-servers`. */
         McpCatalogPage: {
             /** @description Cursor for the next page, absent on the last. */
@@ -14018,6 +14097,11 @@ export interface operations {
                     profile?: string | null;
                 } | {
                     /** @enum {string} */
+                    action: "workspace";
+                    /** @description The read or revision-bound edit. */
+                    request: components["schemas"]["MayWorkspaceRequest"];
+                } | {
+                    /** @enum {string} */
                     action: "edit_profiles";
                     /** @description The write itself. */
                     change: components["schemas"]["MayProfileChange"];
@@ -14241,6 +14325,11 @@ export interface operations {
                         kind: "profiles";
                         /** @description The view itself. */
                         view: components["schemas"]["MayProfileView"];
+                    } | {
+                        /** @enum {string} */
+                        kind: "workspace";
+                        /** @description The requested scope only. */
+                        view: components["schemas"]["MayWorkspaceView"];
                     } | {
                         /** @enum {string} */
                         kind: "answered";

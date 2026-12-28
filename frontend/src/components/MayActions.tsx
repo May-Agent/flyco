@@ -33,6 +33,8 @@ import {
   type MayReply,
   type MayUsage,
   type MayWorkSection,
+  type MayWorkspaceRequest,
+  type MayWorkspaceView,
   type ContextUsage,
   type ModelOption,
 } from "../api/client";
@@ -54,6 +56,7 @@ import {
   stageStatusLabel,
 } from "./MayWork";
 import MayProfiles from "./MayProfiles";
+import MayWorkspace from "./MayWorkspace";
 import MayQuestions from "./MayQuestions";
 import MayTurns from "./MayTurns";
 
@@ -454,6 +457,13 @@ export default function MayActions(props: MayActionsProps) {
   // another profile re-reads it under that id.
   const [profilesData, setProfilesData] = createSignal<MayProfileView>();
   const [profilesNotice, setProfilesNotice] = createSignal<string>();
+  const [workspace, setWorkspace] = createSignal<MayWorkspaceView>();
+  const [workspaceDirty, setWorkspaceDirty] = createSignal(false);
+
+  function clearWorkspace() {
+    setWorkspace(undefined);
+    setWorkspaceDirty(false);
+  }
   // The turns surface — the last `queue` reply and the paged history.
   const [queueData, setQueueData] = createSignal<MayQueuedEntry[]>();
   const [historyData, setHistoryData] = createSignal<MayHistoryEntry[]>();
@@ -577,6 +587,7 @@ export default function MayActions(props: MayActionsProps) {
         setQuestionsNotice(undefined);
         setProfilesData(undefined);
         setProfilesNotice(undefined);
+        clearWorkspace();
         answeringRequest = undefined;
         setQueueData(undefined);
         setHistoryData(undefined);
@@ -629,11 +640,12 @@ export default function MayActions(props: MayActionsProps) {
     const gen = ++generation;
     const epoch = propsEpoch;
     const atReset = resetEpoch;
+    const session = props.sessionId;
     setPending(label);
     setError(undefined);
     setReply(undefined);
     setReplyLabel(label);
-    void mayAction(props.sessionId, action)
+    void mayAction(session, action)
       .then((r) => {
         if (gen !== generation) {
           return;
@@ -675,7 +687,7 @@ export default function MayActions(props: MayActionsProps) {
           } else if (action.action === "questions" || action.action === "answer_questions") {
             answeringRequest = undefined;
             setQuestionsNotice(r.message);
-          } else if (action.action === "profiles" || action.action === "edit_profiles") {
+          } else if (action.action === "profiles" || action.action === "edit_profiles" || action.action === "workspace") {
             setProfilesNotice(r.message);
           } else {
             setError(r.message);
@@ -746,6 +758,10 @@ export default function MayActions(props: MayActionsProps) {
         } else if (r.kind === "questions") {
           setQuestionsNotice(undefined);
           setQuestionsData(r.requests);
+        } else if (r.kind === "workspace") {
+          setProfilesNotice(undefined);
+          setWorkspaceDirty(false);
+          setWorkspace(r.view);
         } else if (r.kind === "profiles") {
           // A write's reply is the post-write view — it replaces the
           // one the write was made under.
@@ -834,6 +850,11 @@ export default function MayActions(props: MayActionsProps) {
         then?.(r);
       })
       .catch((cause: unknown) => {
+        // Dismissing a panel drops its answer, not a wait on this route.
+        if (session === props.sessionId && cause instanceof ApiProblem && cause.retryAfterMs != null) {
+          retryCooldownUntil = Math.max(retryCooldownUntil, Date.now() + cause.retryAfterMs);
+          props.onRetryUntil?.(retryCooldownUntil);
+        }
         if (gen !== generation) {
           return;
         }
@@ -849,9 +870,6 @@ export default function MayActions(props: MayActionsProps) {
           submittedRewind = undefined;
         }
         if (cause instanceof ApiProblem && cause.retryAfterMs != null) {
-          retryCooldownUntil = Date.now() + cause.retryAfterMs;
-          // The panel's wait is the timeline's wait too — report it.
-          props.onRetryUntil?.(retryCooldownUntil);
           setError(
             `${cause.message} — try again after ${Math.ceil(cause.retryAfterMs / 1000)}s`,
           );
@@ -914,6 +932,14 @@ export default function MayActions(props: MayActionsProps) {
     which: "jobs" | "tasks" | "repos" | "swarm" | "queue" | "history" | "profiles",
   ) {
     if (which === "profiles") {
+      const tool = workspace();
+      if (tool !== undefined) {
+        if (workspaceDirty()) {
+          setProfilesNotice("Workspace changed. Reload to discard this draft.");
+          return;
+        }
+        return reloadTool(tool);
+      }
       return run("Profiles", {
         action: "profiles",
         profile: profilesData()?.selected ?? null,
@@ -1096,6 +1122,17 @@ export default function MayActions(props: MayActionsProps) {
     setWorkOpen(true);
     autosBlocked = false;
     void run("Profiles", { action: "profiles" });
+  }
+
+  function runTool(request: MayWorkspaceRequest) {
+    setProfilesNotice(undefined);
+    run("Workspace", { action: "workspace", request });
+  }
+
+  function reloadTool(tool: MayWorkspaceView) {
+    runTool(tool.kind === "skills"
+      ? { kind: "skills", profile: tool.profile }
+      : { kind: "home_memory" });
   }
 
   /** Selecting another profile re-reads it — never a live switch. */
@@ -1344,6 +1381,10 @@ export default function MayActions(props: MayActionsProps) {
         return;
       }
       const which = sectionView("all");
+      if (which === "profiles" && !autosBlocked && pending() !== undefined && Date.now() >= retryCooldownUntil) {
+        refreshQueued = true;
+        return;
+      }
       if (
         which !== undefined &&
         !autosBlocked &&
@@ -1490,6 +1531,7 @@ export default function MayActions(props: MayActionsProps) {
           answeringRequest = undefined;
           setProfilesData(undefined);
           setProfilesNotice(undefined);
+          clearWorkspace();
         }
       }}
       trigger={(attrs) => (
@@ -2018,7 +2060,25 @@ export default function MayActions(props: MayActionsProps) {
               onRemove={removeQueued}
             />
           </Show>
-          <Show when={view() === "profiles"}>
+          <Show when={view() === "profiles" && workspace()} keyed>
+            {(tool) => (
+              <MayWorkspace
+                tool={tool}
+                pending={pending() !== undefined}
+                notice={profilesNotice()}
+                dirty={workspaceDirty()}
+                onDirty={setWorkspaceDirty}
+                onRequest={runTool}
+                onRefresh={() => reloadTool(tool)}
+                onBack={() => {
+                  clearWorkspace();
+                  setProfilesNotice(undefined);
+                  refreshView("profiles");
+                }}
+              />
+            )}
+          </Show>
+          <Show when={view() === "profiles" && workspace() === undefined}>
             <MayProfiles
               view={profilesData()}
               pending={pending()}
@@ -2037,6 +2097,7 @@ export default function MayActions(props: MayActionsProps) {
                 });
               }}
               onSelect={selectProfile}
+              onTool={runTool}
               onEdit={editProfiles}
               onCreateProfile={(name) =>
                 editProfiles({ kind: "create_profile", name })

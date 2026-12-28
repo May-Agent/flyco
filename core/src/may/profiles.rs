@@ -14,6 +14,123 @@
 
 use serde::{Deserialize, Serialize};
 
+/// Private tools opened from the profile picker. Home memory deliberately
+/// has no profile parameter: it is shared across the May home.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum MayWorkspaceRequest {
+    /// Read the home's memory index.
+    HomeMemory,
+    /// An explicit user save, including clearing the entire index.
+    SaveHomeMemory {
+        /// Revision of the loaded index.
+        revision: String,
+        /// Complete replacement text.
+        content: String,
+    },
+    /// List skills in a selected profile.
+    Skills {
+        /// Profile id from the picker.
+        profile: String,
+    },
+    /// Install the repository's skills into a profile.
+    InstallSkills {
+        /// Selected profile id.
+        profile: String,
+        /// Revision of that profile's skill listing.
+        revision: String,
+        /// May forge repository spec.
+        repo: String,
+    },
+    /// Remove one installed directory, not a display name.
+    RemoveSkill {
+        /// Selected profile id.
+        profile: String,
+        /// Revision of that profile's skill listing.
+        revision: String,
+        /// Directory from that listing.
+        directory: String,
+    },
+}
+
+/// Skill metadata as listed by May. Never includes the skill body.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct MaySkill {
+    /// Directory within this profile.
+    pub dir_name: String,
+    /// Display name from the skill's frontmatter.
+    pub name: String,
+    /// What the skill does.
+    pub description: String,
+    /// Canonical forge binding or origin kind.
+    pub source: String,
+}
+
+impl std::fmt::Debug for MaySkill {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("MaySkill(private)")
+    }
+}
+
+/// One requested workspace view, never included in ordinary profile reads.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum MayWorkspaceView {
+    /// The home's shared memory index.
+    HomeMemory {
+        /// Bound to the session open and index contents.
+        revision: String,
+        /// The full index, with line breaks.
+        content: String,
+    },
+    /// Skills scoped to the profile selected in the picker.
+    Skills {
+        /// Bound to this open, profile and listing.
+        revision: String,
+        /// Profile id to echo on writes.
+        profile: String,
+        /// The target's display name.
+        name: String,
+        /// Installed skills in May's order.
+        skills: Vec<MaySkill>,
+    },
+}
+
+impl MayWorkspaceRequest {
+    /// A reply must answer the requested scope, including the profile id.
+    #[must_use]
+    pub fn accepts(&self, view: &MayWorkspaceView) -> bool {
+        match (self, view) {
+            (
+                Self::HomeMemory | Self::SaveHomeMemory { .. },
+                MayWorkspaceView::HomeMemory { .. },
+            ) => true,
+            (
+                Self::Skills { profile }
+                | Self::InstallSkills { profile, .. }
+                | Self::RemoveSkill { profile, .. },
+                MayWorkspaceView::Skills {
+                    profile: actual, ..
+                },
+            ) => profile == actual,
+            _ => false,
+        }
+    }
+}
+
+impl std::fmt::Debug for MayWorkspaceRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("MayWorkspaceRequest(private)")
+    }
+}
+
+impl std::fmt::Debug for MayWorkspaceView {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("MayWorkspaceView(private)")
+    }
+}
+
 /// One profile row — the id and the fields the UI lists.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]

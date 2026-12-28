@@ -18,6 +18,7 @@ import type {
   MayProfileChange,
   MayProfileRow,
   MayProfileView,
+  MayWorkspaceRequest,
 } from "../api/client";
 import actions from "./MayActions.module.css";
 import styles from "./MayProfiles.module.css";
@@ -525,6 +526,7 @@ function ViewBody(props: {
 }
 
 interface MayProfilesProps {
+  onTool: (request: MayWorkspaceRequest) => void;
   /** The loaded view — undefined while the first read is in flight. */
   view?: MayProfileView | undefined;
   /** A refusal or error line for this surface. */
@@ -553,6 +555,7 @@ export default function MayProfiles(props: MayProfilesProps) {
           type="button"
           class={actions.action}
           aria-label="Back to May actions"
+          disabled={props.pending !== undefined}
           onClick={props.onBack}
         >
           Back
@@ -565,6 +568,28 @@ export default function MayProfiles(props: MayProfilesProps) {
         >
           Refresh
         </button>
+        <Show when={props.view}>
+          {(loaded) => (
+            <>
+              <button
+                type="button"
+                class={actions.action}
+                disabled={props.pending !== undefined}
+                onClick={() => props.onTool({ kind: "home_memory" })}
+              >
+                Home memory
+              </button>
+              <button
+                type="button"
+                class={actions.action}
+                disabled={props.pending !== undefined}
+                onClick={() => props.onTool({ kind: "skills", profile: loaded().selected })}
+              >
+                Skills
+              </button>
+            </>
+          )}
+        </Show>
       </div>
       <Show when={props.notice}>
         {(message) => <div class={styles.notice}>{message()}</div>}

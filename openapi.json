@@ -8270,7 +8270,7 @@
     "/v1/sessions/{id}/may": {
       "post": {
         "summary": "Runs one typed May side action on the session.",
-        "description": "Runs one typed May side action on the session.\n\nThe verbs of May's own daemon — a side question (`btw`), the\nremaining-work report (`progress`), the catch-up card (`recap`), the\nprovider usage report (`usage`), the context window's spend, a\ncontext dump and a compaction — carried typed end to end rather than\nproxied as raw JSON. The reply is addressed to this request alone: it\nnever enters the transcript, the event stream or any history — the\nsame addressed-request shape as the checkout's `workdir` route — and\n`NoStore` keeps a bearer-authenticated answer out of any cache.\n\nCost per call: 1 D1 read (a two-column row, not the session's whole\ndetail), then 1 Durable Object call held open until the daemon\nanswers or the room's May deadline (~70 s, covering the model\ngeneration May bounds at 60 s) passes; the object writes the command\nand reply rows the queue carries. No KV, no R2, no outbound\nsubrequests.",
+        "description": "Runs one typed May side action on the session.\n\nThe verbs of May's own daemon — a side question (`btw`), the\nremaining-work report (`progress`), the catch-up card (`recap`), the\nprovider usage report (`usage`), the context window's spend, a\ncontext dump and a compaction — carried typed end to end rather than\nproxied as raw JSON. The reply is addressed to this request alone: it\nnever enters the transcript, the event stream or any history — the\nsame addressed-request shape as the checkout's `workdir` route — and\n`NoStore` keeps a bearer-authenticated answer out of any cache.\n\nCost per call: 1 D1 read (a two-column row, not the session's whole\ndetail), then 1 Durable Object call held open until the daemon\nanswers or the room's May deadline (~70 s, covering the model\ngeneration May bounds at 60 s) passes; the object queues one command\nor private marker. Replies stay in memory. No KV, no R2, no outbound\nsubrequests.",
         "operationId": "flyco_api::app::may_action",
         "parameters": [
           {
@@ -8735,6 +8735,26 @@
                           "null"
                         ],
                         "description": "The profile to view — `None` is the session's own."
+                      }
+                    }
+                  },
+                  {
+                    "type": "object",
+                    "description": "An explicitly opened private workspace tool.",
+                    "required": [
+                      "request",
+                      "action"
+                    ],
+                    "properties": {
+                      "action": {
+                        "type": "string",
+                        "enum": [
+                          "workspace"
+                        ]
+                      },
+                      "request": {
+                        "$ref": "#/components/schemas/MayWorkspaceRequest",
+                        "description": "The read or revision-bound edit."
                       }
                     }
                   },
@@ -9443,6 +9463,26 @@
                         "view": {
                           "$ref": "#/components/schemas/MayProfileView",
                           "description": "The view itself."
+                        }
+                      }
+                    },
+                    {
+                      "type": "object",
+                      "description": "A private workspace read or verified write.",
+                      "required": [
+                        "view",
+                        "kind"
+                      ],
+                      "properties": {
+                        "kind": {
+                          "type": "string",
+                          "enum": [
+                            "workspace"
+                          ]
+                        },
+                        "view": {
+                          "$ref": "#/components/schemas/MayWorkspaceView",
+                          "description": "The requested scope only."
                         }
                       }
                     },
@@ -16197,6 +16237,26 @@
           },
           {
             "type": "object",
+            "description": "An explicitly opened private workspace tool.",
+            "required": [
+              "request",
+              "action"
+            ],
+            "properties": {
+              "action": {
+                "type": "string",
+                "enum": [
+                  "workspace"
+                ]
+              },
+              "request": {
+                "$ref": "#/components/schemas/MayWorkspaceRequest",
+                "description": "The read or revision-bound edit."
+              }
+            }
+          },
+          {
+            "type": "object",
             "description": "One write against the profiles surface — `profile` names the\nview it applies to, `revision` the view it was read under. Both\ncome from a `Profiles` reply; a stale or foreign one is refused.\n\nPrivate like `Btw`: a typed name or title is content, so the\npayload rides the volatile per-activation map, never the\npersisted command stream.",
             "required": [
               "profile",
@@ -18579,6 +18639,26 @@
           },
           {
             "type": "object",
+            "description": "A private workspace read or verified write.",
+            "required": [
+              "view",
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "workspace"
+                ]
+              },
+              "view": {
+                "$ref": "#/components/schemas/MayWorkspaceView",
+                "description": "The requested scope only."
+              }
+            }
+          },
+          {
+            "type": "object",
             "description": "The answers were delivered — the answer to\n[`MayAction::AnswerQuestions`]. Carries nothing: the daemon's\nown reply is never returned through.",
             "required": [
               "kind"
@@ -18788,6 +18868,34 @@
           "session",
           "global"
         ]
+      },
+      "MaySkill": {
+        "type": "object",
+        "description": "Skill metadata as listed by May. Never includes the skill body.",
+        "required": [
+          "dirName",
+          "name",
+          "description",
+          "source"
+        ],
+        "properties": {
+          "description": {
+            "type": "string",
+            "description": "What the skill does."
+          },
+          "dirName": {
+            "type": "string",
+            "description": "Directory within this profile."
+          },
+          "name": {
+            "type": "string",
+            "description": "Display name from the skill's frontmatter."
+          },
+          "source": {
+            "type": "string",
+            "description": "Canonical forge binding or origin kind."
+          }
+        }
       },
       "MayStageStatus": {
         "oneOf": [
@@ -19110,6 +19218,199 @@
           "profiles",
           "all"
         ]
+      },
+      "MayWorkspaceRequest": {
+        "oneOf": [
+          {
+            "type": "object",
+            "description": "Read the home's memory index.",
+            "required": [
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "home_memory"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "An explicit user save, including clearing the entire index.",
+            "required": [
+              "revision",
+              "content",
+              "kind"
+            ],
+            "properties": {
+              "content": {
+                "type": "string",
+                "description": "Complete replacement text."
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "save_home_memory"
+                ]
+              },
+              "revision": {
+                "type": "string",
+                "description": "Revision of the loaded index."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "List skills in a selected profile.",
+            "required": [
+              "profile",
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "skills"
+                ]
+              },
+              "profile": {
+                "type": "string",
+                "description": "Profile id from the picker."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Install the repository's skills into a profile.",
+            "required": [
+              "profile",
+              "revision",
+              "repo",
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "install_skills"
+                ]
+              },
+              "profile": {
+                "type": "string",
+                "description": "Selected profile id."
+              },
+              "repo": {
+                "type": "string",
+                "description": "May forge repository spec."
+              },
+              "revision": {
+                "type": "string",
+                "description": "Revision of that profile's skill listing."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Remove one installed directory, not a display name.",
+            "required": [
+              "profile",
+              "revision",
+              "directory",
+              "kind"
+            ],
+            "properties": {
+              "directory": {
+                "type": "string",
+                "description": "Directory from that listing."
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "remove_skill"
+                ]
+              },
+              "profile": {
+                "type": "string",
+                "description": "Selected profile id."
+              },
+              "revision": {
+                "type": "string",
+                "description": "Revision of that profile's skill listing."
+              }
+            }
+          }
+        ],
+        "description": "Private tools opened from the profile picker. Home memory deliberately\nhas no profile parameter: it is shared across the May home."
+      },
+      "MayWorkspaceView": {
+        "oneOf": [
+          {
+            "type": "object",
+            "description": "The home's shared memory index.",
+            "required": [
+              "revision",
+              "content",
+              "kind"
+            ],
+            "properties": {
+              "content": {
+                "type": "string",
+                "description": "The full index, with line breaks."
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "home_memory"
+                ]
+              },
+              "revision": {
+                "type": "string",
+                "description": "Bound to the session open and index contents."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Skills scoped to the profile selected in the picker.",
+            "required": [
+              "revision",
+              "profile",
+              "name",
+              "skills",
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "skills"
+                ]
+              },
+              "name": {
+                "type": "string",
+                "description": "The target's display name."
+              },
+              "profile": {
+                "type": "string",
+                "description": "Profile id to echo on writes."
+              },
+              "revision": {
+                "type": "string",
+                "description": "Bound to this open, profile and listing."
+              },
+              "skills": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/MaySkill"
+                },
+                "description": "Installed skills in May's order."
+              }
+            }
+          }
+        ],
+        "description": "One requested workspace view, never included in ordinary profile reads."
       },
       "McpCatalogPage": {
         "type": "object",

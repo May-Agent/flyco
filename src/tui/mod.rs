@@ -17,6 +17,7 @@ pub mod may_questions;
 pub mod may_timeline;
 pub mod may_turns;
 pub mod may_work;
+mod may_workspace;
 pub mod picker;
 pub mod render;
 pub mod transcript;

@@ -1321,9 +1321,7 @@ async fn handle_bg_result<'a>(
                             spawn_may_action(
                                 api.clone(),
                                 session,
-                                MayAction::Profiles {
-                                    profile: overlay.view().map(|view| view.selected.clone()),
-                                },
+                                overlay.refresh_action(),
                                 generation,
                                 bg_tx.clone(),
                             );
@@ -1634,9 +1632,7 @@ fn handle_stream_event(
                 spawn_may_action(
                     api.clone(),
                     session_id,
-                    MayAction::Profiles {
-                        profile: overlay.view().map(|v| v.selected.clone()),
-                    },
+                    overlay.refresh_action(),
                     generation,
                     bg_tx.clone(),
                 );
@@ -3869,59 +3865,37 @@ fn handle_may_profiles_key(
         return;
     }
     let session = overlay.session;
-    match crate::tui::may_profiles::key(overlay, key) {
-        ProfilesOutcome::None => {}
+    let action = match crate::tui::may_profiles::key(overlay, key) {
+        ProfilesOutcome::None => return,
         ProfilesOutcome::Close => {
             app.overlay = None;
+            return;
         }
-        ProfilesOutcome::Load(profile) => {
-            if cooling {
-                overlay.fail("the profiles read is cooling down", None);
-                return;
-            }
-            app.may_generation += 1;
-            let generation = app.may_generation;
-            overlay.generation = generation;
-            overlay.loading = true;
-            spawn_may_action(
-                api.clone(),
-                session,
-                MayAction::Profiles { profile },
-                generation,
-                bg_tx.clone(),
-            );
-        }
+        ProfilesOutcome::Load(profile) => MayAction::Profiles { profile },
+        ProfilesOutcome::Workspace(request) => MayAction::Workspace { request },
         ProfilesOutcome::Edit(change) => {
-            // A write names the view it was made under — only the
-            // selected profile and the revision are taken out, never a
-            // clone of the whole view.
-            let Some((profile, revision)) = overlay
-                .view()
-                .map(|view| (view.selected.clone(), view.revision.clone()))
-            else {
-                return;
-            };
-            if cooling {
-                overlay.fail("the profiles read is cooling down", None);
-                return;
+            let Some(view) = overlay.view() else { return };
+            MayAction::EditProfiles {
+                profile: view.selected.clone(),
+                revision: view.revision.clone(),
+                change,
             }
-            app.may_generation += 1;
-            let generation = app.may_generation;
-            overlay.generation = generation;
-            overlay.loading = true;
-            spawn_may_action(
-                api.clone(),
-                session,
-                MayAction::EditProfiles {
-                    profile,
-                    revision,
-                    change,
-                },
-                generation,
-                bg_tx.clone(),
-            );
         }
+    };
+    if cooling {
+        overlay.fail("the profiles read is cooling down", None);
+        return;
     }
+    app.may_generation += 1;
+    overlay.generation = app.may_generation;
+    overlay.loading = true;
+    spawn_may_action(
+        api.clone(),
+        session,
+        action,
+        overlay.generation,
+        bg_tx.clone(),
+    );
 }
 
 /// Opens the turns panel — `/queue` for the pending queue and drafts,

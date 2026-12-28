@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 
 use flyco_core::may::{
     MayAction, MayAnswer, MayAttachmentInput, MayDelivery, MayProfileChange, MayReply,
-    MaySecretScope, MayWorkSection,
+    MaySecretScope, MayWorkSection, MayWorkspaceRequest as WorkspaceRequest, MayWorkspaceView,
 };
 use flyco_core::{HarnessEvent, PermissionMode};
 use http_body_util::{BodyExt as _, StreamBody, combinators::UnsyncBoxBody};
@@ -124,6 +124,8 @@ struct MockMay {
     /// `GET /api/profiles` — the profile rows, mutated by the write
     /// routes like May's own db.
     profiles: Mutex<Vec<serde_json::Value>>,
+    memory: Mutex<String>,
+    skills: Mutex<Vec<serde_json::Value>>,
     /// `GET /api/profiles/{id}/sessions` — the listings, per profile
     /// id: `{pinned, regular, archived}` — rows the folder routes and
     /// the session PATCH move.
@@ -188,6 +190,8 @@ impl MockMay {
             prs: Mutex::new(serde_json::json!([])),
             clones: Mutex::new(serde_json::json!([])),
             profiles: Mutex::new(Vec::new()),
+            memory: Mutex::default(),
+            skills: Mutex::default(),
             listings: Mutex::new(serde_json::json!({})),
             session_profiles: Mutex::new(std::collections::HashMap::new()),
             hold_writes: Mutex::new(false),
@@ -632,6 +636,33 @@ async fn route(
     let rest = segments.get(3).copied().unwrap_or("");
 
     let response = match (method.as_str(), path.as_str(), session_id, rest) {
+        ("GET", "/api/memory", _, _) => {
+            json(serde_json::json!({"content": *mock.memory.lock().expect("memory lock")}))
+        }
+        ("POST", "/api/memory", _, _) => {
+            let payload = json_body(&body);
+            if !*mock.hold_writes.lock().expect("hold writes lock") {
+                *mock.memory.lock().expect("memory lock") = payload["content"]
+                    .as_str()
+                    .expect("memory content")
+                    .to_owned();
+            }
+            json(serde_json::json!({"ok": true}))
+        }
+        ("GET", "/api/skills", _, _) if query == "profileId=prof-2" => {
+            json(serde_json::json!(*mock.skills.lock().expect("skills lock")))
+        }
+        ("GET", "/api/skills", _, _) if query == "profileId=prof-1" => json(serde_json::json!([])),
+        ("POST", "/api/skills/install", _, _) if query == "profileId=prof-2" => {
+            let skill = serde_json::json!({"dirName": "git.review", "name":"Review",
+                "description":"Review a patch", "source":"github:team/tools"});
+            mock.skills.lock().expect("skills lock").push(skill.clone());
+            json(serde_json::json!([skill]))
+        }
+        ("DELETE", "/api/skills/git.review", _, _) if query == "profileId=prof-2" => {
+            mock.skills.lock().expect("skills lock").clear();
+            json(serde_json::json!({"ok":true}))
+        }
         ("GET", "/api/sessions", None, "") => json(serde_json::json!([])),
         ("POST", "/api/sessions", None, "") => create_session(&mock, &body, &json),
         ("POST", _, Some(_), "actions")
@@ -8439,6 +8470,147 @@ fn seed_profiles(mock: &MockMay) {
         .lock()
         .expect("session profiles lock")
         .insert("mock-session-1".to_owned(), "prof-1".to_owned());
+}
+
+async fn workspace_request(
+    actions: &MayActions,
+    request: WorkspaceRequest,
+) -> Result<MayReply, MayError> {
+    let action = MayAction::Workspace { request };
+    assert!(action.is_private());
+    actions.perform(&action).await
+}
+
+#[tokio::test]
+async fn may_workspace_memory_requires_a_fresh_explicit_save_and_readback() {
+    let dir = ScratchDir::new();
+    let (mock, mut started, _listener) = started(&dir).await;
+    await_started(&mut started.outputs).await;
+    let actions = started.session.may_actions().expect("May handle");
+    let MayReply::Workspace {
+        view: MayWorkspaceView::HomeMemory { revision, .. },
+    } = workspace_request(&actions, WorkspaceRequest::HomeMemory)
+        .await
+        .expect("read")
+    else {
+        panic!("expected home memory")
+    };
+    let text = "private note\nsecond line\n";
+    let save = WorkspaceRequest::SaveHomeMemory {
+        revision,
+        content: text.to_owned(),
+    };
+    assert!(!format!("{save:?}").contains("private note"));
+    let reply = workspace_request(&actions, save.clone())
+        .await
+        .expect("save");
+    assert!(!format!("{reply:?}").contains("private note"));
+    let MayReply::Workspace {
+        view: MayWorkspaceView::HomeMemory { revision, content },
+    } = reply
+    else {
+        panic!("expected readback")
+    };
+    assert_eq!(content, text);
+    assert!(matches!(
+        workspace_request(&actions, save).await.expect("stale save"),
+        MayReply::Refused { .. }
+    ));
+    let posts = mock.requests_to("POST", "/api/memory");
+    assert_eq!(posts.len(), 1);
+    assert_eq!(posts[0].path, "/api/memory");
+    assert_eq!(
+        json_body(&posts[0].body),
+        serde_json::json!({"content":text,"explicitUserRequest":true})
+    );
+    *mock.hold_writes.lock().expect("hold writes lock") = true;
+    let clear = WorkspaceRequest::SaveHomeMemory {
+        revision,
+        content: String::new(),
+    };
+    assert!(matches!(
+        workspace_request(&actions, clear)
+            .await
+            .expect("failed readback"),
+        MayReply::Refused { .. }
+    ));
+}
+
+#[tokio::test]
+async fn may_workspace_skills_bind_the_profile_revision_and_directory() {
+    let dir = ScratchDir::new();
+    let (mock, mut started, _listener) = started(&dir).await;
+    await_started(&mut started.outputs).await;
+    seed_profiles(&mock);
+    let actions = started.session.may_actions().expect("May handle");
+    let list = |profile: &str| WorkspaceRequest::Skills {
+        profile: profile.to_owned(),
+    };
+    assert!(workspace_request(&actions, list("../other")).await.is_err());
+    assert!(mock.requests_to("GET", "/api/skills").is_empty());
+    let MayReply::Workspace {
+        view: MayWorkspaceView::Skills {
+            revision, profile, ..
+        },
+    } = workspace_request(&actions, list("prof-2"))
+        .await
+        .expect("read")
+    else {
+        panic!("expected skills")
+    };
+    let install = |id: &str| WorkspaceRequest::InstallSkills {
+        profile: id.to_owned(),
+        revision: revision.clone(),
+        repo: "team/tools".to_owned(),
+    };
+    assert!(
+        workspace_request(&actions, install("prof-1"))
+            .await
+            .is_err()
+    );
+    let MayReply::Workspace {
+        view:
+            MayWorkspaceView::Skills {
+                revision: next,
+                skills,
+                ..
+            },
+    } = workspace_request(&actions, install(&profile))
+        .await
+        .expect("install")
+    else {
+        panic!("expected installed skills")
+    };
+    assert_eq!(skills[0].dir_name, "git.review");
+    assert!(
+        workspace_request(&actions, install(&profile))
+            .await
+            .is_err()
+    );
+    let posts = mock.requests_to("POST", "/api/skills");
+    assert_eq!(posts.len(), 1);
+    assert_eq!(posts[0].path, "/api/skills/install?profileId=prof-2");
+    assert_eq!(
+        json_body(&posts[0].body),
+        serde_json::json!({"repo":"team/tools"})
+    );
+    let remove = |dir: &str| WorkspaceRequest::RemoveSkill {
+        profile: profile.clone(),
+        revision: next.clone(),
+        directory: dir.to_owned(),
+    };
+    for dir in ["Review", "../git.review", "unknown"] {
+        assert!(workspace_request(&actions, remove(dir)).await.is_err());
+    }
+    let reply = workspace_request(&actions, remove("git.review"))
+        .await
+        .expect("remove");
+    assert!(
+        matches!(reply, MayReply::Workspace { view: MayWorkspaceView::Skills { skills, .. } } if skills.is_empty())
+    );
+    let deletes = mock.requests_to("DELETE", "/api/skills");
+    assert_eq!(deletes.len(), 1);
+    assert_eq!(deletes[0].path, "/api/skills/git.review?profileId=prof-2");
 }
 
 /// The profile view a handle reads.

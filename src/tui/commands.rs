@@ -209,7 +209,7 @@ impl SlashCommand {
             Self::Repositories => ("/repos", "", "Issues, PRs & clones"),
             Self::Swarm => ("/swarm", "", "Swarm board"),
             Self::Questions => ("/questions", "", "Answer May's questions"),
-            Self::Profiles => ("/profile", "", "Profiles & organization"),
+            Self::Profiles => ("/profile", "", "Profiles, folders, memory & skills"),
             Self::Queue => ("/queue", "[text]", "Queued messages & sends"),
             Self::Steer => ("/steer", "<text>", "Interrupt the turn with a message"),
             Self::History => ("/history", "", "The stored conversation"),

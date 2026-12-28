@@ -16,6 +16,7 @@ mod events;
 mod profiles;
 mod turns;
 mod work;
+mod workspace;
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -603,6 +604,7 @@ impl MayActions {
             MayAction::Profiles { profile } => {
                 profiles::view(&self.work(), profile.as_deref()).await?
             }
+            MayAction::Workspace { request } => workspace::perform(&self.work(), request).await?,
             MayAction::EditProfiles {
                 profile,
                 revision,

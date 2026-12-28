@@ -20,7 +20,7 @@ pub mod work;
 
 pub use profiles::{
     MayFolder, MayProfileChange, MayProfileEnvironment, MayProfileRow, MayProfileSession,
-    MayProfileView,
+    MayProfileView, MaySkill, MayWorkspaceRequest, MayWorkspaceView,
 };
 pub use questions::{MayAnswer, MayQuestion, MayQuestionSet, MaySecretRequest, MaySecretScope};
 pub use turns::{
@@ -242,6 +242,11 @@ pub enum MayAction {
         /// The profile to view — `None` is the session's own.
         profile: Option<String>,
     },
+    /// An explicitly opened private workspace tool.
+    Workspace {
+        /// The read or revision-bound edit.
+        request: MayWorkspaceRequest,
+    },
     /// One write against the profiles surface — `profile` names the
     /// view it applies to, `revision` the view it was read under. Both
     /// come from a `Profiles` reply; a stale or foreign one is refused.
@@ -316,6 +321,7 @@ impl MayAction {
                 | Self::AnswerQuestions { .. }
                 | Self::SendTurn { .. }
                 | Self::EditProfiles { .. }
+                | Self::Workspace { .. }
         )
     }
 }
@@ -482,6 +488,11 @@ pub enum MayReply {
     Profiles {
         /// The view itself.
         view: MayProfileView,
+    },
+    /// A private workspace read or verified write.
+    Workspace {
+        /// The requested scope only.
+        view: MayWorkspaceView,
     },
     /// The answers were delivered — the answer to
     /// [`MayAction::AnswerQuestions`]. Carries nothing: the daemon's

@@ -1,4 +1,5 @@
 import { fireEvent, render } from "@solidjs/testing-library";
+import { createSignal } from "solid-js";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import MayActions from "./MayActions";
 
@@ -9,6 +10,12 @@ function ok(body: unknown): Response {
     status: 200,
     headers: { "content-type": "application/json" },
   });
+}
+
+function pendingReply<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((release) => { resolve = release; });
+  return { promise, resolve };
 }
 
 function mayCalls(): Array<Record<string, unknown>> {
@@ -94,6 +101,139 @@ afterEach(() => {
 });
 
 describe("MayProfiles", () => {
+  it("coalesces reconnects during a skills read and refreshes the same profile", async () => {
+    const [live, setLive] = createSignal(true);
+    const first = pendingReply<Record<string, unknown>>();
+    const listing = { kind: "skills", name: "Fresh", revision: "new", profile: "prof-2", skills: [] };
+    let reads = 0;
+    mockMay((body) => {
+      if (body.action === "profiles") {
+        return { kind: "profiles", view: profilesView({ selected: "prof-2", session: null }) };
+      }
+      reads += 1;
+      return reads === 1 ? first.promise : { kind: "workspace", view: listing };
+    });
+    const mount = render(() => <MayActions sessionId={SESSION} machineUp relayLive={live()} />);
+    fireEvent.click(mount.getByRole("button", { name: "May" }));
+    fireEvent.click(mount.getByRole("button", { name: "Profiles" }));
+    await vi.waitFor(() => expect(mount.getByText("Skills")).toBeEnabled());
+    fireEvent.click(mount.getByText("Skills"));
+    for (const up of [false, true, false, true]) setLive(up);
+    expect(reads).toBe(1);
+    first.resolve({ kind: "workspace", view: { ...listing, name: "Old", revision: "old" } });
+    await mount.findByText("Skills: Fresh");
+    expect(mayCalls().slice(1)).toEqual(Array(2).fill({
+      action: "workspace", request: { kind: "skills", profile: "prof-2" },
+    }));
+  });
+
+  it("keeps a late rate limit after dismissal without reopening private content", async () => {
+    const held = pendingReply<Response>();
+    const cooldown = vi.fn();
+    mockMay((body) => body.action === "profiles"
+      ? { kind: "profiles", view: profilesView() }
+      : held.promise);
+    const mount = render(() => <MayActions sessionId={SESSION} onRetryUntil={cooldown} />);
+    const click = (name: string) => fireEvent.click(mount.getByRole("button", { name }));
+    click("May");
+    click("Profiles");
+    await vi.waitFor(() => expect(mount.getByText("Home memory")).toBeEnabled());
+    click("Home memory");
+    click("May");
+    held.resolve(new Response(JSON.stringify({
+      type: "https://flyco.dev/problems/request-budget-exhausted",
+      status: 429, title: "Throttled", detail: "Wait",
+    }), {
+      status: 429, headers: { "content-type": "application/problem+json", "retry-after": "30" },
+    }));
+    await vi.waitFor(() => expect(cooldown).toHaveBeenCalledOnce());
+    click("May");
+    click("Profiles");
+    expect(mayCalls()).toHaveLength(2);
+    expect(mount.queryByRole("textbox", { name: /Home memory/ })).toBeNull();
+  });
+
+  it("saves home memory only on explicit save, retaining a dirty draft across invalidation and refusal", async () => {
+    const [section, setSection] = createSignal<{ type: "may_work_changed"; section: "profiles" } | null>(null);
+    const memory = { kind: "home_memory", content: "original", revision: "index-1" };
+    mockMay((body) => {
+      if (body.action === "profiles") return { kind: "profiles", view: profilesView() };
+      if ((body.request as { kind: string }).kind === "home_memory") {
+        return { kind: "workspace", view: memory };
+      }
+      return { kind: "refused", message: "Home memory changed" };
+    });
+    const mount = render(() => <MayActions sessionId={SESSION} workSection={section()} />);
+    const click = (name: string) => fireEvent.click(mount.getByRole("button", { name }));
+    click("May");
+    click("Profiles");
+    await mount.findByText("Daily");
+    await vi.waitFor(() => expect(mount.getByText("Home memory")).toBeEnabled());
+    click("Home memory");
+    const field = await mount.findByDisplayValue("original");
+    await vi.waitFor(() => expect(field).toBeEnabled());
+    expect(mayCalls().at(-1)).toEqual({ action: "workspace", request: { kind: "home_memory" } });
+    const content = "private note\nsecond line\n";
+    fireEvent.input(field, { target: { value: content } });
+    fireEvent.keyDown(field, { key: "Enter" });
+    fireEvent.blur(field);
+    setSection({ type: "may_work_changed", section: "profiles" });
+    await mount.findByText(/Workspace changed/);
+    expect(mayCalls()).toHaveLength(2);
+    click("Save home memory");
+    expect(mayCalls().at(-1)).toEqual({
+      action: "workspace", request: { kind: "save_home_memory", revision: "index-1", content },
+    });
+    await mount.findByText("Home memory changed");
+    expect(field).toHaveValue(content);
+    await vi.waitFor(() => expect(mount.getByText("Discard & reload")).toBeEnabled());
+    memory.content = "replacement";
+    click("Discard & reload");
+    await mount.findByDisplayValue("replacement");
+    expect(mount.getByRole("button", { name: "Save home memory" })).toBeDisabled();
+  });
+
+  it("targets the loaded skill profile and directory, never a display name or stale confirmation", async () => {
+    const skills = {
+      kind: "skills", name: "Other", profile: "prof-2", revision: "list-1",
+      skills: [{ name: "Review", dirName: "git.review", description: "Review a patch", source: "github:team/tools" }],
+    };
+    mockMay((body) => {
+      if (body.action === "profiles") {
+        return { kind: "profiles", view: profilesView({ selected: "prof-2", session: null }) };
+      }
+      return { kind: "workspace", view: skills };
+    });
+    const mount = await openProfiles();
+    const click = (name: string) => fireEvent.click(mount.getByRole("button", { name }));
+    await vi.waitFor(() => expect(mount.getByText("Skills")).toBeEnabled());
+    click("Skills");
+    await mount.findByText("Skills: Other");
+    expect(mayCalls().at(-1)).toEqual({
+      action: "workspace", request: { kind: "skills", profile: "prof-2" },
+    });
+    await vi.waitFor(() => expect(mount.getByText("Remove git.review")).toBeEnabled());
+    click("Remove git.review");
+    expect(mount.getByText("Confirm removal of git.review")).toBeInTheDocument();
+    skills.revision = "list-2";
+    click("Refresh");
+    await vi.waitFor(() => expect(mount.queryByText("Confirm removal of git.review")).toBeNull());
+    await vi.waitFor(() => expect(mount.getByText("Remove git.review")).toBeEnabled());
+    click("Remove git.review");
+    click("Confirm removal of git.review");
+    expect(mayCalls().at(-1)).toEqual({
+      action: "workspace",
+      request: { kind: "remove_skill", profile: "prof-2", revision: "list-2", directory: "git.review" },
+    });
+    await vi.waitFor(() => expect(mount.getByLabelText("Skill repository")).not.toBeDisabled());
+    fireEvent.input(mount.getByLabelText("Skill repository"), { target: { value: " team/tools " } });
+    click("Install skills");
+    expect(mayCalls().at(-1)).toEqual({
+      action: "workspace",
+      request: { kind: "install_skills", profile: "prof-2", revision: "list-2", repo: "team/tools" },
+    });
+  });
+
   it("opens with a profiles read and shows rows, badges and the session card", async () => {
     mockMay(() => ({ kind: "profiles", view: profilesView() }));
     const { getByText, getByLabelText } = await openProfiles();

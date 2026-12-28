@@ -10,7 +10,36 @@
 
 .head {
   display: flex;
+  flex-wrap: wrap;
   gap: 6px;
+}
+
+.document {
+  box-sizing: border-box;
+  width: 100%;
+  resize: vertical;
+  padding: 8px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--field, transparent);
+  color: inherit;
+  font: 13px/1.5 var(--mono, monospace);
+}
+
+.skill {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 5px;
+  padding-block: 8px;
+  border-top: 1px solid var(--line);
+  font-size: 13px;
+}
+
+.target,
+.skill,
+.skill button {
+  overflow-wrap: anywhere;
+  white-space: normal;
 }
 
 .notice {

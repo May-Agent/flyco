@@ -318,7 +318,15 @@ struct PresenceRow {
 /// payload lives here, keyed by its request id, and the persisted queue
 /// holds only the marker naming it. Never logged, never Debug'd.
 #[derive(Clone, Default)]
-struct PrivateCommands(Arc<Mutex<HashMap<WorkdirRequestId, ControlToDaemon>>>);
+struct PrivateCommands(Arc<Mutex<HashMap<WorkdirRequestId, MayExchange>>>);
+
+/// The request owns the reply slot even after delivery took the command.
+/// A late frame cannot recreate a dropped slot.
+struct MayExchange {
+    command: Option<ControlToDaemon>,
+    reply: Option<String>,
+    signal: Signal,
+}
 
 impl std::fmt::Debug for PrivateCommands {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -330,11 +338,20 @@ impl std::fmt::Debug for PrivateCommands {
 impl PrivateCommands {
     /// Registers `command` under `id` — a duplicate request is refused,
     /// never overwritten.
-    fn register(&self, id: WorkdirRequestId, command: ControlToDaemon) -> bool {
+    fn register(
+        &self,
+        id: WorkdirRequestId,
+        command: Option<ControlToDaemon>,
+        signal: Signal,
+    ) -> bool {
         use std::collections::hash_map::Entry;
         match self.0.lock().expect("private commands lock").entry(id) {
             Entry::Vacant(slot) => {
-                slot.insert(command);
+                slot.insert(MayExchange {
+                    command,
+                    reply: None,
+                    signal,
+                });
                 true
             }
             Entry::Occupied(_) => false,
@@ -343,7 +360,35 @@ impl PrivateCommands {
 
     /// The command the stream claimed, taken out — delivered once.
     fn take(&self, id: WorkdirRequestId) -> Option<ControlToDaemon> {
-        self.0.lock().expect("private commands lock").remove(&id)
+        self.0
+            .lock()
+            .expect("private commands lock")
+            .get_mut(&id)?
+            .command
+            .take()
+    }
+
+    fn answer(&self, id: WorkdirRequestId, json: String) {
+        let mut pending = self.0.lock().expect("private commands lock");
+        let Some(slot) = pending.get_mut(&id) else {
+            return;
+        };
+        if slot.reply.is_some() {
+            return;
+        }
+        slot.reply = Some(json);
+        let signal = slot.signal.clone();
+        drop(pending);
+        signal.notify();
+    }
+
+    fn take_reply(&self, id: WorkdirRequestId) -> Option<String> {
+        self.0
+            .lock()
+            .expect("private commands lock")
+            .get_mut(&id)?
+            .reply
+            .take()
     }
 
     /// Forget a pending command — the guard's drop when its wait ends.
@@ -352,9 +397,7 @@ impl PrivateCommands {
     }
 }
 
-/// Holds a private command's map entry for the length of its wait —
-/// the claim, the timeout and the stream's end each end it, and drop
-/// is the removal so no path forgets it.
+/// Cancelling the wait drops both halves of the exchange.
 struct PendingPrivate {
     commands: PrivateCommands,
     id: WorkdirRequestId,
@@ -1204,8 +1247,7 @@ fn prepare_daemon_frame(
         });
     }
     if let DaemonToControl::MayReply { id, reply } = frame {
-        // Same addressed path as a workdir reply: stored under `id`,
-        // collected by the held request, never an event.
+        // The held request's volatile slot only, never a history event.
         return Ok(PreparedFrame {
             frame_seq,
             event_json: None,
@@ -1297,26 +1339,17 @@ async fn apply_frame_side_effects(
                     .map_err(|error| room_failed(&error))?;
             }
             FrameSideEffect::MayReply { id, reply } => {
-                // The reply crossed the relay inside one frame — an
-                // answer that could not fit is refused short rather than
-                // stored past the frame a later build will refuse.
-                let fits = serde_json::to_string(reply)
-                    .is_ok_and(|json| json.len() <= MAY_REPLY_BYTES_MAX);
-                if !fits {
+                // Apply the same frame limit as the daemon.
+                let mut json = serde_json::to_string(reply)
+                    .map_err(|error| ApiError::Room(error.to_string()))?;
+                if json.len() > MAY_REPLY_BYTES_MAX {
                     tracing::warn!(%id, "a May reply outgrew the relay frame");
-                }
-                let stored_reply;
-                let reply = if fits {
-                    *reply
-                } else {
-                    stored_reply = flyco_core::may::MayReply::refused(
+                    json = serde_json::to_string(&flyco_core::may::MayReply::refused(
                         "the session's answer was too large to carry back",
-                    );
-                    &stored_reply
-                };
-                store_workdir_reply(db, cache, *id, reply, &signals.workdir)
-                    .await
-                    .map_err(|error| room_failed(&error))?;
+                    ))
+                    .map_err(|error| ApiError::Room(error.to_string()))?;
+                }
+                signals.private.answer(*id, json);
             }
             FrameSideEffect::DesktopChunk { keyframe, data } => {
                 store_desktop_chunk(db, *keyframe, data, &signals.chunks)
@@ -2579,7 +2612,7 @@ const WORKDIR_DEADLINE_SECONDS: u64 = 12;
 /// generation plus the transport there and back.
 const MAY_DEADLINE_SECONDS: u64 = 70;
 
-/// The largest `MayReply` body the room stores — shared with the
+/// The largest `MayReply` body the room forwards — shared with the
 /// daemon, which refuses past the same bound before the wire ever sees
 /// the reply. A body that still outgrows it is replaced by a refusal
 /// that always fits.
@@ -2591,11 +2624,7 @@ pub(crate) const WORKDIR_REPLY_EVENT: &str = "reply";
 /// The terminal event of a held workdir question the deadline ended.
 pub(crate) const WORKDIR_TIMEOUT_EVENT: &str = "timeout";
 
-/// Keeps one answer until the Worker that asked comes back for it.
-///
-/// Generic over the reply type — a workdir answer and a May reply are
-/// the same shape at rest: JSON keyed by the request id, expiring on
-/// the table's TTL.
+/// Keeps a checkout answer until the Worker that asked comes back for it.
 async fn store_workdir_reply(
     db: &DurableDb,
     cache: &Cache,
@@ -2691,9 +2720,19 @@ async fn ask(
     // the activation's volatile map, registered BEFORE the marker is
     // queued, so the stream that reads the marker always finds it — and
     // the queue row carries `may_private` alone, never the command.
-    let private = match command {
-        ControlToDaemon::MayAction { action, .. } if action.is_private() => {
-            if !signals.private.register(id, command.clone()) {
+    let signal = if may_epoch.is_some() {
+        Signal::default()
+    } else {
+        signals.workdir.clone()
+    };
+    let private =
+        matches!(command, ControlToDaemon::MayAction { action, .. } if action.is_private());
+    let exchange = match command {
+        ControlToDaemon::MayAction { .. } => {
+            if !signals
+                .private
+                .register(id, private.then(|| command.clone()), signal.clone())
+            {
                 return Err(ApiError::Room(
                     "a private command is already pending for this request".to_owned(),
                 ));
@@ -2705,18 +2744,9 @@ async fn ask(
         }
         _ => None,
     };
-    let epoch = may_epoch;
-    let seq = match &private {
-        Some(_) => {
-            queue_private_marker(
-                db,
-                id,
-                &signals.commands,
-                epoch.expect("a private command is always a May action"),
-            )
-            .await
-        }
-        None => queue_command_tagged(db, command, &signals.commands, may_epoch).await,
+    let seq = match may_epoch {
+        Some(epoch) if private => queue_private_marker(db, id, &signals.commands, epoch).await,
+        _ => queue_command_tagged(db, command, &signals.commands, may_epoch).await,
     };
     // The pending entry dies with its guard — an enqueuing failure
     // leaves nothing half-registered.
@@ -2724,10 +2754,10 @@ async fn ask(
     Ok(crate::sse::serve(
         WorkdirFeed {
             db: db.clone(),
-            signal: signals.workdir.clone(),
+            signal,
             request: id,
             may_seq: may_epoch.map(|_| seq),
-            _private: private,
+            exchange,
             deadline: now_unix().saturating_add(deadline_seconds),
             terminal_sent: false,
         },
@@ -2739,7 +2769,7 @@ async fn ask(
 /// The wait a held workdir question runs.
 struct WorkdirFeed {
     db: DurableDb,
-    /// Shared wakeup signal notified whenever `store_workdir_reply` commits.
+    /// Request-specific for May; shared by checkout reads.
     signal: Signal,
     /// The question this wait is for.
     request: WorkdirRequestId,
@@ -2747,10 +2777,8 @@ struct WorkdirFeed {
     /// when the wait expires so a daemon re-attaching after the deadline
     /// never runs it.
     may_seq: Option<u64>,
-    /// The private command's map entry — held until the stream claims it,
-    /// the deadline fires, or the wait drops: the payload is delivered
-    /// exactly once or never.
-    _private: Option<PendingPrivate>,
+    /// All May replies, and commands carrying private input, stay volatile.
+    exchange: Option<PendingPrivate>,
     /// The unix second the wait gives up at.
     deadline: u64,
     /// Whether the terminal event has been emitted — the next step ends
@@ -2760,10 +2788,8 @@ struct WorkdirFeed {
 
 /// One step of a held workdir question.
 ///
-/// The first step checks storage as the fallback for a reply that landed
-/// between queueing the command and opening the wait; if the reply is not
-/// yet there, the stream parks on `signal` until `store_workdir_reply`
-/// wakes it or the deadline elapses.
+/// Check the May reply slot or checkout table before parking on `signal`:
+/// the answer may have arrived between queueing and opening the wait.
 ///
 /// The deadline is read before storage is, so a read that keeps failing
 /// still ends the wait with [`WORKDIR_TIMEOUT_EVENT`] on time: the Worker
@@ -2777,7 +2803,11 @@ fn poll_workdir_reply(feed: &mut WorkdirFeed) -> crate::sse::PollFn<'_> {
         let now = now_unix();
         let expired = now >= feed.deadline;
         let remaining = Duration::from_secs(feed.deadline.saturating_sub(now).max(1));
-        let terminal = match take_workdir_reply(&feed.db, feed.request).await {
+        let answer = match &feed.exchange {
+            Some(exchange) => Ok(exchange.commands.take_reply(feed.request)),
+            None => take_workdir_reply(&feed.db, feed.request).await,
+        };
+        let terminal = match answer {
             Ok(Some(json)) => Event::data(json).event(WORKDIR_REPLY_EVENT),
             Ok(None) if expired => {
                 // An undelivered May command expires with its wait —
@@ -3356,23 +3386,25 @@ mod tests {
         let id = WorkdirRequestId::generate();
         assert!(commands.register(
             id,
-            ControlToDaemon::MayAction {
+            Some(ControlToDaemon::MayAction {
                 id,
                 action: flyco_core::may::MayAction::Btw {
                     question: "a question".to_owned(),
                 },
-            }
+            }),
+            Signal::default()
         ));
         // A duplicate request is refused — the first payload is never
         // overwritten.
         assert!(!commands.register(
             id,
-            ControlToDaemon::MayAction {
+            Some(ControlToDaemon::MayAction {
                 id,
                 action: flyco_core::may::MayAction::Btw {
                     question: "another question".to_owned(),
                 },
-            }
+            }),
+            Signal::default()
         ));
         assert!(format!("{commands:?}").contains("1 held"));
         let guard = PendingPrivate {
@@ -3392,12 +3424,13 @@ mod tests {
         let id = WorkdirRequestId::generate();
         assert!(commands.register(
             id,
-            ControlToDaemon::MayAction {
+            Some(ControlToDaemon::MayAction {
                 id,
                 action: flyco_core::may::MayAction::Btw {
                     question: "a secret body".to_owned(),
                 },
-            }
+            }),
+            Signal::default()
         ));
         let shown = format!("{commands:?}");
         assert!(!shown.contains("a secret body"), "{shown}");

@@ -112,8 +112,8 @@ struct ApiFolder {
 
 /// `{ok:true}` — the folder/profile write acknowledgements.
 #[derive(Debug, Deserialize)]
-struct ApiOk {
-    ok: bool,
+pub(super) struct ApiOk {
+    pub(super) ok: bool,
 }
 
 /// A selected profile's validated listing — the folders the view shows
@@ -271,9 +271,9 @@ async fn snapshot(
     context: &WorkContext,
     selected: Option<&str>,
 ) -> Result<Option<Snapshot>, MayError> {
-    let (doc, profiles) = tokio::try_join!(
+    let (doc, rows) = tokio::try_join!(
         context.client.get_session(&context.session),
-        context.client.profiles(),
+        profile_rows(&context.client),
     )?;
     let doc = doc
         .ok_or_else(|| MayError::Protocol("the session vanished from its own daemon".to_owned()))?;
@@ -281,38 +281,19 @@ async fn snapshot(
         MayError::Protocol("the session names no profile — nothing to organize".to_owned())
     })?;
 
-    let mut seen = std::collections::HashSet::new();
-    let mut rows = Vec::with_capacity(profiles.len());
-    for profile in profiles {
-        if !seen.insert(profile.id.clone()) {
-            return Err(MayError::Protocol(
-                "the profile list carried a duplicate id".to_owned(),
-            ));
-        }
-        rows.push(row_of(profile)?);
-    }
-    if !seen.contains(&current) {
+    if !rows.iter().any(|row| row.id == current) {
         return Err(MayError::Protocol(
             "the session's own profile is missing from the list".to_owned(),
         ));
     }
-    let selected_id = match selected {
-        None => current.clone(),
-        Some(id) => {
-            if !safe_id(id) || !seen.contains(id) {
-                return Ok(None);
-            }
-            id.to_owned()
-        }
-    };
+    let selected_id = selected.unwrap_or(&current).to_owned();
 
     // A container profile's listing would start its runtime — read it
     // never; a local one hands the folders and, for the session's own
     // profile, the session's own row.
-    let selected_row = rows
-        .iter()
-        .find(|row| row.id == selected_id)
-        .expect("the selected row exists");
+    let Some(selected_row) = rows.iter().find(|row| row.id == selected_id) else {
+        return Ok(None);
+    };
     let listing = if selected_row.environment == MayProfileEnvironment::Local {
         let raw = context.client.profile_sessions(&selected_id).await?;
         if raw.profile.id != selected_id {
@@ -341,6 +322,21 @@ async fn snapshot(
             .map_or_default(|l| l.folder_sessions.clone()),
         total_sessions: listing.as_ref().map_or(0, |l| l.total_sessions),
     }))
+}
+
+pub(super) async fn profile_rows(client: &MayClient) -> Result<Vec<MayProfileRow>, MayError> {
+    let profiles = client.profiles().await?;
+    let mut seen = std::collections::HashSet::new();
+    let mut rows = Vec::with_capacity(profiles.len());
+    for profile in profiles {
+        if !seen.insert(profile.id.clone()) {
+            return Err(MayError::Protocol(
+                "the profile list carried a duplicate id".to_owned(),
+            ));
+        }
+        rows.push(row_of(profile)?);
+    }
+    Ok(rows)
 }
 
 /// The listing decoded and validated once: folder ids unique, the
@@ -812,13 +808,7 @@ async fn changed(
     selected: Option<&str>,
     verify: impl Fn(&MayProfileView) -> bool,
 ) -> Result<MayReply, MayError> {
-    let (ack, outcome) = tokio::sync::oneshot::channel();
-    context
-        .command_tx
-        .send(super::Command::ProfilesChanged { ack })
-        .await
-        .map_err(|_| MayError::Stopped)?;
-    outcome.await.map_err(|_| MayError::Stopped)??;
+    notify_changed(context).await?;
     let MayReply::Profiles { view } = view(context, selected).await? else {
         return Err(MayError::Protocol(
             "the profiles view is unreadable".to_owned(),
@@ -830,6 +820,16 @@ async fn changed(
         ));
     }
     Ok(MayReply::Profiles { view })
+}
+
+pub(super) async fn notify_changed(context: &WorkContext) -> Result<(), MayError> {
+    let (ack, outcome) = tokio::sync::oneshot::channel();
+    context
+        .command_tx
+        .send(super::Command::ProfilesChanged { ack })
+        .await
+        .map_err(|_| MayError::Stopped)?;
+    outcome.await.map_err(|_| MayError::Stopped)?
 }
 
 /// A non-blank display name — trimmed; the error never echoes content.

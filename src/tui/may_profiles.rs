@@ -13,7 +13,8 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use flyco_core::SessionId;
 use flyco_core::may::{
-    MayProfileChange, MayProfileEnvironment, MayProfileRow, MayProfileView, MayReply,
+    MayAction, MayProfileChange, MayProfileEnvironment, MayProfileRow, MayProfileView, MayReply,
+    MayWorkspaceRequest,
 };
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
@@ -22,6 +23,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 
 use crate::tui::input::Composer;
+use crate::tui::may_workspace::Workspace;
 use crate::tui::render::centered_rect;
 
 /// One navigable row — a profile, one of its folders, or the live
@@ -107,6 +109,8 @@ pub enum ProfilesOutcome {
     Load(Option<String>),
     /// One write, bound to the view it was made under.
     Edit(Box<MayProfileChange>),
+    /// An explicit workspace read or edit.
+    Workspace(MayWorkspaceRequest),
 }
 
 /// Where the overlay is on a refresh — an in-flight read queues at most
@@ -132,6 +136,7 @@ pub struct MayProfilesOverlay {
     pub loading: bool,
     /// The last loaded view — `None` until the first reply lands.
     view: Option<MayProfileView>,
+    workspace: Option<Workspace>,
     /// Cursor over `rows`.
     cursor: usize,
     /// Row cache — rebuilt from the view.
@@ -166,6 +171,7 @@ impl MayProfilesOverlay {
             generation,
             loading: true,
             view: None,
+            workspace: None,
             cursor: 0,
             rows: Vec::new(),
             scroll: 0,
@@ -184,14 +190,16 @@ impl MayProfilesOverlay {
         if self.loading {
             return;
         }
-        if let Some(edit) = &mut self.editor {
+        if let Some(workspace) = &mut self.workspace {
+            workspace.paste(text);
+        } else if let Some(edit) = &mut self.editor {
             edit.composer.insert_str(text);
         }
     }
 
     /// An event-driven refresh — coalesced while a request is in
     /// flight, blocked after a failure until the user asks.
-    pub const fn wants_refresh(&mut self) -> bool {
+    pub fn wants_refresh(&mut self) -> bool {
         if matches!(self.refresh, Refresh::Blocked) {
             return false;
         }
@@ -199,7 +207,25 @@ impl MayProfilesOverlay {
             self.refresh = Refresh::Queued;
             return false;
         }
+        if self.workspace.as_ref().is_some_and(Workspace::dirty) {
+            self.notice =
+                Some("Workspace changed. Ctrl+R reloads and discards this draft.".to_owned());
+            return false;
+        }
         true
+    }
+
+    /// A refresh targets the open tool, not its parent picker.
+    #[must_use]
+    pub fn refresh_action(&self) -> MayAction {
+        self.workspace.as_ref().map_or_else(
+            || MayAction::Profiles {
+                profile: self.view().map(|view| view.selected.clone()),
+            },
+            |tool| MayAction::Workspace {
+                request: tool.read(),
+            },
+        )
     }
 
     /// A replayed invalidation — noted, flushed at the first live item.
@@ -231,7 +257,16 @@ impl MayProfilesOverlay {
     pub fn apply(&mut self, reply: &MayReply) {
         self.loading = false;
         match reply {
+            MayReply::Workspace { view } => {
+                self.workspace = Some(Workspace::new(view));
+                self.notice = None;
+                self.failed = None;
+                if self.refresh == Refresh::Blocked {
+                    self.refresh = Refresh::Now;
+                }
+            }
             MayReply::Profiles { view } => {
+                self.workspace = None;
                 // A refresh queued mid-flight still fires once after
                 // this reply — only a refusal blocks it.
                 let queued = self.refresh == Refresh::Queued;
@@ -277,7 +312,11 @@ impl MayProfilesOverlay {
     /// A read or write failure — retries stay the user's until `R`.
     pub fn fail(&mut self, text: &str, retry_after: Option<std::time::Duration>) {
         self.loading = false;
-        self.failed = Some(text.to_owned());
+        if self.workspace.is_some() {
+            self.notice = Some(text.to_owned());
+        } else {
+            self.failed = Some(text.to_owned());
+        }
         self.refresh = Refresh::Blocked;
         self.retry_after = retry_after.map(|wait| std::time::Instant::now() + wait);
     }
@@ -572,6 +611,10 @@ fn action_key(
         return ProfilesOutcome::None;
     }
     match key.code {
+        KeyCode::Char('h') => ProfilesOutcome::Workspace(MayWorkspaceRequest::HomeMemory),
+        KeyCode::Char('s') => ProfilesOutcome::Workspace(MayWorkspaceRequest::Skills {
+            profile: view.selected.clone(),
+        }),
         KeyCode::Enter => match overlay.focused() {
             Some(Row::Profile(id)) if *id != view.selected => {
                 ProfilesOutcome::Load(Some(id.clone()))
@@ -757,6 +800,15 @@ pub fn key(overlay: &mut MayProfilesOverlay, key: KeyEvent) -> ProfilesOutcome {
     if overlay.failed.is_some() {
         return failed_key(overlay, key);
     }
+    if let Some(workspace) = &mut overlay.workspace {
+        return match workspace.key(key) {
+            ProfilesOutcome::Close => {
+                overlay.workspace = None;
+                ProfilesOutcome::Load(overlay.view().map(|v| v.selected.clone()))
+            }
+            action => action,
+        };
+    }
 
     // The editor owns keys while open — Esc abandons, Enter submits.
     if overlay.editor.is_some() {
@@ -813,6 +865,15 @@ pub fn key(overlay: &mut MayProfilesOverlay, key: KeyEvent) -> ProfilesOutcome {
 pub fn draw(frame: &mut Frame, root: Rect, overlay: &MayProfilesOverlay, spinner: &str) {
     let area = centered_rect(84, 72, root);
     frame.render_widget(Clear, area);
+    if let Some(workspace) = &overlay.workspace {
+        workspace.draw(
+            frame,
+            area,
+            overlay.notice.as_deref(),
+            overlay.loading.then_some(spinner),
+        );
+        return;
+    }
 
     let title = if overlay.loading {
         format!(" Profiles {spinner} ")
@@ -955,6 +1016,7 @@ fn footer_hint(overlay: &MayProfilesOverlay) -> Vec<&'static str> {
                 vec!["Enter view  n new profile  R refresh"]
             }
             _ => vec![
+                "h home memory  s skills",
                 "n new  f folder  r name  i icon  l location",
                 "[/] order  d delete  R refresh  Esc close",
             ],
@@ -978,7 +1040,7 @@ fn cursor_scroll(overlay: &MayProfilesOverlay, height: u16) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use flyco_core::may::{MayFolder, MayProfileSession};
+    use flyco_core::may::{MayFolder, MayProfileSession, MaySkill, MayWorkspaceView};
     use ratatui::{Terminal, backend::TestBackend};
 
     fn id() -> SessionId {
@@ -1035,6 +1097,85 @@ mod tests {
         key(overlay, KeyEvent::new(code, KeyModifiers::NONE))
     }
 
+    #[test]
+    fn home_memory_is_multiline_private_and_never_rebased() {
+        let mut overlay = overlay_with(view());
+        assert!(matches!(
+            press(&mut overlay, KeyCode::Char('h')),
+            ProfilesOutcome::Workspace(MayWorkspaceRequest::HomeMemory)
+        ));
+        overlay.apply(&MayReply::Workspace {
+            view: MayWorkspaceView::HomeMemory {
+                revision: "original".to_owned(),
+                content: "line one".to_owned(),
+            },
+        });
+        press(&mut overlay, KeyCode::End);
+        press(&mut overlay, KeyCode::Enter);
+        overlay.paste("private note\nlast line");
+        assert!(!overlay.wants_refresh());
+        let mut term = Terminal::new(TestBackend::new(24, 9)).expect("terminal");
+        term.draw(|frame| draw(frame, frame.area(), &overlay, ""))
+            .expect("draw");
+        assert!(term.get_cursor_position().expect("caret").x < 24);
+        assert!(!format!("{overlay:?}").contains("private note"));
+        let save = KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL);
+        let ProfilesOutcome::Workspace(request) = key(&mut overlay, save) else {
+            panic!("save")
+        };
+        assert_eq!(
+            request,
+            MayWorkspaceRequest::SaveHomeMemory {
+                revision: "original".to_owned(),
+                content: "line one\nprivate note\nlast line".to_owned(),
+            }
+        );
+        overlay.apply(&MayReply::refused("stale"));
+        assert!(
+            matches!(key(&mut overlay, save), ProfilesOutcome::Workspace(next) if next == request)
+        );
+        assert!(
+            matches!(press(&mut overlay, KeyCode::Esc), ProfilesOutcome::Load(Some(profile)) if profile == "prof-1")
+        );
+    }
+
+    #[test]
+    fn skills_use_the_loaded_profile_and_disarm_on_refresh() {
+        let mut overlay = overlay_with(view());
+        assert!(
+            matches!(press(&mut overlay, KeyCode::Char('s')), ProfilesOutcome::Workspace(MayWorkspaceRequest::Skills { profile }) if profile == "prof-1")
+        );
+        let listing = MayReply::Workspace {
+            view: MayWorkspaceView::Skills {
+                revision: "skills-1".to_owned(),
+                profile: "prof-1".to_owned(),
+                name: "Daily".to_owned(),
+                skills: vec![MaySkill {
+                    name: "Review".to_owned(),
+                    dir_name: "git.review".to_owned(),
+                    description: String::new(),
+                    source: "local".to_owned(),
+                }],
+            },
+        };
+        overlay.apply(&listing);
+        press(&mut overlay, KeyCode::Char('d'));
+        overlay.apply(&listing);
+        assert!(matches!(
+            press(&mut overlay, KeyCode::Char('y')),
+            ProfilesOutcome::None
+        ));
+        press(&mut overlay, KeyCode::Char('d'));
+        assert!(matches!(press(&mut overlay, KeyCode::Char('y')),
+            ProfilesOutcome::Workspace(MayWorkspaceRequest::RemoveSkill { profile, revision, directory })
+            if profile == "prof-1" && revision == "skills-1" && directory == "git.review"));
+        press(&mut overlay, KeyCode::Char('i'));
+        overlay.paste("team/tools");
+        assert!(matches!(press(&mut overlay, KeyCode::Enter),
+            ProfilesOutcome::Workspace(MayWorkspaceRequest::InstallSkills { profile, revision, repo })
+            if profile == "prof-1" && revision == "skills-1" && repo == "team/tools"));
+    }
+
     /// A highlighted profile that was never opened is navigation, not a
     /// target — every editing key refuses until `Enter` loads it.
     #[test]
@@ -1043,6 +1184,8 @@ mod tests {
         // Move from the selected row onto `prof-2` without Enter.
         press(&mut overlay, KeyCode::Down);
         for code in [
+            KeyCode::Char('s'),
+            KeyCode::Char('h'),
             KeyCode::Char('d'),
             KeyCode::Char('r'),
             KeyCode::Char('i'),
