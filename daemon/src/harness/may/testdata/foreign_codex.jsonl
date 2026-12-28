@@ -1,0 +1,17 @@
+{"timestamp":"2026-10-26T02:50:00.000Z","type":"session_meta","payload":{"id":"abc-123","cwd":"/tmp/project","model_provider":"openai"}}
+{"timestamp":"2026-10-26T02:50:01.000Z","type":"turn_context","payload":{"model":"gpt-5-codex"}}
+{"timestamp":"2026-10-26T02:50:02.000Z","type":"response_item","payload":{"type":"message","role":"developer","content":[{"type":"input_text","text":"secret developer instructions"}]}}
+{"timestamp":"2026-10-26T02:50:03.000Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"<environment_context>private env</environment_context>"}]}}
+{"timestamp":"2026-10-26T02:50:04.000Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"# AGENTS.md instructions\nnever shown"}]}}
+{"timestamp":"2026-10-26T02:50:05.000Z","type":"event_msg","payload":{"type":"user_message","message":"an echo the response_item already carries"}}
+{"timestamp":"2026-10-26T02:50:06.000Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"dropped by compaction"}]}}
+{"timestamp":"2026-10-26T02:50:07.000Z","type":"compacted","payload":{"replacement_history":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"the compaction summary"}]}]}}
+{"timestamp":"2026-10-26T02:50:08.000Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"the real prompt"}]}}
+{"timestamp":"2026-10-26T02:50:09.000Z","type":"response_item","payload":{"type":"reasoning","id":"rs_1","encrypted_content":"QUJD","summary":[]}}
+{"timestamp":"2026-10-26T02:50:10.000Z","type":"response_item","payload":{"type":"function_call","name":"exec_command","arguments":"{\"cmd\":\"ls -la\"}","call_id":"call_1"}}
+{"timestamp":"2026-10-26T02:50:11.000Z","type":"response_item","payload":{"type":"function_call","name":"AskUserQuestion","arguments":"{\"question\":\"private?\"}","call_id":"call_private"}}
+{"timestamp":"2026-10-26T02:50:12.000Z","type":"response_item","payload":{"type":"function_call_output","call_id":"call_private","output":"the private answer"}}
+{"timestamp":"2026-10-26T02:50:13.000Z","type":"response_item","payload":{"type":"function_call_output","call_id":"call_1","output":"total 0"}}
+{"timestamp":"2026-10-26T02:50:14.000Z","type":"response_item","payload":{"type":"function_call","name":"mystery_tool","arguments":"{\"odd\":true}","call_id":"call_2"}}
+{"timestamp":"2026-10-26T02:50:15.000Z","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"all done"}]}}
+{"timestamp":"2026-10-26T02:50:16.000Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"with an image"},{"type":"input_image","image_url":"data:image/png;base64,iVBORw0KGgo="}]}}

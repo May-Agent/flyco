@@ -5078,6 +5078,30 @@ export interface components {
             section: components["schemas"]["MayWorkSection"];
             /** @enum {string} */
             type: "may_work_changed";
+        } | {
+            /**
+             * Format: int64
+             * @description How many user prompts survived the rewind.
+             */
+            retained_prompts: number;
+            /** @enum {string} */
+            type: "may_rewound";
+        } | {
+            /**
+             * Format: int64
+             * @description How many user prompts the committed history holds.
+             */
+            retained_prompts: number;
+            /** @enum {string} */
+            type: "may_history_synced";
+        } | {
+            /**
+             * Format: int32
+             * @description Requests outstanding — `0` when the last resolved.
+             */
+            pending: number;
+            /** @enum {string} */
+            type: "may_questions_changed";
         };
         /** @description One row of the per-harness feature matrix. */
         HarnessFeature: {
@@ -5912,6 +5936,104 @@ export interface components {
         } | {
             /** @enum {string} */
             action: "swarm";
+        } | {
+            /** @enum {string} */
+            action: "questions";
+        } | {
+            /** @enum {string} */
+            action: "answer_questions";
+            /** @description One answer per question, in the set's own order. */
+            answers: components["schemas"]["MayAnswer"][];
+            /** @description The request as it was listed. */
+            request: string;
+        } | {
+            /** @enum {string} */
+            action: "queue";
+        } | {
+            /** @enum {string} */
+            action: "send_turn";
+            /**
+             * @description The message's attachments — uploaded bytes or workspace
+             *     mentions.
+             */
+            attachments: components["schemas"]["MayAttachmentInput"][];
+            /** @description The message text — may be empty when attachments carry it. */
+            content: string;
+            /** @description How the message delivers. */
+            mode: components["schemas"]["MayDelivery"];
+        } | {
+            /** @enum {string} */
+            action: "remove_queued";
+            /** @description The entry's opaque identity. */
+            target: string;
+        } | {
+            /** @enum {string} */
+            action: "history";
+            /** @description The oldest entry id already shown — pages walk back from it. */
+            before?: string | null;
+        } | {
+            /** @enum {string} */
+            action: "set_archived";
+            /** @description `true` archives, `false` reopens. */
+            archived: boolean;
+            /** @description The opaque History view revision the read carried. */
+            revision: string;
+        } | {
+            /** @enum {string} */
+            action: "rewind";
+            /** @description The history entry's id — the user prompt the rewind takes. */
+            entry_id: string;
+            /** @description The opaque History view revision the read carried. */
+            revision: string;
+        };
+        /**
+         * @description One answer, by kind — `answers` in
+         *     [`MayAction::AnswerQuestions`](super::MayAction::AnswerQuestions)
+         *     position themselves against the set's own question order.
+         *
+         *     The `Debug` impl never prints a value: a typed answer or a supplied
+         *     secret is sensitive the moment it exists.
+         */
+        MayAnswer: {
+            /** @enum {string} */
+            kind: "selected";
+            /** @description The chosen option strings, from the question's own list. */
+            values: string[];
+        } | {
+            /** @enum {string} */
+            kind: "custom";
+            /** @description The text. */
+            text: string;
+        } | {
+            /** @enum {string} */
+            kind: "declined";
+        };
+        /**
+         * @description One attachment the client sends — freshly uploaded bytes, or a file
+         *     already in the session's workspace named by path.
+         *
+         *     `Debug` never prints `bytes` — an upload's contents are the user's
+         *     file, not a log line.
+         */
+        MayAttachmentInput: {
+            /** @description The file's bytes, base64. */
+            bytes: string;
+            /** @enum {string} */
+            kind: "upload";
+            /** @description The file's MIME type, sent as the upload's content type. */
+            media_type: string;
+            /** @description The display name — a simple basename, never a path. */
+            name: string;
+        } | {
+            /** @enum {string} */
+            kind: "mention";
+            /** @description The workspace-relative path. */
+            path: string;
+        } | {
+            /** @enum {string} */
+            kind: "restored";
+            /** @description The rewind's opaque handle for the attachment. */
+            target: string;
         };
         /** @description A session's live background work — jobs, subagent runs and pipelines. */
         MayBackground: {
@@ -5995,6 +6117,12 @@ export interface components {
             source: string;
         };
         /**
+         * @description How a turn is delivered — the same modes the session's own `/turns`
+         *     endpoint takes.
+         * @enum {string}
+         */
+        MayDelivery: "start" | "steer" | "queue";
+        /**
          * @description A session's execution mode — May's own `ExecutionMode`, serialized the
          *     same way (`{"mode": "fusion", "sidekickModel": "…"}`).
          */
@@ -6015,6 +6143,54 @@ export interface components {
              *     always pick up, and the schema must say what the wire says.
              */
             sidekickModel: string;
+        };
+        /**
+         * @description One row of the session's stored conversation.
+         *
+         *     Entries are the transcript's user, assistant, tool and recap rows —
+         *     the server-side `hiddenContext`, `interactionRequest`,
+         *     `interactionResponse`, `system` and `turnEnd` rows and every unknown
+         *     kind are withheld. A tool call whose card or name is `ask_user` is
+         *     withheld with it — structured answers never surface here.
+         */
+        MayHistoryEntry: {
+            /** @description The attachments' display names. */
+            attachments: string[];
+            /** @description The native row id — decimal text, stable. */
+            id: string;
+            /** @enum {string} */
+            kind: "user";
+            /** @description The message text. */
+            text: string;
+        } | {
+            /** @description The native row id. */
+            id: string;
+            /** @enum {string} */
+            kind: "assistant";
+            /** @description The message text. */
+            text: string;
+            /** @description The reasoning the assistant recorded, when it did. */
+            thinking?: string | null;
+        } | {
+            /** @description The call's arguments, as stored. */
+            arguments: string;
+            /** @description The native row id. */
+            id: string;
+            /** @enum {string} */
+            kind: "tool";
+            /** @description The tool's name. */
+            name: string;
+            /** @description The call's recorded result, when it is not redacted. */
+            result?: string | null;
+            /** @description The call's status. */
+            status: string;
+        } | {
+            /** @description The recap's content. */
+            content: string;
+            /** @description The native row id. */
+            id: string;
+            /** @enum {string} */
+            kind: "recap";
         };
         /** @description An issue the session's tasks link, as its issue store knows it. */
         MayIssue: {
@@ -6316,6 +6492,65 @@ export interface components {
             /** @description When (RFC 3339). */
             time: string;
         };
+        /** @description One question inside a request. */
+        MayQuestion: {
+            /** @description Whether several options may be chosen. */
+            multi_select: boolean;
+            /**
+             * @description The options to choose from — empty means the answer is typed or,
+             *     for a secret, supplied once.
+             */
+            options: string[];
+            /** @description The question text. */
+            question: string;
+            secret?: null | components["schemas"]["MaySecretRequest"];
+            /** @description The section the answer keys on — may be blank. */
+            section: string;
+        };
+        /** @description One set of questions the session is waiting on. */
+        MayQuestionSet: {
+            /**
+             * @description Whether the session blocks on these answers (`waitingAskUser`)
+             *     rather than asking alongside the turn (`openQuestions`).
+             */
+            blocking: boolean;
+            /** @description The questions, in the order they must be answered. */
+            questions: components["schemas"]["MayQuestion"][];
+            /**
+             * @description The request's opaque identity — `SHA-256` hex of the wait's own
+             *     fields bound to the session and the open that listed it; a client
+             *     never learns or supplies the native interaction id.
+             */
+            request: string;
+        };
+        /**
+         * @description A queued message's lifecycle, as the native queue reports it —
+         *     `committed` never reaches a client: a committed entry already left
+         *     the queue.
+         * @enum {string}
+         */
+        MayQueueState: "pending" | "claimed" | "failed";
+        /**
+         * @description One entry of the session's queue — its opaque `target` is the only
+         *     removal identity.
+         */
+        MayQueuedEntry: {
+            /** @description The attachments' display names — names only, never contents. */
+            attachments: string[];
+            /** @description The message text. */
+            content: string;
+            /** @description When the entry was created, as the native queue reports it. */
+            created_at: string;
+            /** @description How the entry delivers. */
+            mode: components["schemas"]["MayDelivery"];
+            /** @description The entry's lifecycle state. */
+            state: components["schemas"]["MayQueueState"];
+            /**
+             * @description The opaque removal target — bound to this open, this session and
+             *     the entry's own immutable content.
+             */
+            target: string;
+        };
         /**
          * @description The answer to a [`MayAction`].
          *
@@ -6461,9 +6696,58 @@ export interface components {
             kind: "swarm";
         } | {
             /** @enum {string} */
+            kind: "questions";
+            /** @description Requests outstanding. */
+            requests: components["schemas"]["MayQuestionSet"][];
+        } | {
+            /** @description The entries. */
+            entries: components["schemas"]["MayQueuedEntry"][];
+            /** @enum {string} */
+            kind: "queue";
+        } | {
+            /** @description Whether the session sits archived. */
+            archived: boolean;
+            /** @description The cursor for the next older page — `None` at the start. */
+            before?: string | null;
+            /** @description The entries. */
+            entries: components["schemas"]["MayHistoryEntry"][];
+            /** @enum {string} */
+            kind: "history";
+            /**
+             * @description The view's opaque identity — bound to this open and the
+             *     state the page was read under; `SetArchived` and rewind must
+             *     echo it back so a stale panel can never write over a newer
+             *     one.
+             */
+            revision: string;
+        } | {
+            /** @enum {string} */
+            kind: "answered";
+        } | {
+            /** @description The recovered attachments' handles. */
+            attachments: components["schemas"]["MayRestoredAttachment"][];
+            /** @description The entry the rewind took. */
+            entry_id: string;
+            /** @enum {string} */
+            kind: "rewound";
+        } | {
+            /** @enum {string} */
             kind: "refused";
             /** @description Why it was refused. */
             message: string;
+        };
+        /**
+         * @description One attachment a rewind recovered, as the reply names it — the
+         *     display name and the opaque handle `SendTurn` re-uses it through.
+         */
+        MayRestoredAttachment: {
+            /** @description The display name. */
+            name: string;
+            /**
+             * @description The opaque handle — the daemon keeps the attachment's own
+             *     record server-side.
+             */
+            target: string;
         };
         /**
          * @description Provider usage attributed to one role inside a Fusion session —
@@ -6521,6 +6805,22 @@ export interface components {
             /** @description The run id within the session, decimal. */
             runId: string;
         };
+        /** @description A secret the question asks for — name and scope only. */
+        MaySecretRequest: {
+            /**
+             * @description The secret's name — the value is typed into the form, never
+             *     carried as text anywhere.
+             */
+            name: string;
+            /** @description Where May stores it. */
+            scope: components["schemas"]["MaySecretScope"];
+        };
+        /**
+         * @description Where a requested secret is stored — the answer never carries the
+         *     value out of the form.
+         * @enum {string}
+         */
+        MaySecretScope: "session" | "global";
         /** @description One pipeline stage's execution state. */
         MayStageStatus: {
             /** @enum {string} */
@@ -6674,7 +6974,7 @@ export interface components {
          *     reconnect sweep: any panel may be stale.
          * @enum {string}
          */
-        MayWorkSection: "background" | "tasks" | "repositories" | "swarm" | "all";
+        MayWorkSection: "background" | "tasks" | "repositories" | "swarm" | "queue" | "history" | "all";
         /** @description One page of `GET /v1/catalog/mcp-servers`. */
         McpCatalogPage: {
             /** @description Cursor for the next page, absent on the last. */
@@ -13528,6 +13828,55 @@ export interface operations {
                 } | {
                     /** @enum {string} */
                     action: "swarm";
+                } | {
+                    /** @enum {string} */
+                    action: "questions";
+                } | {
+                    /** @enum {string} */
+                    action: "answer_questions";
+                    /** @description One answer per question, in the set's own order. */
+                    answers: components["schemas"]["MayAnswer"][];
+                    /** @description The request as it was listed. */
+                    request: string;
+                } | {
+                    /** @enum {string} */
+                    action: "queue";
+                } | {
+                    /** @enum {string} */
+                    action: "send_turn";
+                    /**
+                     * @description The message's attachments — uploaded bytes or workspace
+                     *     mentions.
+                     */
+                    attachments: components["schemas"]["MayAttachmentInput"][];
+                    /** @description The message text — may be empty when attachments carry it. */
+                    content: string;
+                    /** @description How the message delivers. */
+                    mode: components["schemas"]["MayDelivery"];
+                } | {
+                    /** @enum {string} */
+                    action: "remove_queued";
+                    /** @description The entry's opaque identity. */
+                    target: string;
+                } | {
+                    /** @enum {string} */
+                    action: "history";
+                    /** @description The oldest entry id already shown — pages walk back from it. */
+                    before?: string | null;
+                } | {
+                    /** @enum {string} */
+                    action: "set_archived";
+                    /** @description `true` archives, `false` reopens. */
+                    archived: boolean;
+                    /** @description The opaque History view revision the read carried. */
+                    revision: string;
+                } | {
+                    /** @enum {string} */
+                    action: "rewind";
+                    /** @description The history entry's id — the user prompt the rewind takes. */
+                    entry_id: string;
+                    /** @description The opaque History view revision the read carried. */
+                    revision: string;
                 };
             };
         };
@@ -13674,6 +14023,42 @@ export interface operations {
                         boards: components["schemas"]["MayBoard"][];
                         /** @enum {string} */
                         kind: "swarm";
+                    } | {
+                        /** @enum {string} */
+                        kind: "questions";
+                        /** @description Requests outstanding. */
+                        requests: components["schemas"]["MayQuestionSet"][];
+                    } | {
+                        /** @description The entries. */
+                        entries: components["schemas"]["MayQueuedEntry"][];
+                        /** @enum {string} */
+                        kind: "queue";
+                    } | {
+                        /** @description Whether the session sits archived. */
+                        archived: boolean;
+                        /** @description The cursor for the next older page — `None` at the start. */
+                        before?: string | null;
+                        /** @description The entries. */
+                        entries: components["schemas"]["MayHistoryEntry"][];
+                        /** @enum {string} */
+                        kind: "history";
+                        /**
+                         * @description The view's opaque identity — bound to this open and the
+                         *     state the page was read under; `SetArchived` and rewind must
+                         *     echo it back so a stale panel can never write over a newer
+                         *     one.
+                         */
+                        revision: string;
+                    } | {
+                        /** @enum {string} */
+                        kind: "answered";
+                    } | {
+                        /** @description The recovered attachments' handles. */
+                        attachments: components["schemas"]["MayRestoredAttachment"][];
+                        /** @description The entry the rewind took. */
+                        entry_id: string;
+                        /** @enum {string} */
+                        kind: "rewound";
                     } | {
                         /** @enum {string} */
                         kind: "refused";

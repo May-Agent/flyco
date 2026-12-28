@@ -1926,13 +1926,17 @@ impl<
                 .ok_or_else(|| MayReply::refused("this session's harness has no May actions"))
         };
         let replies = self.reply_out.clone();
+        let workspace = self.workspace.clone();
         tokio::spawn(async move {
             let reply = match actions {
                 Err(reply) => reply,
-                Ok(actions) => actions.perform(&action).await.unwrap_or_else(|error| {
-                    tracing::warn!(%id, kind = %may_error_kind(&error), "a May action failed");
-                    may_refusal(&error)
-                }),
+                Ok(actions) => actions
+                    .perform_with_workspace(&action, workspace)
+                    .await
+                    .unwrap_or_else(|error| {
+                        tracing::warn!(%id, kind = %may_error_kind(&error), "a May action failed");
+                        may_refusal(&error)
+                    }),
             };
             // A reply the relay frame cannot carry is refused before it
             // is sent — the room enforces the same bound, but a frame

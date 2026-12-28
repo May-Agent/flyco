@@ -1522,6 +1522,215 @@ async fn a_may_command_is_emitted_once_under_its_epoch() {
     room.expect_quiet().await;
 }
 
+/// One `daemon_commands` row's raw JSON — the private-marker test's
+/// at-rest inspection.
+#[derive(skyzen::FromRow)]
+struct PrivateMarkerRow {
+    json: String,
+}
+
+/// A private May action — `AnswerQuestions`, `Btw` — never rests its
+/// payload in the persisted queue: the row names the request and the
+/// epoch alone, the daemon's stream resolves the command from the
+/// room's volatile map, and the answer lands once.
+#[skyzen::test]
+async fn a_private_may_command_never_rests_its_payload() {
+    let mut room = Room::open().await;
+    room.attach().await;
+
+    // The daemon is present but its stream is not open — the row sits.
+    let secret = "sk-flyco-private-9182";
+    let id = flyco_core::WorkdirRequestId::generate();
+    let response = room
+        .post_streaming(
+            "/internal/workdir",
+            Some(
+                serde_json::to_vec(&ControlToDaemon::MayAction {
+                    id,
+                    action: flyco_core::may::MayAction::AnswerQuestions {
+                        request: "req-1".to_owned(),
+                        answers: vec![flyco_core::may::MayAnswer::Custom {
+                            text: secret.to_owned(),
+                        }],
+                    },
+                })
+                .expect("serialize"),
+            ),
+        )
+        .await;
+    assert_eq!(response.status().as_u16(), 200);
+
+    // The at-rest row is the marker alone — the whole payload absent:
+    // the secret, the answers, even the action's own kind.
+    let db = DurableDb::new(room.db.clone());
+    let rows: Vec<PrivateMarkerRow> = skyzen::sql!(
+        db,
+        "SELECT json FROM daemon_commands WHERE json_extract(json, '$.may_epoch') IS NOT NULL"
+    )
+    .fetch_all::<PrivateMarkerRow>()
+    .await
+    .expect("the command table reads");
+    assert_eq!(rows.len(), 1, "the marker is queued for this attach");
+    assert!(
+        !rows[0].json.contains(secret),
+        "the payload never rests: {}",
+        rows[0].json
+    );
+    assert!(!rows[0].json.contains("req-1"), "{}", rows[0].json);
+    let stored: serde_json::Value = serde_json::from_str(&rows[0].json).expect("the row is JSON");
+    let mut keys = stored
+        .as_object()
+        .expect("an object")
+        .keys()
+        .cloned()
+        .collect::<Vec<_>>();
+    keys.sort();
+    assert_eq!(
+        keys,
+        ["may_epoch", "may_private"],
+        "the marker names no payload"
+    );
+
+    // The stream claims the marker and resolves the real command from
+    // the volatile map — the daemon gets the whole action once.
+    room.open_commands().await;
+    let asked = room.next_command().await;
+    match &asked.command {
+        ControlToDaemon::MayAction {
+            id: asked_id,
+            action: flyco_core::may::MayAction::AnswerQuestions { request, answers },
+        } => {
+            assert_eq!(*asked_id, id);
+            assert_eq!(request, "req-1");
+            assert_eq!(answers.len(), 1);
+        }
+        other => panic!("the stream handed over {other:?}"),
+    }
+    assert!(
+        may_command_rows(&room.db).await.is_empty(),
+        "a claimed marker leaves no row"
+    );
+    // A second stream under the same epoch sees nothing — the claim
+    // already consumed it.
+    room.open_commands().await;
+    room.expect_quiet().await;
+}
+
+/// A private ask dropped before the daemon's stream claims its marker
+/// takes its payload with it — the claimed marker resolves to nothing
+/// and emits nothing, not even a placeholder.
+#[skyzen::test]
+async fn a_dropped_private_ask_emits_nothing() {
+    let mut room = Room::open().await;
+    room.attach().await;
+
+    let response = room
+        .post_streaming(
+            "/internal/workdir",
+            Some(
+                serde_json::to_vec(&ControlToDaemon::MayAction {
+                    id: flyco_core::WorkdirRequestId::generate(),
+                    action: flyco_core::may::MayAction::Btw {
+                        question: "an answer nobody waits for".to_owned(),
+                    },
+                })
+                .expect("serialize"),
+            ),
+        )
+        .await;
+    assert_eq!(response.status().as_u16(), 200);
+    assert_eq!(may_command_rows(&room.db).await.len(), 1);
+
+    // The ask ends unclaimed — and the activation that held its payload
+    // is evicted: a fresh object on the same storage has an empty
+    // private map, so the orphaned marker claims and emits nothing.
+    drop(response);
+    room.object = SessionRoom::default();
+    room.open_commands().await;
+    room.expect_quiet().await;
+    assert!(
+        may_command_rows(&room.db).await.is_empty(),
+        "the orphan marker was claimed and skipped"
+    );
+}
+
+/// A private marker past its deadline is consumed like any May row —
+/// claimed and dropped, never handed over.
+#[skyzen::test]
+async fn an_expired_private_marker_is_consumed_not_emitted() {
+    let mut room = Room::open().await;
+    room.attach().await;
+
+    let response = room
+        .post_streaming(
+            "/internal/workdir",
+            Some(
+                serde_json::to_vec(&ControlToDaemon::MayAction {
+                    id: flyco_core::WorkdirRequestId::generate(),
+                    action: flyco_core::may::MayAction::Btw {
+                        question: "an old question".to_owned(),
+                    },
+                })
+                .expect("serialize"),
+            ),
+        )
+        .await;
+    assert_eq!(response.status().as_u16(), 200);
+    assert_eq!(may_command_rows(&room.db).await.len(), 1);
+
+    let db = DurableDb::new(room.db.clone());
+    skyzen::sql!(db, "UPDATE daemon_commands SET at_unix = 0")
+        .execute()
+        .await
+        .expect("the marker row ages");
+    room.open_commands().await;
+    room.expect_quiet().await;
+    assert!(
+        may_command_rows(&room.db).await.is_empty(),
+        "an expired marker left no row"
+    );
+}
+
+/// The open command queue refuses a private action outright — its
+/// payload must never rest in the persisted rows.
+#[skyzen::test]
+async fn the_open_queue_refuses_a_private_command() {
+    let mut room = Room::open().await;
+    room.greet().await;
+
+    let (status, body) = room
+        .call(
+            Method::POST,
+            "/internal/command",
+            Some(
+                serde_json::to_vec(&ControlToDaemon::MayAction {
+                    id: flyco_core::WorkdirRequestId::generate(),
+                    action: flyco_core::may::MayAction::AnswerQuestions {
+                        request: "req-9".to_owned(),
+                        answers: vec![flyco_core::may::MayAnswer::Declined],
+                    },
+                })
+                .expect("serialize"),
+            ),
+        )
+        .await;
+    assert_eq!(status, 400, "the body: {}", String::from_utf8_lossy(&body));
+    assert!(
+        command_log_is_clear(&room).await,
+        "a refused private action queued nothing"
+    );
+}
+
+/// No row in the daemon's command log — used by the private-queue test.
+async fn command_log_is_clear(room: &Room) -> bool {
+    let db = DurableDb::new(room.db.clone());
+    let count: i64 = skyzen::sql!(db, "SELECT COUNT(*) FROM daemon_commands")
+        .fetch_scalar()
+        .await
+        .expect("the command table reads");
+    count == 0
+}
+
 #[skyzen::test]
 async fn a_workdir_reply_lands_while_the_question_is_held_open() {
     // The same flow the way `skyzen dev` reaches it — through the

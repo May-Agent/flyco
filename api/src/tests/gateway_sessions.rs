@@ -642,21 +642,173 @@ async fn a_local_handoff_keeps_its_model_account(ctx: TestContext, kv: Kv, db: D
 }
 
 #[skyzen::test]
-async fn a_local_handoff_cannot_target_a_gateway_only_harness(ctx: TestContext, kv: Kv, db: Db) {
+async fn a_local_handoff_cannot_target_pi(ctx: TestContext, kv: Kv, db: Db) {
     let router = migrated_router_on(&db, Queue::new(InMemoryQueue::new())).await;
     let caller = sign_in(&kv, &db).await;
     let client = ctx.client(router);
 
-    for harness in [HarnessKind::Pi, HarnessKind::May] {
-        let mut request = gateway_open(&caller, harness, ModelProvider::OpenAi);
-        request.source = Some(flyco_core::SessionSource::LocalHandoff(
+    let mut request = gateway_open(&caller, HarnessKind::Pi, ModelProvider::OpenAi);
+    request.source = Some(flyco_core::SessionSource::LocalHandoff(
+        flyco_core::LocalHandoff {
+            harness: HarnessKind::Pi,
+            session_id: "rollout-abc".to_owned(),
+            base_commit: "deadbeef".to_owned(),
+            local_workdir: "/home/u/flyco".to_owned(),
+        },
+    ));
+    let response = client
+        .post("/v1/sessions")
+        .bearer(&caller.token)
+        .json(&request)
+        .send()
+        .await;
+    response.assert_status(400);
+    assert_eq!(
+        response.json::<Problem>().kind,
+        problem_kind("invalid-model-source"),
+        "Pi accepted a transcript handoff"
+    );
+}
+
+/// A May local resume: context only — a sane source name, no prompt,
+/// no local patch — lands pending with its provenance on the handoff
+/// row and NO id seeded onto the session.
+#[skyzen::test]
+async fn a_may_handoff_resumes_without_a_prompt_or_a_recorded_id(ctx: TestContext, kv: Kv, db: Db) {
+    let router = migrated_router_on(&db, Queue::new(InMemoryQueue::new())).await;
+    let caller = sign_in(&kv, &db).await;
+    let client = ctx.client(router);
+
+    let mut request = gateway_open(&caller, HarnessKind::May, ModelProvider::OpenAi);
+    request.prompt = String::new();
+    request.source = Some(flyco_core::SessionSource::LocalHandoff(
+        flyco_core::LocalHandoff {
+            harness: HarnessKind::May,
+            session_id: "may-session-7".to_owned(),
+            base_commit: String::new(),
+            local_workdir: String::new(),
+        },
+    ));
+    let response = client
+        .post("/v1/sessions")
+        .bearer(&caller.token)
+        .json(&request)
+        .send()
+        .await;
+    response.assert_status(201);
+    let session: SessionDetail = response.json();
+    assert_eq!(session.summary.title, "Resumed May session");
+    assert_eq!(session.summary.model_account_id, Some(caller.openai));
+
+    // The provenance lives on the handoff row — the session's own
+    // `harness_session_id` stays empty: a local May id is never a
+    // remote lookup.
+    let pending = crate::handoffs::find(&db, session.summary.id)
+        .await
+        .expect("read the handoff")
+        .expect("a pending handoff exists");
+    assert_eq!(pending.harness_session_id, "may-session-7");
+    assert!(pending.completed_at_unix.is_none());
+    assert_eq!(
+        crate::sessions::harness_session(&db, session.summary.id)
+            .await
+            .expect("read")
+            .harness_session_id,
+        None,
+        "the local May id is not seeded as a resume target"
+    );
+
+    // A valid handoff shape still needs the account May bills to —
+    // the source never exempts the ordinary checks.
+    let poor = sign_in(&kv, &db).await;
+    sql!(db, "DELETE FROM model_accounts WHERE id = {poor.openai}")
+        .execute()
+        .await
+        .expect("unlink the account");
+    let mut request = gateway_open(&poor, HarnessKind::May, ModelProvider::OpenAi);
+    request.prompt = String::new();
+    request.source = Some(flyco_core::SessionSource::LocalHandoff(
+        flyco_core::LocalHandoff {
+            harness: HarnessKind::May,
+            session_id: "may-session-8".to_owned(),
+            base_commit: String::new(),
+            local_workdir: String::new(),
+        },
+    ));
+    let response = client
+        .post("/v1/sessions")
+        .bearer(&poor.token)
+        .json(&request)
+        .send()
+        .await;
+    // The deleted id 404s — the handoff never bypasses the ordinary
+    // account binding.
+    response.assert_status(404);
+}
+
+/// Every way a May handoff's shape is wrong — a prompt, a local patch,
+/// a source name that is a path — refused as `invalid-model-source`.
+#[skyzen::test]
+async fn a_may_handoff_refuses_a_prompt_a_patch_or_an_unsafe_name(
+    ctx: TestContext,
+    kv: Kv,
+    db: Db,
+) {
+    let router = migrated_router_on(&db, Queue::new(InMemoryQueue::new())).await;
+    let caller = sign_in(&kv, &db).await;
+    let client = ctx.client(router);
+
+    let mut cases: Vec<(Option<String>, flyco_core::LocalHandoff)> = vec![
+        // An initial prompt: a May resume syncs history instead.
+        (
+            Some("say hi".to_owned()),
             flyco_core::LocalHandoff {
-                harness,
-                session_id: "rollout-abc".to_owned(),
-                base_commit: "deadbeef".to_owned(),
+                harness: HarnessKind::May,
+                session_id: "may-1".to_owned(),
+                base_commit: String::new(),
+                local_workdir: String::new(),
+            },
+        ),
+        // A local workdir patch — context only.
+        (
+            None,
+            flyco_core::LocalHandoff {
+                harness: HarnessKind::May,
+                session_id: "may-1".to_owned(),
+                base_commit: String::new(),
                 local_workdir: "/home/u/flyco".to_owned(),
             },
+        ),
+        (
+            None,
+            flyco_core::LocalHandoff {
+                harness: HarnessKind::May,
+                session_id: "may-1".to_owned(),
+                base_commit: "deadbeef".to_owned(),
+                local_workdir: String::new(),
+            },
+        ),
+    ];
+    // Source names that are not May's word id shape.
+    for bad in ["", "../etc", "a/b", "a b", "a%20b", "a.b"] {
+        cases.push((
+            None,
+            flyco_core::LocalHandoff {
+                harness: HarnessKind::May,
+                session_id: bad.to_owned(),
+                base_commit: String::new(),
+                local_workdir: String::new(),
+            },
         ));
+    }
+    for (prompt, handoff) in cases {
+        let mut request = gateway_open(&caller, HarnessKind::May, ModelProvider::OpenAi);
+        if let Some(prompt) = prompt {
+            request.prompt = prompt;
+        } else {
+            request.prompt = String::new();
+        }
+        request.source = Some(flyco_core::SessionSource::LocalHandoff(handoff));
         let response = client
             .post("/v1/sessions")
             .bearer(&caller.token)
@@ -667,7 +819,7 @@ async fn a_local_handoff_cannot_target_a_gateway_only_harness(ctx: TestContext, 
         assert_eq!(
             response.json::<Problem>().kind,
             problem_kind("invalid-model-source"),
-            "{harness:?} accepted a transcript handoff"
+            "the case was accepted"
         );
     }
 }

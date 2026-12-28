@@ -13,8 +13,15 @@
 
 use serde::{Deserialize, Serialize};
 
+pub mod questions;
+pub mod turns;
 pub mod work;
 
+pub use questions::{MayAnswer, MayQuestion, MayQuestionSet, MaySecretRequest, MaySecretScope};
+pub use turns::{
+    MayAttachmentInput, MayDelivery, MayHistoryEntry, MayQueueState, MayQueuedEntry,
+    MayRestoredAttachment,
+};
 pub use work::{
     MayBackground, MayBoard, MayClone, MayIssue, MayJob, MayJobStatus, MayJobTarget,
     MayOutputTarget, MayPipeline, MayPipelineStage, MayPr, MayPrChecks, MayPrTransition,
@@ -97,6 +104,11 @@ pub fn check_may_companion<'a>(
 /// past it, and the room replaces one that slips past anyway with a
 /// refusal that always fits.
 pub const MAY_REPLY_BYTES_MAX: usize = 1024 * 1024 - 4096;
+
+/// The largest a stored attachment upload may be — the May command
+/// frame's own wire ceiling, shared by the daemon's upload path and the
+/// CLI's local transcript read.
+pub const MAY_UPLOAD_BYTES_MAX: usize = 1024 * 1024;
 
 /// One action a user runs on a May session, outside the conversation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
@@ -202,6 +214,68 @@ pub enum MayAction {
     /// messages. An empty `boards` answer means no board claims this
     /// session.
     Swarm,
+    /// The session's outstanding question sets — blocking waits and open
+    /// requests alike.
+    Questions,
+    /// Answers one question set. `request` must be the identity a
+    /// `questions` reply minted — a stale, foreign or guessed one is
+    /// refused, and a client can never name a native interaction id.
+    ///
+    /// The command bypasses the persisted queue: answers may carry a
+    /// secret, so the payload lives only in the room's volatile
+    /// per-activation map until the addressed daemon claims it.
+    AnswerQuestions {
+        /// The request as it was listed.
+        request: String,
+        /// One answer per question, in the set's own order.
+        answers: Vec<MayAnswer>,
+    },
+    /// Read the session's pending-message queue — what `steer` would
+    /// interrupt and what `queue` would wait behind.
+    Queue,
+    /// Send one user message — `start` runs it now, `steer` interrupts
+    /// the running turn, `queue` runs it after. Private like `Btw`: an
+    /// upload's bytes never land in the persisted command stream.
+    SendTurn {
+        /// How the message delivers.
+        mode: MayDelivery,
+        /// The message text — may be empty when attachments carry it.
+        content: String,
+        /// The message's attachments — uploaded bytes or workspace
+        /// mentions.
+        attachments: Vec<MayAttachmentInput>,
+    },
+    /// Remove one pending queue entry — the opaque target a `Queue`
+    /// reply minted.
+    RemoveQueued {
+        /// The entry's opaque identity.
+        target: String,
+    },
+    /// Read the session's stored conversation — the newest entries, or
+    /// the page older than `before`.
+    History {
+        /// The oldest entry id already shown — pages walk back from it.
+        before: Option<String>,
+    },
+    /// Archive the session away or reopen it — May's own flag on the
+    /// session, never flyco's machine archive. `revision` is the
+    /// History view's identity the user confirmed against: a view the
+    /// daemon sees newer refuses.
+    SetArchived {
+        /// `true` archives, `false` reopens.
+        archived: bool,
+        /// The opaque History view revision the read carried.
+        revision: String,
+    },
+    /// Rewind the session to before one user prompt — the entry, the
+    /// turns that followed it and the queued messages all go. `revision`
+    /// is the History view's identity the user confirmed against.
+    Rewind {
+        /// The history entry's id — the user prompt the rewind takes.
+        entry_id: String,
+        /// The opaque History view revision the read carried.
+        revision: String,
+    },
 }
 
 /// The answer to a [`MayAction`].
@@ -331,6 +405,48 @@ pub enum MayReply {
     Swarm {
         /// Boards the session is a member of.
         boards: Vec<MayBoard>,
+    },
+    /// The session's outstanding question sets — the answer to
+    /// [`MayAction::Questions`]. Blocking waits list first.
+    Questions {
+        /// Requests outstanding.
+        requests: Vec<MayQuestionSet>,
+    },
+    /// The session's pending-message queue — immediate first, then
+    /// queued oldest-first.
+    Queue {
+        /// The entries.
+        entries: Vec<MayQueuedEntry>,
+    },
+    /// One page of the session's stored conversation — the entries in
+    /// transcript order, `before` the page's oldest entry id when more
+    /// remain. Also the answer to [`MayAction::SetArchived`] — the view
+    /// the flag change left behind.
+    History {
+        /// The entries.
+        entries: Vec<MayHistoryEntry>,
+        /// The cursor for the next older page — `None` at the start.
+        before: Option<String>,
+        /// Whether the session sits archived.
+        archived: bool,
+        /// The view's opaque identity — bound to this open and the
+        /// state the page was read under; `SetArchived` and rewind must
+        /// echo it back so a stale panel can never write over a newer
+        /// one.
+        revision: String,
+    },
+    /// The answers were delivered — the answer to
+    /// [`MayAction::AnswerQuestions`]. Carries nothing: the daemon's
+    /// own reply is never returned through.
+    Answered,
+    /// The rewind landed — the answer to [`MayAction::Rewind`]. Carries
+    /// the attachments the removed prompt held, as opaque handles the
+    /// next `SendTurn` may reuse.
+    Rewound {
+        /// The entry the rewind took.
+        entry_id: String,
+        /// The recovered attachments' handles.
+        attachments: Vec<MayRestoredAttachment>,
     },
     /// The daemon would not run the action — paused session, unsupported
     /// harness, upstream refusal. `message` is the sanitized sentence a

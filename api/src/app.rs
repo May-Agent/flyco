@@ -445,16 +445,27 @@ fn opening_title(prompt: &str, source: Option<&flyco_core::SessionSource>) -> St
         return flyco_core::excerpt(prompt, MAX_SESSION_TITLE_CHARS);
     }
     match source {
-        Some(flyco_core::SessionSource::LocalHandoff(handoff)) => flyco_core::excerpt(
-            &format!("Resumed {}", handoff.session_id),
-            MAX_SESSION_TITLE_CHARS,
-        ),
+        Some(flyco_core::SessionSource::LocalHandoff(handoff)) => {
+            if handoff.harness == HarnessKind::May {
+                // May's source id is the local daemon's own name for the
+                // session — never the title a user's session list shows.
+                "Resumed May session".to_owned()
+            } else {
+                flyco_core::excerpt(
+                    &format!("Resumed {}", handoff.session_id),
+                    MAX_SESSION_TITLE_CHARS,
+                )
+            }
+        }
         None => String::new(),
     }
 }
 
 /// Records the pending handoff row and seeds `sessions.harness_session_id` so
 /// the cloud daemon boots directly into native `session/resume` / `session/load`.
+/// May is the exception: its source id names a local daemon's row, never a
+/// conversation this cloud knows, so the resume id stays empty and the import
+/// runs through the uploaded transcript instead.
 async fn record_pending_handoff(
     db: &Db,
     rooms: &Rooms,
@@ -469,6 +480,9 @@ async fn record_pending_handoff(
         handoffs::create_pending(db, id, handoff).await,
     )
     .await?;
+    if handoff.harness == HarnessKind::May {
+        return Ok(());
+    }
     fail_session_on(
         db,
         rooms,
@@ -481,10 +495,12 @@ async fn record_pending_handoff(
 
 /// The `LocalHandoff` pairing rules: the handoff's harness must be the
 /// session's, and local transcript import must be supported for it —
-/// Pi and May are refused.
+/// Pi is refused. May imports carry context only: a sane source name
+/// and no local workdir patch — the destination's own tree applies.
 fn check_handoff_source(
     source: Option<&flyco_core::SessionSource>,
     harness: HarnessKind,
+    prompt: &str,
 ) -> Result<(), ApiError> {
     let Some(flyco_core::SessionSource::LocalHandoff(handoff)) = source else {
         return Ok(());
@@ -495,10 +511,37 @@ fn check_handoff_source(
             target: harness,
         });
     }
-    if matches!(harness, HarnessKind::Pi | HarnessKind::May) {
+    if harness == HarnessKind::Pi {
         return Err(ApiError::InvalidModelSource(
             "a local transcript handoff cannot be imported onto this harness",
         ));
+    }
+    if harness == HarnessKind::May {
+        // May's local resume has no first turn: its history syncs out
+        // of the handoff, and a prompt echoed into the room ahead of
+        // it would sit above a conversation it was never part of.
+        if !prompt.is_empty() {
+            return Err(ApiError::InvalidModelSource(
+                "a May local resume takes no initial prompt — history syncs from the handoff",
+            ));
+        }
+        // The source id names a row in the local daemon's store — May
+        // issues word names. Anything else is a path or a payload.
+        if handoff.session_id.is_empty()
+            || !handoff
+                .session_id
+                .chars()
+                .all(|char| char.is_ascii_alphanumeric() || char == '-' || char == '_')
+        {
+            return Err(ApiError::InvalidModelSource(
+                "a May handoff's source session name is not valid",
+            ));
+        }
+        if !handoff.local_workdir.is_empty() || !handoff.base_commit.is_empty() {
+            return Err(ApiError::InvalidModelSource(
+                "a May handoff carries no local workdir patch — the destination's tree applies",
+            ));
+        }
     }
     Ok(())
 }
@@ -524,8 +567,8 @@ async fn resolve_request(
     kv: &Kv,
     queue: &Queue,
 ) -> Result<ResolvedSession, ApiError> {
-    check_handoff_source(request.source.as_ref(), request.harness)?;
     let prompt = request.prompt.trim();
+    check_handoff_source(request.source.as_ref(), request.harness, prompt)?;
     if prompt.is_empty() && request.source.is_none() {
         return Err(ApiError::EmptyMessage);
     }
@@ -2063,6 +2106,13 @@ fn may_reply_matches(command: &ControlToDaemon, reply: &MayReply) -> bool {
         | (MayAction::Background, MayReply::Background { .. })
         | (MayAction::KillJob { .. } | MayAction::CancelSubagent { .. }, MayReply::Stopped)
         | (MayAction::Tasks | MayAction::SaveTasks { .. }, MayReply::Tasks { .. })
+        | (MayAction::Questions, MayReply::Questions { .. })
+        | (MayAction::AnswerQuestions { .. }, MayReply::Answered)
+        | (
+            MayAction::Queue | MayAction::SendTurn { .. } | MayAction::RemoveQueued { .. },
+            MayReply::Queue { .. },
+        )
+        | (MayAction::History { .. }, MayReply::History { .. })
         | (MayAction::Repositories, MayReply::Repositories { .. })
         | (MayAction::Swarm, MayReply::Swarm { .. }) => true,
         // An output reply is the read's own when it echoes the target
@@ -2070,6 +2120,22 @@ fn may_reply_matches(command: &ControlToDaemon, reply: &MayReply) -> bool {
         (MayAction::ReadOutput { target: asked, .. }, MayReply::Output { target: got, .. }) => {
             asked == got
         }
+        // The archive write's echo is the state it left behind — a
+        // History view showing the flag it was asked to set.
+        (
+            MayAction::SetArchived {
+                archived: wanted, ..
+            },
+            MayReply::History { archived: got, .. },
+        ) => wanted == got,
+        // The rewind's echo names the exact row it took — another
+        // row's rewind is not this action's answer.
+        (
+            MayAction::Rewind {
+                entry_id: wanted, ..
+            },
+            MayReply::Rewound { entry_id: got, .. },
+        ) => wanted == got,
         _ => false,
     }
 }
@@ -3679,7 +3745,14 @@ async fn store_handoff_patch(
     storage: &Storage,
 ) -> Result<NoContent, ApiError> {
     let id = path_id::<SessionId>(params, "id")?;
-    handoffs::require_pending(db, user.id, id).await?;
+    let handoff = handoffs::require_pending(db, user.id, id).await?;
+    // May's resume is context only — the destination's own workdir
+    // applies, so a patch body is refused before anything is written.
+    if handoff.source_harness == HarnessKind::May && !body.is_empty() {
+        return Err(ApiError::InvalidModelSource(
+            "a May resume cannot carry a local patch",
+        ));
+    }
     let bytes = body.len() as u64;
     if bytes > flyco_core::HANDOFF_PATCH_BYTES_MAX {
         return Err(ApiError::HandoffTooLarge {
@@ -3729,6 +3802,18 @@ async fn put_handoff_transcript(
         .into()
 }
 
+/// The first line of a May checkpoint dump — enough of the header to
+/// bind the upload to the handoff's declared source before a byte is
+/// stored.
+#[derive(serde::Deserialize)]
+struct MayDumpHeader<'a> {
+    /// `checkpoint` or `history` — anything else is not a May dump.
+    #[serde(rename = "type")]
+    kind: &'a str,
+    /// The session the dump was taken from — must be the handoff's own.
+    source_session: &'a str,
+}
+
 async fn store_handoff_transcript(
     user: &CurrentUser,
     params: &Params,
@@ -3737,7 +3822,32 @@ async fn store_handoff_transcript(
     storage: &Storage,
 ) -> Result<NoContent, ApiError> {
     let id = path_id::<SessionId>(params, "id")?;
-    handoffs::require_pending(db, user.id, id).await?;
+    let handoff = handoffs::require_pending(db, user.id, id).await?;
+    if handoff.source_harness == HarnessKind::May {
+        // A May transcript is the portable checkpoint dump, and its
+        // header must name the session the handoff declared — a SQLite
+        // database, a blank body, or another session's dump is refused
+        // before storage, never imported on the far side.
+        let header = body
+            .split(|byte| *byte == b'\n')
+            .next()
+            .and_then(|line| serde_json::from_slice::<MayDumpHeader>(line).ok());
+        let Some(MayDumpHeader {
+            kind,
+            source_session,
+        }) = header
+        else {
+            return Err(ApiError::InvalidModelSource(
+                "a May handoff transcript is the portable checkpoint dump",
+            ));
+        };
+        if !matches!(kind, "checkpoint" | "history") || source_session != handoff.harness_session_id
+        {
+            return Err(ApiError::InvalidModelSource(
+                "the uploaded dump does not name the handoff's May session",
+            ));
+        }
+    }
     let bytes = body.len() as u64;
     if bytes > flyco_core::HANDOFF_TRANSCRIPT_BYTES_MAX {
         return Err(ApiError::HandoffTooLarge {
@@ -3831,16 +3941,22 @@ async fn read_handoff(session: SessionId, db: &Db) -> Result<flyco_core::Handoff
 #[skyzen::openapi]
 async fn get_handoff_transcript(
     State(session): State<DaemonSession>,
+    db: Db,
     storage: Storage,
 ) -> Outcome<Response> {
-    read_handoff_transcript(session.0, &storage).await.into()
+    read_handoff_transcript(session.0, &db, &storage)
+        .await
+        .into()
 }
 
 async fn read_handoff_transcript(
     session: SessionId,
+    db: &Db,
     storage: &Storage,
 ) -> Result<Response, ApiError> {
-    let Some(body) = handoffs::get_transcript(storage, session).await? else {
+    // The completed manifest's checksum, not the object's own word:
+    // storage answering a swapped body is refused before a byte leaves.
+    let Some(body) = handoffs::get_verified_transcript(db, storage, session).await? else {
         return Err(ApiError::SessionNotFound);
     };
     let mut response = Response::new(skyzen::Body::from(body));
@@ -4549,6 +4665,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::too_many_lines, reason = "the match table reads whole")]
     fn may_reply_matches_its_actions_own_kind() {
         let work = MayReply::Background {
             work: Box::new(MayBackground {
@@ -4603,6 +4720,29 @@ mod tests {
             &other,
         ));
 
+        // The archive write accepts the History view showing the flag
+        // it asked for — never the old state.
+        let view = |archived| MayReply::History {
+            entries: vec![],
+            before: None,
+            archived,
+            revision: "r1".to_owned(),
+        };
+        assert!(may_reply_matches(
+            &may_command(MayAction::SetArchived {
+                archived: true,
+                revision: "r1".to_owned(),
+            }),
+            &view(true),
+        ));
+        assert!(!may_reply_matches(
+            &may_command(MayAction::SetArchived {
+                archived: true,
+                revision: "r1".to_owned(),
+            }),
+            &view(false),
+        ));
+
         assert!(may_reply_matches(
             &may_command(MayAction::KillJob {
                 target: MayJobTarget {
@@ -4647,6 +4787,26 @@ mod tests {
             &MayReply::Refused {
                 message: "paused".to_owned(),
             },
+        ));
+
+        // The rewind accepts only the echo of the exact row it named.
+        let rewound = |entry_id: &str| MayReply::Rewound {
+            entry_id: entry_id.to_owned(),
+            attachments: vec![],
+        };
+        assert!(may_reply_matches(
+            &may_command(MayAction::Rewind {
+                entry_id: "3".to_owned(),
+                revision: "r1".to_owned(),
+            }),
+            &rewound("3"),
+        ));
+        assert!(!may_reply_matches(
+            &may_command(MayAction::Rewind {
+                entry_id: "3".to_owned(),
+                revision: "r1".to_owned(),
+            }),
+            &rewound("5"),
         ));
     }
 

@@ -68,6 +68,60 @@ describe("ApprovalPrompt", () => {
     expect(onDecide).toHaveBeenCalledWith("ap-1", "denied");
   });
 
+  it("reads a May workspace ask as workspace access, with path and reason", () => {
+    const onDecide = vi.fn();
+    const { getByRole, getByText } = render(() => (
+      <ApprovalPrompt
+        approval={approval({
+          kind: "tool_use",
+          tool: "workspace",
+          input: { path: "/src", reason: "the build needs the source tree" },
+        })}
+        remaining={1}
+        deciding={false}
+        onDecide={onDecide}
+      />
+    ));
+
+    expect(getByRole("region", { name: "Approval" }).textContent).toContain(
+      "Allow workspace access",
+    );
+    expect(getByText("/src")).toBeInTheDocument();
+    expect(getByText("the build needs the source tree")).toBeInTheDocument();
+
+    fireEvent.click(getByRole("button", { name: "Approve" }));
+    expect(onDecide).toHaveBeenCalledWith("ap-1", "approved");
+  });
+
+  it("reads a May permission ask by its mode and keeps multiline scripts and the explanation", () => {
+    const onDecide = vi.fn();
+    const { getByRole, getByText } = render(() => (
+      <ApprovalPrompt
+        approval={approval({
+          kind: "tool_use",
+          tool: "permission:write",
+          input: {
+            mode: "write",
+            script: "cargo build\ncargo test",
+            description: "build and test the checkout",
+          },
+        })}
+        remaining={1}
+        deciding={false}
+        onDecide={onDecide}
+      />
+    ));
+
+    expect(getByRole("region", { name: "Approval" }).textContent).toContain(
+      "Allow write command",
+    );
+    expect(getByText(/cargo build/)).toBeInTheDocument();
+    expect(getByText("build and test the checkout")).toBeInTheDocument();
+
+    fireEvent.click(getByRole("button", { name: "Deny" }));
+    expect(onDecide).toHaveBeenCalledWith("ap-1", "denied");
+  });
+
   it("disables both buttons while a decision is in flight", () => {
     const { getByRole } = render(() => (
       <ApprovalPrompt

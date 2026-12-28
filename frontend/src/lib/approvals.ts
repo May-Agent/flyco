@@ -134,7 +134,27 @@ export function operation(payload: ApprovalPayload): AskedOperation {
           "Resizing restarts the machine; the disk is kept.",
         ),
       };
-    case "tool_use":
-      return { title: `Run ${payload.tool}`, detail: toolInput(payload.input) };
+    case "tool_use": {
+      // May's own asks get their own sentence — only with the fields
+      // they promise, so an unrelated tool name never collides.
+      const input = payload.input;
+      if (
+        payload.tool === "workspace" &&
+        isRecord(input) &&
+        typeof input["path"] === "string" &&
+        typeof input["reason"] === "string"
+      ) {
+        return { title: "Allow workspace access", detail: toolInput(input) };
+      }
+      if (
+        payload.tool.startsWith("permission:") &&
+        isRecord(input) &&
+        typeof input["script"] === "string" &&
+        typeof input["mode"] === "string"
+      ) {
+        return { title: `Allow ${input["mode"]} command`, detail: toolInput(input) };
+      }
+      return { title: `Run ${payload.tool}`, detail: toolInput(input) };
+    }
   }
 }

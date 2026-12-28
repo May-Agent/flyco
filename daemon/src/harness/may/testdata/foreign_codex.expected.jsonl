@@ -1,0 +1,11 @@
+{"type":"history","source_session":"import-codex","applied_seq":-1,"updated_at":"2026-10-26T02:50:16.000Z"}
+{"type":"message","role":"assistant","content":"the compaction summary","timestamp":"2026-10-26T02:50:07.000Z","tool_call_id":null}
+{"type":"message","role":"user","content":"the real prompt","timestamp":"2026-10-26T02:50:08.000Z","tool_call_id":null}
+{"type":"message","role":"assistant","content":"","timestamp":"2026-10-26T02:50:09.000Z","tool_call_id":null,"reasoning":"[{\"provider\":\"openai\",\"payload\":\"{\\\"id\\\":\\\"rs_1\\\",\\\"encrypted_content\\\":\\\"QUJD\\\"}\"}]"}
+{"type":"message","role":"tool","content":"{\"stage\":\"start\",\"id\":\"call_1\",\"name\":\"terminal\",\"arguments\":\"{\\\"description\\\":\\\"exec_command\\\",\\\"script\\\":\\\"ls -la\\\",\\\"timeout\\\":600}\"}","timestamp":"2026-10-26T02:50:10.000Z","tool_call_id":"call_1"}
+{"type":"message","role":"tool","content":"{\"stage\":\"end\",\"id\":\"call_1\",\"name\":\"terminal\",\"result\":{\"kind\":\"text\",\"text\":\"total 0\"},\"refused\":false}","timestamp":"2026-10-26T02:50:13.000Z","tool_call_id":"call_1"}
+{"type":"message","role":"tool","content":"{\"stage\": \"start\", \"id\": \"call_2\", \"name\": \"terminal\", \"arguments\": \"{\\\"description\\\": \\\"mystery_tool (imported, not re-runnable)\\\", \\\"script\\\": \\\"# mystery_tool {\\\\\\\"odd\\\\\\\":true}\\\", \\\"timeout\\\": 600}\"}","timestamp":"2026-10-26T02:50:14.000Z","tool_call_id":"call_2"}
+{"type":"message","role":"tool","content":"{\"stage\": \"end\", \"id\": \"call_2\", \"name\": \"terminal\", \"result\": {\"kind\": \"error\", \"message\": \"[tool result missing in transcript]\"}, \"refused\": false}","timestamp":"2026-10-26T02:50:14.000Z","tool_call_id":"call_2"}
+{"type":"message","role":"assistant","content":"all done","timestamp":"2026-10-26T02:50:15.000Z","tool_call_id":null}
+{"type":"message","role":"user","content":"with an image","timestamp":"2026-10-26T02:50:16.000Z","tool_call_id":null,"attachments":"[{\"id\": \"imported-image-0\", \"name\": \"imported-image-0\", \"type\": \"image\", \"url\": \"/api/sessions/import-codex/files/imported-image-0\", \"textContent\": null}]"}
+{"type":"flyco_file","leaf":"imported-image-0","sha256":"4c4b6a3be1314ab86138bef4314dde022e600960d8689a2c8f8631802d20dab6","data":"iVBORw0KGgo="}

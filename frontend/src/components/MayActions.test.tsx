@@ -75,7 +75,266 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
+function queueReply(content: string, target: string) {
+  return {
+    kind: "queue",
+    entries: [
+      {
+        target,
+        mode: "queue",
+        content,
+        attachments: [],
+        state: "pending",
+        created_at: "2026-03-08T12:00:00Z",
+      },
+    ],
+  };
+}
+
 describe("MayActions", () => {
+  it("clears the queue view's rows on a session switch's failed read", async () => {
+    const base = vi.mocked(fetch).getMockImplementation();
+    vi.mocked(fetch).mockImplementation((input, init) => {
+      const url = String(input instanceof Request ? input.url : input);
+      if (url.endsWith(`/v1/sessions/${SESSION}/may`)) {
+        return Promise.resolve(ok(queueReply("the old session's row", "t-old")));
+      }
+      if (url.endsWith(`/v1/sessions/${OTHER}/may`)) {
+        return Promise.resolve(ok({ kind: "refused", message: "the daemon is offline" }));
+      }
+      return base!(input, init);
+    });
+
+    const [sessionId, setSessionId] = createSignal(SESSION);
+    const { getByRole, findByText, queryByText } = mount(() => sessionId());
+    fireEvent.click(getByRole("button", { name: "May" }));
+    fireEvent.click(getByRole("button", { name: "Queue" }));
+    expect(await findByText("the old session's row")).toBeInTheDocument();
+
+    // The switch drops the view to the menu inside the still-open
+    // popover — a Queue read on the new session fails, and the old
+    // session's row must not be left showing.
+    setSessionId(OTHER);
+    fireEvent.click(getByRole("button", { name: "Queue" }));
+    await findByText(/the daemon is offline/);
+    expect(queryByText("the old session's row")).toBeNull();
+  });
+
+  it("pages history older on the cursor, and the pause holds refreshes", async () => {
+    const calls: unknown[] = [];
+    const base = vi.mocked(fetch).getMockImplementation();
+    vi.mocked(fetch).mockImplementation((input, init) => {
+      const url = String(input instanceof Request ? input.url : input);
+      if (url.endsWith(`/v1/sessions/${SESSION}/may`)) {
+        calls.push(JSON.parse(String(init?.body ?? "null")));
+        return Promise.resolve(
+          ok({
+            kind: "history",
+            entries: [
+              { kind: "user", id: "40", text: "earlier 中文 日本語 한국어", attachments: [] },
+            ],
+            before: "40",
+          }),
+        );
+      }
+      return base!(input, init);
+    });
+
+    const { getByRole, findByText } = mount();
+    fireEvent.click(getByRole("button", { name: "May" }));
+    fireEvent.click(getByRole("button", { name: "History" }));
+    expect(await findByText(/earlier 中文 日本語 한국어/)).toBeInTheDocument();
+    // The open's read clears before the page asks — a pending request
+    // holds the button.
+    await waitFor(() =>
+      expect(getByRole("button", { name: "Older" })).not.toBeDisabled(),
+    );
+    fireEvent.click(getByRole("button", { name: "Older" }));
+    await waitFor(() =>
+      expect(calls).toContainEqual({ action: "history", before: "40" }),
+    );
+  });
+
+  it("archives and reopens through the native confirm, bound to the view's revision", async () => {
+    const calls: unknown[] = [];
+    let archived = false;
+    const base = vi.mocked(fetch).getMockImplementation();
+    vi.mocked(fetch).mockImplementation((input, init) => {
+      const url = String(input instanceof Request ? input.url : input);
+      if (url.endsWith(`/v1/sessions/${SESSION}/may`)) {
+        const body = JSON.parse(String(init?.body ?? "null")) as {
+          action: string;
+          archived?: boolean;
+        };
+        calls.push(body);
+        if (body.action === "set_archived") {
+          archived = body.archived ?? false;
+        }
+        return Promise.resolve(
+          ok({
+            kind: "history",
+            entries: [
+              { kind: "user", id: "40", text: "earlier 中文 日本語 한국어", attachments: [] },
+            ],
+            before: null,
+            archived,
+            revision: archived ? "r-archived" : "r-live",
+          }),
+        );
+      }
+      return base!(input, init);
+    });
+
+    const { getByRole, findByRole, queryByRole } = mount();
+    fireEvent.click(getByRole("button", { name: "May" }));
+    fireEvent.click(getByRole("button", { name: "History" }));
+    const archive = await findByRole("button", { name: "Archive" });
+    await waitFor(() => expect(archive).not.toBeDisabled());
+
+    // First click arms — the confirm names the side effect.
+    fireEvent.click(archive);
+    expect(await findByRole("button", { name: "Archive May session and unpin?" })).toBeTruthy();
+
+    // Second click fires the session's own route — signed with the
+    // revision this view was read under.
+    fireEvent.click(getByRole("button", { name: "Archive May session and unpin?" }));
+    await waitFor(() =>
+      expect(calls).toContainEqual({
+        action: "set_archived",
+        archived: true,
+        revision: "r-live",
+      }),
+    );
+    // The reply IS the fresh view — the flag reads back, the button
+    // relabels.
+    const reopen = await findByRole("button", { name: "Reopen" });
+    await waitFor(() => expect(reopen).not.toBeDisabled());
+    fireEvent.click(reopen);
+    expect(await findByRole("button", { name: "Reopen May session?" })).toBeTruthy();
+    fireEvent.click(getByRole("button", { name: "Reopen May session?" }));
+    await waitFor(() =>
+      expect(calls).toContainEqual({
+        action: "set_archived",
+        archived: false,
+        revision: "r-archived",
+      }),
+    );
+    expect(queryByRole("button", { name: "Archive May session and unpin?" })).toBeNull();
+  });
+
+  it("an older page under another revision is rejected", async () => {
+    const calls: unknown[] = [];
+    let pages = 0;
+    const base = vi.mocked(fetch).getMockImplementation();
+    vi.mocked(fetch).mockImplementation((input, init) => {
+      const url = String(input instanceof Request ? input.url : input);
+      if (url.endsWith(`/v1/sessions/${SESSION}/may`)) {
+        const body = JSON.parse(String(init?.body ?? "null")) as { action: string };
+        calls.push(body);
+        pages += 1;
+        return Promise.resolve(
+          ok({
+            kind: "history",
+            entries: [
+              {
+                kind: "user",
+                id: pages === 1 ? "40" : "39",
+                text: pages === 1 ? "newest" : "a stale older page",
+                attachments: [],
+              },
+            ],
+            before: pages === 1 ? "40" : "39",
+            archived: false,
+            revision: pages === 1 ? "r1" : "r-moved",
+          }),
+        );
+      }
+      return base!(input, init);
+    });
+
+    const { getByRole, findByRole, findByText, queryByText, queryByRole } = mount();
+    fireEvent.click(getByRole("button", { name: "May" }));
+    fireEvent.click(getByRole("button", { name: "History" }));
+    expect(await findByText("newest")).toBeInTheDocument();
+    const older = await findByRole("button", { name: "Older" });
+    await waitFor(() => expect(older).not.toBeDisabled());
+    fireEvent.click(older);
+    // The older page echoes a moved revision — its rows stay out AND
+    // its state is not adopted: no paging, no archive, no automatic
+    // refresh until an explicit latest read.
+    expect(await findByText(/the history changed — refresh/)).toBeInTheDocument();
+    expect(queryByText("a stale older page")).toBeNull();
+    expect(queryByRole("button", { name: "Older" })).toBeNull();
+    expect(queryByRole("button", { name: "Archive" })).toBeNull();
+    const callsAfterReject = calls.length;
+    // Nothing new fires until the user asks for the latest read.
+    const refresh = getByRole("button", { name: "Refresh" });
+    await waitFor(() => expect(refresh).not.toBeDisabled());
+    fireEvent.click(refresh);
+    await waitFor(() => expect(calls.length).toBeGreaterThan(callsAfterReject));
+  });
+
+  it("the archive confirm cancels, and a failed request disarms it", async () => {
+    const calls: Array<{ action: string; archived?: boolean; revision?: string }> = [];
+    let fail = false;
+    const base = vi.mocked(fetch).getMockImplementation();
+    vi.mocked(fetch).mockImplementation((input, init) => {
+      const url = String(input instanceof Request ? input.url : input);
+      if (url.endsWith(`/v1/sessions/${SESSION}/may`)) {
+        const body = JSON.parse(String(init?.body ?? "null")) as {
+          action: string;
+          archived?: boolean;
+        };
+        calls.push(body);
+        if (body.action === "set_archived") {
+          return fail
+            ? Promise.reject(new Error("the daemon never wrote"))
+            : Promise.resolve(
+                ok({
+                  kind: "history",
+                  entries: [],
+                  before: null,
+                  archived: body.archived,
+                  revision: "r-after",
+                }),
+              );
+        }
+        return Promise.resolve(
+          ok({
+            kind: "history",
+            entries: [],
+            before: null,
+            archived: false,
+            revision: "r1",
+          }),
+        );
+      }
+      return base!(input, init);
+    });
+
+    const { getByRole, findByRole, findByText, queryByRole } = mount();
+    fireEvent.click(getByRole("button", { name: "May" }));
+    fireEvent.click(getByRole("button", { name: "History" }));
+    const archive = await findByRole("button", { name: "Archive" });
+    await waitFor(() => expect(archive).not.toBeDisabled());
+
+    // Arm, then Cancel — the arm dies, nothing was ever fired.
+    fireEvent.click(archive);
+    fireEvent.click(await findByRole("button", { name: "Cancel" }));
+    expect(queryByRole("button", { name: "Archive May session and unpin?" })).toBeNull();
+    expect(calls.filter((body) => body.action === "set_archived")).toEqual([]);
+
+    // Arm and fire — a failed request disarms the confirm.
+    fail = true;
+    fireEvent.click(getByRole("button", { name: "Archive" }));
+    fireEvent.click(await findByRole("button", { name: "Archive May session and unpin?" }));
+    expect(await findByText(/the daemon never wrote/)).toBeInTheDocument();
+    expect(queryByRole("button", { name: "Archive May session and unpin?" })).toBeNull();
+    expect(calls.filter((body) => body.action === "set_archived")).toEqual([
+      { action: "set_archived", archived: true, revision: "r1" },
+    ]);
+  });
+
   it("posts the typed action and shows the reply privately", async () => {
     const base = vi.mocked(fetch).getMockImplementation();
     vi.mocked(fetch).mockImplementation((input, init) => {
@@ -686,5 +945,266 @@ describe("MayActions", () => {
         },
       },
     });
+  });
+});
+
+describe("MayActions rewind", () => {
+  it("arms per user row, confirms once, and the reply's reset precedes the prefill", async () => {
+    const calls: unknown[] = [];
+    let resolveRewind: ((reply: Response) => void) | undefined;
+    const base = vi.mocked(fetch).getMockImplementation();
+    vi.mocked(fetch).mockImplementation((input, init) => {
+      const url = String(input instanceof Request ? input.url : input);
+      if (url.endsWith(`/v1/sessions/${SESSION}/may`)) {
+        const body = JSON.parse(String(init?.body ?? "null")) as { action: string };
+        calls.push(body);
+        if (body.action === "rewind") {
+          return new Promise<Response>((resolve) => {
+            resolveRewind = resolve;
+          });
+        }
+        if (body.action === "history") {
+          return Promise.resolve(
+            ok({
+              kind: "history",
+              entries: [
+                { kind: "user", id: "1", text: "first", attachments: [] },
+                { kind: "assistant", id: "2", text: "one reply" },
+                { kind: "user", id: "3", text: "second", attachments: ["notes.txt"] },
+                { kind: "assistant", id: "4", text: "two reply" },
+              ],
+              before: null,
+              archived: false,
+              revision: "r1",
+            }),
+          );
+        }
+        return Promise.resolve(ok(queueReply("next", "t1")));
+      }
+      return base!(input, init);
+    });
+
+    // The reset event rides a signal — it can land mid-request, before
+    // the action's own reply.
+    const [rewindEvent, setRewindEvent] = createSignal<{
+      type: "may_rewound";
+      retained_prompts: number;
+    } | null>(null);
+    const { getByRole, findByRole, findByText, queryByRole, findAllByRole } = render(() => (
+      <MayActions sessionId={SESSION} rewindEvent={rewindEvent()} />
+    ));
+    fireEvent.click(getByRole("button", { name: "May" }));
+    fireEvent.click(getByRole("button", { name: "History" }));
+    await findByText("second");
+
+    // Arm the row's own Rewind — the confirm names the cut.
+    const rewinds = await findAllByRole("button", { name: "Rewind" });
+    expect(rewinds.length).toBe(2);
+    fireEvent.click(rewinds[0]!);
+    const confirm = await findByRole("button", {
+      name: "Remove this prompt, later turns and queue?",
+    });
+
+    // Cancel disarms; re-arm binds id + revision + text again.
+    fireEvent.click(getByRole("button", { name: "Cancel" }));
+    expect(queryByRole("button", { name: "Remove this prompt, later turns and queue?" })).toBeNull();
+    fireEvent.click((await findAllByRole("button", { name: "Rewind" }))[0]!);
+    await findByRole("button", { name: "Remove this prompt, later turns and queue?" });
+    void confirm;
+
+    // Fire — one POST signed with the armed revision; a second press
+    // while the request is in flight submits nothing twice.
+    fireEvent.click(getByRole("button", { name: "Remove this prompt, later turns and queue?" }));
+    await waitFor(() =>
+      expect(calls).toContainEqual({
+        action: "rewind",
+        entry_id: "1",
+        revision: "r1",
+      }),
+    );
+    // A second press while the request is in flight submits nothing
+    // twice — both rows' Rewind sit disabled under `pending`.
+    for (const button of document.querySelectorAll("button")) {
+      if (button.textContent === "Rewind") {
+        expect(button).toBeDisabled();
+      }
+    }
+    expect(calls.filter((b) => (b as { action: string }).action === "rewind")).toHaveLength(1);
+
+    // The reset lands BEFORE the reply — the stale rows clear under
+    // the in-flight request; the reply then prefills the composer.
+    setRewindEvent({ type: "may_rewound", retained_prompts: 0 });
+    resolveRewind?.(
+      ok({
+        kind: "rewound",
+        entry_id: "1",
+        attachments: [{ name: "notes.txt", target: "handle-9" }],
+      }),
+    );
+
+    // Queue view with the recovered prompt + removable handle chip.
+    expect(await findByText("notes.txt")).toBeInTheDocument();
+    const draft = document.querySelector("textarea") as HTMLTextAreaElement;
+    await waitFor(() => expect(draft.value).toBe("first"));
+
+    // Editing and resubmitting carries the handle, never raw values.
+    fireEvent.click(await findByRole("button", { name: "Send now" }));
+    await waitFor(() =>
+      expect(calls).toContainEqual({
+        action: "send_turn",
+        mode: "start",
+        content: "first",
+        attachments: [{ kind: "restored", target: "handle-9" }],
+      }),
+    );
+  });
+
+  it("a second client's reset clears the armed rewind and stale rows", async () => {
+    const base = vi.mocked(fetch).getMockImplementation();
+    vi.mocked(fetch).mockImplementation((input, init) => {
+      const url = String(input instanceof Request ? input.url : input);
+      if (url.endsWith(`/v1/sessions/${SESSION}/may`)) {
+        return Promise.resolve(
+          ok({
+            kind: "history",
+            entries: [
+              { kind: "user", id: "1", text: "first", attachments: [] },
+            ],
+            before: null,
+            archived: false,
+            revision: "r1",
+          }),
+        );
+      }
+      return base!(input, init);
+    });
+
+    const [rewindEvent, setRewindEvent] = createSignal<{
+      type: "may_rewound";
+      retained_prompts: number;
+    } | null>(null);
+    const { getByRole, findByText, findByRole, queryByText, queryByRole } = render(() => (
+      <MayActions sessionId={SESSION} rewindEvent={rewindEvent()} />
+    ));
+    fireEvent.click(getByRole("button", { name: "May" }));
+    fireEvent.click(getByRole("button", { name: "History" }));
+    await findByText("first");
+    const rewind = getByRole("button", { name: "Rewind" });
+    await waitFor(() => expect(rewind).not.toBeDisabled());
+    fireEvent.click(rewind);
+    await findByRole("button", { name: "Remove this prompt, later turns and queue?" });
+
+    // Another client's rewind — the arm drops, the stale row goes.
+    setRewindEvent({ type: "may_rewound", retained_prompts: 0 });
+    await waitFor(() =>
+      expect(queryByRole("button", { name: "Remove this prompt, later turns and queue?" })).toBeNull(),
+    );
+    await waitFor(() => expect(queryByText("first")).toBeNull());
+    const calls = mayCalls();
+    expect(calls.filter((c) => (c.body as { action: string }).action === "rewind")).toHaveLength(0);
+  });
+});
+
+describe("MayActions rewind guards", () => {
+  const historyReply = {
+    kind: "history",
+    entries: [{ kind: "user", id: "1", text: "first", attachments: [] }],
+    before: null,
+    archived: false,
+    revision: "r1",
+  };
+
+  function historyMock(calls: unknown[], history?: unknown) {
+    const base = vi.mocked(fetch).getMockImplementation();
+    vi.mocked(fetch).mockImplementation((input, init) => {
+      const url = String(input instanceof Request ? input.url : input);
+      if (url.endsWith(`/v1/sessions/${SESSION}/may`)) {
+        const body = JSON.parse(String(init?.body ?? "null")) as { action: string };
+        calls.push(body);
+        return Promise.resolve(ok((history ?? historyReply) as Record<string, unknown>));
+      }
+      return base!(input, init);
+    });
+  }
+
+  it("Rewind → Archive → Cancel → Rewind arms once and posts nothing until confirm", async () => {
+    const calls: unknown[] = [];
+    historyMock(calls);
+    const { getByRole, findByText, findByRole, findAllByRole, queryByRole } = mount();
+    fireEvent.click(getByRole("button", { name: "May" }));
+    fireEvent.click(getByRole("button", { name: "History" }));
+    await findByText("first");
+    const rewind = getByRole("button", { name: "Rewind" });
+    await waitFor(() => expect(rewind).not.toBeDisabled());
+
+    // Arm the rewind, then answer Archive instead — the rewind arm
+    // drops; the archive arm stands alone.
+    fireEvent.click(rewind);
+    await findByRole("button", { name: "Remove this prompt, later turns and queue?" });
+    fireEvent.click(getByRole("button", { name: "Archive" }));
+    await findByRole("button", { name: "Archive May session and unpin?" });
+    expect(
+      queryByRole("button", { name: "Remove this prompt, later turns and queue?" }),
+    ).toBeNull();
+
+    // Cancelling the archive leaves no arm; re-arming the rewind is a
+    // fresh confirm — still no POST anywhere.
+    fireEvent.click(getByRole("button", { name: "Cancel" }));
+    expect(queryByRole("button", { name: "Archive May session and unpin?" })).toBeNull();
+    const rewinds = await findAllByRole("button", { name: "Rewind" });
+    fireEvent.click(rewinds[0]!);
+    await findByRole("button", { name: "Remove this prompt, later turns and queue?" });
+    const mutations = calls.filter(
+      (b) => (b as { action: string }).action === "rewind" ||
+        (b as { action: string }).action === "set_archived",
+    );
+    expect(mutations).toHaveLength(0);
+  });
+
+  it("a reset lands before an in-flight history read's reply — the stale page is dropped", async () => {
+    const calls: unknown[] = [];
+    let resolveRead: ((r: Response) => void) | undefined;
+    const base = vi.mocked(fetch).getMockImplementation();
+    let reads = 0;
+    vi.mocked(fetch).mockImplementation((input, init) => {
+      const url = String(input instanceof Request ? input.url : input);
+      if (url.endsWith(`/v1/sessions/${SESSION}/may`)) {
+        const body = JSON.parse(String(init?.body ?? "null")) as { action: string };
+        calls.push(body);
+        reads += 1;
+        if (reads === 1) {
+          return Promise.resolve(ok(historyReply as Record<string, unknown>));
+        }
+        // The second read stays in flight until the test says.
+        return new Promise<Response>((resolve) => {
+          resolveRead = resolve;
+        });
+      }
+      return base!(input, init);
+    });
+
+    const [rewindEvent, setRewindEvent] = createSignal<{
+      type: "may_rewound";
+      retained_prompts: number;
+    } | null>(null);
+    const { getByRole, findByText, queryByText } = render(() => (
+      <MayActions sessionId={SESSION} rewindEvent={rewindEvent()} />
+    ));
+    fireEvent.click(getByRole("button", { name: "May" }));
+    fireEvent.click(getByRole("button", { name: "History" }));
+    await findByText("first");
+
+    // A manual refresh is in flight when another client's reset
+    // lands — the stale page the request answered with never lands.
+    fireEvent.click(getByRole("button", { name: "Refresh" }));
+    setRewindEvent({ type: "may_rewound", retained_prompts: 0 });
+    resolveRead?.(
+      ok({
+        ...historyReply,
+        entries: [{ kind: "user", id: "1", text: "stale rows", attachments: [] }],
+      } as Record<string, unknown>),
+    );
+    await waitFor(() => expect(queryByText("stale rows")).toBeNull());
+    expect(queryByText("first")).toBeNull();
   });
 });

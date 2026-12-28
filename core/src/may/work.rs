@@ -315,6 +315,10 @@ pub enum MayWorkSection {
     Repositories,
     /// The session's swarm board changed.
     Swarm,
+    /// The session's pending-message queue changed.
+    Queue,
+    /// The session's stored conversation gained entries.
+    History,
     /// Anything may have changed — the stream reconnected.
     All,
 }

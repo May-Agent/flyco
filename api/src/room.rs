@@ -63,8 +63,9 @@
 //! cannot drift, only trail: a stale answer costs one storage read and is
 //! then true again.
 
-use std::sync::Arc;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use flyco_core::wire::{DaemonAttach, DaemonFrames, EventPage, StoredEvent};
@@ -312,6 +313,59 @@ struct PresenceRow {
     gone_reported: u8,
 }
 
+/// Private May commands held in memory only — a typed question
+/// (`AnswerQuestions`, `Btw`) may carry a secret, so the command's
+/// payload lives here, keyed by its request id, and the persisted queue
+/// holds only the marker naming it. Never logged, never Debug'd.
+#[derive(Clone, Default)]
+struct PrivateCommands(Arc<Mutex<HashMap<WorkdirRequestId, ControlToDaemon>>>);
+
+impl std::fmt::Debug for PrivateCommands {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let count = self.0.lock().map_or(0, |map| map.len());
+        write!(formatter, "PrivateCommands({count} held)")
+    }
+}
+
+impl PrivateCommands {
+    /// Registers `command` under `id` — a duplicate request is refused,
+    /// never overwritten.
+    fn register(&self, id: WorkdirRequestId, command: ControlToDaemon) -> bool {
+        use std::collections::hash_map::Entry;
+        match self.0.lock().expect("private commands lock").entry(id) {
+            Entry::Vacant(slot) => {
+                slot.insert(command);
+                true
+            }
+            Entry::Occupied(_) => false,
+        }
+    }
+
+    /// The command the stream claimed, taken out — delivered once.
+    fn take(&self, id: WorkdirRequestId) -> Option<ControlToDaemon> {
+        self.0.lock().expect("private commands lock").remove(&id)
+    }
+
+    /// Forget a pending command — the guard's drop when its wait ends.
+    fn drop_id(&self, id: WorkdirRequestId) {
+        self.0.lock().expect("private commands lock").remove(&id);
+    }
+}
+
+/// Holds a private command's map entry for the length of its wait —
+/// the claim, the timeout and the stream's end each end it, and drop
+/// is the removal so no path forgets it.
+struct PendingPrivate {
+    commands: PrivateCommands,
+    id: WorkdirRequestId,
+}
+
+impl Drop for PendingPrivate {
+    fn drop(&mut self) {
+        self.commands.drop_id(self.id);
+    }
+}
+
 /// Shared in-memory wakeup signals owned by one [`SessionRoom`] activation.
 ///
 /// Every durable fact still lands in storage first (so eviction is lossless);
@@ -325,6 +379,9 @@ struct RoomSignals {
     workdir: Signal,
     /// Wakes `watch_desktop` when a `DesktopChunk` frame lands.
     chunks: Signal,
+    /// Private May commands held only in memory — the persisted queue
+    /// carries their marker, never their payload.
+    private: PrivateCommands,
 }
 
 /// The relay room for one session.
@@ -473,9 +530,16 @@ async fn stream_commands(
     State(signals): State<RoomSignals>,
     db: DurableDb,
 ) -> Outcome<Sse> {
-    open_command_stream(&headers, cursor.epoch, db, &cache, signals.commands)
-        .await
-        .into()
+    open_command_stream(
+        &headers,
+        cursor.epoch,
+        db,
+        &cache,
+        signals.commands,
+        signals.private,
+    )
+    .await
+    .into()
 }
 
 async fn open_command_stream(
@@ -484,6 +548,7 @@ async fn open_command_stream(
     db: DurableDb,
     cache: &Cache,
     signal: Signal,
+    private: PrivateCommands,
 ) -> Result<Sse, ApiError> {
     internal(headers)?;
     ensure_schema(&db, cache)
@@ -508,6 +573,7 @@ async fn open_command_stream(
         db,
         cache: cache.clone(),
         signal,
+        private,
         epoch,
         cursor: 0,
         sent_resize: false,
@@ -623,6 +689,10 @@ async fn step_daemon_presence(
 /// One step of the command stream: checks the row budget before reading
 /// `daemon_commands`, debits rows read, and closes cleanly on
 /// [`ApiError::RowBudgetExceeded`].
+#[expect(
+    clippy::too_many_lines,
+    reason = "one polling step's whole claim-and-emit table"
+)]
 async fn command_feed_step(feed: &mut CommandFeed) -> crate::sse::Poll {
     let seen = feed.signal.version();
     let now = now_unix();
@@ -701,11 +771,26 @@ async fn command_feed_step(feed: &mut CommandFeed) -> crate::sse::Poll {
         {
             match claim_may_command(db, feed.epoch, row.seq).await {
                 Ok(Some(at_unix)) if tag == feed.epoch && at_unix + MAY_DEADLINE_SECONDS > now => {
-                    let mut json = row.json;
-                    if let Some(object) = json.as_object_mut() {
-                        object.remove("may_epoch");
+                    if let Some(request) = row.json.get("may_private").and_then(|id| id.as_str()) {
+                        // A private marker's payload lives in the volatile
+                        // map, never the row: claimed, it is taken out and
+                        // delivered once — absent or already evicted, the
+                        // row emits nothing, not even a placeholder.
+                        if let Some(command) = request
+                            .parse::<WorkdirRequestId>()
+                            .ok()
+                            .and_then(|id| feed.private.take(id))
+                            && let Ok(value) = command_value(&command)
+                        {
+                            emitted.push(command_event(Some(row.seq), &value));
+                        }
+                    } else {
+                        let mut json = row.json;
+                        if let Some(object) = json.as_object_mut() {
+                            object.remove("may_epoch");
+                        }
+                        emitted.push(command_event(Some(row.seq), &json));
                     }
-                    emitted.push(command_event(Some(row.seq), &json));
                 }
                 Ok(_) => {}
                 Err(error) => {
@@ -993,6 +1078,9 @@ struct CommandFeed {
     cache: Cache,
     /// Shared wakeup signal notified on new commands or a superseding attach.
     signal: Signal,
+    /// The activation's private commands — a `may_private` marker's
+    /// payload lives here, never in the persisted row.
+    private: PrivateCommands,
     /// The attach this stream serves; a newer one ends it.
     epoch: u64,
     /// How far down `daemon_commands` this stream has handed over.
@@ -1489,6 +1577,23 @@ async fn dispatch_command(
                 "superseded is the room's own last word on a superseded stream, not a command it accepts",
             ))));
         }
+        // A private May action never queues through the generic path:
+        // `ask` keeps its payload volatile, and a command here would
+        // rest it in the persisted queue.
+        ControlToDaemon::MayAction {
+            action:
+                flyco_core::may::MayAction::AnswerQuestions { .. }
+                | flyco_core::may::MayAction::Btw { .. }
+                | flyco_core::may::MayAction::SendTurn { .. },
+            ..
+        } => {
+            return Err(ApiError::RoomRefused(Box::new(Problem::of_type(
+                "may-command-private",
+                400,
+                "Bad Request",
+                "a private May action rides the asked route, not the open queue",
+            ))));
+        }
         _ => {
             // Everything else queues only while a daemon is attached. The
             // commands that must not be lost are exactly the ones
@@ -1599,7 +1704,34 @@ async fn queue_command_tagged(
     {
         object.insert("may_epoch".to_owned(), epoch.into());
     }
-    let json = serde_json::to_string(&value)
+    insert_command_value(db, &value, commands).await
+}
+
+/// Queues a private command's marker — the row names the request and
+/// the attach it is live for, nothing else: the payload lives in the
+/// activation's [`PrivateCommands`] until the addressed daemon claims it,
+/// so an answer carrying a secret never rests in the persisted queue.
+async fn queue_private_marker(
+    db: &DurableDb,
+    id: WorkdirRequestId,
+    commands: &Signal,
+    epoch: u64,
+) -> Result<u64, DurableObjectError> {
+    let marker = serde_json::json!({
+        "may_private": id.to_string(),
+        "may_epoch": epoch,
+    });
+    insert_command_value(db, &marker, commands).await
+}
+
+/// The queue's single insert — a serialized document, its `seq`, and
+/// the signal that wakes the daemon's command stream.
+async fn insert_command_value(
+    db: &DurableDb,
+    value: &serde_json::Value,
+    commands: &Signal,
+) -> Result<u64, DurableObjectError> {
+    let json = serde_json::to_string(value)
         .map_err(|error| DurableObjectError::Serialization(error.to_string()))?;
     let seq = sql!(
         db,
@@ -2561,15 +2693,53 @@ async fn ask(
     } else {
         None
     };
-    let seq = queue_command_tagged(db, command, &signals.commands, may_epoch)
-        .await
-        .map_err(|error| room_failed(&error))?;
+    // A typed answer or a side question is private: its payload lives in
+    // the activation's volatile map, registered BEFORE the marker is
+    // queued, so the stream that reads the marker always finds it — and
+    // the queue row carries `may_private` alone, never the command.
+    let private = match command {
+        ControlToDaemon::MayAction {
+            action:
+                flyco_core::may::MayAction::AnswerQuestions { .. }
+                | flyco_core::may::MayAction::Btw { .. }
+                | flyco_core::may::MayAction::SendTurn { .. },
+            ..
+        } => {
+            if !signals.private.register(id, command.clone()) {
+                return Err(ApiError::Room(
+                    "a private command is already pending for this request".to_owned(),
+                ));
+            }
+            Some(PendingPrivate {
+                commands: signals.private.clone(),
+                id,
+            })
+        }
+        _ => None,
+    };
+    let epoch = may_epoch;
+    let seq = match &private {
+        Some(_) => {
+            queue_private_marker(
+                db,
+                id,
+                &signals.commands,
+                epoch.expect("a private command is always a May action"),
+            )
+            .await
+        }
+        None => queue_command_tagged(db, command, &signals.commands, may_epoch).await,
+    };
+    // The pending entry dies with its guard — an enqueuing failure
+    // leaves nothing half-registered.
+    let seq = seq.map_err(|error| room_failed(&error))?;
     Ok(crate::sse::serve(
         WorkdirFeed {
             db: db.clone(),
             signal: signals.workdir.clone(),
             request: id,
             may_seq: may_epoch.map(|_| seq),
+            _private: private,
             deadline: now_unix().saturating_add(deadline_seconds),
             terminal_sent: false,
         },
@@ -2589,6 +2759,10 @@ struct WorkdirFeed {
     /// when the wait expires so a daemon re-attaching after the deadline
     /// never runs it.
     may_seq: Option<u64>,
+    /// The private command's map entry — held until the stream claims it,
+    /// the deadline fires, or the wait drops: the payload is delivered
+    /// exactly once or never.
+    _private: Option<PendingPrivate>,
     /// The unix second the wait gives up at.
     deadline: u64,
     /// Whether the terminal event has been emitted — the next step ends
@@ -3176,4 +3350,69 @@ fn room_failed(error: &impl core::fmt::Display) -> ApiError {
     // logged here rather than only carried to the caller.
     tracing::warn!(%error, "a room call failed");
     ApiError::Room(error.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    //! The private map's own contract — the drop guard and the redacted
+    //! `Debug`, exercised directly on the type.
+
+    use super::*;
+
+    /// A held `PendingPrivate` owns its map entry — dropped, the entry
+    /// is gone and the map stays empty, so no stale payload can ever be
+    /// claimed by a later stream.
+    #[test]
+    fn a_pending_private_drops_its_map_entry() {
+        let commands = PrivateCommands::default();
+        let id = WorkdirRequestId::generate();
+        assert!(commands.register(
+            id,
+            ControlToDaemon::MayAction {
+                id,
+                action: flyco_core::may::MayAction::Btw {
+                    question: "a question".to_owned(),
+                },
+            }
+        ));
+        // A duplicate request is refused — the first payload is never
+        // overwritten.
+        assert!(!commands.register(
+            id,
+            ControlToDaemon::MayAction {
+                id,
+                action: flyco_core::may::MayAction::Btw {
+                    question: "another question".to_owned(),
+                },
+            }
+        ));
+        assert!(format!("{commands:?}").contains("1 held"));
+        let guard = PendingPrivate {
+            commands: commands.clone(),
+            id,
+        };
+        drop(guard);
+        assert!(format!("{commands:?}").contains("0 held"));
+        assert!(commands.take(id).is_none());
+    }
+
+    /// The map's `Debug` names a count only — the held commands' bodies
+    /// never appear.
+    #[test]
+    fn the_private_map_debug_is_redacted() {
+        let commands = PrivateCommands::default();
+        let id = WorkdirRequestId::generate();
+        assert!(commands.register(
+            id,
+            ControlToDaemon::MayAction {
+                id,
+                action: flyco_core::may::MayAction::Btw {
+                    question: "a secret body".to_owned(),
+                },
+            }
+        ));
+        let shown = format!("{commands:?}");
+        assert!(!shown.contains("a secret body"), "{shown}");
+        assert!(!shown.contains("MayAction"), "{shown}");
+    }
 }

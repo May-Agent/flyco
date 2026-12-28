@@ -18,8 +18,14 @@ import {
   type MayClone,
   type MayExecution,
   type MayIssue,
+  type MayAnswer,
   type MayModes,
   type MayOutputTarget,
+  type MayQuestionSet,
+  type MayDelivery,
+  type MayAttachmentInput,
+  type MayQueuedEntry,
+  type MayHistoryEntry,
   type MayPlan,
   type MayPr,
   type MayReply,
@@ -28,6 +34,7 @@ import {
   type ContextUsage,
   type ModelOption,
 } from "../api/client";
+import type { MayTimelineMarker } from "../api/wire";
 import { ApiProblem } from "../api/problem";
 import { formatUsd } from "../lib/money";
 import { formatMs } from "../lib/duration";
@@ -44,6 +51,8 @@ import {
   jobStatusLabel,
   stageStatusLabel,
 } from "./MayWork";
+import MayQuestions from "./MayQuestions";
+import MayTurns from "./MayTurns";
 
 export interface MayActionsProps {
   /** The May session the actions run on. */
@@ -61,10 +70,33 @@ export interface MayActionsProps {
    * same object and never does.
    */
   workSection?: { type: "may_work_changed"; section: MayWorkSection } | null;
+  /**
+   * The newest `may_questions_changed` event — the wire object itself,
+   * same identity rules as `workSection`. Its `pending` is the badge.
+   */
+  questionsEvent?: { type: "may_questions_changed"; pending: number } | null;
+  /**
+   * The newest timeline marker — `may_rewound` or
+   * `may_history_synced` — the same identity rules as `workSection`:
+   * each one re-ends the panels' paging and arms, whichever client
+   * landed it, even mid-request.
+   */
+  rewindEvent?: MayTimelineMarker | null;
   /** The machine's link — a rising edge re-reads an open panel. */
   machineUp?: boolean;
   /** The relay's link — a rising edge re-reads an open panel too. */
   relayLive?: boolean;
+  /**
+   * The parent's shared read cooldown (ms epoch) — a refused
+   * retained-timeline read's wait gates this panel's reads too, same
+   * route and budget.
+   */
+  retryUntil?: () => number;
+  /**
+   * Reports this panel's own `Retry-After` deadline up — the timeline
+   * read honors it the same way.
+   */
+  onRetryUntil?: (deadline: number) => void;
 }
 
 /** One action button's wire body, and the panel label it answers under. */
@@ -392,7 +424,16 @@ export default function MayActions(props: MayActionsProps) {
     props.modes ?? undefined,
   );
   const [view, setView] = createSignal<
-    "main" | "modes" | "jobs" | "tasks" | "repos" | "swarm" | "output"
+    | "main"
+    | "modes"
+    | "jobs"
+    | "tasks"
+    | "repos"
+    | "swarm"
+    | "output"
+    | "questions"
+    | "queue"
+    | "history"
   >("main");
   // The work views' data — each reply writes its own view's state.
   const [workData, setWorkData] = createSignal<MayBackground>();
@@ -402,6 +443,36 @@ export default function MayActions(props: MayActionsProps) {
     clones: MayClone[];
   }>();
   const [boards, setBoards] = createSignal<MayBoard[]>();
+  // The questions surface — the last `questions` reply, refreshed by
+  // `may_questions_changed` events while its view is open.
+  const [questionsData, setQuestionsData] = createSignal<MayQuestionSet[]>();
+  // The turns surface — the last `queue` reply and the paged history.
+  const [queueData, setQueueData] = createSignal<MayQueuedEntry[]>();
+  const [historyData, setHistoryData] = createSignal<MayHistoryEntry[]>();
+  const [historyBefore, setHistoryBefore] = createSignal<string>();
+  // The session's own archive flag and the view's opaque revision —
+  // `set_archived` signs the write with it, an older page must echo it.
+  const [archived, setArchived] = createSignal<boolean | undefined>();
+  const [historyRevision, setHistoryRevision] = createSignal<string>();
+  // The rewind confirm's armed target — the row's own id, the view's
+  // revision at arm and the text the reply recovers; a single object
+  // so the three can never disagree.
+  const [rewindArmed, setRewindArmed] = createSignal<{
+    id: string;
+    revision: string;
+    text: string;
+  }>();
+  // The text the in-flight rewind recovers — stable across the reply.
+  let submittedRewind: { id: string; text: string } | undefined;
+  // The recovered draft MayTurns' composer consumes once — bumped
+  // per success so two rewinds each land.
+  const [restoredDraft, setRestoredDraft] = createSignal<{
+    text: string;
+    attachments: import("../api/client").MayRestoredAttachment[];
+  }>();
+  // The request a submit is in flight for — its `answered` drops the set.
+  let answeringRequest: string | undefined;
+  const [questionsNotice, setQuestionsNotice] = createSignal<string>();
   const [tasksState, setTasksState] = createSignal<{
     revision: string;
     saved: string;
@@ -426,6 +497,9 @@ export default function MayActions(props: MayActionsProps) {
   );
   // An event refresh while a request was in flight — at most one.
   let refreshQueued = false;
+  // The user paged into older history — event-driven (and queued)
+  // refresh pauses until an explicit latest read.
+  let historyPagedBack = false;
   // A failed refresh ends event-driven refreshes until the user asks.
   let autosBlocked = false;
   // A `429` names its seconds — no read fires until they pass.
@@ -466,6 +540,10 @@ export default function MayActions(props: MayActionsProps) {
   // its pending mark, which a newer request owns instead.
   let generation = 0;
   let propsEpoch = 0;
+  // A reset lands before the answer it produced: a history or queue
+  // READ in flight when it arrived is stale — its reply must not fill
+  // panels the reset already emptied. Mutations keep their pending.
+  let resetEpoch = 0;
 
   createEffect(
     on(
@@ -487,6 +565,18 @@ export default function MayActions(props: MayActionsProps) {
         setWorkData(undefined);
         setReposData(undefined);
         setBoards(undefined);
+        setQuestionsData(undefined);
+        setQuestionsNotice(undefined);
+        answeringRequest = undefined;
+        setQueueData(undefined);
+        setHistoryData(undefined);
+        setHistoryBefore(undefined);
+        setArchived(undefined);
+        setHistoryRevision(undefined);
+        setRewindArmed(undefined);
+        setRestoredDraft(undefined);
+        submittedRewind = undefined;
+        historyPagedBack = false;
         setTasksState(undefined);
         setDraft("");
         setSaveNotice(undefined);
@@ -516,12 +606,19 @@ export default function MayActions(props: MayActionsProps) {
 
   const run = (label: string, action: MayAction, then?: (reply: MayReply) => void) => {
     // A `429`'s wait gates the call itself — a queued or manual read
-    // inside the window simply does not fire.
-    if (props.disabled || pending() !== undefined || Date.now() < retryCooldownUntil) {
+    // inside the window simply does not fire. The parent's deadline
+    // (the retained-timeline read's refusal) gates the same way; an
+    // explicit attempt inside it says so rather than doing nothing.
+    const cooling = Date.now() < Math.max(retryCooldownUntil, props.retryUntil?.() ?? 0);
+    if (props.disabled || pending() !== undefined || cooling) {
+      if (cooling) {
+        setError("the control plane asked us to wait");
+      }
       return;
     }
     const gen = ++generation;
     const epoch = propsEpoch;
+    const atReset = resetEpoch;
     setPending(label);
     setError(undefined);
     setReply(undefined);
@@ -539,6 +636,20 @@ export default function MayActions(props: MayActionsProps) {
         if (r.kind !== "refused") {
           autosBlocked = false;
         }
+        // A read that was already in flight when a reset landed is
+        // stale — the coalesced All refresh re-reads it; a refusal
+        // still falls through to its own arm below. A send's own queue
+        // reply is a mutation's acknowledgement — it still lands.
+        if (
+          (r.kind === "history" || r.kind === "queue") &&
+          atReset !== resetEpoch
+        ) {
+          if (action.action === "send_turn") {
+            then?.(r);
+          }
+          setPending(undefined);
+          return;
+        }
         if (r.kind === "refused") {
           // A refusal is a failure — a queued refresh does not fire,
           // the stream stops driving until the user asks, and a save
@@ -546,8 +657,14 @@ export default function MayActions(props: MayActionsProps) {
           // revision the draft names is never silently rebased.
           autosBlocked = true;
           refreshQueued = false;
+          if (action.action === "rewind") {
+            submittedRewind = undefined;
+          }
           if (action.action === "save_tasks") {
             setSaveNotice(`${r.message} — Refresh reads the newer list`);
+          } else if (action.action === "questions" || action.action === "answer_questions") {
+            answeringRequest = undefined;
+            setQuestionsNotice(r.message);
           } else {
             setError(r.message);
           }
@@ -614,6 +731,86 @@ export default function MayActions(props: MayActionsProps) {
           setReposData({ issues: r.issues, prs: r.prs, clones: r.clones });
         } else if (r.kind === "swarm") {
           setBoards(r.boards);
+        } else if (r.kind === "questions") {
+          setQuestionsNotice(undefined);
+          setQuestionsData(r.requests);
+        } else if (r.kind === "answered") {
+          setQuestionsNotice(undefined);
+          const done = answeringRequest;
+          answeringRequest = undefined;
+          if (done !== undefined) {
+            setQuestionsData((current) =>
+              current?.filter((set) => set.request !== done),
+            );
+          }
+        } else if (r.kind === "rewound") {
+          // Only the rewind this client submitted becomes the
+          // recovered draft — the reply's id must be the submitted
+          // action's own, and the text is the armed pair's, never a
+          // guess.
+          if (
+            action.action === "rewind" &&
+            submittedRewind?.id === action.entry_id &&
+            r.entry_id === action.entry_id
+          ) {
+            const text = submittedRewind.text;
+            submittedRewind = undefined;
+            setRewindArmed(undefined);
+            setRestoredDraft({ text, attachments: r.attachments });
+            // The old timeline's rows are gone — the view moves to
+            // the queue the recovered draft edits.
+            setHistoryData(undefined);
+            setHistoryBefore(undefined);
+            setHistoryRevision(undefined);
+            setArchived(undefined);
+            historyPagedBack = false;
+            setQueueData(undefined);
+            setView("queue");
+          } else {
+            // Another client's rewind — the stale rows go away.
+            submittedRewind = undefined;
+            setHistoryData(undefined);
+            setHistoryBefore(undefined);
+            setHistoryRevision(undefined);
+            setArchived(undefined);
+            historyPagedBack = false;
+          }
+        } else if (r.kind === "queue") {
+          // A send's or removal's reply IS the fresh queue.
+          setQueueData(r.entries);
+        } else if (r.kind === "history") {
+          const older = action.action === "history" && action.before != null;
+          if (older && r.revision !== historyRevision()) {
+            // The page answers a different moment than the view — its
+            // rows stay out AND its state is never adopted: the shown
+            // rows stay readable but no paging or archive may ride them,
+            // and automatic refresh blocks until an explicit latest read.
+            setHistoryBefore(undefined);
+            setHistoryRevision(undefined);
+            setArchived(undefined);
+            historyPagedBack = false;
+            autosBlocked = true;
+            setError("the history changed — refresh");
+          } else {
+            if (older) {
+              setHistoryData((current) => [...r.entries, ...(current ?? [])]);
+            } else {
+              // A latest read — explicit refresh or the archive
+              // write's own reply — re-reads the head and ends the
+              // paged-back pause.
+              setHistoryData(r.entries);
+              historyPagedBack = false;
+            }
+            setHistoryBefore(r.before ?? undefined);
+            setArchived(r.archived);
+            setHistoryRevision(r.revision);
+          }
+          // Any History answer ends an armed archive or rewind — the
+          // view they quoted is gone either way.
+          if (confirming() === "archive" || confirming() === "rewind") {
+            setConfirming(undefined);
+            setRewindArmed(undefined);
+          }
         } else {
           setReply(r);
         }
@@ -627,8 +824,17 @@ export default function MayActions(props: MayActionsProps) {
         // queued one — the next read is the user's, never a timer's.
         autosBlocked = true;
         refreshQueued = false;
+        if (confirming() === "archive" || confirming() === "rewind") {
+          setConfirming(undefined);
+          setRewindArmed(undefined);
+        }
+        if (action.action === "rewind") {
+          submittedRewind = undefined;
+        }
         if (cause instanceof ApiProblem && cause.retryAfterMs != null) {
           retryCooldownUntil = Date.now() + cause.retryAfterMs;
+          // The panel's wait is the timeline's wait too — report it.
+          props.onRetryUntil?.(retryCooldownUntil);
           setError(
             `${cause.message} — try again after ${Math.ceil(cause.retryAfterMs / 1000)}s`,
           );
@@ -648,8 +854,18 @@ export default function MayActions(props: MayActionsProps) {
         // safe: a tasks read lands beside it, never over it.
         if (refreshQueued) {
           refreshQueued = false;
+          if (view() === "questions") {
+            if (Date.now() >= retryCooldownUntil) {
+              void run("Questions", { action: "questions" });
+            }
+            return;
+          }
           const which = sectionView("all");
-          if (which !== undefined && Date.now() >= retryCooldownUntil) {
+          if (
+            which !== undefined &&
+            Date.now() >= retryCooldownUntil &&
+            !(which === "history" && historyPagedBack)
+          ) {
             void refreshView(which);
           }
         }
@@ -657,7 +873,9 @@ export default function MayActions(props: MayActionsProps) {
   };
 
   /** The action a work view refreshes with. */
-  function viewAction(which: "jobs" | "tasks" | "repos" | "swarm"): MayAction {
+  function viewAction(
+    which: "jobs" | "tasks" | "repos" | "swarm" | "queue" | "history",
+  ): MayAction {
     switch (which) {
       case "jobs":
         return { action: "background" };
@@ -667,12 +885,153 @@ export default function MayActions(props: MayActionsProps) {
         return { action: "repositories" };
       case "swarm":
         return { action: "swarm" };
+      case "queue":
+        return { action: "queue" };
+      case "history":
+        return { action: "history" };
     }
   }
 
   /** One work view's refresh — the panel's only automatic read. */
-  function refreshView(which: "jobs" | "tasks" | "repos" | "swarm") {
+  function refreshView(
+    which: "jobs" | "tasks" | "repos" | "swarm" | "queue" | "history",
+  ) {
     return run("Refresh", viewAction(which));
+  }
+
+  /** Opens a turns view with its first read. */
+  function openTurns(which: "queue" | "history") {
+    setConfirming(undefined);
+    setPager(undefined);
+    decoder = undefined;
+    // A fresh open shows nothing cached — a failed first read must not
+    // leave another session's rows behind.
+    if (which === "queue") {
+      setQueueData(undefined);
+    } else {
+      setHistoryData(undefined);
+      setHistoryBefore(undefined);
+      setArchived(undefined);
+      setHistoryRevision(undefined);
+      setRewindArmed(undefined);
+      historyPagedBack = false;
+    }
+    setView(which);
+    setWorkOpen(true);
+    autosBlocked = false;
+    void refreshView(which);
+  }
+
+  /** The draft's send — one `send_turn`, the reply writes the queue.
+   * `onSent` fires on the send's success alone — a refused or failed
+   * send keeps the draft. */
+  function sendTurn(
+    mode: MayDelivery,
+    content: string,
+    attachments: MayAttachmentInput[],
+    onSent: () => void,
+  ) {
+    void run(
+      "Sending",
+      {
+        action: "send_turn",
+        mode,
+        content,
+        attachments,
+      },
+      (reply) => {
+        if (reply.kind === "queue") {
+          onSent();
+        }
+      },
+    );
+  }
+
+  /** A confirmed queue removal. */
+  function removeQueued(target: string) {
+    void run("Removing", { action: "remove_queued", target });
+  }
+
+  /** Drops the armed archive — the same state a cancel confirms. */
+  function cancelArchive() {
+    setConfirming(undefined);
+  }
+
+  /** The two-step rewind — the arm binds the row's own id, the view's
+   * revision and the row's text as ONE target; firing submits the
+   * armed values, never whatever the view now shows. */
+  function rewindSession(entryId: string, text: string) {
+    const armed = rewindArmed();
+    if (confirming() !== "rewind" || armed?.id !== entryId) {
+      const revision = historyRevision();
+      if (revision === undefined) {
+        return;
+      }
+      // Whatever the arm now holds — a different row's or nothing —
+      // this click retargets it to THIS row, whole.
+      setRewindArmed({ id: entryId, revision, text });
+      setConfirming("rewind");
+      return;
+    }
+    setConfirming(undefined);
+    setRewindArmed(undefined);
+    // The submitted pair survives the reset that precedes the reply —
+    // a second click during the request is a no-op, never a repost.
+    submittedRewind = { id: armed.id, text: armed.text };
+    void run("Rewinding", {
+      action: "rewind",
+      entry_id: armed.id,
+      revision: armed.revision,
+    });
+  }
+
+  /** Drops the armed rewind — the same state a cancel confirms. */
+  function cancelRewind() {
+    setConfirming(undefined);
+    setRewindArmed(undefined);
+  }
+
+  /** The native archive/reopen — confirmed against the view's own
+   * revision; a view that never read one cannot fire it. */
+  function archiveSession() {
+    const revision = historyRevision();
+    if (revision === undefined) {
+      return;
+    }
+    if (confirming() !== "archive") {
+      // An armed rewind answers the same view — its arm goes first;
+      // the archive confirm is a different question.
+      setRewindArmed(undefined);
+      setConfirming("archive");
+      return;
+    }
+    setConfirming(undefined);
+    const next = !archived();
+    void run(
+      next ? "Archiving" : "Reopening",
+      { action: "set_archived", archived: next, revision },
+    );
+  }
+
+  /** The next older history page — `before` the last reply's cursor.
+   * Paging back pauses the event-driven latest refresh until an
+   * explicit Refresh. */
+  function olderHistory() {
+
+    const before = historyBefore();
+    if (before === undefined) {
+      return;
+    }
+    historyPagedBack = true;
+    void run("Older", { action: "history", before });
+  }
+
+  /** The latest read the Refresh button asks for — ends a paged-back
+   * pause. */
+  function latestTurns(which: "queue" | "history") {
+    autosBlocked = false;
+    historyPagedBack = false;
+    void refreshView(which);
   }
 
   /** Opens a work view with its first read. */
@@ -688,6 +1047,24 @@ export default function MayActions(props: MayActionsProps) {
       setSaveNotice(undefined);
     }
     void refreshView(which);
+  }
+
+  /** Opens the questions form with its first read. */
+  function openQuestions() {
+    setConfirming(undefined);
+    setPager(undefined);
+    decoder = undefined;
+    setQuestionsNotice(undefined);
+    setView("questions");
+    setWorkOpen(true);
+    autosBlocked = false;
+    void run("Questions", { action: "questions" });
+  }
+
+  /** A confirmed submit — the set's own request, its own order. */
+  function submitAnswers(request: string, answers: MayAnswer[]) {
+    answeringRequest = request;
+    run("Answers", { action: "answer_questions", request, answers });
   }
 
   /** A job or stage output read from the start. */
@@ -778,10 +1155,19 @@ export default function MayActions(props: MayActionsProps) {
   /** A `may_work` section → the view it concerns — `all` the open one. */
   function sectionView(
     section: MayWorkSection,
-  ): "jobs" | "tasks" | "repos" | "swarm" | undefined {
+  ): "jobs" | "tasks" | "repos" | "swarm" | "queue" | "history" | undefined {
     if (section === "all") {
       const v = view();
-      return v === "output" ? "jobs" : v === "jobs" || v === "tasks" || v === "repos" || v === "swarm" ? v : undefined;
+      return v === "output"
+        ? "jobs"
+        : v === "jobs" ||
+            v === "tasks" ||
+            v === "repos" ||
+            v === "swarm" ||
+            v === "queue" ||
+            v === "history"
+          ? v
+          : undefined;
     }
     const which =
       section === "background"
@@ -790,7 +1176,11 @@ export default function MayActions(props: MayActionsProps) {
           ? "tasks"
           : section === "repositories"
             ? "repos"
-            : "swarm";
+            : section === "queue"
+              ? "queue"
+              : section === "history"
+                ? "history"
+                : "swarm";
     // Only the open relevant panel refreshes.
     return view() === which || (view() === "output" && which === "jobs") ? which : undefined;
   }
@@ -805,6 +1195,11 @@ export default function MayActions(props: MayActionsProps) {
         }
         const which = sectionView(latest.section);
         if (which === undefined) {
+          return;
+        }
+        // Older pages on screen hold the latest read — an event or a
+        // queued invalidation waits for an explicit Refresh.
+        if (which === "history" && historyPagedBack) {
           return;
         }
         // A dirty draft holds only the tasks view — jobs, repos and the
@@ -826,6 +1221,53 @@ export default function MayActions(props: MayActionsProps) {
     ),
   );
 
+  /** A `may_rewound` — whichever client landed it, the old timeline
+   *  is gone: arms, paging and stale rows clear even mid-request; the
+   *  draft the user is typing stays. */
+  createEffect(
+    on(
+      () => props.rewindEvent,
+      (latest) => {
+        if (latest == null) {
+          return;
+        }
+        setConfirming(undefined);
+        setRewindArmed(undefined);
+        historyPagedBack = false;
+        setHistoryData(undefined);
+        setHistoryBefore(undefined);
+        setHistoryRevision(undefined);
+        setArchived(undefined);
+        setQueueData(undefined);
+        // Reads already answered by a newer moment are dropped in
+        // `run`; Retry-After and pending mutations are untouched.
+        resetEpoch += 1;
+      },
+      { defer: true },
+    ),
+  );
+
+  /** A `may_questions_changed` refreshes the open form once — a closed
+   *  panel reads nothing, the badge still moves. */
+  createEffect(
+    on(
+      () => props.questionsEvent,
+      (latest) => {
+        if (latest == null || !workOpen() || view() !== "questions") {
+          return;
+        }
+        if (autosBlocked || Date.now() < retryCooldownUntil) {
+          return;
+        }
+        if (pending() !== undefined) {
+          refreshQueued = true;
+          return;
+        }
+        void run("Questions", { action: "questions" });
+      },
+    ),
+  );
+
   /** The machine or the relay returning invalidates the open panel. */
   let lastUp: boolean | undefined;
   createEffect(() => {
@@ -833,11 +1275,18 @@ export default function MayActions(props: MayActionsProps) {
     const was = lastUp;
     lastUp = up;
     if (was === false && up && workOpen()) {
+      if (view() === "questions") {
+        if (!autosBlocked && pending() === undefined && Date.now() >= retryCooldownUntil) {
+          void run("Questions", { action: "questions" });
+        }
+        return;
+      }
       const which = sectionView("all");
       if (
         which !== undefined &&
         !autosBlocked &&
         !(which === "tasks" && dirty()) &&
+        !(which === "history" && historyPagedBack) &&
         pending() === undefined &&
         Date.now() >= retryCooldownUntil
       ) {
@@ -968,6 +1417,15 @@ export default function MayActions(props: MayActionsProps) {
           decoder = undefined;
           generation += 1;
           refreshQueued = false;
+          setQueueData(undefined);
+          setHistoryData(undefined);
+          setHistoryBefore(undefined);
+          historyPagedBack = false;
+          // A dismissed form drops its half-typed answers — secrets
+          // included; the sets re-read on the next open.
+          setQuestionsData(undefined);
+          setQuestionsNotice(undefined);
+          answeringRequest = undefined;
         }
       }}
       trigger={(attrs) => (
@@ -983,6 +1441,11 @@ export default function MayActions(props: MayActionsProps) {
         >
           <Logomark mark={HARNESS_MARK["may"]} size={13} />
           <span class={composer.chipLabel}>May</span>
+          <Show when={(props.questionsEvent?.pending ?? 0) > 0}>
+            <span class={styles.chipBadge} aria-hidden="true">
+              {props.questionsEvent!.pending}
+            </span>
+          </Show>
         </button>
       )}
     >
@@ -1038,6 +1501,19 @@ export default function MayActions(props: MayActionsProps) {
               type="button"
               class={styles.action}
               disabled={pending() !== undefined}
+              onClick={openQuestions}
+            >
+              Questions
+              <Show when={(props.questionsEvent?.pending ?? 0) > 0}>
+                <span class={styles.badge} aria-hidden="true">
+                  {props.questionsEvent!.pending}
+                </span>
+              </Show>
+            </button>
+            <button
+              type="button"
+              class={styles.action}
+              disabled={pending() !== undefined}
               onClick={openModes}
             >
               Modes
@@ -1073,6 +1549,22 @@ export default function MayActions(props: MayActionsProps) {
               onClick={() => openWork("swarm")}
             >
               Swarm
+            </button>
+            <button
+              type="button"
+              class={styles.action}
+              disabled={pending() !== undefined}
+              onClick={() => openTurns("queue")}
+            >
+              Queue
+            </button>
+            <button
+              type="button"
+              class={styles.action}
+              disabled={pending() !== undefined}
+              onClick={() => openTurns("history")}
+            >
+              History
             </button>
             <input
               class={styles.input}
@@ -1424,6 +1916,51 @@ export default function MayActions(props: MayActionsProps) {
           </Show>
           <Show when={error()}>
             {(message) => <p class={styles.refused}>{message()}</p>}
+          </Show>
+          <Show when={view() === "queue" || view() === "history"}>
+            <MayTurns
+              which={view() as "queue" | "history"}
+              sessionId={props.sessionId}
+              entries={queueData()}
+              history={historyData()}
+              historyBefore={historyBefore()}
+              archived={archived()}
+              archiveArmed={confirming() === "archive"}
+              pending={pending()}
+              notice={questionsNotice()}
+              onBack={() => {
+                setConfirming(undefined);
+                setView("main");
+              }}
+              onRefresh={() => latestTurns(view() as "queue" | "history")}
+              onOlder={olderHistory}
+              onArchive={archiveSession}
+              onCancelArchive={cancelArchive}
+              rewindArmed={rewindArmed()?.id}
+              rewindConfirming={confirming() === "rewind"}
+              restoredDraft={restoredDraft()}
+              onConsumeRestored={() => setRestoredDraft(undefined)}
+              onRewind={rewindSession}
+              onCancelRewind={cancelRewind}
+              onSend={sendTurn}
+              onRemove={removeQueued}
+            />
+          </Show>
+          <Show when={view() === "questions"}>
+            <MayQuestions
+              sets={questionsData()}
+              pending={pending()}
+              notice={questionsNotice()}
+              onBack={() => {
+                setConfirming(undefined);
+                setView("main");
+              }}
+              onRefresh={() => {
+                autosBlocked = false;
+                void run("Questions", { action: "questions" });
+              }}
+              onSubmit={submitAnswers}
+            />
           </Show>
           <Show
             when={view() === "main" && reply() !== undefined && pending() === undefined}

@@ -7,7 +7,8 @@
 //! the working tree's binary git diff against `origin/<branch>`'s merge-base,
 //! snapshots the harness-native transcript (or single-session SQLite database),
 //! and creates a same-harness cloud session seeded with that native session id.
-//! Cross-harness handoff is not supported.
+//! `--from may` resumes a local `history.db` conversation the same way —
+//! its dump, never a patch. Cross-harness handoff is not supported.
 
 use std::io::IsTerminal as _;
 use std::path::Path;
@@ -48,14 +49,53 @@ pub async fn handoff(api: &Api, args: Args, mode: out::Mode) -> Outcome<Exit> {
             "`flyco handoff` resumes natively — pass an optional follow-up instruction with `--message`",
         ));
     }
+    let may = args.from == Some(HarnessKind::May);
+    if may {
+        if args.message.is_some() {
+            return Err(Failure::usage(
+                "a May resume carries no follow-up message — `--message` does not apply",
+            ));
+        }
+        if args.include_untracked {
+            return Err(Failure::usage(
+                "a May resume carries no working-tree patch — `--include-untracked` does not apply",
+            ));
+        }
+    }
 
-    let repo = local_sessions::require_local_repo(
-        Path::new("."),
-        args.spec.repo.first().map(String::as_str),
-        args.spec.branch.as_deref(),
-    )
-    .await?;
-    let session = pick_session(args.from, args.session.as_deref(), &repo.root).await?;
+    // May never uploads a patch, so it needs no git worktree — the
+    // selected `--repo` (or an origin we can infer) names the target;
+    // every other harness still requires the checkout its patch diffs.
+    let repo = if may {
+        local_sessions::try_local_repo(
+            Path::new("."),
+            args.spec.repo.first().map(String::as_str),
+            args.spec.branch.as_deref(),
+        )
+        .await
+    } else {
+        Some(
+            local_sessions::require_local_repo(
+                Path::new("."),
+                args.spec.repo.first().map(String::as_str),
+                args.spec.branch.as_deref(),
+            )
+            .await?,
+        )
+    };
+    if may && args.spec.repo.is_empty() && repo.is_none() {
+        return Err(Failure::usage(
+            "a May resume needs `--repo owner/name` — it cannot be inferred outside a git worktree",
+        ));
+    }
+    // An explicitly named `--repo` selects anywhere — only a session
+    // inferred from *this* checkout narrows discovery to its worktree.
+    let filter_root = if may && !args.spec.repo.is_empty() {
+        None
+    } else {
+        repo.as_ref().map(|repo| repo.root.as_path())
+    };
+    let session = pick_session(args.from, args.session.as_deref(), filter_root).await?;
     note(
         mode,
         &format!(
@@ -73,7 +113,7 @@ pub async fn handoff(api: &Api, args: Args, mode: out::Mode) -> Outcome<Exit> {
     let created = local_sessions::resume_to_cloud(
         api,
         &session,
-        Some(&repo),
+        repo.as_ref(),
         spec.clone(),
         args.message,
         args.include_untracked,
@@ -112,20 +152,32 @@ pub async fn handoff(api: &Api, args: Args, mode: out::Mode) -> Outcome<Exit> {
 async fn pick_session(
     from: Option<HarnessKind>,
     named: Option<&str>,
-    root: &Path,
+    root: Option<&Path>,
 ) -> Outcome<LocalSession> {
-    let harnesses = [
-        HarnessKind::ClaudeCode,
-        HarnessKind::Codex,
-        HarnessKind::Devin,
-        HarnessKind::Antigravity,
-    ];
+    // May joins only on an explicit `--from may` — the default scan stays
+    // the four path-backed harnesses, so a stray May session never
+    // silently becomes the picked answer.
+    let harnesses: &[HarnessKind] = if from == Some(HarnessKind::May) {
+        &[HarnessKind::May]
+    } else {
+        &[
+            HarnessKind::ClaudeCode,
+            HarnessKind::Codex,
+            HarnessKind::Devin,
+            HarnessKind::Antigravity,
+        ]
+    };
     if let Some(id) = named {
         for harness in harnesses {
-            if from.is_some_and(|wanted| wanted != harness) {
+            if from.is_some_and(|wanted| wanted != *harness) {
                 continue;
             }
-            if let Ok(found) = local_sessions::resolve_query(harness, id).await {
+            // May's own resolver carries the ambiguity error — a
+            // prefix that names two sessions is ambiguous, not "none".
+            if *harness == HarnessKind::May {
+                return local_sessions::resolve_query(*harness, id).await;
+            }
+            if let Ok(found) = local_sessions::resolve_query(*harness, id).await {
                 return Ok(found);
             }
         }
@@ -137,16 +189,16 @@ async fn pick_session(
 
     let mut candidates = Vec::new();
     for harness in harnesses {
-        if from.is_some_and(|wanted| wanted != harness) {
+        if from.is_some_and(|wanted| wanted != *harness) {
             continue;
         }
-        candidates.extend(local_sessions::discover(harness, Some(root)).await?);
+        candidates.extend(local_sessions::discover(*harness, root).await?);
     }
     candidates.sort_by_key(|s| std::cmp::Reverse(s.modified));
     match candidates.len() {
         0 => Err(Failure::problem(
             Exit::NotFoundOrConflict,
-            "no local claude, codex, devin or antigravity session found in this worktree",
+            "no local session to resume was found — for May, one that commits a user prompt",
         )),
         1 => Ok(candidates.into_iter().next().expect("len == 1")),
         _ if interactive() => {

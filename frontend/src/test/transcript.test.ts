@@ -700,3 +700,213 @@ describe("shellCommandIn", () => {
     expect(shellCommandIn("!   ")).toBeNull();
   });
 });
+
+describe("foldTranscript, on a may_rewound marker", () => {
+  // Two identical prompts, a queued repeat echo, an abandoned turn, a
+  // pending tool approval and a shell — the marker keeps prompt one, and
+  // a live turn lands before the retained read answers.
+  function rewoundEvents() {
+    const marker = {
+      type: "harness" as const,
+      event: { type: "may_rewound" as const, retained_prompts: 1 },
+    };
+    return {
+      marker: marker.event,
+      events: [
+        at(0, { type: "user_message", text: "same", origin: "user" as const }),
+        at(1, { type: "harness", event: { type: "turn_started", turn_id: "t1" } }),
+        at(2, {
+          type: "harness",
+          event: { type: "assistant_delta", turn_id: "t1", text: "late reply" },
+        }),
+        at(3, { type: "user_message", text: "same", origin: "user" as const }),
+        at(4, {
+          type: "approval_pending",
+          id: "ap-1",
+          payload: { kind: "tool_use" as const, tool: "Bash", input: { command: "ls" } },
+        }),
+        at(5, {
+          type: "approval_pending",
+          id: "ap-2",
+          payload: {
+            kind: "merge" as const,
+            repo: "o/r",
+            from_branch: "a",
+            into_branch: "b",
+          },
+        }),
+        at(6, { type: "shell_command", run: "run-1", command: "ls" }),
+        at(7, marker),
+        // The live tail keeps growing while the read is out.
+        at(8, { type: "harness", event: { type: "turn_started", turn_id: "t2" } }),
+        at(9, {
+          type: "harness",
+          event: { type: "assistant_delta", turn_id: "t2", text: "fresh" },
+        }),
+      ] as TimedEvent[],
+    };
+  }
+
+  it("clears the cut's rows and restores only under the matching marker", () => {
+    const { marker, events } = rewoundEvents();
+    // Before the read answers: the cut's prompts, turns and its pending
+    // tool approval are gone; shell and the unrelated approval stand.
+    const bare = foldTranscript(events);
+    expect(bare.filter((item) => item.kind === "user_message")).toHaveLength(0);
+    expect(
+      bare.filter((item) => item.kind === "turn" && !item.key.startsWith("may-")),
+    ).toHaveLength(1);
+    expect(bare.filter((item) => item.kind === "shell")).toHaveLength(1);
+    expect(
+      bare.filter((item) => item.kind === "approval").map((item) => item.key),
+    ).toEqual(["approval-ap-2"]);
+
+    const items = foldTranscript(events, {
+      marker,
+      entries: [
+        { kind: "user", id: "1", text: "same", attachments: ["notes.txt"] },
+        { kind: "assistant", id: "2", text: "the reply" },
+        {
+          kind: "tool",
+          id: "3",
+          name: "Bash",
+          arguments: "{\"command\":\"ls\"}",
+          status: "completed",
+        },
+      ],
+    });
+    const kinds = items.map((item) => item.kind);
+    // Shell, then the retained prompt + turn, then the live tail's turn.
+    expect(kinds).toEqual(["approval", "shell", "user_message", "turn", "turn"]);
+    const retainedUser = items[2]!;
+    expect(retainedUser.kind === "user_message" && retainedUser.text).toContain(
+      "notes.txt",
+    );
+    const retainedTurn = items[3]!;
+    expect(
+      retainedTurn.kind === "turn" &&
+        retainedTurn.status === "completed" &&
+        retainedTurn.usage === null &&
+        retainedTurn.key.startsWith("may-"),
+    ).toBe(true);
+    expect(
+      retainedTurn.kind === "turn" &&
+        retainedTurn.parts.map((part) => part.kind),
+    ).toEqual(["text", "tools"]);
+    // The post-marker live turn lands after the splice.
+    expect(items[4]?.kind === "turn" && items[4].key.startsWith("may-")).toBe(
+      false,
+    );
+  });
+
+  it("a may_history_synced marker clears and restores the same way", () => {
+    const { events } = rewoundEvents();
+    // Same timeline, a gap restore's marker in place of the rewind's.
+    const synced = {
+      type: "may_history_synced" as const,
+      retained_prompts: 1,
+    };
+    const timeline = events.map((entry) =>
+      entry.event === events[7]!.event
+        ? ({ ...entry, event: { type: "harness" as const, event: synced } })
+        : entry,
+    );
+
+    const bare = foldTranscript(timeline);
+    expect(bare.filter((item) => item.kind === "user_message")).toHaveLength(0);
+    expect(
+      bare.filter((item) => item.kind === "approval").map((item) => item.key),
+    ).toEqual(["approval-ap-2"]);
+
+    const items = foldTranscript(timeline, {
+      marker: synced,
+      entries: [
+        { kind: "user", id: "1", text: "same", attachments: ["notes.txt"] },
+        { kind: "assistant", id: "2", text: "the reply" },
+      ],
+    });
+    const kinds = items.map((item) => item.kind);
+    expect(kinds).toEqual(["approval", "shell", "user_message", "turn", "turn"]);
+    // The live tail's turn still lands after the splice.
+    expect(items[4]?.kind === "turn" && items[4].key.startsWith("may-")).toBe(
+      false,
+    );
+  });
+
+  it("a marker that is not the read's marker clears without restoring", () => {
+    const { events } = rewoundEvents();
+    const other = { type: "may_rewound" as const, retained_prompts: 0 };
+    const items = foldTranscript(events, { marker: other, entries: [
+      { kind: "user", id: "1", text: "same", attachments: [] },
+    ]});
+    expect(items.filter((item) => item.key.startsWith("may-user"))).toHaveLength(0);
+  });
+
+  it("a second rewind clears the first splice too", () => {
+    const { marker, events } = rewoundEvents();
+    const second = at(10, {
+      type: "harness",
+      event: { type: "may_rewound", retained_prompts: 0 },
+    });
+    const items = foldTranscript([...events, second], {
+      marker,
+      entries: [{ kind: "user", id: "1", text: "same", attachments: [] }],
+    });
+    expect(items.filter((item) => item.key.startsWith("may-user"))).toHaveLength(0);
+    expect(items.filter((item) => item.kind === "turn")).toHaveLength(0);
+    expect(items.filter((item) => item.kind === "shell")).toHaveLength(1);
+  });
+
+
+  it("a retained tool row's status maps honestly — never fabricated success", () => {
+    const marker = {
+      type: "may_rewound" as const,
+      retained_prompts: 1,
+    };
+    const markerEvent = at(0, { type: "harness", event: marker });
+    const tool = (id: string, status: string, result?: string) => ({
+      kind: "tool" as const,
+      id,
+      name: "Bash",
+      arguments: "plain text args",
+      status,
+      result: result ?? null,
+    });
+    const items = foldTranscript([markerEvent], {
+      marker,
+      entries: [
+        { kind: "user", id: "1", text: "p", attachments: [] },
+        tool("10", "running"),
+        tool("11", "stopped"),
+        tool("12", "completed", '{"kind":"error"}'),
+        tool("13", "completed"),
+        tool("14", "done", '{"kind":"ok"}'),
+      ],
+    });
+    const turn = items[1];
+    if (turn?.kind !== "turn") {
+      throw new Error("expected a retained turn");
+    }
+    const calls = turn.parts.flatMap((part) =>
+      part.kind === "tools" ? part.calls : [],
+    );
+    expect(calls.map((call) => call.ok)).toEqual([
+      null,
+      false,
+      false,
+      true,
+      true,
+    ]);
+    // Retained turns read historical — the marker's time is not a run.
+    expect(turn.historical).toBe(true);
+    expect(calls.map((call) => call.historical)).toEqual([
+      true,
+      true,
+      true,
+      true,
+      true,
+    ]);
+    // Plain-text arguments survive as the string, not null.
+    expect(calls[0]?.input).toBe("plain text args");
+  });
+});

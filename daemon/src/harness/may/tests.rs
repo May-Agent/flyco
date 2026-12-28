@@ -7,7 +7,9 @@ use std::convert::Infallible;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use flyco_core::may::{MayAction, MayReply};
+use flyco_core::may::{
+    MayAction, MayAnswer, MayAttachmentInput, MayDelivery, MayReply, MaySecretScope,
+};
 use flyco_core::{HarnessEvent, PermissionMode};
 use http_body_util::{BodyExt as _, StreamBody, combinators::UnsyncBoxBody};
 use hyper::body::Frame as HyperFrame;
@@ -23,12 +25,15 @@ use super::*;
 use crate::harness::{Harness as _, HarnessSession as _, StartRequest};
 use crate::mount::{FlycoServer, Mount};
 
-/// One request the mock answered: method, path, and the bounded body it
-/// carried.
+/// One request the mock answered: method, path with its query, and the
+/// bounded body it carried.
 #[derive(Debug, Clone)]
 struct Recorded {
     method: String,
     path: String,
+    /// The request's `content-type`, when it carried a body — a raw
+    /// upload rides its declared MIME, never JSON.
+    content_type: Option<String>,
     body: Vec<u8>,
 }
 
@@ -37,6 +42,8 @@ struct Recorded {
 struct Scripted {
     kind: String,
     data: String,
+    /// The SSE `id:` line — only an indexed frame carries one.
+    id: Option<String>,
 }
 
 /// The in-process stand-in for `may daemon`: a unix-socket HTTP service
@@ -54,6 +61,10 @@ struct MockMay {
     /// Session ids `GET /api/sessions/{id}` knows — a resume onto a new
     /// machine finds the recorded id absent.
     known: Mutex<Vec<String>>,
+    /// The isolated `history.db` a `PATCH archived` settles on — the
+    /// native route's side effect, simulated by the fixture script
+    /// since the mock owns no database of its own.
+    archive_db: Mutex<Option<PathBuf>>,
     /// The model each known session runs — `GET`/`PATCH` echo it back
     /// for the driver's sanity check.
     models: Mutex<std::collections::HashMap<String, String>>,
@@ -70,12 +81,26 @@ struct MockMay {
     /// The runtime snapshot `GET /runtime` answers and `PATCH` mutates —
     /// the modes readback mirror.
     runtime: Mutex<serde_json::Value>,
+    /// The `?after=` cursor `GET /api/sessions/{id}` echoes — a gap
+    /// recovery's watermark.
+    session_cursor: Mutex<String>,
     /// `true` makes `PATCH` answer a session that kept its old model —
     /// a daemon that says nothing changed is detected by the readback.
     freeze_model: Mutex<bool>,
     /// The `GET /background` snapshot — its `sessionId` is patched to
     /// the session the URL asked for, unless `foreign_session` is set.
     background: Mutex<serde_json::Value>,
+    /// The `GET /queue` entries — `POST /turns` appends and `DELETE
+    /// /queue/{id}` removes from this list.
+    queues: Mutex<Vec<serde_json::Value>>,
+    /// The `GET /transcript` rows — oldest first; `limit`/`before`
+    /// page over them.
+    transcript: Mutex<Vec<serde_json::Value>>,
+    /// The next attachment id `POST /attachments` mints.
+    next_attachment: Mutex<u64>,
+    /// The raw request headers the upload route saw — MIME checks
+    /// read these.
+    upload_content_types: Mutex<Vec<String>>,
     /// Set to a literal `sessionId` the snapshot must echo — the
     /// wrong-session answer the caller must refuse.
     background_session: Mutex<Option<String>>,
@@ -112,6 +137,7 @@ impl MockMay {
             frames: Mutex::new(VecDeque::new()),
             live: Mutex::new(Vec::new()),
             next_id: Mutex::new(1),
+            archive_db: Mutex::new(None),
             known: Mutex::new(Vec::new()),
             models: Mutex::new(std::collections::HashMap::new()),
             efforts: Mutex::new(std::collections::HashMap::new()),
@@ -119,6 +145,7 @@ impl MockMay {
             conflicts: Mutex::new(std::collections::HashSet::new()),
             usage_session: Mutex::new(None),
             freeze_model: Mutex::new(false),
+            session_cursor: Mutex::new("1.0".to_owned()),
             runtime: Mutex::new(serde_json::json!({
                 "state": "idle",
                 "planState": "disabled",
@@ -131,6 +158,10 @@ impl MockMay {
             background: Mutex::new(serde_json::json!({
                 "jobs": [], "subagents": [], "pipelines": [], "resuming": false,
             })),
+            queues: Mutex::new(Vec::new()),
+            transcript: Mutex::new(Vec::new()),
+            next_attachment: Mutex::new(1),
+            upload_content_types: Mutex::new(Vec::new()),
             background_session: Mutex::new(None),
             delta: Mutex::new(serde_json::json!({
                 "cursor": 5,
@@ -166,6 +197,7 @@ impl MockMay {
         let scripted = Scripted {
             kind: kind.to_owned(),
             data: serde_json::to_string(data).expect("frame serializes"),
+            id: None,
         };
         let mut pending = self.swarm_frames.lock().expect("swarm frames lock");
         pending.push_back(scripted);
@@ -207,9 +239,16 @@ impl MockMay {
 
     /// Queues a frame every open subscriber receives when it drains.
     fn push(&self, kind: &str, data: &serde_json::Value) {
+        self.push_indexed(kind, None, data);
+    }
+
+    /// Queues a frame with an SSE `id` — the `epoch.index` an indexed
+    /// reset carries.
+    fn push_indexed(&self, kind: &str, id: Option<&str>, data: &serde_json::Value) {
         let scripted = Scripted {
             kind: kind.to_owned(),
             data: serde_json::to_string(data).expect("frame serializes"),
+            id: id.map(str::to_owned),
         };
         {
             let mut pending = self.frames.lock().expect("frames lock");
@@ -291,8 +330,13 @@ fn events_stream(mock: &Arc<MockMay>) -> Response<UnsyncBoxBody<Bytes, std::io::
     let frames =
         futures_util::stream::poll_fn(move |context| rx.poll_recv(context)).map(|scripted| {
             Ok::<_, std::io::Error>(HyperFrame::data(Bytes::from(format!(
-                "event: {}\ndata: {}\n\n",
-                scripted.kind, scripted.data
+                "event: {}\n{}data: {}\n\n",
+                scripted.kind,
+                scripted
+                    .id
+                    .as_deref()
+                    .map_or(String::new(), |id| format!("id: {id}\n")),
+                scripted.data
             ))))
         });
     Response::builder()
@@ -320,8 +364,13 @@ fn swarm_events_stream(mock: &Arc<MockMay>) -> Response<UnsyncBoxBody<Bytes, std
     let frames =
         futures_util::stream::poll_fn(move |context| rx.poll_recv(context)).map(|scripted| {
             Ok::<_, std::io::Error>(HyperFrame::data(Bytes::from(format!(
-                "event: {}\ndata: {}\n\n",
-                scripted.kind, scripted.data
+                "event: {}\n{}data: {}\n\n",
+                scripted.kind,
+                scripted
+                    .id
+                    .as_deref()
+                    .map_or(String::new(), |id| format!("id: {id}\n")),
+                scripted.data
             ))))
         });
     Response::builder()
@@ -373,6 +422,11 @@ async fn route(
     let method = request.method().as_str().to_owned();
     let path = request.uri().path().to_owned();
     let query = request.uri().query().unwrap_or("").to_owned();
+    let mime = request
+        .headers()
+        .get("content-type")
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
     let body = request
         .into_body()
         .collect()
@@ -389,6 +443,7 @@ async fn route(
             } else {
                 format!("{path}?{query}")
             },
+            content_type: mime.clone(),
             body: body.clone(),
         });
         drop(recorded);
@@ -438,10 +493,7 @@ async fn route(
                     .get(id)
                     .cloned()
                     .unwrap_or_else(|| "flyco::mock-model".to_owned());
-                let mut runtime = mock.runtime.lock().expect("runtime lock").clone();
-                if let Some(rt) = runtime.as_object_mut() {
-                    rt.insert("state".to_owned(), serde_json::json!("idle"));
-                }
+                let runtime = mock.runtime.lock().expect("runtime lock").clone();
                 let effort = mock
                     .efforts
                     .lock()
@@ -449,11 +501,12 @@ async fn route(
                     .get(id)
                     .cloned()
                     .unwrap_or(None);
+                let cursor = mock.session_cursor.lock().expect("cursor lock").clone();
                 let mut body = serde_json::json!({
                     "id": id,
                     "title": "mock",
                     "model": model,
-                    "cursor": "1.0",
+                    "cursor": cursor,
                     "runtime": runtime,
                 });
                 if let Some(effort) = effort {
@@ -467,7 +520,108 @@ async fn route(
         ("POST", _, Some(_), "turns") => {
             // The mode is recorded in the request itself: the body's
             // `mode` is read back from the recorded bytes, no second row.
-            json(serde_json::json!({"accepted": true}))
+            let turn: serde_json::Value =
+                serde_json::from_slice(&body).unwrap_or_else(|_| serde_json::json!({}));
+            let (first, rest) = {
+                let mut queues = mock.queues.lock().expect("queues lock");
+                let id = queues
+                    .iter()
+                    .filter_map(|e| e["id"].as_i64())
+                    .max()
+                    .unwrap_or(0)
+                    + 1;
+                queues.push(serde_json::json!({
+                    "id": id,
+                    "state": "pending",
+                    "content": turn["content"],
+                    "attachments": turn["attachments"],
+                    "createdAt": "2026-03-08T12:00:00Z",
+                    "deliveryMode": turn["mode"],
+                }));
+                queues
+                    .split_first()
+                    .map_or((serde_json::Value::Null, Vec::new()), |(first, rest)| {
+                        (first.clone(), rest.to_vec())
+                    })
+            };
+            json(serde_json::json!({
+                "pendingImmediate": first,
+                "queuedMessages": rest,
+            }))
+        }
+        ("GET", _, Some(_), "queue") => {
+            let entries = mock.queues.lock().expect("queues lock").clone();
+            json(serde_json::json!({"entries": entries}))
+        }
+        ("DELETE", _, Some(_), "queue") => {
+            let entry = segments.get(4).and_then(|raw| raw.parse::<i64>().ok());
+            let (first, rest) = {
+                let mut queues = mock.queues.lock().expect("queues lock");
+                if let Some(entry) = entry {
+                    queues.retain(|queued| queued["id"].as_i64() != Some(entry));
+                }
+                queues
+                    .split_first()
+                    .map_or((serde_json::Value::Null, Vec::new()), |(first, rest)| {
+                        (first.clone(), rest.to_vec())
+                    })
+            };
+            json(serde_json::json!({
+                "pendingImmediate": first,
+                "queuedMessages": rest,
+            }))
+        }
+        ("POST", _, Some(id), "attachments") => {
+            let n = {
+                let mut next = mock.next_attachment.lock().expect("attachment lock");
+                let n = *next;
+                *next += 1;
+                n
+            };
+            let name = query
+                .split('&')
+                .find_map(|pair| pair.strip_prefix("name="))
+                .unwrap_or_default();
+            let name = url::form_urlencoded::parse(name.as_bytes())
+                .next()
+                .map_or_else(String::new, |(key, _)| key.into_owned());
+            mock.upload_content_types
+                .lock()
+                .expect("upload types lock")
+                .push(mime.clone().unwrap_or_default());
+            json(serde_json::json!({
+                "id": format!("a-{n}"),
+                "name": name,
+                "type": "file",
+                "url": format!("/api/sessions/{id}/files/{name}"),
+            }))
+        }
+        ("GET", _, Some(_), "transcript") => {
+            let rows = mock.transcript.lock().expect("transcript lock").clone();
+            let limit = query
+                .split('&')
+                .find_map(|pair| pair.strip_prefix("limit="))
+                .and_then(|raw| raw.parse::<usize>().ok())
+                .unwrap_or(30);
+            let before = query
+                .split('&')
+                .find_map(|pair| pair.strip_prefix("before="))
+                .and_then(|raw| raw.parse::<i64>().ok());
+            // The newest `limit` rows under `before`, in row order.
+            let mut page: Vec<serde_json::Value> = rows
+                .iter()
+                .filter(|row| {
+                    let id = row["id"].as_str().and_then(|id| id.parse::<i64>().ok());
+                    before.is_none_or(|b| id.is_some_and(|i| i < b))
+                })
+                .cloned()
+                .collect();
+            let has_more = page.len() > limit;
+            page = page.split_off(page.len().saturating_sub(limit));
+            json(serde_json::json!({
+                "entries": page,
+                "hasMore": has_more,
+            }))
         }
         ("DELETE", _, Some(_), "turns/current" | "turns") => json(serde_json::json!({})),
         ("POST", _, Some(_), "actions") if segments.get(4) == Some(&"compact") => {
@@ -580,6 +734,74 @@ async fn route(
                 {"kind": "conversation", "tokens": 1_200u32}
             ],
         })),
+        ("POST", _, Some(id), "actions") if segments.get(4) == Some(&"rewind") => {
+            let payload: serde_json::Value =
+                serde_json::from_slice(&body).unwrap_or_else(|_| serde_json::json!({}));
+            let Some(entry) = payload["entryId"]
+                .as_str()
+                .and_then(|raw| raw.parse::<i64>().ok())
+            else {
+                return Ok(not_found());
+            };
+            // May's route runs its own transaction — the fixture's
+            // isolated copy of it: rows at/after the prompt and the
+            // queue go, the one-shot reminder lands.
+            let db = mock.archive_db.lock().expect("archive db lock").clone();
+            let cut = if let Some(db) = db {
+                let out = std::process::Command::new("python3")
+                    .arg("-I")
+                    .arg("-c")
+                    .arg(include_str!("scripts/rewind_session.py"))
+                    .arg(&db)
+                    .arg(id)
+                    .arg(entry.to_string())
+                    .arg("2026-03-08T12:00:00Z")
+                    .output()
+                    .expect("the rewind fixture runs");
+                if !out.status.success() {
+                    return Ok(Response::builder()
+                        .status(409)
+                        .body(
+                            http_body_util::Full::new(Bytes::from("not a prompt"))
+                                .map_err(|never: Infallible| match never {})
+                                .boxed_unsync(),
+                        )
+                        .expect("a 409 response builds"));
+                }
+                // The fixture's own answer — the first removed row —
+                // may sit below the request when hidden context
+                // precedes it.
+                String::from_utf8_lossy(&out.stdout)
+                    .trim()
+                    .parse::<i64>()
+                    .expect("the fixture prints its cut")
+            } else {
+                entry
+            };
+            // The mock's own transcript and queue follow the native
+            // transaction — the reset publishes before the answer.
+            mock.transcript
+                .lock()
+                .expect("transcript lock")
+                .retain(|row| {
+                    row["id"]
+                        .as_str()
+                        .and_then(|raw| raw.parse::<i64>().ok())
+                        .is_none_or(|row_id| row_id < entry)
+                });
+            mock.queues.lock().expect("queues lock").clear();
+            let index = {
+                let mut next = mock.next_id.lock().expect("next id lock");
+                *next += 1;
+                *next
+            };
+            mock.push_indexed(
+                "reset",
+                Some(&format!("1.{index}")),
+                &serde_json::json!({"sessionId": id}),
+            );
+            json(serde_json::json!(cut))
+        }
         ("GET", _, Some(_id), "runtime") => {
             json(mock.runtime.lock().expect("runtime lock").clone())
         }
@@ -601,6 +823,22 @@ async fn route(
             }
             let update: serde_json::Value =
                 serde_json::from_slice(&body).unwrap_or_else(|_| serde_json::json!({}));
+            if let Some(flag) = update.get("archived").and_then(serde_json::Value::as_bool)
+                && let Some(db) = mock.archive_db.lock().expect("archive db lock").clone()
+            {
+                // May's route writes its own db — the fixture's isolated
+                // copy of that write: flag, unpin, unfolder.
+                let status = std::process::Command::new("python3")
+                    .arg("-I")
+                    .arg("-c")
+                    .arg(include_str!("scripts/archive_session.py"))
+                    .arg(&db)
+                    .arg(id)
+                    .arg(if flag { "1" } else { "0" })
+                    .status()
+                    .expect("the archive fixture runs");
+                assert!(status.success(), "the archive fixture settled");
+            }
             {
                 let mut runtime = mock.runtime.lock().expect("runtime lock");
                 if let (Some(rt), Some(p)) = (runtime.as_object_mut(), update.as_object()) {
@@ -929,6 +1167,65 @@ async fn wait_for<T>(
     }
 }
 
+/// The gap is genuinely busy: an indexed `9.5` `runtime.changed`
+/// carrying a `waitingPermission` surfaces one `ApprovalRequest` on
+/// the same stream — and proves no `MayHistorySynced` fires early.
+async fn observe_busy_gap(mock: &MockMay, outputs: &mut mpsc::Receiver<SessionOutput>) {
+    mock.push_indexed(
+        "runtime.changed",
+        Some("9.5"),
+        &runtime_frame(
+            "running",
+            &serde_json::json!({
+                "waitingPermission": {
+                    "id": "perm-gap",
+                    "mode": "script",
+                    "script": "ls -l"
+                }
+            }),
+        ),
+    );
+    wait_for(outputs, |output| match output {
+        SessionOutput::ApprovalRequest { .. } => Some(()),
+        SessionOutput::Event {
+            event: HarnessEvent::MayHistorySynced { .. },
+            ..
+        } => panic!("a busy session never syncs"),
+        SessionOutput::Fatal { error } => panic!("the gap killed the driver: {error}"),
+        _ => None,
+    })
+    .await;
+}
+
+/// A full mock runtime snapshot in `state` — the fields a healthy
+/// daemon always names.
+fn set_runtime(mock: &MockMay, state: &str) {
+    *mock.runtime.lock().expect("runtime lock") = serde_json::json!({
+        "state": state,
+        "planState": "disabled",
+        "executionMode": {"mode": "standard"},
+        "fusionActiveAgent": null,
+        "yolo": false,
+        "memoryOff": false,
+        "truman": null,
+    });
+}
+
+/// A `runtime.changed` frame in `state` — `extra` merges waits and
+/// question sets into the runtime object.
+fn runtime_frame(state: &str, extra: &serde_json::Value) -> serde_json::Value {
+    let mut runtime = serde_json::json!({
+        "state": state,
+        "executionMode": {"mode": "standard"},
+    });
+    if let (Some(rt), Some(x)) = (runtime.as_object_mut(), extra.as_object()) {
+        for (key, value) in x {
+            rt.insert(key.clone(), value.clone());
+        }
+    }
+    serde_json::json!({"sessionId": SESSION, "runtime": runtime})
+}
+
 fn turn_frame(event: &str, data: &serde_json::Value) -> serde_json::Value {
     serde_json::json!({
         "sessionId": SESSION,
@@ -1095,6 +1392,10 @@ async fn may_permission_wait_becomes_an_approval() {
                     "id": "perm-1",
                     "script": "rm -rf /tmp/x",
                     "mode": "allow",
+                    "description": "clears the scratch build",
+                    "agentId": "agent-9",
+                    "interpreter": "bash",
+                    "hiddenMetric": {"internal": true},
                     "sessionId": SESSION
                 }
             }
@@ -1109,7 +1410,19 @@ async fn may_permission_wait_becomes_an_approval() {
     })
     .await;
     assert!(approval.1.starts_with("permission:"));
-    assert_eq!(approval.2["script"], "rm -rf /tmp/x");
+    // The wait's known fields arrive verbatim — the explanation and
+    // the asking agent/interpreter a browser approval reads out —
+    // while the interaction id, the foreign session id and unknown
+    // fields never leave the daemon.
+    let input = approval.2;
+    assert_eq!(input["script"], "rm -rf /tmp/x");
+    assert_eq!(input["mode"], "allow");
+    assert_eq!(input["description"], "clears the scratch build");
+    assert_eq!(input["agentId"], "agent-9");
+    assert_eq!(input["interpreter"], "bash");
+    assert!(input.get("id").is_none());
+    assert!(input.get("sessionId").is_none());
+    assert!(input.get("hiddenMetric").is_none());
 
     session
         .decide_approval(ToolApproval::Allow {
@@ -1172,6 +1485,252 @@ async fn may_turn_error_fails_the_turn() {
     })
     .await;
     assert_eq!(error, "the provider refused");
+
+    session.shutdown().await.expect("shutdown");
+}
+
+/// A `session_agent` envelope — session, turn and the tagged body May's
+/// daemon publishes (`client::SessionAgentFrame`'s wire shape).
+fn agent_frame(turn_id: &str, body: &serde_json::Value) -> serde_json::Value {
+    serde_json::json!({
+        "sessionId": SESSION,
+        "turnId": turn_id,
+        "at": "2026-01-01T00:00:00Z",
+        "body": body,
+    })
+}
+
+/// A queued follow-up ends with `end`/`completed` and no `done` — the
+/// turn completes with the usage its `session_agent` frames reported:
+/// the LATEST request's numbers (each resends the whole footprint), the
+/// main agent only, and the window the daemon sent with them.
+#[expect(
+    clippy::too_many_lines,
+    reason = "every push is one ignored-or-counted frame — the table stays readable whole"
+)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn may_end_completes_queued_turn_with_latest_usage() {
+    let dir = ScratchDir::new();
+    let (mock, started, _listener) = started(&dir).await;
+    let session = started.session;
+    let mut outputs = started.outputs;
+
+    wait_for(&mut outputs, |output| match output {
+        SessionOutput::Started { .. } => Some(()),
+        _ => None,
+    })
+    .await;
+    session
+        .send_user_message("hello".to_owned())
+        .await
+        .expect("the turn posts");
+    mock.push(
+        "session_turn",
+        &turn_frame("start", &serde_json::json!({"turnId": "t1"})),
+    );
+
+    let request_ended = |prompt: u64, completion: u64| {
+        serde_json::json!({
+            "kind": "agent",
+            "event": {
+                "at": "2026-01-01T00:00:00Z",
+                "agent": [],
+                "event": {"RequestEnded": {
+                    "request": 1,
+                    "usage": {"prompt_tokens": prompt, "completion_tokens": completion},
+                    "outcome": "Completed",
+                }},
+            },
+        })
+    };
+    // An earlier request — the latest one replaces it whole.
+    mock.push("session_agent", &agent_frame("t1", &request_ended(100, 7)));
+    // A subagent's forwarded report — the nonempty agent path keeps it
+    // out of the main turn's accounting.
+    mock.push(
+        "session_agent",
+        &agent_frame(
+            "t1",
+            &serde_json::json!({
+                "kind": "agent",
+                "event": {
+                    "agent": ["subagent-1"],
+                    "event": {"RequestEnded": {
+                        "usage": {"prompt_tokens": 999, "completion_tokens": 999},
+                        "outcome": "Completed",
+                    }},
+                },
+            }),
+        ),
+    );
+    // Bodies that are not usage — a card with a private answer in it —
+    // are ignored whole, never parsed into anything.
+    mock.push(
+        "session_agent",
+        &agent_frame(
+            "t1",
+            &serde_json::json!({
+                "kind": "tool_card",
+                "callId": "x",
+                "card": {"kind": "ask_user", "answer": "a secret"},
+            }),
+        ),
+    );
+    // The window the daemon resolved.
+    mock.push(
+        "session_agent",
+        &agent_frame(
+            "t1",
+            &serde_json::json!({"kind": "context_window", "tokens": 1000}),
+        ),
+    );
+    // The latest request — 40+5 wins over 100+7.
+    mock.push("session_agent", &agent_frame("t1", &request_ended(40, 5)));
+    // A request that ended with no usage, and another turn's report —
+    // neither may write t1's numbers.
+    mock.push(
+        "session_agent",
+        &agent_frame(
+            "t1",
+            &serde_json::json!({
+                "kind": "agent",
+                "event": {"agent": [], "event": {"RequestEnded": {
+                    "usage": null, "outcome": "Completed",
+                }}},
+            }),
+        ),
+    );
+    mock.push("session_agent", &agent_frame("t9", &request_ended(500, 50)));
+    // The queued turn's close — `completed`, no `done`.
+    mock.push(
+        "session_turn",
+        &turn_frame(
+            "end",
+            &serde_json::json!({"turnId": "t1", "outcome": "completed"}),
+        ),
+    );
+
+    let (input, output, window) = wait_for(&mut outputs, |output| match output {
+        SessionOutput::Event {
+            event: HarnessEvent::TurnCompleted { turn_id, usage },
+        } if turn_id == "t1" => Some((
+            usage.input_tokens,
+            usage.output_tokens,
+            usage
+                .context
+                .map(|context| (context.used_tokens, context.size_tokens)),
+        )),
+        _ => None,
+    })
+    .await;
+    assert_eq!((input, output), (40, 5), "the latest request's usage");
+    assert_eq!(window, Some((45, 1000)), "the daemon's own window");
+
+    // One terminal only — a stray second `end` names a turn that is no
+    // longer open and produces nothing.
+    mock.push(
+        "session_turn",
+        &turn_frame(
+            "end",
+            &serde_json::json!({"turnId": "t1", "outcome": "completed"}),
+        ),
+    );
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let mut terminals = Vec::new();
+    while let Ok(output) = outputs.try_recv() {
+        if let SessionOutput::Event {
+            event:
+                HarnessEvent::TurnCompleted { turn_id, .. } | HarnessEvent::TurnFailed { turn_id, .. },
+        } = &output
+        {
+            terminals.push(turn_id.clone());
+        }
+    }
+    assert!(terminals.is_empty(), "no double terminal: {terminals:?}");
+
+    session.shutdown().await.expect("shutdown");
+}
+
+/// A `completed` close with no usage reports in it completes with an
+/// empty report — the previous turn's numbers never bleed across.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn may_end_completes_queued_turn_with_no_usage() {
+    let dir = ScratchDir::new();
+    let (mock, started, _listener) = started(&dir).await;
+    let session = started.session;
+    let mut outputs = started.outputs;
+
+    wait_for(&mut outputs, |output| match output {
+        SessionOutput::Started { .. } => Some(()),
+        _ => None,
+    })
+    .await;
+    session
+        .send_user_message("hello".to_owned())
+        .await
+        .expect("the turn posts");
+
+    // Turn t1 with usage, then t2 — opened by its own `start` — ends
+    // `completed` having reported nothing.
+    mock.push(
+        "session_turn",
+        &turn_frame("start", &serde_json::json!({"turnId": "t1"})),
+    );
+    mock.push(
+        "session_agent",
+        &agent_frame(
+            "t1",
+            &serde_json::json!({
+                "kind": "agent",
+                "event": {"agent": [], "event": {"RequestEnded": {
+                    "usage": {"prompt_tokens": 40, "completion_tokens": 5},
+                    "outcome": "Completed",
+                }}},
+            }),
+        ),
+    );
+    mock.push(
+        "session_turn",
+        &turn_frame(
+            "end",
+            &serde_json::json!({"turnId": "t1", "outcome": "completed"}),
+        ),
+    );
+    wait_for(&mut outputs, |output| match output {
+        SessionOutput::Event {
+            event: HarnessEvent::TurnCompleted { turn_id, .. },
+        } if turn_id == "t1" => Some(()),
+        _ => None,
+    })
+    .await;
+
+    mock.push(
+        "session_turn",
+        &turn_frame("start", &serde_json::json!({"turnId": "t2"})),
+    );
+    mock.push(
+        "session_turn",
+        &turn_frame(
+            "end",
+            &serde_json::json!({"turnId": "t2", "outcome": "completed"}),
+        ),
+    );
+    let (input, output, window) = wait_for(&mut outputs, |output| match output {
+        SessionOutput::Event {
+            event: HarnessEvent::TurnCompleted { turn_id, usage },
+        } if turn_id == "t2" => Some((
+            usage.input_tokens,
+            usage.output_tokens,
+            usage.context.map(|context| context.size_tokens),
+        )),
+        _ => None,
+    })
+    .await;
+    assert_eq!(
+        (input, output, window),
+        (0, 0, None),
+        "t2 inherited nothing"
+    );
 
     session.shutdown().await.expect("shutdown");
 }
@@ -1259,6 +1818,10 @@ async fn may_resume_unknown_without_checkpoint_fails_clearly() {
 /// The checkpoint round-trip: rows written into one `history.db` under
 /// one session id come back byte-identical under another after
 /// `checkpoint::read` → `checkpoint::restore`.
+#[expect(
+    clippy::too_many_lines,
+    reason = "seed, read, restore and verify are one table"
+)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn may_checkpoint_round_trips_through_the_helpers() {
     let dir = ScratchDir::new();
@@ -1267,13 +1830,26 @@ async fn may_checkpoint_round_trips_through_the_helpers() {
     std::fs::create_dir_all(&may_dir).expect("may dir");
     let db = may_dir.join("history.db");
 
-    // The May v0.1.1 schema rows the helpers read — seeded directly, as
-    // the daemon's own migrations would have made them.
+    // The May schema rows the helpers read — seeded directly against
+    // the pinned fixture, as the daemon's own migrations would have
+    // made them. seq 5 predates the snapshot's applied_seq — the dump
+    // carries it too: May needs earlier rows to rewind past the blob.
     seed_history_db(
         &db,
-        "c.execute('INSERT INTO session_context_snapshots VALUES (?,?,?,?,?)',('old-session', b'CHECKPOINT-BYTES', 7, '2026-01-01T00:00:00Z', 3))\n\
-             c.execute('INSERT INTO session_transcript_entries VALUES (?,?,?,?)',('old-session', 8, b'ENTRY-EIGHT', '2026-01-01T00:00:01Z'))\n\
-             c.execute('INSERT INTO session_transcript_entries VALUES (?,?,?,?)',('old-session', 9, b'ENTRY-NINE', '2026-01-01T00:00:02Z'))",
+        &format!(
+            "INSERT INTO sessions (id, preview, message_count, pinned, archived, created_at, updated_at)\
+             VALUES ('old-session', NULL, 0, 0, 0, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');\n\
+             INSERT INTO session_context_snapshots VALUES ('old-session', {blob}, 7, '2026-01-01T00:00:00Z', 3);\n\
+             INSERT INTO session_transcript_entries VALUES ('old-session', 5, {five}, '2026-01-01T00:00:00Z');\n\
+             INSERT INTO session_transcript_entries VALUES ('old-session', 8, {eight}, '2026-01-01T00:00:01Z');\n\
+             INSERT INTO session_transcript_entries VALUES ('old-session', 9, {nine}, '2026-01-01T00:00:02Z');\n\
+             INSERT INTO sessions (id, preview, message_count, pinned, archived, created_at, updated_at)\
+             VALUES ('new-session', NULL, 0, 0, 0, '2026-01-02T00:00:00Z', '2026-01-02T00:00:00Z');",
+            blob = sql_blob("CHECKPOINT-BYTES"),
+            five = sql_blob("ENTRY-FIVE"),
+            eight = sql_blob("ENTRY-EIGHT"),
+            nine = sql_blob("ENTRY-NINE"),
+        ),
     );
 
     let dump = checkpoint::read(&home, "old-session", None)
@@ -1283,8 +1859,8 @@ async fn may_checkpoint_round_trips_through_the_helpers() {
     assert_eq!(dump.applied_seq, 7);
     assert_eq!(dump.updated_at, "2026-01-01T00:00:00Z");
 
-    // The dump's entry lines carry only seq>applied — the checkpoint
-    // already folded the earlier ones in.
+    // The dump's entry lines carry EVERY seq — the ones the checkpoint
+    // folded in too, so a restore can rewind past it.
     let entries: Vec<u64> = dump
         .jsonl
         .split(|b| *b == b'\n')
@@ -1295,7 +1871,7 @@ async fn may_checkpoint_round_trips_through_the_helpers() {
                 .expect("seq is a number")
         })
         .collect();
-    assert_eq!(entries, vec![8, 9]);
+    assert_eq!(entries, vec![5, 8, 9]);
 
     checkpoint::restore(&home, "new-session", &dump.jsonl, None)
         .await
@@ -1335,6 +1911,15 @@ async fn may_checkpoint_round_trips_through_the_helpers() {
         restored["entries"],
         serde_json::json!([
             [
+                5,
+                b"ENTRY-FIVE"
+                    .as_slice()
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect::<Vec<_>>()
+                    .concat()
+            ],
+            [
                 8,
                 b"ENTRY-EIGHT"
                     .as_slice()
@@ -1353,6 +1938,1139 @@ async fn may_checkpoint_round_trips_through_the_helpers() {
                     .concat()
             ]
         ])
+    );
+}
+
+/// Runs `sql` against `db`, one JSON array of values per row — the
+/// test fixture's own reader.
+fn history_rows(db: &Path, sql: &str) -> Vec<serde_json::Value> {
+    const QUERY: &str = include_str!("scripts/query_history_db.py");
+    let mut query = std::process::Command::new("python3")
+        .arg("-I")
+        .arg("-c")
+        .arg(QUERY)
+        .arg(db)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .expect("python3 queries");
+    {
+        use std::io::Write as _;
+        query
+            .stdin
+            .take()
+            .expect("stdin")
+            .write_all(sql.as_bytes())
+            .expect("sql feeds");
+    }
+    let output = query.wait_with_output().expect("the query reports");
+    assert!(output.status.success());
+    output
+        .stdout
+        .split(|byte| *byte == b'\n')
+        .filter(|line| !line.is_empty())
+        .map(|line| serde_json::from_slice(line).expect("a row parses"))
+        .collect()
+}
+
+/// The messages a dump carries, decoded to JSON values.
+fn dump_records(dump: &[u8]) -> Vec<serde_json::Value> {
+    dump.split(|byte| *byte == b'\n')
+        .filter(|line| !line.is_empty())
+        .map(|line| serde_json::from_slice(line).expect("a dump line parses"))
+        .collect()
+}
+
+/// The full machine-change: a source db's snapshot, transcript rows —
+/// earlier seqs included — and visible messages land in a SECOND db
+/// under the new session, private and foreign rows never crossing,
+/// watermarks and attachment urls remapped to the destination's own.
+#[expect(
+    clippy::too_many_lines,
+    reason = "the seed and the assertions are one table — splitting them reads worse"
+)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn may_checkpoint_history_survives_machine_change() {
+    let dir = ScratchDir::new();
+    let home = dir.path().to_owned();
+    let db = home.join(".may").join("history.db");
+    std::fs::create_dir_all(db.parent().expect("may dir")).expect("may dir");
+
+    seed_history_db(&db, MACHINE_CHANGE_SEED);
+    // The source session sits under a profile — the destination's own
+    // profile differs; the file lands under each side's own root.
+    seed_history_db(
+        &db,
+        "UPDATE sessions SET profile_id='p-src' WHERE id='old-session';",
+    );
+    // The committed user row's stored file — binary bytes, stored under
+    // a name (`a.txt`) that differs from its display name (`f.txt`).
+    let fixture: &[u8] = b"\x00\xffbinary\x01\x02fixture";
+    let files_dir = home
+        .join(".may")
+        .join("profiles")
+        .join("p-src")
+        .join("sessions")
+        .join("old-session")
+        .join("files");
+    std::fs::create_dir_all(&files_dir).expect("files dir");
+    std::fs::write(files_dir.join("a.txt"), fixture).expect("the stored file");
+    // A file nothing references never crosses.
+    std::fs::write(files_dir.join("unreferenced.bin"), b"stay").expect("the foreign file");
+
+    let dump = checkpoint::read(&home, "old-session", None)
+        .await
+        .expect("read succeeds")
+        .expect("a checkpoint exists");
+    let records = dump_records(&dump.jsonl);
+    assert_eq!(records[0]["type"], "checkpoint");
+    assert_eq!(records[0]["source_session"], "old-session");
+    let seqs: Vec<i64> = records
+        .iter()
+        .filter(|line| line["type"] == "entry")
+        .map(|line| line["seq"].as_i64().expect("seq"))
+        .collect();
+    assert_eq!(seqs, [3, 8, 9], "earlier and later seqs both travel");
+    let messages: Vec<&serde_json::Value> = records
+        .iter()
+        .filter(|line| line["type"] == "message")
+        .collect();
+    // 2 user + assistant + call-1 start & end — call-2 (ask_user in the
+    // arguments), call-3 (the card names it), call-9 (an unmatched
+    // completion), the hidden row and the foreign session's stay home.
+    assert_eq!(messages.len(), 5, "{messages:?}");
+    let user_texts: Vec<&str> = messages
+        .iter()
+        .filter(|line| line["role"] == "user")
+        .map(|line| line["content"].as_str().expect("text"))
+        .collect();
+    assert_eq!(
+        user_texts,
+        ["same words", "same words"],
+        "equal text still travels as two rows"
+    );
+    let tool_ids: Vec<&str> = messages
+        .iter()
+        .filter(|line| line["role"] == "tool")
+        .map(|line| line["tool_call_id"].as_str().expect("id"))
+        .collect();
+    assert_eq!(tool_ids, ["call-1", "call-1"]);
+    assert_eq!(messages[0]["transcript_seq"], 8, "the watermark rides");
+    assert_eq!(messages[2]["thinking"], "中文 日本語 한국어");
+    assert_eq!(messages[2]["provider_id"], "prov");
+    // The one referenced file crosses exactly once — the unreferenced
+    // sibling never does. The assertion names leaf and digest only,
+    // never the bytes.
+    let files: Vec<&serde_json::Value> = records
+        .iter()
+        .filter(|line| line["type"] == "flyco_file")
+        .collect();
+    assert_eq!(files.len(), 1, "one referenced file, once");
+    assert_eq!(files[0]["leaf"], "a.txt");
+    assert_eq!(
+        files[0]["sha256"].as_str().expect("hex").len(),
+        64,
+        "a real sha256, lowercase hex"
+    );
+
+    // A second machine — a different db whose own row keeps the
+    // AUTOINCREMENT ids from colliding.
+    let dest = dir.path().join("dest");
+    let dest_db = dest.join(".may").join("history.db");
+    std::fs::create_dir_all(dest_db.parent().expect("may dir")).expect("dest dir");
+    seed_history_db(
+        &dest_db,
+        "INSERT INTO sessions (id, preview, message_count, pinned, archived, created_at, updated_at)\
+         VALUES ('new-session', NULL, 0, 0, 0, '2026-01-02T00:00:00Z', '2026-01-02T00:00:00Z');\n\
+         UPDATE sessions SET profile_id='p-dest' WHERE id='new-session';\n\
+         INSERT INTO messages (session_id, role, content, timestamp)\
+         VALUES ('other', 'user', 'this db already ran', '2026-01-01T00:00:00Z');",
+    );
+    checkpoint::restore(&dest, "new-session", &dump.jsonl, None)
+        .await
+        .expect("restore succeeds");
+    // The file lands under the DESTINATION's own profile path — exact
+    // bytes, compared as a bool so a failure prints no payload.
+    let dest_file = dest
+        .join(".may")
+        .join("profiles")
+        .join("p-dest")
+        .join("sessions")
+        .join("new-session")
+        .join("files")
+        .join("a.txt");
+    let dest_bytes = std::fs::read(&dest_file).expect("the restored file exists");
+    assert!(dest_bytes == fixture, "the stored bytes cross intact");
+    assert!(
+        !dest_file.with_file_name("unreferenced.bin").exists(),
+        "an unreferenced file stays home"
+    );
+
+    let restored = history_rows(
+        &dest_db,
+        "SELECT role, content, attachments FROM messages WHERE session_id='new-session' ORDER BY id",
+    );
+    assert_eq!(restored.len(), 5, "{restored:?}");
+    assert_eq!(restored[0][0], "user");
+    let attachments: serde_json::Value =
+        serde_json::from_str(restored[0][2].as_str().expect("attachments text"))
+            .expect("attachments parse");
+    assert_eq!(
+        attachments,
+        serde_json::json!([{"id":"att-1","name":"f.txt","type":"text","url":"/api/sessions/new-session/files/a.txt"}]),
+        "the url names the destination's own files prefix"
+    );
+    // The session's own list row carries the restored count and the
+    // last visible message's preview.
+    let session_row = history_rows(
+        &dest_db,
+        "SELECT message_count, preview FROM sessions WHERE id='new-session'",
+    );
+    assert_eq!(
+        session_row,
+        [serde_json::json!([3, "the reply"])],
+        "three visible rows, the last assistant text as preview"
+    );
+    // The watermark points at the NEW row's id — the source's `1` was
+    // never carried.
+    let watermarks = history_rows(
+        &dest_db,
+        "SELECT message_id, transcript_seq FROM session_prompt_watermarks WHERE session_id='new-session'",
+    );
+    let new_user_id = history_rows(
+        &dest_db,
+        "SELECT id FROM messages WHERE session_id='new-session' AND role='user' ORDER BY id LIMIT 1",
+    );
+    assert_eq!(watermarks.len(), 1);
+    assert_eq!(watermarks[0][0], new_user_id[0][0], "remapped, not copied");
+    assert_ne!(watermarks[0][0], 1, "the source's id stayed home");
+    let entries = history_rows(
+        &dest_db,
+        "SELECT seq FROM session_transcript_entries WHERE session_id='new-session' ORDER BY seq",
+    );
+    assert_eq!(
+        entries.iter().map(|row| row[0].clone()).collect::<Vec<_>>(),
+        [
+            serde_json::json!(3),
+            serde_json::json!(8),
+            serde_json::json!(9)
+        ]
+    );
+}
+
+/// A scratch home at `path` seeded with `session` — `.may/history.db`
+/// plus the session row every restore expects. The file tests share it.
+fn scratch_may_at(
+    path: &std::path::Path,
+    session: &str,
+) -> (std::path::PathBuf, std::path::PathBuf) {
+    let home = path.to_owned();
+    let db = home.join(".may").join("history.db");
+    std::fs::create_dir_all(db.parent().expect("may dir")).expect("may dir");
+    seed_history_db(
+        &db,
+        &format!(
+            "INSERT INTO sessions (id, preview, message_count, pinned, archived, created_at, updated_at)\
+             VALUES ('{session}', NULL, 0, 0, 0, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');"
+        ),
+    );
+    (home, db)
+}
+
+/// The session's `files` directory under a scratch home.
+fn files_dir(home: &std::path::Path, session: &str) -> std::path::PathBuf {
+    home.join(".may")
+        .join("sessions")
+        .join(session)
+        .join("files")
+}
+
+/// One `flyco_file` dump line the way the read helper emits it —
+/// compact separators, `type` first.
+fn file_line(leaf: &str, data: &[u8]) -> String {
+    use base64::Engine as _;
+    use sha2::Digest as _;
+    let sha256 = format!("{:x}", sha2::Sha256::digest(data));
+    checkpoint::file_record_line(
+        leaf,
+        &sha256,
+        Some(&base64::engine::general_purpose::STANDARD.encode(data)),
+    )
+}
+
+/// A `flyco_file` reference line — no `data` field.
+fn file_ref_line(leaf: &str, data: &[u8]) -> String {
+    use sha2::Digest as _;
+    let sha256 = format!("{:x}", sha2::Sha256::digest(data));
+    checkpoint::file_record_line(leaf, &sha256, None)
+}
+
+/// A dump the file tests build — a `history` header, then the records
+/// given — serialized through `serde_json`, never escaped strings.
+fn files_dump(attachments: Option<&serde_json::Value>, files: &[String]) -> Vec<u8> {
+    let mut out = Vec::new();
+    serde_json::to_writer(
+        &mut out,
+        &serde_json::json!({
+            "type": "history", "applied_seq": -1, "updated_at": "u",
+            "source_session": "src",
+        }),
+    )
+    .expect("header serializes");
+    out.push(b'\n');
+    let mut message = serde_json::json!({
+        "type": "message", "role": "user", "content": "x", "timestamp": "t",
+    });
+    if let Some(attachments) = attachments {
+        message["attachments"] = serde_json::Value::String(attachments.to_string());
+    }
+    serde_json::to_writer(&mut out, &message).expect("message serializes");
+    out.push(b'\n');
+    for file in files {
+        out.extend_from_slice(file.as_bytes());
+    }
+    out
+}
+
+/// An attachments array referencing the session's stored `leaves`.
+fn stored_attachments(source: &str, leaves: &[&str]) -> serde_json::Value {
+    serde_json::Value::Array(
+        leaves
+            .iter()
+            .enumerate()
+            .map(|(index, leaf)| {
+                serde_json::json!({
+                    "id": format!("a{index}"), "name": format!("f{index}"),
+                    "type": "file",
+                    "url": format!("/api/sessions/{source}/files/{leaf}"),
+                })
+            })
+            .collect(),
+    )
+}
+
+/// End to end: a real `checkpoint::read` with two stored files (one
+/// zero-byte, one a raw-percent leaf, one re-referenced, one
+/// unreferenced), uploaded through `FileIndex`; a second dump's files
+/// all dedup; the stream's winner restores byte-exact.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn may_file_records_transfer_end_to_end() {
+    let dir = ScratchDir::new();
+    let home = dir.path().to_owned();
+    let db = home.join(".may").join("history.db");
+    std::fs::create_dir_all(db.parent().expect("may dir")).expect("may dir");
+    seed_history_db(&db, FILES_TRANSFER_SEED);
+
+    let files = files_dir(&home, "old-session");
+    std::fs::create_dir_all(&files).expect("files dir");
+    let bytes_a: &[u8] = b"the first file\x00\x01";
+    std::fs::write(files.join("a.txt"), bytes_a).expect("a.txt");
+    std::fs::write(files.join("100%.txt"), b"").expect("the zero-byte percent file");
+    std::fs::write(files.join("unreferenced.bin"), b"stay").expect("unreferenced");
+
+    // The first dump: two distinct leaves once each — `a.txt` is
+    // referenced by two prompts but crosses once; the unreferenced
+    // sibling and the inline mention never touch the filesystem.
+    let dump = checkpoint::read(&home, "old-session", None)
+        .await
+        .expect("read succeeds")
+        .expect("a checkpoint exists");
+    let records = dump_records(&dump.jsonl);
+    let file_records: Vec<&serde_json::Value> = records
+        .iter()
+        .filter(|line| line["type"] == "flyco_file")
+        .collect();
+    assert_eq!(file_records.len(), 2, "two distinct leaves, once each");
+    let leaves: Vec<&str> = file_records
+        .iter()
+        .map(|line| line["leaf"].as_str().expect("leaf"))
+        .collect();
+    assert_eq!(leaves, ["100%.txt", "a.txt"], "sorted, deterministic");
+
+    // Driver-side upload one: prepare, frame, confirm.
+    let mut index = checkpoint::FileIndex::new();
+    let (compact, included) = index.prepare(&dump.jsonl).expect("prepare");
+    assert_eq!(included.len(), 2, "two new digests ride");
+    let stream1 = checkpoint::chunk_lines(&compact).concat();
+    index.confirm(included);
+
+    // Another machine seeds its index off the stored stream — digests
+    // only, the bytes never linger.
+    let mut seeded = checkpoint::FileIndex::new();
+    seeded.seed(stream1.as_bytes()).expect("seed");
+
+    // A later dump — a changed prompt, the same attachments — carries
+    // references only.
+    seed_history_db(
+        &db,
+        "INSERT INTO messages (session_id, role, content, timestamp)\
+         VALUES ('old-session', 'user', 'a third prompt', '2026-01-01T00:00:03Z');\n\
+         UPDATE sessions SET updated_at='2026-01-01T00:00:04Z' WHERE id='old-session';",
+    );
+    let dump2 = checkpoint::read(&home, "old-session", None)
+        .await
+        .expect("read succeeds")
+        .expect("a checkpoint exists");
+    let (compact2, included2) = seeded.prepare(&dump2.jsonl).expect("prepare");
+    assert!(included2.is_empty(), "every digest already durable");
+    let records2 = dump_records(&compact2);
+    let refs: Vec<&serde_json::Value> = records2
+        .iter()
+        .filter(|line| line["type"] == "flyco_file")
+        .collect();
+    assert_eq!(refs.len(), 2);
+    assert!(
+        refs.iter().all(|line| line["data"].is_null()),
+        "a later dump carries references only"
+    );
+    let stream2 = checkpoint::chunk_lines(&compact2).concat();
+
+    // The stored stream decodes to a self-contained dump — references
+    // materialized — and restores both files byte-exact.
+    let stream = format!("{stream1}{stream2}");
+    let decoded = checkpoint::decode(stream.as_bytes())
+        .expect("the stream parses")
+        .expect("a snapshot decodes");
+    let (dest_home, _dest_db) = scratch_may_at(&dir.path().join("dest"), "new-session");
+    checkpoint::restore(&dest_home, "new-session", &decoded, None)
+        .await
+        .expect("restore succeeds");
+    let dest_files = files_dir(&dest_home, "new-session");
+    assert!(std::fs::read(dest_files.join("a.txt")).expect("a.txt") == bytes_a);
+    assert!(std::fs::read(dest_files.join("100%.txt")).expect("percent") == b"");
+    assert!(!dest_files.join("unreferenced.bin").exists());
+
+    // A reference naming data no earlier line carried fails, never
+    // materializes.
+    let forward = format!(
+        "{}{}",
+        file_ref_line("a.txt", bytes_a),
+        file_line("b.txt", bytes_a)
+    );
+    let dump3 = {
+        let mut d = b"{\"type\":\"history\"}\n".to_vec();
+        d.extend_from_slice(forward.as_bytes());
+        d
+    };
+    let stream3 = checkpoint::chunk_lines(&dump3).concat();
+    assert!(
+        checkpoint::decode(stream3.as_bytes()).is_err(),
+        "a forward reference cannot materialize"
+    );
+}
+
+/// A profiled source's stored file restores under a destination that
+/// sits under NO profile — each side anchors its own root.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn may_checkpoint_files_profile_to_unprofiled() {
+    let dir = ScratchDir::new();
+    let (home, db) = scratch_may_at(dir.path(), "old-session");
+    seed_history_db(
+        &db,
+        "UPDATE sessions SET profile_id='p-src' WHERE id='old-session';\n\
+         INSERT INTO session_context_snapshots VALUES ('old-session', X'53', 0, '2026-01-01T00:00:00Z', 3);\n\
+         INSERT INTO messages (session_id, role, content, timestamp, attachments)\
+         VALUES ('old-session', 'user', 'see file', '2026-01-01T00:00:00Z',\
+         '[{\"id\":\"a1\",\"name\":\"f.txt\",\"type\":\"file\",\"url\":\"/api/sessions/old-session/files/a.txt\"}]');",
+    );
+    let fixture: &[u8] = b"profiled\x00bytes";
+    let src_files = home
+        .join(".may")
+        .join("profiles")
+        .join("p-src")
+        .join("sessions")
+        .join("old-session")
+        .join("files");
+    std::fs::create_dir_all(&src_files).expect("files dir");
+    std::fs::write(src_files.join("a.txt"), fixture).expect("the stored file");
+
+    let dump = checkpoint::read(&home, "old-session", None)
+        .await
+        .expect("read succeeds")
+        .expect("a checkpoint exists");
+
+    let dest = dir.path().join("dest");
+    let (dest_home, _dest_db) = scratch_may_at(&dest, "new-session");
+    checkpoint::restore(&dest_home, "new-session", &dump.jsonl, None)
+        .await
+        .expect("restore succeeds");
+    let dest_file = files_dir(&dest_home, "new-session").join("a.txt");
+    assert!(std::fs::read(&dest_file).expect("the file landed") == fixture);
+    assert!(
+        !dest_home.join(".may").join("profiles").exists(),
+        "the dump never dictates a profile"
+    );
+}
+
+/// An attachments record whose items are all inline (empty `url` on a
+/// `text` kind with `textContent`) references no file — no
+/// `flyco_file` records, nothing installed, the record intact.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn may_checkpoint_inline_mentions_carry_no_file() {
+    let dir = ScratchDir::new();
+    let (home, db) = scratch_may_at(dir.path(), "old-session");
+    seed_history_db(
+        &db,
+        "INSERT INTO messages (session_id, role, content, timestamp, attachments)\
+         VALUES ('old-session', 'user', 'inline', '2026-01-01T00:00:00Z',\
+         '[{\"id\":\"a1\",\"name\":\"note\",\"type\":\"text\",\"url\":\"\",\"textContent\":\"the mention text\"}]');",
+    );
+    let dump = checkpoint::read(&home, "old-session", None)
+        .await
+        .expect("read succeeds")
+        .expect("a checkpoint exists");
+    let records = dump_records(&dump.jsonl);
+    assert!(
+        records.iter().all(|line| line["type"] != "flyco_file"),
+        "an inline mention enumerates no file"
+    );
+
+    let dest = dir.path().join("dest");
+    let (dest_home, dest_db) = scratch_may_at(&dest, "new-session");
+    checkpoint::restore(&dest_home, "new-session", &dump.jsonl, None)
+        .await
+        .expect("restore succeeds");
+    let rows = history_rows(
+        &dest_db,
+        "SELECT attachments FROM messages WHERE session_id='new-session'",
+    );
+    let attachments: serde_json::Value =
+        serde_json::from_str(rows[0][0].as_str().expect("attachments")).expect("parse");
+    assert_eq!(
+        attachments[0]["textContent"], "the mention text",
+        "the inline record survives verbatim"
+    );
+}
+
+/// The wire dedup: a digest the stream already holds rides as a
+/// reference; equal content under a second leaf sends once per dump;
+/// `decode` re-materializes the winning dump's references.
+#[test]
+fn may_file_records_dedup_across_snapshots() {
+    let bytes_a: &[u8] = b"alpha";
+    let bytes_b: &[u8] = b"beta";
+    let message = |n: u32| {
+        let mut line = serde_json::to_string(&serde_json::json!({"type":"message","seq":n}))
+            .expect("serializes");
+        line.push('\n');
+        line
+    };
+
+    // First upload: two leaves, same bytes — the second is a reference
+    // inside this very dump.
+    let dump1 = format!(
+        "{}{}{}",
+        message(1),
+        file_line("a.txt", bytes_a),
+        file_line("b.txt", bytes_a)
+    );
+    let mut index = checkpoint::FileIndex::new();
+    let (compact, included) = index.prepare(dump1.as_bytes()).expect("prepare");
+    assert_eq!(included.len(), 1, "the shared digest rides once");
+    let compact_records = dump_records(&compact);
+    let file_lines: Vec<&serde_json::Value> = compact_records
+        .iter()
+        .filter(|line| line["type"] == "flyco_file")
+        .collect();
+    assert_eq!(file_lines.len(), 2, "both leaves keep a record");
+    assert!(file_lines[0]["data"].is_string(), "the first carries bytes");
+    assert!(file_lines[1]["data"].is_null(), "the second dedups in-dump");
+    let stream1 = checkpoint::chunk_lines(&compact).concat();
+    index.confirm(included);
+
+    // Second upload: a.txt rides as a reference; c/d are new bytes.
+    let dump2 = format!(
+        "{}{}{}{}",
+        message(2),
+        file_line("a.txt", bytes_a),
+        file_line("c.txt", bytes_b),
+        file_line("d.txt", bytes_b)
+    );
+    let (compact2, included2) = index.prepare(dump2.as_bytes()).expect("prepare");
+    assert_eq!(included2.len(), 1, "only the new digest rides");
+    let stream = format!("{}{}", stream1, checkpoint::chunk_lines(&compact2).concat());
+    let decoded = checkpoint::decode(stream.as_bytes())
+        .expect("the stream parses")
+        .expect("a snapshot decodes");
+    let decoded_records = dump_records(&decoded);
+    let datas: Vec<&serde_json::Value> = decoded_records
+        .iter()
+        .filter(|line| line["type"] == "flyco_file")
+        .map(|line| &line["data"])
+        .collect();
+    assert_eq!(datas.len(), 3);
+    assert!(
+        datas.iter().all(|data| data.is_string()),
+        "every reference materializes"
+    );
+}
+
+/// A torn snapshot's bytes never donate: a reference naming data only
+/// a torn tail carried has nothing to resolve against — and a
+/// reference that precedes its data inside one snapshot fails the
+/// same way.
+#[test]
+fn may_file_reference_to_a_torn_snapshot_fails() {
+    let full = file_line("a.txt", b"lost bytes");
+    let chunk_a = checkpoint::chunk_lines(full.as_bytes());
+    let torn = chunk_a[0].replacen("\"last\":true", "\"last\":false", 1);
+    let dump_b = format!(
+        "{}{}",
+        serde_json::to_string(&serde_json::json!({"type":"message"})).expect("serializes") + "\n",
+        file_ref_line("a.txt", b"lost bytes")
+    );
+    let stream = format!(
+        "{}{}",
+        torn,
+        checkpoint::chunk_lines(dump_b.as_bytes()).concat()
+    );
+    assert!(
+        checkpoint::decode(stream.as_bytes()).is_err(),
+        "a reference to torn bytes cannot materialize"
+    );
+
+    // A reference with no data anywhere fails the same way.
+    let dump_c = file_ref_line("a.txt", b"never seen");
+    let stream = checkpoint::chunk_lines(dump_c.as_bytes()).concat();
+    assert!(
+        checkpoint::decode(stream.as_bytes()).is_err(),
+        "a reference with no data anywhere fails"
+    );
+}
+
+/// A restore whose dump references files refuses honestly when the
+/// records are missing, corrupt or off-digest — and writes no rows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn may_checkpoint_corrupt_file_records_roll_back() {
+    let dir = ScratchDir::new();
+    let (home, db) = scratch_may_at(dir.path(), "new-session");
+    let attachments = stored_attachments("src", &["a.txt"]);
+    let sha_of = |data: &[u8]| {
+        use sha2::Digest as _;
+        format!("{:x}", sha2::Sha256::digest(data))
+    };
+    let attempt = |files: Vec<String>| {
+        let dump = files_dump(Some(&attachments), &files);
+        let home = home.clone();
+        async move {
+            checkpoint::restore(&home, "new-session", &dump, None)
+                .await
+                .is_err()
+        }
+    };
+
+    // A data-less reference — the wire dedup's record on a dump that
+    // never carried the bytes — is a missing file.
+    assert!(
+        attempt(vec![checkpoint::file_record_line(
+            "a.txt",
+            &sha_of(b"x"),
+            None
+        )])
+        .await,
+        "a data-less reference refuses"
+    );
+    // Corrupt base64.
+    assert!(
+        attempt(vec![checkpoint::file_record_line(
+            "a.txt",
+            &sha_of(b"x"),
+            Some("!!!")
+        )])
+        .await,
+        "corrupt base64 refuses"
+    );
+    // A digest that does not match the bytes.
+    assert!(
+        attempt(vec![checkpoint::file_record_line(
+            "a.txt",
+            &sha_of(b"other"),
+            Some(&base64::Engine::encode(
+                &base64::engine::general_purpose::STANDARD,
+                b"x"
+            ))
+        )])
+        .await,
+        "a mismatched digest refuses"
+    );
+    // A traversal leaf.
+    assert!(
+        attempt(vec![file_line("../evil", b"x")]).await,
+        "a traversal leaf refuses"
+    );
+    // Nothing landed — no rows, no files.
+    let rows = history_rows(
+        &db,
+        "SELECT id FROM messages WHERE session_id='new-session'",
+    );
+    assert!(rows.is_empty(), "a refused restore writes nothing");
+    assert!(
+        !files_dir(&home, "new-session").join("a.txt").exists(),
+        "no file was installed"
+    );
+}
+
+/// A leaf already present at the destination refuses — sorted order
+/// installs `a.txt` first, `b.txt` collides: the rollback unlinks only
+/// the file THIS attempt created; the preexisting leaf and the
+/// database are untouched.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn may_checkpoint_a_file_collision_rolls_back() {
+    let dir = ScratchDir::new();
+    let (home, db) = scratch_may_at(dir.path(), "new-session");
+    let files = files_dir(&home, "new-session");
+    std::fs::create_dir_all(&files).expect("files dir");
+    std::fs::write(files.join("b.txt"), b"mine").expect("the preexisting file");
+
+    let attachments = stored_attachments("src", &["a.txt", "b.txt"]);
+    let dump = files_dump(
+        Some(&attachments),
+        &[file_line("a.txt", b"new-a"), file_line("b.txt", b"new-b")],
+    );
+    assert!(
+        checkpoint::restore(&home, "new-session", &dump, None)
+            .await
+            .is_err(),
+        "a colliding leaf refuses"
+    );
+    // `a.txt` — installed this attempt — is unlinked; `b.txt` stands.
+    assert!(!files.join("a.txt").exists(), "only own files unlink");
+    assert!(std::fs::read(files.join("b.txt")).expect("preexisting") == b"mine");
+    let rows = history_rows(
+        &db,
+        "SELECT id FROM messages WHERE session_id='new-session'",
+    );
+    assert!(rows.is_empty(), "the database rolled back too");
+}
+
+/// Unsafe stored names refuse on BOTH gates — the restore helper's
+/// leaf check and `turns::check_upload_url` — and never write a row.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn may_file_unsafe_names_never_restore() {
+    let dir = ScratchDir::new();
+    let (home, db) = scratch_may_at(dir.path(), "new-session");
+
+    // A url that is not the source session's own is never rewritten or
+    // followed.
+    let foreign = stored_attachments("foreign-session", &["a.txt"]);
+    let dump = files_dump(Some(&foreign), &[file_line("a.txt", b"x")]);
+    assert!(
+        checkpoint::restore(&home, "new-session", &dump, None)
+            .await
+            .is_err(),
+        "a foreign url refuses"
+    );
+    // Encoded traversal, separators, NUL and the double-encoded
+    // percent — the leaf is used raw, so only the encodings bite.
+    for leaf in ["%2E%2e", "x%2fy", "x%5Cy", "a%00", "x%252f"] {
+        let attachments = stored_attachments("src", &[leaf]);
+        let dump = files_dump(Some(&attachments), &[file_line(leaf, b"x")]);
+        assert!(
+            checkpoint::restore(&home, "new-session", &dump, None)
+                .await
+                .is_err(),
+            "encoded leaf {leaf:?} refuses"
+        );
+        let url = format!("/api/sessions/src/files/{leaf}");
+        assert!(
+            turns::check_upload_url("src", &url, "f.txt", "a1").is_err(),
+            "the upload gate refuses {leaf:?} too"
+        );
+    }
+    // `100%.txt` — a raw percent — is a legitimate stored name on both.
+    assert!(
+        turns::check_upload_url("src", "/api/sessions/src/files/100%.txt", "f.txt", "a1").is_ok(),
+        "a raw percent is a real name"
+    );
+    let allowed = files_dump(
+        Some(&stored_attachments("src", &["100%.txt"])),
+        &[file_line("100%.txt", b"legal")],
+    );
+    checkpoint::restore(&home, "new-session", &allowed, None)
+        .await
+        .expect("a raw-percent leaf restores");
+    assert!(
+        std::fs::read(files_dir(&home, "new-session").join("100%.txt")).expect("landed")
+            == b"legal"
+    );
+    // The refused attempts left nothing behind.
+    assert_eq!(
+        history_rows(
+            &db,
+            "SELECT id FROM messages WHERE session_id='new-session'"
+        )
+        .len(),
+        1,
+        "only the legal restore wrote rows"
+    );
+}
+
+/// A symlink anywhere under `.may` — a component or the leaf itself —
+/// is refused, never followed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn may_checkpoint_files_symlinks_are_refused() {
+    let dir = ScratchDir::new();
+    let (home, _db) = scratch_may_at(dir.path(), "old-session");
+    seed_history_db(
+        &home.join(".may").join("history.db"),
+        "INSERT INTO messages (session_id, role, content, timestamp, attachments)\
+         VALUES ('old-session', 'user', 'x', '2026-01-01T00:00:00Z',\
+         '[{\"id\":\"a1\",\"name\":\"f\",\"type\":\"file\",\"url\":\"/api/sessions/old-session/files/a.txt\"}]');",
+    );
+    let files = files_dir(&home, "old-session");
+    std::fs::create_dir_all(&files).expect("files dir");
+    // A symlinked leaf — read refuses to follow it out. The target is
+    // another scratch file, never a system path.
+    let target = dir.path().join("outside.txt");
+    std::fs::write(&target, b"outside").expect("target");
+    std::os::unix::fs::symlink(&target, files.join("a.txt")).expect("link");
+    assert!(
+        checkpoint::read(&home, "old-session", None).await.is_err(),
+        "a symlinked leaf refuses"
+    );
+    std::fs::remove_file(files.join("a.txt")).expect("cleanup");
+    std::fs::write(files.join("a.txt"), b"real").expect("real file");
+    // A multiply-linked source is never read.
+    std::fs::hard_link(files.join("a.txt"), files.join("b.txt")).expect("hardlink");
+    assert!(
+        checkpoint::read(&home, "old-session", None).await.is_err(),
+        "a multiply-linked leaf refuses"
+    );
+    std::fs::remove_file(files.join("b.txt")).expect("cleanup");
+    // A symlinked path component — `sessions` itself is a link.
+    let sessions_dir = home.join(".may").join("sessions");
+    let real = home.join(".may").join("sessions-real");
+    std::fs::rename(&sessions_dir, &real).expect("move");
+    std::os::unix::fs::symlink(&real, &sessions_dir).expect("link dir");
+    assert!(
+        checkpoint::read(&home, "old-session", None).await.is_err(),
+        "a symlinked component refuses"
+    );
+    // And the `.may` root itself — the dir_fd anchor refuses it too.
+    std::fs::remove_file(&sessions_dir).expect("unlink");
+    let may_dir = home.join(".may");
+    let may_real = home.join("may-real");
+    std::fs::rename(&may_dir, &may_real).expect("move");
+    std::os::unix::fs::symlink(&may_real, &may_dir).expect("link root");
+    assert!(
+        checkpoint::read(&home, "old-session", None).await.is_err(),
+        "a symlinked .may root refuses"
+    );
+}
+
+/// A rewound session's new dump — a `history` header carrying no
+/// attachments — wins over an earlier snapshot whose file records it
+/// drops: the stream decodes to the newer, file-less dump and restoring
+/// it installs nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn may_checkpoint_a_rewound_snapshot_carries_no_old_files() {
+    let dir = ScratchDir::new();
+    let (home, db) = scratch_may_at(dir.path(), "new-session");
+    // The earlier complete snapshot carried a file; the newer snapshot
+    // is a rewind — no attachments, no file records.
+    let older = files_dump(
+        Some(&stored_attachments("src", &["a.txt"])),
+        &[file_line("a.txt", b"old bytes")],
+    );
+    let rewound = files_dump(None, &[]);
+    let stream = format!(
+        "{}{}",
+        checkpoint::chunk_lines(&older).concat(),
+        checkpoint::chunk_lines(&rewound).concat()
+    );
+    let decoded = checkpoint::decode(stream.as_bytes())
+        .expect("the stream parses")
+        .expect("the newer snapshot wins");
+    checkpoint::restore(&home, "new-session", &decoded, None)
+        .await
+        .expect("the rewound snapshot restores");
+    assert!(
+        !files_dir(&home, "new-session").join("a.txt").exists(),
+        "a rewound snapshot installs nothing"
+    );
+    let rows = history_rows(
+        &db,
+        "SELECT content FROM messages WHERE session_id='new-session'",
+    );
+    assert_eq!(rows.len(), 1, "the newer dump's own rows landed");
+}
+
+const FILES_TRANSFER_SEED: &str = include_str!("testdata/files_transfer_seed.sql");
+
+/// A session rewound past its snapshot dumps a `history` header with
+/// `applied_seq: -1`; its stream record wins over an earlier full
+/// snapshot, and restoring it leaves no old context behind.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn may_checkpoint_empty_rewind_replaces_old_context() {
+    let dir = ScratchDir::new();
+    let home = dir.path().to_owned();
+    let db = home.join(".may").join("history.db");
+    std::fs::create_dir_all(db.parent().expect("may dir")).expect("may dir");
+
+    // The known session — a sessions row, no snapshot, no rows left.
+    seed_history_db(
+        &db,
+        "INSERT INTO sessions (id, preview, message_count, pinned, archived, created_at, updated_at)\
+         VALUES ('old-session', NULL, 0, 0, 0, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');",
+    );
+    let rewound = checkpoint::read(&home, "old-session", None)
+        .await
+        .expect("read succeeds")
+        .expect("a known session dumps its history header");
+    assert_eq!(rewound.applied_seq, -1);
+    let records = dump_records(&rewound.jsonl);
+    assert_eq!(records.len(), 1, "one header, nothing else: {records:?}");
+    assert_eq!(records[0]["type"], "history");
+
+    // The earlier upload still sits in the stream — the history header
+    // is the newer, winning snapshot.
+    let fuller = format!(
+        "{{\"type\":\"checkpoint\",\"checkpoint_blob\":\"{}\",\"applied_seq\":7,\"updated_at\":\"t\",\"format_version\":3,\"source_session\":\"old-session\"}}\n\
+         {{\"type\":\"entry\",\"seq\":8,\"message_blob\":\"{}\",\"committed_at\":\"t\"}}\n",
+        base64::engine::Engine::encode(
+            &base64::engine::general_purpose::STANDARD,
+            b"OLDER-BLOB".as_slice()
+        ),
+        base64::engine::Engine::encode(
+            &base64::engine::general_purpose::STANDARD,
+            b"OLDER-ENTRY".as_slice()
+        ),
+    );
+    let stream = format!(
+        "{}{}",
+        checkpoint::chunk_lines(fuller.as_bytes()).concat(),
+        checkpoint::chunk_lines(&rewound.jsonl).concat()
+    );
+    let decoded = checkpoint::decode(stream.as_bytes())
+        .expect("the stream parses")
+        .expect("the rewind header is the latest complete snapshot");
+    assert_eq!(decoded, rewound.jsonl);
+
+    // Restoring the rewind into a fresh machine writes nothing old.
+    let dest = dir.path().join("dest");
+    let dest_db = dest.join(".may").join("history.db");
+    std::fs::create_dir_all(dest_db.parent().expect("may dir")).expect("dest dir");
+    seed_history_db(
+        &dest_db,
+        "INSERT INTO sessions (id, preview, message_count, pinned, archived, created_at, updated_at)\
+         VALUES ('new-session', NULL, 0, 0, 0, '2026-01-02T00:00:00Z', '2026-01-02T00:00:00Z');",
+    );
+    checkpoint::restore(&dest, "new-session", &decoded, None)
+        .await
+        .expect("restore succeeds");
+    assert!(
+        history_rows(
+            &dest_db,
+            "SELECT 1 FROM session_context_snapshots WHERE session_id='new-session'",
+        )
+        .is_empty(),
+        "no snapshot row for a history dump"
+    );
+    assert!(
+        history_rows(
+            &dest_db,
+            "SELECT 1 FROM messages WHERE session_id='new-session'",
+        )
+        .is_empty(),
+        "no message rows for a history dump"
+    );
+    assert_eq!(
+        history_rows(
+            &dest_db,
+            "SELECT 1 FROM session_transcript_entries WHERE session_id='new-session'",
+        )
+        .len(),
+        0
+    );
+
+    // A session the db never heard of dumps nothing.
+    assert!(
+        checkpoint::read(&home, "ghost-session", None)
+            .await
+            .expect("read succeeds")
+            .is_none(),
+        "an unknown id has no dump"
+    );
+}
+
+/// A torn dump rolls the whole restore back; a repeat import into an
+/// already-restored destination refuses without touching its rows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn may_checkpoint_corrupt_history_rolls_back() {
+    let dir = ScratchDir::new();
+    let home = dir.path().to_owned();
+    let db = home.join(".may").join("history.db");
+    std::fs::create_dir_all(db.parent().expect("may dir")).expect("may dir");
+    seed_history_db(
+        &db,
+        "INSERT INTO sessions (id, preview, message_count, pinned, archived, created_at, updated_at)\
+         VALUES ('new-session', NULL, 0, 0, 0, '2026-01-02T00:00:00Z', '2026-01-02T00:00:00Z');",
+    );
+
+    let blob = base64::engine::Engine::encode(
+        &base64::engine::general_purpose::STANDARD,
+        b"BLOB".as_slice(),
+    );
+    let header = serde_json::json!({
+        "type": "checkpoint",
+        "checkpoint_blob": blob,
+        "applied_seq": 7,
+        "updated_at": "t",
+        "format_version": 3,
+        "source_session": "old-session",
+    })
+    .to_string();
+    // A torn row mid-dump — the entry's blob is not base64.
+    let torn = format!(
+        "{header}\n{}\n",
+        serde_json::json!({
+            "type": "entry",
+            "seq": 8,
+            "message_blob": "!!!not-base64",
+            "committed_at": "t",
+        })
+    );
+    assert!(
+        checkpoint::restore(&home, "new-session", torn.as_bytes(), None)
+            .await
+            .is_err(),
+        "a torn row fails the restore"
+    );
+    // Nothing half-landed.
+    assert!(
+        history_rows(
+            &db,
+            "SELECT 1 FROM session_context_snapshots WHERE session_id='new-session'",
+        )
+        .is_empty(),
+        "the torn restore rolled back"
+    );
+
+    // A record the dump never speaks.
+    let bad = format!(
+        "{header}\n{}\n",
+        serde_json::json!({"type": "message", "role": "system", "content": "x"})
+    );
+    assert!(
+        checkpoint::restore(&home, "new-session", bad.as_bytes(), None)
+            .await
+            .is_err(),
+        "a hidden role refuses"
+    );
+    // Two headers.
+    let dup = format!("{header}\n{header}\n");
+    assert!(
+        checkpoint::restore(&home, "new-session", dup.as_bytes(), None)
+            .await
+            .is_err(),
+        "a second header refuses"
+    );
+
+    // A clean dump lands; the SAME dump a second time refuses rather
+    // than clobber — and the destination's rows stay the first ones.
+    let good = format!(
+        "{header}\n{}\n{}\n",
+        serde_json::json!({
+            "type": "entry",
+            "seq": 8,
+            "message_blob": blob,
+            "committed_at": "t",
+        }),
+        serde_json::json!({
+            "type": "message",
+            "role": "user",
+            "content": "hello",
+            "timestamp": "t",
+        }),
+    );
+    checkpoint::restore(&home, "new-session", good.as_bytes(), None)
+        .await
+        .expect("the clean dump restores");
+    assert!(
+        checkpoint::restore(&home, "new-session", good.as_bytes(), None)
+            .await
+            .is_err(),
+        "a second import refuses"
+    );
+    let rows = history_rows(
+        &db,
+        "SELECT content FROM messages WHERE session_id='new-session'",
+    );
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0][0], "hello", "the first import's rows survived");
+}
+
+/// A dump captured before `source_session` existed restores untouched —
+/// the id is needed only when an attachment url must be rewritten.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn may_checkpoint_a_legacy_header_without_source_restores() {
+    let dir = ScratchDir::new();
+    let home = dir.path().to_owned();
+    let db = home.join(".may").join("history.db");
+    std::fs::create_dir_all(db.parent().expect("may dir")).expect("may dir");
+    seed_history_db(
+        &db,
+        "INSERT INTO sessions (id, preview, message_count, pinned, archived, created_at, updated_at)\
+         VALUES ('new-session', NULL, 0, 0, 0, '2026-01-02T00:00:00Z', '2026-01-02T00:00:00Z');",
+    );
+
+    let dump = format!(
+        "{}\n{}\n",
+        serde_json::json!({
+            "type": "checkpoint",
+            "checkpoint_blob": base64::engine::Engine::encode(
+                &base64::engine::general_purpose::STANDARD,
+                b"LEGACY-BLOB".as_slice()
+            ),
+            "applied_seq": 7,
+            "updated_at": "t",
+            "format_version": 3,
+        }),
+        serde_json::json!({
+            "type": "entry",
+            "seq": 8,
+            "message_blob": base64::engine::Engine::encode(
+                &base64::engine::general_purpose::STANDARD,
+                b"LEGACY-ENTRY".as_slice()
+            ),
+            "committed_at": "t",
+        }),
+    );
+    checkpoint::restore(&home, "new-session", dump.as_bytes(), None)
+        .await
+        .expect("a legacy dump restores");
+    assert_eq!(
+        history_rows(
+            &db,
+            "SELECT applied_seq FROM session_context_snapshots WHERE session_id='new-session'",
+        ),
+        [serde_json::json!([7])]
+    );
+    // But a dump carrying attachments with no source to rewrite from
+    // refuses outright.
+    let attached = format!(
+        "{dump}{}\n",
+        serde_json::json!({
+            "type": "message",
+            "role": "user",
+            "content": "with file",
+            "timestamp": "t",
+            "attachments": "[{\"name\":\"f.txt\",\"url\":\"/api/sessions/old-session/files/a.txt\"}]",
+        }),
+    );
+    let other = dir.path().join("other");
+    let other_db = other.join(".may").join("history.db");
+    std::fs::create_dir_all(other_db.parent().expect("may dir")).expect("other dir");
+    seed_history_db(
+        &other_db,
+        "INSERT INTO sessions (id, preview, message_count, pinned, archived, created_at, updated_at)\
+         VALUES ('new-session', NULL, 0, 0, 0, '2026-01-02T00:00:00Z', '2026-01-02T00:00:00Z');",
+    );
+    assert!(
+        checkpoint::restore(&other, "new-session", attached.as_bytes(), None)
+            .await
+            .is_err(),
+        "attachments without a source refuse"
     );
 }
 
@@ -1468,21 +3186,37 @@ async fn may_workspace_wait_becomes_an_approval() {
     session.shutdown().await.expect("shutdown");
 }
 
-/// An ask-user wait is answered one non-secret question per prompt —
-/// the second question renders only after the first is answered.
+/// A runtime's question sets surface as `MayQuestionsChanged` — count
+/// only, blocking first — and a typed user message is always a turn,
+/// never a swallowed answer.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn may_ask_user_prompts_one_question_at_a_time() {
+async fn may_questions_surface_and_never_eat_chat() {
     let dir = ScratchDir::new();
     let (mock, started, _listener) = started(&dir).await;
     let session = started.session;
     let mut outputs = started.outputs;
 
-    wait_for(&mut outputs, |output| match output {
-        SessionOutput::Started { .. } => Some(()),
-        _ => None,
-    })
-    .await;
+    await_started(&mut outputs).await;
 
+    // The waits live on the runtime snapshot — `questions` re-reads it;
+    // the frame below is the surface's own change notice.
+    *mock.runtime.lock().expect("runtime lock") = serde_json::json!({
+        "state": "running",
+        "executionMode": {"mode": "standard"},
+        "waitingAskUser": {
+            "id": "ask-1",
+            "questions": [
+                {"section": "scope", "question": "which file?", "option": ["a.rs", "b.rs"], "multiSelect": false},
+                {"section": "vault", "question": "the token?", "option": [], "multiSelect": false,
+                 "secret": {"name": "TOKEN", "scope": "session"}}
+            ]
+        },
+        "openQuestions": [
+            {"id": "open-1", "questions": [
+                {"section": "", "question": "yes?", "option": ["yes", "no"], "multiSelect": false}
+            ]}
+        ]
+    });
     mock.push(
         "runtime.changed",
         &serde_json::json!({
@@ -1494,173 +3228,419 @@ async fn may_ask_user_prompts_one_question_at_a_time() {
                     "id": "ask-1",
                     "questions": [
                         {"section": "scope", "question": "which file?", "option": ["a.rs", "b.rs"], "multiSelect": false},
-                        {"section": "scope", "question": "and then?", "option": [], "multiSelect": false}
+                        {"section": "vault", "question": "the token?", "option": [], "multiSelect": false,
+                         "secret": {"name": "TOKEN", "scope": "session"}}
                     ]
-                }
+                },
+                "openQuestions": [
+                    {"id": "open-1", "questions": [
+                        {"section": "", "question": "yes?", "option": ["yes", "no"], "multiSelect": false}
+                    ]}
+                ]
             }
         }),
     );
 
-    // Only the first question renders — the second waits its turn.
-    let first = wait_for(&mut outputs, |output| match output {
+    // One event names the whole surface — two sets pending, question
+    // texts never crossing the stream.
+    let pending = wait_for(&mut outputs, |output| match output {
         SessionOutput::Event {
-            event: HarnessEvent::LocalCommandOutput { content },
-        } => Some(content.clone()),
+            event: HarnessEvent::MayQuestionsChanged { pending },
+        } => Some(*pending),
         _ => None,
     })
     .await;
-    assert!(first.contains("which file?"), "{first}");
-    assert!(!first.contains("and then?"), "{first}");
-    assert!(mock.requests_to("POST", "/api/interactions/").is_empty());
+    assert_eq!(pending, 2);
 
-    session
-        .send_user_message("a.rs".to_owned())
+    // `questions` lists both — blocking first — and the secret arrives
+    // as name+scope, its value's shape never invented.
+    let actions = session.may_actions().expect("a May session offers actions");
+    let reply = actions
+        .perform(&MayAction::Questions)
         .await
-        .expect("the answer is consumed");
+        .expect("the questions list answers");
+    let MayReply::Questions { requests } = reply else {
+        panic!("questions answers Questions: {reply:?}");
+    };
+    assert_eq!(requests.len(), 2);
+    assert!(requests[0].blocking);
+    assert_eq!(requests[0].questions.len(), 2);
+    let secret = requests[0].questions[1]
+        .secret
+        .as_ref()
+        .expect("a typed secret request");
+    assert_eq!(secret.name, "TOKEN");
+    assert_eq!(secret.scope, MaySecretScope::Session);
+    assert!(!requests[1].blocking);
+    // The ids are opaque — the native wait id never leaks.
+    assert_ne!(requests[0].request, "ask-1");
+    assert_eq!(requests[0].request.len(), 64);
 
-    let second = wait_for(&mut outputs, |output| match output {
-        SessionOutput::Event {
-            event: HarnessEvent::LocalCommandOutput { content },
-        } if content.contains("and then?") => Some(content.clone()),
-        _ => None,
-    })
-    .await;
-    assert!(second.contains("and then?"), "{second}");
-    assert!(mock.requests_to("POST", "/api/interactions/").is_empty());
-
-    session
-        .send_user_message("nothing".to_owned())
-        .await
-        .expect("the last answer posts");
-
-    let answers = mock.requests_to("POST", "/api/interactions/");
-    assert_eq!(answers.len(), 1);
-    assert_eq!(answers[0].path, "/api/interactions/ask-1");
-    let posted: serde_json::Value = serde_json::from_slice(&answers[0].body).expect("answer body");
-    assert_eq!(posted["kind"], "askUser");
-    assert_eq!(
-        posted["answers"],
-        serde_json::json!([
-            {"section": "scope", "answer": {"kind": "custom", "text": "a.rs"}},
-            {"section": "scope", "answer": {"kind": "custom", "text": "nothing"}}
-        ])
-    );
-
-    session.shutdown().await.expect("shutdown");
-}
-
-/// A trailing secret declines itself without consuming typed text — and
-/// an all-secret request posts its declines with no prompt at all.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn may_ask_user_secrets_are_declined_without_a_prompt() {
-    let dir = ScratchDir::new();
-    let (mock, started, _listener) = started(&dir).await;
-    let session = started.session;
-    let mut outputs = started.outputs;
-
-    await_started(&mut outputs).await;
-
-    // One real question then a secret: the secret must not eat "yes".
+    // Resolving them all emits `0` — a cleared surface is news too.
     mock.push(
         "runtime.changed",
         &serde_json::json!({
             "sessionId": SESSION,
-            "runtime": {
-                "state": "running",
-                "executionMode": {"mode": "standard"},
-                "waitingAskUser": {
-                    "id": "ask-2",
-                    "questions": [
-                        {"section": "deploy", "question": "proceed?", "option": [], "multiSelect": false},
-                        {"section": "deploy", "question": "token?", "option": [], "multiSelect": false, "secret": {"name": "TOKEN", "scope": "session"}}
-                    ]
-                }
-            }
+            "runtime": {"state": "running", "executionMode": {"mode": "standard"}}
         }),
     );
-
-    let prompt = wait_for(&mut outputs, |output| match output {
+    let pending = wait_for(&mut outputs, |output| match output {
         SessionOutput::Event {
-            event: HarnessEvent::LocalCommandOutput { content },
-        } => Some(content.clone()),
+            event: HarnessEvent::MayQuestionsChanged { pending },
+        } => Some(*pending),
         _ => None,
     })
     .await;
-    assert!(prompt.contains("proceed?"), "{prompt}");
-    assert!(!prompt.contains("token"), "{prompt}");
+    assert_eq!(pending, 0);
 
-    session
-        .send_user_message("yes".to_owned())
-        .await
-        .expect("the answer is consumed");
-
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-    let posted = loop {
-        assert!(tokio::time::Instant::now() < deadline, "no answer posted");
-        let answers = mock.requests_to("POST", "/api/interactions/");
-        if !answers.is_empty() {
-            break serde_json::from_slice::<serde_json::Value>(&answers[0].body)
-                .expect("answer body");
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    };
-    assert_eq!(
-        posted["answers"],
-        serde_json::json!([
-            {"section": "deploy", "answer": {"kind": "custom", "text": "yes"}},
-            {"section": "deploy", "answer": {"kind": "declined"}}
-        ])
-    );
-
-    // An all-secret request never prompts — it posts the declines.
-    mock.push(
-        "runtime.changed",
-        &serde_json::json!({
-            "sessionId": SESSION,
-            "runtime": {
-                "state": "running",
-                "executionMode": {"mode": "standard"},
-                "waitingAskUser": {
-                    "id": "ask-3",
-                    "questions": [
-                        {"section": "vault", "question": "key?", "option": [], "multiSelect": false, "secret": {"name": "KEY", "scope": "session"}}
-                    ]
-                }
-            }
-        }),
-    );
-
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-    let posted = loop {
-        assert!(tokio::time::Instant::now() < deadline, "no answer posted");
-        let answers = mock
-            .requests_to("POST", "/api/interactions/")
-            .into_iter()
-            .filter(|r| r.path == "/api/interactions/ask-3")
-            .collect::<Vec<_>>();
-        if !answers.is_empty() {
-            break serde_json::from_slice::<serde_json::Value>(&answers[0].body)
-                .expect("answer body");
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    };
-    assert_eq!(
-        posted["answers"],
-        serde_json::json!([
-            {"section": "vault", "answer": {"kind": "declined"}}
-        ])
-    );
-
-    // Nothing asked — a stray user message must NOT be eaten as an
-    // answer; it starts a turn instead.
+    // A user message with nothing pending is a turn — questions never
+    // eat chat.
     session
         .send_user_message("real prompt".to_owned())
         .await
         .expect("the message posts a turn");
     let turns = mock.requests_to("POST", "/api/sessions/mock-session-1/turns");
     assert_eq!(turns.len(), 1);
-    let turn: serde_json::Value = serde_json::from_slice(&turns[0].body).expect("turn body");
-    assert_eq!(turn["content"], "real prompt");
+    assert!(mock.requests_to("POST", "/api/interactions/").is_empty());
+
+    session.shutdown().await.expect("shutdown");
+}
+
+/// `AnswerQuestions` validates against the live wait — stale requests,
+/// wrong counts, unknown options, secret selections and non-secret
+/// declines are all refused before the wire, and a real answer posts
+/// the exact `askUser` body.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[expect(clippy::too_many_lines)]
+async fn may_questions_answers_validate_before_the_wire() {
+    let dir = ScratchDir::new();
+    let (mock, started, _listener) = started(&dir).await;
+    let session = started.session;
+    let mut outputs = started.outputs;
+
+    await_started(&mut outputs).await;
+    let actions = session.may_actions().expect("a May session offers actions");
+
+    // The wait lives in the runtime snapshot — the action re-reads it.
+    *mock.runtime.lock().expect("runtime lock") = serde_json::json!({
+        "state": "running",
+        "executionMode": {"mode": "standard"},
+        "waitingAskUser": {
+            "id": "ask-1",
+            "questions": [
+                {"section": "scope", "question": "which file?", "option": ["a.rs", "b.rs"], "multiSelect": false},
+                {"section": "", "question": "the token?", "option": [], "multiSelect": false,
+                 "secret": {"name": "TOKEN", "scope": "global"}}
+            ]
+        }
+    });
+    let MayReply::Questions { requests } = actions
+        .perform(&MayAction::Questions)
+        .await
+        .expect("the questions list answers")
+    else {
+        panic!("questions answers Questions");
+    };
+    assert_eq!(requests.len(), 1);
+    let request = requests[0].request.clone();
+
+    // A stale or guessed request is refused — the wire is never built.
+    let stale = actions
+        .perform(&MayAction::AnswerQuestions {
+            request: "ask-1".to_owned(),
+            answers: vec![MayAnswer::Declined],
+        })
+        .await
+        .expect_err("the native id is not the request");
+    assert!(matches!(stale, MayError::Protocol(_)));
+    assert!(mock.requests_to("POST", "/api/interactions/").is_empty());
+
+    // The wrong count is refused.
+    actions
+        .perform(&MayAction::AnswerQuestions {
+            request: request.clone(),
+            answers: vec![MayAnswer::Selected {
+                values: vec!["a.rs".to_owned()],
+            }],
+        })
+        .await
+        .expect_err("one answer is not the set");
+
+    // An unknown option is refused.
+    actions
+        .perform(&MayAction::AnswerQuestions {
+            request: request.clone(),
+            answers: vec![
+                MayAnswer::Selected {
+                    values: vec!["c.rs".to_owned()],
+                },
+                MayAnswer::Declined,
+            ],
+        })
+        .await
+        .expect_err("the question offers no c.rs");
+
+    // Several picks on a single-select question are refused.
+    actions
+        .perform(&MayAction::AnswerQuestions {
+            request: request.clone(),
+            answers: vec![
+                MayAnswer::Selected {
+                    values: vec!["a.rs".to_owned(), "b.rs".to_owned()],
+                },
+                MayAnswer::Declined,
+            ],
+        })
+        .await
+        .expect_err("one option, not several");
+
+    // A selected answer on a secret is refused.
+    actions
+        .perform(&MayAction::AnswerQuestions {
+            request: request.clone(),
+            answers: vec![
+                MayAnswer::Selected {
+                    values: vec!["a.rs".to_owned()],
+                },
+                MayAnswer::Selected {
+                    values: vec!["v".to_owned()],
+                },
+            ],
+        })
+        .await
+        .expect_err("a secret takes no option");
+
+    // A decline on a non-secret question is refused.
+    actions
+        .perform(&MayAction::AnswerQuestions {
+            request: request.clone(),
+            answers: vec![
+                MayAnswer::Declined,
+                MayAnswer::Custom {
+                    text: "sk-live".to_owned(),
+                },
+            ],
+        })
+        .await
+        .expect_err("a non-secret question is answered, not declined");
+
+    // An empty custom is refused.
+    actions
+        .perform(&MayAction::AnswerQuestions {
+            request: request.clone(),
+            answers: vec![
+                MayAnswer::Custom {
+                    text: "   ".to_owned(),
+                },
+                MayAnswer::Declined,
+            ],
+        })
+        .await
+        .expect_err("blank is not an answer");
+
+    assert!(mock.requests_to("POST", "/api/interactions/").is_empty());
+
+    // The real answer posts the exact native shape — sections from the
+    // wait, a supplied secret as `custom`, and the reply carries
+    // nothing of the answers.
+    let reply = actions
+        .perform(&MayAction::AnswerQuestions {
+            request: request.clone(),
+            answers: vec![
+                MayAnswer::Selected {
+                    values: vec!["a.rs".to_owned()],
+                },
+                MayAnswer::Custom {
+                    text: "sk-live".to_owned(),
+                },
+            ],
+        })
+        .await
+        .expect("a valid answer posts");
+    assert!(matches!(reply, MayReply::Answered));
+
+    let posted = mock.requests_to("POST", "/api/interactions/");
+    assert_eq!(posted.len(), 1);
+    assert_eq!(posted[0].path, "/api/interactions/ask-1");
+    let body: serde_json::Value = serde_json::from_slice(&posted[0].body).expect("answer body");
+    assert_eq!(body["kind"], "askUser");
+    assert_eq!(
+        body["answers"],
+        serde_json::json!([
+            {"section": "scope", "answer": {"kind": "selected", "values": ["a.rs"]}},
+            {"section": "", "answer": {"kind": "custom", "text": "sk-live"}}
+        ])
+    );
+
+    // A declining answer posts declines — allowed on the secret alone.
+    let reply = actions
+        .perform(&MayAction::AnswerQuestions {
+            request,
+            answers: vec![
+                MayAnswer::Selected {
+                    values: vec!["b.rs".to_owned()],
+                },
+                MayAnswer::Declined,
+            ],
+        })
+        .await
+        .expect("the secret decline posts");
+    assert!(matches!(reply, MayReply::Answered));
+
+    session.shutdown().await.expect("shutdown");
+}
+
+/// A request minted under this open is stale under a re-open — the
+/// identity is bound to the open, like a work target's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn may_questions_requests_bind_to_the_open() {
+    let dir = ScratchDir::new();
+    let (mock, started, _listener) = started(&dir).await;
+    let session = started.session;
+    let mut outputs = started.outputs;
+    await_started(&mut outputs).await;
+
+    *mock.runtime.lock().expect("runtime lock") = serde_json::json!({
+        "state": "running",
+        "executionMode": {"mode": "standard"},
+        "openQuestions": [
+            {"id": "open-1", "questions": [
+                {"section": "go", "question": "proceed?", "option": ["yes", "no"], "multiSelect": false}
+            ]}
+        ]
+    });
+    let actions = session.may_actions().expect("a May session offers actions");
+    let MayReply::Questions { requests } = actions
+        .perform(&MayAction::Questions)
+        .await
+        .expect("the questions list answers")
+    else {
+        panic!("questions answers Questions");
+    };
+    assert_eq!(requests.len(), 1);
+    // A request lists, and answering the open one works — the open's own
+    // identity resolves against the live snapshot.
+    actions
+        .perform(&MayAction::AnswerQuestions {
+            request: requests[0].request.clone(),
+            answers: vec![MayAnswer::Selected {
+                values: vec!["yes".to_owned()],
+            }],
+        })
+        .await
+        .expect("the listed request answers");
+    let posted = mock.requests_to("POST", "/api/interactions/");
+    assert_eq!(posted[0].path, "/api/interactions/open-1");
+
+    session.shutdown().await.expect("shutdown");
+}
+
+/// Two handles — the TUI's and the browser's — read one request; a
+/// withdrawal fails both their answers without a POST, and only a
+/// fresh listing's answer to the replacement posts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn may_questions_outlive_only_a_fresh_request() {
+    async fn questions(h: &MayActions) -> Vec<flyco_core::may::MayQuestionSet> {
+        let MayReply::Questions { requests } = h
+            .perform(&MayAction::Questions)
+            .await
+            .expect("the questions list answers")
+        else {
+            panic!("questions answers Questions");
+        };
+        requests
+    }
+    async fn answer(h: &MayActions, request: String, value: String) -> Result<MayReply, MayError> {
+        h.perform(&MayAction::AnswerQuestions {
+            request,
+            answers: vec![MayAnswer::Selected {
+                values: vec![value],
+            }],
+        })
+        .await
+    }
+
+    let dir = ScratchDir::new();
+    let (mock, started, _listener) = started(&dir).await;
+    let session = started.session;
+    let mut outputs = started.outputs;
+    await_started(&mut outputs).await;
+
+    // The pinned repo-trust question is the wait's content.
+    let fixture: serde_json::Value =
+        serde_json::from_str(include_str!("testdata/repo_trust.json")).expect("the fixture");
+    let question = &fixture["requests"][0]["questions"][0];
+    let option = |i: usize| {
+        question["options"][i]
+            .as_str()
+            .expect("an option")
+            .to_owned()
+    };
+    let set_wait = |id: Option<&str>| {
+        *mock.runtime.lock().expect("runtime lock") = serde_json::json!({
+            "state": "running",
+            "executionMode": {"mode": "standard"},
+            "waitingAskUser": id.map(|id| serde_json::json!({
+                "id": id,
+                "questions": [{
+                    "section": question["section"],
+                    "question": question["question"],
+                    "option": question["options"],
+                    "multiSelect": question["multi_select"],
+                }]
+            })),
+        });
+    };
+
+    // Two handles — one per viewer — read the same request identity.
+    set_wait(Some("ask-1"));
+    let tui = session.may_actions().expect("a May session offers actions");
+    let browser = session.may_actions().expect("a May session offers actions");
+    let stale_request = questions(&tui).await[0].request.clone();
+    assert_eq!(stale_request, questions(&browser).await[0].request);
+
+    // May withdraws the wait — every request minted before is dead.
+    set_wait(None);
+    for handle in [&tui, &browser] {
+        answer(handle, stale_request.clone(), option(0))
+            .await
+            .expect_err("a withdrawn request never answers");
+    }
+    assert!(
+        mock.requests_to("POST", "/api/interactions/").is_empty(),
+        "no stale answer reached the wire"
+    );
+
+    // The same question returns under a fresh interaction — both
+    // handles mint the same new identity for it.
+    set_wait(Some("ask-2"));
+    let fresh_tui = questions(&tui).await[0].request.clone();
+    let fresh_browser = questions(&browser).await[0].request.clone();
+    assert_eq!(fresh_tui, fresh_browser);
+    assert_ne!(fresh_tui, stale_request, "a new wait mints a new request");
+
+    assert!(matches!(
+        answer(&browser, fresh_browser, option(1)).await,
+        Ok(MayReply::Answered)
+    ));
+    let posted = mock.requests_to("POST", "/api/interactions/");
+    assert_eq!(posted.len(), 1);
+    assert_eq!(posted[0].path, "/api/interactions/ask-2");
+    let body: serde_json::Value = serde_json::from_slice(&posted[0].body).expect("answer body");
+    assert_eq!(
+        body["answers"],
+        serde_json::json!([{
+            "section": "repo-trust",
+            "answer": {"kind": "selected", "values": [question["options"][1]]},
+        }])
+    );
+
+    // The set resolves — the other handle's fresh request is stale too.
+    set_wait(None);
+    answer(&tui, fresh_tui, option(2))
+        .await
+        .expect_err("a resolved request never answers");
+    assert_eq!(mock.requests_to("POST", "/api/interactions/").len(), 1);
 
     session.shutdown().await.expect("shutdown");
 }
@@ -1925,6 +3905,12 @@ impl Drop for ControlFake {
 /// `GET`/`PUT /v1/sessions/{id}/transcript/...` — `batches` is the count
 /// `x-flyco-transcript-batches` reports; PUTs are recorded verbatim.
 fn control_fake(batches: u64, body: Bytes) -> ControlFake {
+    control_fake_with_handoff(batches, body, None)
+}
+
+/// The fake, plus what `GET …/handoff/transcript` answers: `Some` is
+/// the uploaded body, `None` a 404.
+fn control_fake_with_handoff(batches: u64, body: Bytes, handoff: Option<Bytes>) -> ControlFake {
     let requests = Arc::new(Mutex::new(Vec::new()));
     let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
         .expect("control fake binds");
@@ -1940,10 +3926,12 @@ fn control_fake(batches: u64, body: Bytes) -> ControlFake {
                 };
                 let requests = requests.clone();
                 let body = body.clone();
+                let handoff = handoff.clone();
                 tokio::spawn(async move {
                     let service = service_fn(move |request: Request<Incoming>| {
                         let requests = requests.clone();
                         let body = body.clone();
+                        let handoff = handoff.clone();
                         async move {
                             let (parts, incoming) = request.into_parts();
                             let collected = incoming
@@ -1954,7 +3942,9 @@ fn control_fake(batches: u64, body: Bytes) -> ControlFake {
                                 format!("{} {}", parts.method, parts.uri.path()),
                                 collected.to_vec(),
                             ));
-                            let response = if parts.method == "GET" {
+                            let handoff_path = parts.uri.path().ends_with("/handoff/transcript");
+                            let handoff = handoff.clone();
+                            let response = if parts.method == "GET" && !handoff_path {
                                 Response::builder()
                                     .header("x-flyco-transcript-batches", batches.to_string())
                                     .body(
@@ -1963,6 +3953,26 @@ fn control_fake(batches: u64, body: Bytes) -> ControlFake {
                                             .boxed_unsync(),
                                     )
                                     .expect("get response")
+                            } else if parts.method == "GET" {
+                                handoff.map_or_else(
+                                    || {
+                                        Response::builder()
+                                            .status(404)
+                                            .body(
+                                                http_body_util::Full::new(Bytes::new())
+                                                    .map_err(|never: Infallible| match never {})
+                                                    .boxed_unsync(),
+                                            )
+                                            .expect("not found")
+                                    },
+                                    |bytes| {
+                                        Response::new(
+                                            http_body_util::Full::new(bytes)
+                                                .map_err(|never: Infallible| match never {})
+                                                .boxed_unsync(),
+                                        )
+                                    },
+                                )
                             } else {
                                 Response::new(
                                     http_body_util::Full::new(Bytes::from_static(b"{}"))
@@ -1989,28 +3999,72 @@ fn control_fake(batches: u64, body: Bytes) -> ControlFake {
     }
 }
 
-/// Creates `db` with the May v0.1.1 tables the checkpoint helpers read,
-/// then runs `statements` — the seed rows — inside the same connection.
+/// May's `history.db` schema at the pinned rev (09276ebb) — the six
+/// tables the checkpoint helpers read and write.
+const MAY_SCHEMA: &str = include_str!("testdata/may_schema.sql");
+
+/// The source db's rows for the machine-change test — a snapshot,
+/// transcript rows on both sides of its `applied_seq`, visible and
+/// private messages, watermarks, cards, foreign and hidden sentinels.
+const MACHINE_CHANGE_SEED: &str = include_str!("testdata/machine_change_seed.sql");
+
+/// The fixture's seeder — `executescript` over stdin, test-only.
+const SEED_HISTORY_DB: &str = include_str!("scripts/seed_history_db.py");
+
+/// Creates `db` with the pinned May schema, then runs `statements` —
+/// the test's seed SQL — inside the same `executescript`.
 fn seed_history_db(db: &Path, statements: &str) {
-    let seed = std::process::Command::new("python3")
+    let mut seed = std::process::Command::new("python3")
         .arg("-I")
         .arg("-c")
-        .arg(format!(
-            "import sqlite3,sys\n\
-             c=sqlite3.connect(sys.argv[1])\n\
-             c.execute('CREATE TABLE session_context_snapshots (session_id TEXT PRIMARY KEY, checkpoint_blob BLOB, applied_seq INTEGER, updated_at TEXT, format_version INTEGER)')\n\
-             c.execute('CREATE TABLE session_transcript_entries (session_id TEXT, seq INTEGER, message_blob BLOB, committed_at TEXT, PRIMARY KEY (session_id, seq))')\n\
-             {statements}\n\
-             c.commit();c.close()\n"
-        ))
+        .arg(SEED_HISTORY_DB)
         .arg(db)
-        .output()
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
         .expect("python3 seeds");
+    {
+        use std::io::Write as _;
+        let mut stdin = seed.stdin.take().expect("stdin piped");
+        stdin
+            .write_all(MAY_SCHEMA.as_bytes())
+            .expect("schema feeds");
+        stdin.write_all(b"\n").expect("newline");
+        stdin.write_all(statements.as_bytes()).expect("seed feeds");
+    }
+    let output = seed.wait_with_output().expect("the seeder reports");
     assert!(
-        seed.status.success(),
-        "{}",
-        String::from_utf8_lossy(&seed.stderr)
+        output.status.success(),
+        "the seeder failed: {:?}",
+        String::from_utf8_lossy(&output.stdout)
     );
+}
+
+/// A `history.db` carrying `session`'s row and one message so
+/// `MAX(messages.id)` sits at `head` — the state the History view's
+/// revision and the latest-page check read.
+fn seed_session_db(db: &Path, session: &str, head: i64) {
+    seed_history_db(
+        db,
+        &format!(
+            "INSERT INTO sessions (id, preview, message_count, pinned, archived, created_at, updated_at)\
+             VALUES ('{session}', NULL, 0, 0, 0, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');\n\
+             INSERT INTO messages (id, session_id, role, content, timestamp)\
+             VALUES ({head}, '{session}', 'user', 'x', '2026-01-01T00:00:00Z');"
+        ),
+    );
+}
+
+/// A blob literal for a seed statement — `X'hex'`, SQLite's own form.
+fn sql_blob(text: &str) -> String {
+    format!(
+        "X'{}'",
+        text.as_bytes()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<Vec<_>>()
+            .concat()
+    )
 }
 
 /// The `/transcript/.../batches/...` PUT paths the control fake saw, once
@@ -2048,7 +4102,12 @@ async fn may_checkpoint_upload_continues_the_stream_count() {
     let db = may_dir.join("history.db");
     seed_history_db(
         &db,
-        "c.execute('INSERT INTO session_context_snapshots VALUES (?,?,?,?,?)',('mock-session-1', b'BLOB', -1, 't0', 3))",
+        &format!(
+            "INSERT INTO sessions (id, preview, message_count, pinned, archived, created_at, updated_at)\
+             VALUES ('mock-session-1', NULL, 0, 0, 0, 't0', 't0');\n\
+             INSERT INTO session_context_snapshots VALUES ('mock-session-1', {blob}, -1, 't0', 3);",
+            blob = sql_blob("BLOB"),
+        ),
     );
 
     // The stream already carries 3 batches from the previous host.
@@ -3733,7 +5792,14 @@ async fn may_restored_dump_rewrites_the_task_list() {
     let db = may_dir.join("history.db");
     seed_history_db(
         &db,
-        "c.execute('INSERT INTO session_context_snapshots VALUES (?,?,?,?,?)',('old-session', b'CHECKPOINT-BYTES', 7, '2026-01-01T00:00:00Z', 3))",
+        &format!(
+            "INSERT INTO sessions (id, preview, message_count, pinned, archived, created_at, updated_at)\
+             VALUES ('old-session', NULL, 0, 0, 0, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');\n\
+             INSERT INTO session_context_snapshots VALUES ('old-session', {blob}, 7, '2026-01-01T00:00:00Z', 3);\n\
+             INSERT INTO sessions (id, preview, message_count, pinned, archived, created_at, updated_at)\
+             VALUES ('mock-session-1', NULL, 0, 0, 0, '2026-01-02T00:00:00Z', '2026-01-02T00:00:00Z');",
+            blob = sql_blob("CHECKPOINT-BYTES"),
+        ),
     );
     let mut dump = checkpoint::read(&home, "old-session", None)
         .await
@@ -3778,4 +5844,2187 @@ async fn may_restored_dump_rewrites_the_task_list() {
     let _ = started;
     let _ = listener;
     let _ = control;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn may_queue_lists_only_user_visible_entries() {
+    let dir = ScratchDir::new();
+    let (mock, started, _listener) = started(&dir).await;
+    let session = started.session;
+    let mut outputs = started.outputs;
+
+    wait_for(&mut outputs, |output| match output {
+        SessionOutput::Started { .. } => Some(()),
+        _ => None,
+    })
+    .await;
+
+    // Two visible entries — one an uploaded steer with an attachment —
+    // beside the rows the surface must hide: a hidden-context reminder,
+    // a blank body, a committed row and an id-less one.
+    *mock.queues.lock().expect("queues lock") = vec![
+        serde_json::json!({
+            "id": 7, "state": "pending", "content": "now 中文 日本語 한국어",
+            "attachments": [{"id": "a-1", "name": "plan.md"}],
+            "createdAt": "2026-03-08T12:00:00Z", "deliveryMode": "steer",
+        }),
+        serde_json::json!({
+            "id": 8, "state": "pending", "content": "later",
+            "attachments": [], "createdAt": "2026-03-08T12:01:00Z",
+            "deliveryMode": "queue",
+        }),
+        serde_json::json!({
+            "id": 9, "state": "pending", "content": "reminder",
+            "attachments": [], "hiddenContextXml": {"tag": "reminder"},
+            "createdAt": "2026-03-08T12:02:00Z", "deliveryMode": "queue",
+        }),
+        serde_json::json!({
+            "id": 10, "state": "pending", "content": "   ",
+            "attachments": [], "createdAt": "2026-03-08T12:03:00Z",
+            "deliveryMode": "queue",
+        }),
+        serde_json::json!({
+            "id": 11, "state": "committed", "content": "ran",
+            "attachments": [], "createdAt": "2026-03-08T12:04:00Z",
+            "deliveryMode": "queue",
+        }),
+        serde_json::json!({
+            "id": null, "state": "pending", "content": "unstored",
+            "attachments": [], "createdAt": "2026-03-08T12:05:00Z",
+            "deliveryMode": "queue",
+        }),
+    ];
+
+    let actions = session.may_actions().expect("a May session offers actions");
+    let reply = actions
+        .perform(&MayAction::Queue)
+        .await
+        .expect("queue answers");
+    let MayReply::Queue { entries } = &reply else {
+        panic!("queue answered: {reply:?}");
+    };
+    assert_eq!(entries.len(), 2, "visible only: {entries:?}");
+    assert_eq!(entries[0].content, "now 中文 日本語 한국어");
+    assert_eq!(entries[0].mode, flyco_core::may::MayDelivery::Steer);
+    assert_eq!(entries[0].attachments, vec!["plan.md".to_owned()]);
+    assert_eq!(entries[1].target.len(), 64, "an opaque target");
+    assert_ne!(entries[0].target, entries[1].target);
+    session.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn may_turn_send_uploads_raw_and_posts_the_turn() {
+    let dir = ScratchDir::new();
+    let (mock, started, _listener) = started(&dir).await;
+    let session = started.session;
+    let mut outputs = started.outputs;
+
+    wait_for(&mut outputs, |output| match output {
+        SessionOutput::Started { .. } => Some(()),
+        _ => None,
+    })
+    .await;
+
+    let actions = session.may_actions().expect("a May session offers actions");
+    let bytes = base64::Engine::encode(
+        &base64::engine::general_purpose::STANDARD,
+        "raw file bytes 中文 日本語 한국어".as_bytes(),
+    );
+    let reply = actions
+        .perform(&MayAction::SendTurn {
+            mode: flyco_core::may::MayDelivery::Queue,
+            content: "with a file".to_owned(),
+            attachments: vec![flyco_core::may::MayAttachmentInput::Upload {
+                name: "notes.txt".to_owned(),
+                media_type: "text/plain".to_owned(),
+                bytes,
+            }],
+        })
+        .await
+        .expect("the send answers");
+
+    // The upload ran raw — its declared MIME, the file's bytes, never
+    // JSON — then the turn carried the minted record back.
+    let uploads = mock.requests_to("POST", "/api/sessions/mock-session-1/attachments");
+    assert_eq!(uploads.len(), 1, "one upload: {uploads:?}");
+    assert_eq!(
+        uploads[0].content_type.as_deref(),
+        Some("text/plain"),
+        "the upload rode its declared MIME"
+    );
+    assert_eq!(
+        uploads[0].body,
+        "raw file bytes 中文 日本語 한국어".as_bytes().to_vec(),
+        "the upload's body was the raw bytes"
+    );
+    let turns = mock.requests_to("POST", "/api/sessions/mock-session-1/turns");
+    assert_eq!(turns.len(), 1, "one turn: {turns:?}");
+    let turn: serde_json::Value = serde_json::from_slice(&turns[0].body).expect("turn body");
+    assert_eq!(turn["mode"], "queue");
+    assert_eq!(turn["content"], "with a file");
+    assert_eq!(turn["attachments"][0]["name"], "notes.txt");
+    // The reply is the queue — the new entry's own row.
+    let MayReply::Queue { entries } = &reply else {
+        panic!("send answered: {reply:?}");
+    };
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].content, "with a file");
+    session.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn may_turn_mentions_a_workspace_file_as_inline_text() {
+    let dir = ScratchDir::new();
+    let (mock, started, _listener) = started(&dir).await;
+    let session = started.session;
+    let mut outputs = started.outputs;
+
+    wait_for(&mut outputs, |output| match output {
+        SessionOutput::Started { .. } => Some(()),
+        _ => None,
+    })
+    .await;
+
+    // A file in the session's workspace — the mention reads it through
+    // `Workspace::inspect`, never the client.
+    let file = dir.path().join("work").join("notes.txt");
+    tokio::fs::create_dir_all(dir.path().join("work"))
+        .await
+        .expect("the workspace makes");
+    tokio::fs::write(&file, "the file's text 中文 日本語 한국어")
+        .await
+        .expect("the workspace file writes");
+    let workspace = crate::workdir::Workspace::new(dir.path().join("work"), None);
+
+    let actions = session.may_actions().expect("a May session offers actions");
+    let reply = actions
+        .perform_with_workspace(
+            &MayAction::SendTurn {
+                mode: flyco_core::may::MayDelivery::Steer,
+                content: "see this".to_owned(),
+                attachments: vec![flyco_core::may::MayAttachmentInput::Mention {
+                    path: "notes.txt".to_owned(),
+                }],
+            },
+            workspace,
+        )
+        .await
+        .expect("the send answers");
+
+    // The turn carried the file's text inline — no path, no URL.
+    let turns = mock.requests_to("POST", "/api/sessions/mock-session-1/turns");
+    assert_eq!(turns.len(), 1, "one turn: {turns:?}");
+    let turn: serde_json::Value = serde_json::from_slice(&turns[0].body).expect("turn body");
+    assert_eq!(turn["mode"], "steer");
+    assert_eq!(
+        turn["attachments"][0]["textContent"],
+        "the file's text 中文 日本語 한국어"
+    );
+    assert!(
+        !mock
+            .upload_content_types
+            .lock()
+            .expect("upload types lock")
+            .iter()
+            .any(|mime| !mime.is_empty()),
+        "a mention uploads nothing"
+    );
+    let MayReply::Queue { entries } = &reply else {
+        panic!("send answered: {reply:?}");
+    };
+    assert_eq!(entries.len(), 1);
+    session.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn may_queued_removes_one_unique_pending_and_refuses_the_rest() {
+    let dir = ScratchDir::new();
+    let (mock, started, _listener) = started(&dir).await;
+    let session = started.session;
+    let mut outputs = started.outputs;
+
+    wait_for(&mut outputs, |output| match output {
+        SessionOutput::Started { .. } => Some(()),
+        _ => None,
+    })
+    .await;
+
+    // Two identical contents under different native ids — removal keys
+    // on the opaque target, never the text.
+    *mock.queues.lock().expect("queues lock") = vec![
+        serde_json::json!({
+            "id": 20, "state": "pending", "content": "same",
+            "attachments": [], "createdAt": "2026-03-08T12:00:00Z",
+            "deliveryMode": "queue",
+        }),
+        serde_json::json!({
+            "id": 21, "state": "pending", "content": "same",
+            "attachments": [], "createdAt": "2026-03-08T12:00:30Z",
+            "deliveryMode": "queue",
+        }),
+    ];
+
+    let actions = session.may_actions().expect("a May session offers actions");
+    let MayReply::Queue { entries } = actions
+        .perform(&MayAction::Queue)
+        .await
+        .expect("queue answers")
+    else {
+        panic!("queue answered");
+    };
+    let target = entries[1].target.clone();
+
+    let reply = actions
+        .perform(&MayAction::RemoveQueued {
+            target: target.clone(),
+        })
+        .await
+        .expect("the removal answers");
+    let MayReply::Queue { entries } = &reply else {
+        panic!("remove answered: {reply:?}");
+    };
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].content, "same");
+    assert_eq!(
+        mock.queues.lock().expect("queues lock").len(),
+        1,
+        "the mock's list lost id 21"
+    );
+
+    // A stale target is refused — the entry is gone.
+    let err = actions
+        .perform(&MayAction::RemoveQueued { target })
+        .await
+        .expect_err("a removed target refuses");
+    assert!(matches!(err, MayError::Protocol(_)), "{err:?}");
+    session.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn may_history_pages_and_redacts_interactions() {
+    let dir = ScratchDir::new();
+    let (mock, started, _listener) = started(&dir).await;
+    let session = started.session;
+    let mut outputs = started.outputs;
+    seed_session_db(&dir.path().join(".may").join("history.db"), SESSION, 14);
+
+    wait_for(&mut outputs, |output| match output {
+        SessionOutput::Started { .. } => Some(()),
+        _ => None,
+    })
+    .await;
+
+    *mock.transcript.lock().expect("transcript lock") = vec![
+        serde_json::json!({"kind": "user", "id": "1", "text": "first", "attachments": [{"id":"a","name":"f.txt"}]}),
+        serde_json::json!({"kind": "assistant", "id": "2", "text": "reply", "thinking": "reasoning 中文 日本語 한국어"}),
+        serde_json::json!({"kind": "hiddenContext", "id": "3", "hiddenContextXml": {"tag": "x"}}),
+        serde_json::json!({"kind": "interactionRequest", "id": "4", "request": {"kind": "askUser"}}),
+        serde_json::json!({"kind": "interactionResponse", "id": "5", "response": {"kind": "answer"}}),
+        serde_json::json!({"kind": "toolCall", "id": "6", "name": "ask_user", "arguments": "{}", "status": "done", "result": {"secret": "never"}}),
+        serde_json::json!({"kind": "toolCall", "id": "7", "name": "terminal", "arguments": "ls", "status": "done", "result": "ok"}),
+        serde_json::json!({"kind": "recap", "id": "8", "content": "the story so far"}),
+        serde_json::json!({"kind": "turnEnd", "id": "9", "result": "done"}),
+        serde_json::json!({"kind": "system", "id": "10", "text": "sys"}),
+        serde_json::json!({"kind": "user", "id": "11", "text": "last", "attachments": []}),
+        serde_json::json!({"kind": "assistant", "id": "12", "text": "the end"}),
+        serde_json::json!({"kind": "toolCall", "id": "13", "name": "terminal", "arguments": "may ask_user --answer", "status": "done", "result": {"answer": "x"}}),
+        serde_json::json!({"kind": "toolCall", "id": "14", "name": "terminal", "arguments": "ls", "status": "done", "result": "ok", "card": {"kind": "askUser"}}),
+    ];
+
+    let actions = session.may_actions().expect("a May session offers actions");
+    let reply = actions
+        .perform(&MayAction::History { before: None })
+        .await
+        .expect("history answers");
+    let MayReply::History {
+        entries,
+        before,
+        archived,
+        revision,
+        ..
+    } = &reply
+    else {
+        panic!("history answered: {reply:?}");
+    };
+    assert!(!archived, "a live session is not archived");
+    assert!(!revision.is_empty(), "the view's revision travels");
+    // ids 1,2,7,8,11,12 survive — hidden, interactions, the ask_user
+    // tool, turnEnd and system never surface.
+    let ids: Vec<&str> = entries
+        .iter()
+        .map(flyco_core::may::MayHistoryEntry::id)
+        .collect();
+    assert_eq!(ids, ["1", "2", "7", "8", "11", "12"], "filtered: {ids:?}");
+    let kinds: Vec<&'static str> = entries
+        .iter()
+        .map(|e| match e {
+            flyco_core::may::MayHistoryEntry::User { .. } => "user",
+            flyco_core::may::MayHistoryEntry::Assistant { .. } => "assistant",
+            flyco_core::may::MayHistoryEntry::Tool { .. } => "tool",
+            flyco_core::may::MayHistoryEntry::Recap { .. } => "recap",
+        })
+        .collect();
+    assert_eq!(
+        kinds,
+        ["user", "assistant", "tool", "recap", "user", "assistant"]
+    );
+    assert_eq!(*before, None, "one page holds them all");
+
+    // The older page — `before` a nondecimal is refused, the boundary
+    // rows sit strictly under it.
+    let err = actions
+        .perform(&MayAction::History {
+            before: Some("abc".to_owned()),
+        })
+        .await
+        .expect_err("a nonnumeric before refuses");
+    assert!(matches!(err, MayError::Protocol(_)), "{err:?}");
+    let err = actions
+        .perform(&MayAction::History {
+            before: Some("0".to_owned()),
+        })
+        .await
+        .expect_err("a zero before refuses");
+    assert!(matches!(err, MayError::Protocol(_)), "{err:?}");
+
+    let reply = actions
+        .perform(&MayAction::History {
+            before: Some("2".to_owned()),
+        })
+        .await
+        .expect("the older page answers");
+    let MayReply::History { entries, .. } = &reply else {
+        panic!("the older page answered: {reply:?}");
+    };
+    let ids: Vec<&str> = entries
+        .iter()
+        .map(flyco_core::may::MayHistoryEntry::id)
+        .collect();
+    assert_eq!(ids, ["1"], "strictly under the boundary: {ids:?}");
+    session.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn may_history_an_all_hidden_page_still_advances() {
+    let dir = ScratchDir::new();
+    let (mock, started, _listener) = started(&dir).await;
+    let session = started.session;
+    let mut outputs = started.outputs;
+    seed_session_db(&dir.path().join(".may").join("history.db"), SESSION, 32);
+
+    wait_for(&mut outputs, |output| match output {
+        SessionOutput::Started { .. } => Some(()),
+        _ => None,
+    })
+    .await;
+
+    // >30 rows: the newest page is ids 3..=32 — 29 withheld rows plus
+    // one visible user — and the cursor must name the page's first raw
+    // row, never "".
+    let mut rows: Vec<serde_json::Value> = vec![
+        serde_json::json!({"kind": "user", "id": "1", "text": "oldest", "attachments": []}),
+        serde_json::json!({"kind": "user", "id": "2", "text": "second", "attachments": []}),
+    ];
+    for id in 3..=31u32 {
+        rows.push(serde_json::json!({
+            "kind": "hiddenContext", "id": id.to_string(),
+            "hiddenContextXml": {"tag": "r"},
+        }));
+    }
+    rows.push(serde_json::json!({"kind": "user", "id": "32", "text": "newest", "attachments": []}));
+    *mock.transcript.lock().expect("transcript lock") = rows;
+
+    let actions = session.may_actions().expect("a May session offers actions");
+    let MayReply::History {
+        entries,
+        before,
+        revision,
+        ..
+    } = actions
+        .perform(&MayAction::History { before: None })
+        .await
+        .expect("page one answers")
+    else {
+        panic!("page one answered");
+    };
+    let ids: Vec<&str> = entries
+        .iter()
+        .map(flyco_core::may::MayHistoryEntry::id)
+        .collect();
+    assert_eq!(ids, ["32"], "the withheld rows stay: {ids:?}");
+    assert_eq!(
+        before.as_deref(),
+        Some("3"),
+        "the cursor is the page's first raw row"
+    );
+
+    // The older page reads strictly under it — still this state's own
+    // revision: a client verifying it stays quiet.
+    let MayReply::History {
+        entries,
+        before,
+        revision: revision_two,
+        ..
+    } = actions
+        .perform(&MayAction::History {
+            before: Some("3".to_owned()),
+        })
+        .await
+        .expect("page two answers")
+    else {
+        panic!("page two answered");
+    };
+    assert_eq!(revision_two, *revision, "one state, one revision");
+    let ids: Vec<&str> = entries
+        .iter()
+        .map(flyco_core::may::MayHistoryEntry::id)
+        .collect();
+    assert_eq!(ids, ["1", "2"], "the older page: {ids:?}");
+    assert_eq!(before, None, "no older page remains");
+    session.shutdown().await.expect("shutdown");
+}
+
+/// The archive flag travels May's own `PATCH` — gated on the History
+/// view's revision, verified by reading the session row back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn may_archive_and_reopen_through_the_native_patch() {
+    let dir = ScratchDir::new();
+    let (mock, started, _listener) = started(&dir).await;
+    let session = started.session;
+    let db = dir.path().join(".may").join("history.db");
+    // A pinned, foldered session — the native write unpins and
+    // unfolders it, like May's own route does.
+    seed_history_db(
+        &db,
+        "INSERT INTO sessions (id, preview, message_count, pinned, archived, created_at, updated_at)\
+         VALUES ('mock-session-1', NULL, 0, 1, 0, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');\n\
+         INSERT INTO messages (id, session_id, role, content, timestamp)\
+         VALUES (1, 'mock-session-1', 'user', 'hi', '2026-01-01T00:00:00Z');",
+    );
+    *mock.archive_db.lock().expect("archive db lock") = Some(db.clone());
+
+    let actions = session.may_actions().expect("a May session offers actions");
+    let MayReply::History {
+        archived, revision, ..
+    } = actions
+        .perform(&MayAction::History { before: None })
+        .await
+        .expect("history answers")
+    else {
+        panic!("history answered");
+    };
+    assert!(!archived, "a live session is not archived");
+
+    let reply = actions
+        .perform(&MayAction::SetArchived {
+            archived: true,
+            revision,
+        })
+        .await
+        .expect("the archive answers");
+    let MayReply::History {
+        archived, revision, ..
+    } = &reply
+    else {
+        panic!("the archive answered a History view: {reply:?}");
+    };
+    assert_eq!(archived, &true);
+
+    // The PATCH named the flag and nothing else — one field on the
+    // session's own route.
+    let patches = mock.requests_to("PATCH", "/api/sessions/mock-session-1");
+    assert_eq!(patches.len(), 1, "{patches:?}");
+    let patch: serde_json::Value = serde_json::from_slice(&patches[0].body).expect("patch body");
+    assert_eq!(patch, serde_json::json!({"archived": true}));
+    // The native side effects are visible in the row itself: archived,
+    // unpinned, unfoldered.
+    let row = history_rows(
+        &db,
+        "SELECT archived, pinned, folder_id FROM sessions WHERE id='mock-session-1'",
+    );
+    assert_eq!(row, [serde_json::json!([1, 0, null])], "{row:?}");
+
+    // Reopening rides the same route under the newer revision.
+    let reply = actions
+        .perform(&MayAction::SetArchived {
+            archived: false,
+            revision: revision.clone(),
+        })
+        .await
+        .expect("the reopen answers");
+    let MayReply::History { archived, .. } = &reply else {
+        panic!("the reopen answered a History view: {reply:?}");
+    };
+    assert_eq!(archived, &false);
+    let patches = mock.requests_to("PATCH", "/api/sessions/mock-session-1");
+    assert_eq!(patches.len(), 2);
+
+    // Already-asked state is a no-op — no third PATCH.
+    let reply = actions
+        .perform(&MayAction::SetArchived {
+            archived: false,
+            revision: reply_revision(&reply),
+        })
+        .await
+        .expect("the no-op answers");
+    assert!(matches!(reply, MayReply::History { .. }));
+    assert_eq!(
+        mock.requests_to("PATCH", "/api/sessions/mock-session-1")
+            .len(),
+        2,
+        "a matching state never PATCHes"
+    );
+
+    session.shutdown().await.expect("shutdown");
+}
+
+fn reply_revision(reply: &MayReply) -> String {
+    let MayReply::History { revision, .. } = reply else {
+        panic!("a History reply");
+    };
+    revision.clone()
+}
+
+/// A revision that is not this view's refuses before the wire — the
+/// PATCH never leaves.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn may_archive_a_stale_revision_never_patches() {
+    let dir = ScratchDir::new();
+    let (mock, started, _listener) = started(&dir).await;
+    let session = started.session;
+    seed_session_db(&dir.path().join(".may").join("history.db"), SESSION, 1);
+    *mock.archive_db.lock().expect("archive db lock") =
+        Some(dir.path().join(".may").join("history.db"));
+
+    let actions = session.may_actions().expect("a May session offers actions");
+    let reply = actions
+        .perform(&MayAction::SetArchived {
+            archived: true,
+            revision: "minted-by-a-former-open".to_owned(),
+        })
+        .await
+        .expect("the refusal answers");
+    assert!(
+        matches!(reply, MayReply::Refused { .. }),
+        "a stale revision refuses: {reply:?}"
+    );
+    assert!(
+        mock.requests_to("PATCH", "/api/sessions/mock-session-1")
+            .is_empty(),
+        "no PATCH left"
+    );
+
+    session.shutdown().await.expect("shutdown");
+}
+
+/// A dump that carries `archived` settles the flag on the restored
+/// session — through the native PATCH, verified against the session's
+/// own row.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn may_archived_checkpoint_restores_through_native_patch() {
+    let dir = ScratchDir::new();
+    let home = dir.path().to_owned();
+    let db = home.join(".may").join("history.db");
+    std::fs::create_dir_all(db.parent().expect("may dir")).expect("may dir");
+
+    // The previous host's session — archived there — plus the
+    // destination row the fresh session will own.
+    seed_history_db(
+        &db,
+        &format!(
+            "INSERT INTO sessions (id, preview, message_count, pinned, archived, created_at, updated_at)\
+             VALUES ('old-session', NULL, 0, 0, 1, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');\n\
+             INSERT INTO session_context_snapshots VALUES ('old-session', {blob}, 7, '2026-01-01T00:00:00Z', 3);\n\
+             INSERT INTO sessions (id, preview, message_count, pinned, archived, created_at, updated_at)\
+             VALUES ('mock-session-1', NULL, 0, 0, 0, '2026-01-02T00:00:00Z', '2026-01-02T00:00:00Z');",
+            blob = sql_blob("CHECKPOINT-BYTES"),
+        ),
+    );
+    let dump = checkpoint::read(&home, "old-session", None)
+        .await
+        .expect("read succeeds")
+        .expect("a checkpoint exists");
+    assert!(checkpoint::dump_archived(&dump.jsonl).expect("the flag parses"));
+    let body = checkpoint::chunk_lines(&dump.jsonl).concat();
+    let control = control_fake(1, Bytes::from(body));
+    let api = HttpControlApi::new(
+        control.url.clone(),
+        flyco_core::id::SessionId::generate(),
+        "test-token".to_owned(),
+    );
+
+    let socket = test_socket(&home);
+    let mock = MockMay::new();
+    *mock.archive_db.lock().expect("archive db lock") = Some(db.clone());
+    let listener = mock.listen(&socket);
+    let program = stub_program(&home);
+    let mut config = may_config(&home, &program);
+    config.socket = Some(socket);
+    let mount = Mount::new(
+        FlycoServer::of_socket(&dir.path().join("broker.sock")).expect("mount"),
+        Vec::new(),
+        false,
+    );
+    let harness = MayHarness::new(config, mount, None, Some(api));
+    let request = StartRequest {
+        workdir: dir.path().join("work"),
+        resume_session_id: Some("session-from-another-machine".to_owned()),
+        additional_directories: Vec::new(),
+    };
+    let started = harness.start(request).await.expect("the session restores");
+
+    // The flag rode the native PATCH — the fixture's row shows it, and
+    // the read-back verified it.
+    let patches = mock.requests_to("PATCH", "/api/sessions/mock-session-1");
+    assert!(
+        patches.iter().any(|patch| {
+            serde_json::from_slice::<serde_json::Value>(&patch.body)
+                .is_ok_and(|body| body["archived"] == true)
+        }),
+        "an archived PATCH: {patches:?}"
+    );
+    assert_eq!(
+        history_rows(
+            &db,
+            "SELECT archived FROM sessions WHERE id='mock-session-1'",
+        ),
+        [serde_json::json!([1])]
+    );
+    let _ = started;
+    let _ = listener;
+    let _ = control;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn may_queue_an_unknown_state_is_not_pending() {
+    let dir = ScratchDir::new();
+    let (mock, started, _listener) = started(&dir).await;
+    let session = started.session;
+    let mut outputs = started.outputs;
+
+    wait_for(&mut outputs, |output| match output {
+        SessionOutput::Started { .. } => Some(()),
+        _ => None,
+    })
+    .await;
+
+    // A state the wire can't name — "held" — never surfaces as pending.
+    *mock.queues.lock().expect("queues lock") = vec![
+        serde_json::json!({
+            "id": 30, "state": "held", "content": "some future state",
+            "attachments": [], "createdAt": "2026-03-08T12:00:00Z",
+            "deliveryMode": "queue",
+        }),
+        serde_json::json!({
+            "id": 31, "state": "pending", "content": "real",
+            "attachments": [], "createdAt": "2026-03-08T12:01:00Z",
+            "deliveryMode": "queue",
+        }),
+    ];
+
+    let actions = session.may_actions().expect("a May session offers actions");
+    let MayReply::Queue { entries } = actions
+        .perform(&MayAction::Queue)
+        .await
+        .expect("queue answers")
+    else {
+        panic!("queue answered");
+    };
+    assert_eq!(entries.len(), 1, "held stays out: {entries:?}");
+    assert_eq!(entries[0].content, "real");
+    session.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn may_turn_a_bad_mention_uploads_nothing() {
+    let dir = ScratchDir::new();
+    let (mock, started, _listener) = started(&dir).await;
+    let session = started.session;
+    let mut outputs = started.outputs;
+
+    wait_for(&mut outputs, |output| match output {
+        SessionOutput::Started { .. } => Some(()),
+        _ => None,
+    })
+    .await;
+
+    tokio::fs::create_dir_all(dir.path().join("work"))
+        .await
+        .expect("the workspace makes");
+    let workspace = crate::workdir::Workspace::new(dir.path().join("work"), None);
+
+    // A mention the workspace refuses must leave the mock's upload and
+    // turn logs empty — no partial send.
+    let actions = session.may_actions().expect("a May session offers actions");
+    let error = actions
+        .perform_with_workspace(
+            &MayAction::SendTurn {
+                mode: flyco_core::may::MayDelivery::Queue,
+                content: "here".to_owned(),
+                attachments: vec![
+                    flyco_core::may::MayAttachmentInput::Mention {
+                        path: "missing.txt".to_owned(),
+                    },
+                    flyco_core::may::MayAttachmentInput::Upload {
+                        name: "pic.png".to_owned(),
+                        media_type: "image/png".to_owned(),
+                        bytes: "aGk=".to_owned(),
+                    },
+                ],
+            },
+            workspace,
+        )
+        .await
+        .expect_err("the refused mention fails the send");
+    assert!(matches!(error, MayError::Protocol(_)), "{error:?}");
+    assert!(
+        mock.requests_to("POST", "/api/sessions/mock-session-1/attachments")
+            .is_empty(),
+        "a refused mention uploads nothing"
+    );
+    assert!(
+        mock.requests_to("POST", "/api/sessions/mock-session-1/turns")
+            .is_empty(),
+        "a refused mention sends no turn"
+    );
+    session.shutdown().await.expect("shutdown");
+}
+
+/// `MayAction::Rewind` — a confirmed rewind against a real user row:
+/// the native POST carries `{"entryId"}`, the fixture's transaction
+/// removes the rows at/after it plus the queue and lands the one-shot
+/// reminder; the indexed reset on the same stream clears the driver's
+/// turn state and emits one `MayRewound` naming the retained prompts.
+#[expect(
+    clippy::too_many_lines,
+    reason = "the seeded db, the marker assert and the resend walk one scenario"
+)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn may_rewind_removes_the_prompt_and_emits_the_marker() {
+    let dir = ScratchDir::new();
+    let (mock, started, _listener) = started(&dir).await;
+    let session = started.session;
+    let mut outputs = started.outputs;
+    let db = dir.path().join(".may").join("history.db");
+    let attachments = serde_json::json!([
+        {"id": "att-1", "name": "notes.txt", "type": "file", "url": "/api/sessions/mock-session-1/files/notes.txt"},
+        {"id": "att-2", "name": "clue.md", "type": "text", "url": "", "textContent": "recovered line"}
+    ]);
+    // The second prompt carries the FIRST one's text — the cut picks
+    // it by id, never by words — and a hidden-context row immediately
+    // above it belongs to the same cut: May's own answer may precede
+    // the asked row.
+    seed_history_db(
+        &db,
+        &format!(
+            "INSERT INTO sessions (id, preview, message_count, pinned, archived, created_at, updated_at)\
+             VALUES ('mock-session-1', NULL, 0, 0, 0, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');\n\
+             INSERT INTO messages (id, session_id, role, content, timestamp) VALUES\
+             (1, 'mock-session-1', 'user', 'first', '2026-01-01T00:00:00Z'),\
+             (2, 'mock-session-1', 'assistant', 'one reply', '2026-01-01T00:00:01Z'),\
+             (3, 'mock-session-1', 'hidden_context', '<ctx/>', '2026-01-01T00:00:02Z'),\
+             (5, 'mock-session-1', 'assistant', 'two reply', '2026-01-01T00:00:03Z'),\
+             (6, 'mock-session-1', 'user', 'third', '2026-01-01T00:00:04Z');\n\
+             INSERT INTO messages (id, session_id, role, content, timestamp, attachments) VALUES\
+             (4, 'mock-session-1', 'user', 'first', '2026-01-01T00:00:02Z', '{}');\n\
+             INSERT INTO session_pending_message_entries (id, session_id, delivery_mode, content, created_at, state) VALUES\
+             (1, 'mock-session-1', 'queue', 'queued prompt', '2026-01-01T00:00:05Z', 'pending');",
+            serde_json::to_string(&attachments).expect("attachments serialize")
+        ),
+    );
+    *mock.archive_db.lock().expect("archive db lock") = Some(db.clone());
+    *mock.transcript.lock().expect("transcript lock") = vec![
+        serde_json::json!({"kind": "user", "id": "1", "text": "first", "attachments": []}),
+        serde_json::json!({"kind": "assistant", "id": "2", "text": "one reply"}),
+        serde_json::json!({"kind": "user", "id": "4", "text": "first", "attachments": [{"id":"att-1","name":"notes.txt"},{"id":"att-2","name":"clue.md"}]}),
+        serde_json::json!({"kind": "assistant", "id": "5", "text": "two reply"}),
+        serde_json::json!({"kind": "user", "id": "6", "text": "third", "attachments": []}),
+    ];
+
+    wait_for(&mut outputs, |output| match output {
+        SessionOutput::Started { .. } => Some(()),
+        _ => None,
+    })
+    .await;
+
+    let actions = session.may_actions().expect("a May session offers actions");
+    let MayReply::History { revision, .. } = actions
+        .perform(&MayAction::History { before: None })
+        .await
+        .expect("history answers")
+    else {
+        panic!("history answered");
+    };
+
+    let reply = actions
+        .perform(&MayAction::Rewind {
+            entry_id: "4".to_owned(),
+            revision,
+        })
+        .await
+        .expect("the rewind answers");
+    let MayReply::Rewound {
+        entry_id,
+        attachments: handles,
+    } = &reply
+    else {
+        panic!("the rewind answered: {reply:?}");
+    };
+    assert_eq!(entry_id, "4");
+    // Two handles — name and the opaque target, never raw ids or URLs.
+    assert_eq!(handles.len(), 2, "{handles:?}");
+    assert_eq!(
+        handles.iter().map(|h| h.name.as_str()).collect::<Vec<_>>(),
+        ["notes.txt", "clue.md"]
+    );
+    assert!(
+        handles
+            .iter()
+            .all(|h| !h.target.is_empty() && h.target != "att-1"),
+        "opaque handles: {handles:?}"
+    );
+
+    // The exact request — the session's own route, the entryId body.
+    let posts = mock.requests_to("POST", "/api/sessions/mock-session-1/actions/rewind");
+    assert_eq!(posts.len(), 1, "{posts:?}");
+    let body: serde_json::Value = serde_json::from_slice(&posts[0].body).expect("rewind body");
+    assert_eq!(body, serde_json::json!({"entryId": "4"}));
+
+    // May's transaction — the fixture's copy — removed the prompt,
+    // every row after it and the queue, and landed the reminder.
+    let remaining = history_rows(
+        &db,
+        "SELECT id FROM messages WHERE session_id = 'mock-session-1' ORDER BY id",
+    );
+    assert_eq!(
+        remaining,
+        vec![serde_json::json!([1]), serde_json::json!([2])]
+    );
+    assert_eq!(
+        history_rows(
+            &db,
+            "SELECT id FROM session_pending_message_entries WHERE session_id = 'mock-session-1'"
+        ),
+        Vec::<serde_json::Value>::new(),
+        "no queued rows survive the reset"
+    );
+    assert_eq!(
+        history_rows(
+            &db,
+            "SELECT created_at FROM session_rewind_alerts WHERE session_id = 'mock-session-1'"
+        ),
+        vec![serde_json::json!(["2026-03-08T12:00:00Z"])]
+    );
+
+    // One `MayRewound` with the retained count — the marker carries no
+    // rows, ids or drafts.
+    let marker = wait_for(&mut outputs, |output| match output {
+        SessionOutput::Event {
+            event: HarnessEvent::MayRewound { retained_prompts },
+            ..
+        } => Some(*retained_prompts),
+        _ => None,
+    })
+    .await;
+    assert_eq!(marker, 1, "one user prompt survives the cut");
+
+    // The recovered handles resend through `send_turn` — the wire
+    // carries the record's own fields, never the opaque target.
+    let MayReply::Queue { .. } = actions
+        .perform(&MayAction::SendTurn {
+            mode: MayDelivery::Start,
+            content: "rewound and resent".to_owned(),
+            attachments: vec![
+                MayAttachmentInput::Restored {
+                    target: handles[0].target.clone(),
+                },
+                MayAttachmentInput::Restored {
+                    target: handles[1].target.clone(),
+                },
+            ],
+        })
+        .await
+        .expect("the send answers")
+    else {
+        panic!("the send answered");
+    };
+    let turns = mock.requests_to("POST", "/api/sessions/mock-session-1/turns");
+    assert_eq!(turns.len(), 1, "{turns:?}");
+    let sent: serde_json::Value = serde_json::from_slice(&turns[0].body).expect("turn body");
+    assert_eq!(
+        sent["attachments"],
+        serde_json::json!([
+            {"id": "att-1", "name": "notes.txt", "type": "file",
+             "url": "/api/sessions/mock-session-1/files/notes.txt"},
+            {"id": "att-2", "name": "clue.md", "type": "text", "url": "",
+             "textContent": "recovered line"}
+        ]),
+        "the wire carries records, not handles: {sent}"
+    );
+    let serialized = serde_json::to_string(&sent).expect("serializes");
+    assert!(
+        !serialized.contains(&handles[0].target),
+        "no opaque target leaks onto the wire"
+    );
+
+    // The same handle a second time — spent on the first send — is an
+    // error with no second POST.
+    let second = actions
+        .perform(&MayAction::SendTurn {
+            mode: MayDelivery::Start,
+            content: "again".to_owned(),
+            attachments: vec![MayAttachmentInput::Restored {
+                target: handles[0].target.clone(),
+            }],
+        })
+        .await;
+    assert!(second.is_err(), "a spent handle refuses: {second:?}");
+    assert_eq!(
+        mock.requests_to("POST", "/api/sessions/mock-session-1/turns")
+            .len(),
+        1,
+        "no second turn POST"
+    );
+    session.shutdown().await.expect("shutdown");
+}
+
+/// A revision minted before the history moved never POSTs — the
+/// rewrite reads fresh state and refuses.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn may_rewind_a_stale_revision_never_posts() {
+    let dir = ScratchDir::new();
+    let (mock, started, _listener) = started(&dir).await;
+    let session = started.session;
+    let mut outputs = started.outputs;
+    let db = dir.path().join(".may").join("history.db");
+    seed_session_db(&db, SESSION, 7);
+
+    wait_for(&mut outputs, |output| match output {
+        SessionOutput::Started { .. } => Some(()),
+        _ => None,
+    })
+    .await;
+
+    let actions = session.may_actions().expect("a May session offers actions");
+    let MayReply::History { revision, .. } = actions
+        .perform(&MayAction::History { before: None })
+        .await
+        .expect("history answers")
+    else {
+        panic!("history answered");
+    };
+
+    // The history moved after the view was read — a queue row lands.
+    seed_history_db(
+        &db,
+        "INSERT INTO session_pending_message_entries (id, session_id, delivery_mode, content, created_at, state) VALUES\
+         (1, 'mock-session-1', 'queue', 'late prompt', '2026-01-01T00:00:05Z', 'pending');",
+    );
+
+    let reply = actions
+        .perform(&MayAction::Rewind {
+            entry_id: "7".to_owned(),
+            revision,
+        })
+        .await
+        .expect("the rewind answers a refusal");
+    assert!(
+        matches!(reply, MayReply::Refused { .. }),
+        "a stale revision refuses: {reply:?}"
+    );
+    assert!(
+        mock.requests_to("POST", "/api/sessions/mock-session-1/actions/rewind")
+            .is_empty(),
+        "a stale view never posts"
+    );
+    session.shutdown().await.expect("shutdown");
+}
+
+/// The target must be a real user prompt — an assistant row or a row
+/// beyond the history refuses before the POST.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn may_rewind_on_a_non_user_row_never_posts() {
+    let dir = ScratchDir::new();
+    let (mock, started, _listener) = started(&dir).await;
+    let session = started.session;
+    let mut outputs = started.outputs;
+    let db = dir.path().join(".may").join("history.db");
+    seed_history_db(
+        &db,
+        "INSERT INTO sessions (id, preview, message_count, pinned, archived, created_at, updated_at)\
+         VALUES ('mock-session-1', NULL, 0, 0, 0, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');\n\
+         INSERT INTO messages (id, session_id, role, content, timestamp) VALUES\
+         (1, 'mock-session-1', 'user', 'first', '2026-01-01T00:00:00Z'),\
+         (2, 'mock-session-1', 'assistant', 'reply', '2026-01-01T00:00:01Z');",
+    );
+
+    wait_for(&mut outputs, |output| match output {
+        SessionOutput::Started { .. } => Some(()),
+        _ => None,
+    })
+    .await;
+
+    let actions = session.may_actions().expect("a May session offers actions");
+    let MayReply::History { revision, .. } = actions
+        .perform(&MayAction::History { before: None })
+        .await
+        .expect("history answers")
+    else {
+        panic!("history answered");
+    };
+
+    for target in ["2", "9"] {
+        let reply = actions
+            .perform(&MayAction::Rewind {
+                entry_id: target.to_owned(),
+                revision: revision.clone(),
+            })
+            .await
+            .expect("the rewind answers a refusal");
+        assert!(
+            matches!(reply, MayReply::Refused { .. }),
+            "{target} refuses: {reply:?}"
+        );
+    }
+    // A malformed id is a protocol error, never a request.
+    assert!(
+        actions
+            .perform(&MayAction::Rewind {
+                entry_id: " 3".to_owned(),
+                revision: revision.clone(),
+            })
+            .await
+            .is_err()
+    );
+    assert!(
+        mock.requests_to("POST", "/api/sessions/mock-session-1/actions/rewind")
+            .is_empty()
+    );
+    session.shutdown().await.expect("shutdown");
+}
+
+/// The daemon's own `409` is authoritative — the rows stay, no reset
+/// is invented, the marker never emits.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn may_rewind_a_busy_daemon_keeps_its_rows() {
+    let dir = ScratchDir::new();
+    let (mock, started, _listener) = started(&dir).await;
+    let session = started.session;
+    let mut outputs = started.outputs;
+    let db = dir.path().join(".may").join("history.db");
+    seed_session_db(&db, SESSION, 7);
+    mock.conflict("rewind");
+
+    wait_for(&mut outputs, |output| match output {
+        SessionOutput::Started { .. } => Some(()),
+        _ => None,
+    })
+    .await;
+
+    let actions = session.may_actions().expect("a May session offers actions");
+    let MayReply::History { revision, .. } = actions
+        .perform(&MayAction::History { before: None })
+        .await
+        .expect("history answers")
+    else {
+        panic!("history answered");
+    };
+    let err = actions
+        .perform(&MayAction::Rewind {
+            entry_id: "7".to_owned(),
+            revision,
+        })
+        .await
+        .expect_err("a 409 is an error");
+    assert!(
+        matches!(
+            err,
+            MayError::Upstream {
+                status: hyper::StatusCode::CONFLICT,
+                ..
+            }
+        ),
+        "{err:?}"
+    );
+    assert_eq!(
+        history_rows(&db, "SELECT COUNT(*) FROM messages"),
+        vec![serde_json::json!([1])],
+        "the refused rewind removed nothing"
+    );
+    session.shutdown().await.expect("shutdown");
+}
+
+/// An indexed reset that was never ours — May's own rewind — lands
+/// the same resync: `MayRewound` once per reset id, the work surface
+/// marked, the checkpoint owed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn may_rewind_an_unsolicited_indexed_reset_resyncs() {
+    let dir = ScratchDir::new();
+    let (mock, started, _listener) = started(&dir).await;
+    let session = started.session;
+    let mut outputs = started.outputs;
+    let db = dir.path().join(".may").join("history.db");
+    seed_history_db(
+        &db,
+        "INSERT INTO sessions (id, preview, message_count, pinned, archived, created_at, updated_at)\
+         VALUES ('mock-session-1', NULL, 0, 0, 0, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');\n\
+         INSERT INTO messages (id, session_id, role, content, timestamp) VALUES\
+         (1, 'mock-session-1', 'user', 'first', '2026-01-01T00:00:00Z');",
+    );
+
+    wait_for(&mut outputs, |output| match output {
+        SessionOutput::Started { .. } => Some(()),
+        _ => None,
+    })
+    .await;
+
+    // May rewound on its own — an indexed reset the action never
+    // asked for resyncs all the same.
+    mock.push_indexed(
+        "reset",
+        Some("1.7"),
+        &serde_json::json!({"sessionId": SESSION}),
+    );
+    let marker = wait_for(&mut outputs, |output| match output {
+        SessionOutput::Event {
+            event: HarnessEvent::MayRewound { retained_prompts },
+            ..
+        } => Some(*retained_prompts),
+        SessionOutput::Fatal { error } => panic!("the reset killed the driver: {error}"),
+        _ => None,
+    })
+    .await;
+    assert_eq!(marker, 1);
+
+    // The same reset id again — a replayed stream — emits nothing.
+    mock.push_indexed(
+        "reset",
+        Some("1.7"),
+        &serde_json::json!({"sessionId": SESSION}),
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    // A reset whose id is no `epoch.index` is the gap signalled on
+    // reconnect — never a rewind, and it keeps its old fatal meaning.
+    mock.push_indexed(
+        "reset",
+        Some("gap"),
+        &serde_json::json!({"sessionId": SESSION}),
+    );
+    let fatal = wait_for(&mut outputs, |output| match output {
+        SessionOutput::Fatal { error } => Some(error.clone()),
+        _ => None,
+    })
+    .await;
+    assert!(fatal.contains("reset"), "{fatal}");
+    // The driver is gone — shutdown only acknowledges it.
+    let _ = session.shutdown().await;
+}
+
+/// A reset with no cursor at all — the daemon's resubscribe preface —
+/// is a replay gap, never a rewind and never fatal: committed history
+/// restores on this same channel as one `MayHistorySynced`, and the
+/// session's next turn still completes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn may_history_sync_a_cursorless_reset_restores_committed_history() {
+    let dir = ScratchDir::new();
+    let (mock, started, _listener) = started(&dir).await;
+    let session = started.session;
+    let mut outputs = started.outputs;
+    seed_history_db(
+        &dir.path().join(".may").join("history.db"),
+        "INSERT INTO sessions (id, preview, message_count, pinned, archived, created_at, updated_at)\
+         VALUES ('mock-session-1', NULL, 2, 0, 0, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');\
+         INSERT INTO messages (id, session_id, role, content, timestamp) VALUES\
+         (1, 'mock-session-1', 'user', 'first', '2026-01-01T00:00:00Z'),\
+         (2, 'mock-session-1', 'assistant', 'one', '2026-01-01T00:00:01Z'),\
+         (3, 'mock-session-1', 'user', 'second', '2026-01-01T00:00:02Z'),\
+         (4, 'mock-session-1', 'assistant', 'two', '2026-01-01T00:00:03Z');",
+    );
+    wait_for(&mut outputs, |output| match output {
+        SessionOutput::Started { .. } => Some(()),
+        _ => None,
+    })
+    .await;
+
+    // The snapshot's watermark — the cursor `get_session` returns.
+    *mock.session_cursor.lock().expect("cursor lock") = "9.4".to_owned();
+    // `push` writes no `id:` line — the frame the daemon opens a
+    // resubscribe with.
+    mock.push("reset", &serde_json::json!({"sessionId": SESSION}));
+    let prompts = wait_for(&mut outputs, |output| match output {
+        SessionOutput::Event {
+            event: HarnessEvent::MayHistorySynced { retained_prompts },
+            ..
+        } => Some(*retained_prompts),
+        SessionOutput::Event {
+            event: HarnessEvent::MayRewound { .. },
+            ..
+        } => panic!("a gap is never a rewind"),
+        SessionOutput::Fatal { error } => panic!("the gap killed the driver: {error}"),
+        _ => None,
+    })
+    .await;
+    // Two user prompts survive in the committed store — the marker's
+    // only payload.
+    assert_eq!(prompts, 2);
+
+    // A buffered re-delivery at or under the watermark is dropped —
+    // pushed before the first live frame, while the barrier stands.
+    mock.push_indexed(
+        "session_turn",
+        Some("9.2"),
+        &turn_frame("start", &serde_json::json!({"turnId": "stale"})),
+    );
+    // The question surface still moves on the fresh runtime — one
+    // refresh after the sync.
+    mock.push_indexed(
+        "runtime.changed",
+        Some("9.6"),
+        &runtime_frame(
+            "idle",
+            &serde_json::json!({
+                "waitingAskUser": {
+                    "id": "ask-1",
+                    "questions": [{"section": "s", "question": "q", "option": []}]
+                }
+            }),
+        ),
+    );
+    // The sync's own forced count may read 0 first — the fresh wait
+    // still lands its real count after. Had the `9.2` frame escaped the
+    // barrier, its `TurnStarted` would surface here.
+    wait_for(&mut outputs, |output| match output {
+        SessionOutput::Event {
+            event: HarnessEvent::MayQuestionsChanged { pending },
+            ..
+        } if *pending > 0 => Some(()),
+        SessionOutput::Event {
+            event: HarnessEvent::TurnStarted { turn_id },
+        } if turn_id == "stale" => panic!("the stale frame escaped the barrier"),
+        _ => None,
+    })
+    .await;
+
+    // Stream order proves the stale frame was consumed first: had it
+    // landed, its `TurnStarted` would name `stale`, not `t-9`.
+    mock.push_indexed(
+        "session_turn",
+        Some("9.9"),
+        &turn_frame("start", &serde_json::json!({"turnId": "t-9"})),
+    );
+    let turn = wait_for(&mut outputs, |output| match output {
+        SessionOutput::Event {
+            event: HarnessEvent::TurnStarted { turn_id },
+        } => Some(turn_id.clone()),
+        _ => None,
+    })
+    .await;
+    assert_eq!(turn, "t-9");
+    mock.push_indexed(
+        "session_turn",
+        Some("9.10"),
+        &turn_frame(
+            "end",
+            &serde_json::json!({"turnId": "t-9", "outcome": "completed"}),
+        ),
+    );
+    wait_for(&mut outputs, |output| match output {
+        SessionOutput::Event {
+            event: HarnessEvent::TurnCompleted { turn_id, .. },
+        } if turn_id == "t-9" => Some(()),
+        _ => None,
+    })
+    .await;
+    let _ = session.shutdown().await;
+}
+
+/// A gap while the session runs stays pending — real waits still
+/// surface on the same stream — until the runtime reads idle; repeated
+/// closes and idles emit exactly one `MayHistorySynced`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn may_history_sync_a_busy_session_waits_for_idle() {
+    let dir = ScratchDir::new();
+    let (mock, started, _listener) = started(&dir).await;
+    let session = started.session;
+    let mut outputs = started.outputs;
+    seed_history_db(
+        &dir.path().join(".may").join("history.db"),
+        "INSERT INTO sessions (id, preview, message_count, pinned, archived, created_at, updated_at)\
+         VALUES ('mock-session-1', NULL, 1, 0, 0, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');\
+         INSERT INTO messages (id, session_id, role, content, timestamp) VALUES\
+         (1, 'mock-session-1', 'user', 'kept', '2026-01-01T00:00:00Z');",
+    );
+    // The snapshot the gap recovery reads reports the session busy.
+    set_runtime(&mock, "running");
+    *mock.session_cursor.lock().expect("cursor lock") = "9.4".to_owned();
+    wait_for(&mut outputs, |output| match output {
+        SessionOutput::Started { .. } => Some(()),
+        _ => None,
+    })
+    .await;
+    mock.push("reset", &serde_json::json!({"sessionId": SESSION}));
+
+    // A real wait mid-gap surfaces on the same stream — and is the
+    // sentinel proving the gap reset was consumed without a marker.
+    observe_busy_gap(&mock, &mut outputs).await;
+
+    // Idle — the pending gap resolves: one marker, before the
+    // runtime's own counts.
+    set_runtime(&mock, "idle");
+    mock.push_indexed(
+        "runtime.changed",
+        Some("9.6"),
+        &runtime_frame("idle", &serde_json::json!({})),
+    );
+    let prompts = wait_for(&mut outputs, |output| match output {
+        SessionOutput::Event {
+            event: HarnessEvent::MayHistorySynced { retained_prompts },
+            ..
+        } => Some(*retained_prompts),
+        SessionOutput::Fatal { error } => panic!("the gap killed the driver: {error}"),
+        _ => None,
+    })
+    .await;
+    assert_eq!(prompts, 1);
+
+    // A second idle — and a turn close after — never double the sync.
+    // The sentinel turn's start is the bounded wait: the stream's
+    // order proves every earlier frame was already consumed.
+    mock.push_indexed(
+        "runtime.changed",
+        Some("9.7"),
+        &runtime_frame("idle", &serde_json::json!({})),
+    );
+    mock.push_indexed(
+        "session_turn",
+        Some("9.8"),
+        &turn_frame(
+            "end",
+            &serde_json::json!({"turnId": "none", "outcome": "completed"}),
+        ),
+    );
+    mock.push_indexed(
+        "session_turn",
+        Some("9.10"),
+        &turn_frame("start", &serde_json::json!({"turnId": "t-2"})),
+    );
+    wait_for(&mut outputs, |output| match output {
+        SessionOutput::Event {
+            event: HarnessEvent::TurnStarted { turn_id },
+        } if turn_id == "t-2" => Some(()),
+        SessionOutput::Event {
+            event: HarnessEvent::MayHistorySynced { .. },
+            ..
+        } => panic!("one gap syncs once"),
+        _ => None,
+    })
+    .await;
+    let _ = session.shutdown().await;
+}
+
+/// May publishes `idle` BEFORE the pre-gap turn's `done`/`end` — a busy
+/// gap's idle resolves the sync, and the terminal frames that follow
+/// for the removed turn never re-create it nor emit a second marker.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn may_history_sync_the_late_done_and_end_never_recreate_a_turn() {
+    let dir = ScratchDir::new();
+    let (mock, started, _listener) = started(&dir).await;
+    let session = started.session;
+    let mut outputs = started.outputs;
+    seed_session_db(&dir.path().join(".may").join("history.db"), SESSION, 1);
+    set_runtime(&mock, "running");
+    *mock.session_cursor.lock().expect("cursor lock") = "9.4".to_owned();
+    wait_for(&mut outputs, |output| match output {
+        SessionOutput::Started { .. } => Some(()),
+        _ => None,
+    })
+    .await;
+
+    // The pre-gap turn was open when the stream reported the gap.
+    mock.push_indexed(
+        "session_turn",
+        Some("8.9"),
+        &turn_frame("start", &serde_json::json!({"turnId": "t-1"})),
+    );
+    wait_for(&mut outputs, |output| match output {
+        SessionOutput::Event {
+            event: HarnessEvent::TurnStarted { turn_id },
+        } if turn_id == "t-1" => Some(()),
+        _ => None,
+    })
+    .await;
+    // An explicit empty `id:` — SSE last-event-id is sticky, and the
+    // indexed frames above would otherwise lend it theirs.
+    mock.push_indexed(
+        "reset",
+        Some(""),
+        &serde_json::json!({"sessionId": SESSION}),
+    );
+
+    // The gap is genuinely busy first — a real wait surfaces while
+    // no marker may yet. The daemon then publishes idle before the
+    // turn's terminal frames, exactly its real order: the fresh read
+    // at the recheck now reports idle.
+    observe_busy_gap(&mock, &mut outputs).await;
+    set_runtime(&mock, "idle");
+    mock.push_indexed(
+        "runtime.changed",
+        Some("9.6"),
+        &runtime_frame("idle", &serde_json::json!({})),
+    );
+    let prompts = wait_for(&mut outputs, |output| match output {
+        SessionOutput::Event {
+            event: HarnessEvent::MayHistorySynced { retained_prompts },
+            ..
+        } => Some(*retained_prompts),
+        SessionOutput::Fatal { error } => panic!("the gap killed the driver: {error}"),
+        _ => None,
+    })
+    .await;
+    assert_eq!(prompts, 1);
+
+    // The pre-gap turn's terminal frames arrive late, indexed past the
+    // watermark — still the lost stretch's leftovers: no terminal is
+    // synthesized for them, no second sync.
+    mock.push_indexed(
+        "session_turn",
+        Some("9.7"),
+        &turn_frame("done", &serde_json::json!({
+            "turnId": "t-1",
+            "assistant": {"stats": {"promptTokens": 1, "completionTokens": 1, "contextWindow": 100}}
+        })),
+    );
+    mock.push_indexed(
+        "session_turn",
+        Some("9.8"),
+        &turn_frame(
+            "end",
+            &serde_json::json!({"turnId": "t-1", "outcome": "completed"}),
+        ),
+    );
+    // The next real turn is the sentinel — everything before it was
+    // consumed, and only one marker ever fired.
+    mock.push_indexed(
+        "session_turn",
+        Some("9.10"),
+        &turn_frame("start", &serde_json::json!({"turnId": "t-2"})),
+    );
+    wait_for(&mut outputs, |output| match output {
+        SessionOutput::Event {
+            event: HarnessEvent::TurnStarted { turn_id },
+        } if turn_id == "t-2" => Some(()),
+        SessionOutput::Event {
+            event:
+                HarnessEvent::TurnCompleted { turn_id, .. }
+                | HarnessEvent::TurnFailed { turn_id, .. },
+        } if turn_id == "t-1" => panic!("the pre-gap turn's terminal was synthesized"),
+        SessionOutput::Event {
+            event: HarnessEvent::MayHistorySynced { .. },
+            ..
+        } => panic!("one gap syncs once"),
+        _ => None,
+    })
+    .await;
+    let _ = session.shutdown().await;
+}
+
+/// An idle snapshot resolves the gap at once — the turn that was open
+/// client-side is removed; its stale `done`/`end` afterwards are the
+/// leftover stretch's orphans, never a completed turn.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn may_history_sync_an_idle_gap_suppresses_the_stale_terminal() {
+    let dir = ScratchDir::new();
+    let (mock, started, _listener) = started(&dir).await;
+    let session = started.session;
+    let mut outputs = started.outputs;
+    seed_session_db(&dir.path().join(".may").join("history.db"), SESSION, 1);
+    *mock.session_cursor.lock().expect("cursor lock") = "9.4".to_owned();
+    wait_for(&mut outputs, |output| match output {
+        SessionOutput::Started { .. } => Some(()),
+        _ => None,
+    })
+    .await;
+    mock.push_indexed(
+        "session_turn",
+        Some("8.8"),
+        &turn_frame("start", &serde_json::json!({"turnId": "t-1"})),
+    );
+    wait_for(&mut outputs, |output| match output {
+        SessionOutput::Event {
+            event: HarnessEvent::TurnStarted { turn_id },
+        } if turn_id == "t-1" => Some(()),
+        _ => None,
+    })
+    .await;
+
+    // An explicit empty `id:` — SSE last-event-id is sticky, and the
+    // indexed frames above would otherwise lend it theirs.
+    mock.push_indexed(
+        "reset",
+        Some(""),
+        &serde_json::json!({"sessionId": SESSION}),
+    );
+    wait_for(&mut outputs, |output| match output {
+        SessionOutput::Event {
+            event: HarnessEvent::MayHistorySynced { .. },
+            ..
+        } => Some(()),
+        SessionOutput::Fatal { error } => panic!("the gap killed the driver: {error}"),
+        _ => None,
+    })
+    .await;
+
+    // Stale terminals for the removed turn — suppressed, not emitted.
+    mock.push_indexed(
+        "session_turn",
+        Some("9.5"),
+        &turn_frame("done", &serde_json::json!({
+            "turnId": "t-1",
+            "assistant": {"stats": {"promptTokens": 1, "completionTokens": 1, "contextWindow": 100}}
+        })),
+    );
+    mock.push_indexed(
+        "session_turn",
+        Some("9.6"),
+        &turn_frame(
+            "end",
+            &serde_json::json!({"turnId": "t-1", "outcome": "completed"}),
+        ),
+    );
+    mock.push_indexed(
+        "session_turn",
+        Some("9.7"),
+        &turn_frame("start", &serde_json::json!({"turnId": "t-2"})),
+    );
+    wait_for(&mut outputs, |output| match output {
+        SessionOutput::Event {
+            event: HarnessEvent::TurnStarted { turn_id },
+        } if turn_id == "t-2" => Some(()),
+        SessionOutput::Event {
+            event:
+                HarnessEvent::TurnCompleted { turn_id, .. }
+                | HarnessEvent::TurnFailed { turn_id, .. },
+        } if turn_id == "t-1" => panic!("the stale terminal escaped"),
+        _ => None,
+    })
+    .await;
+    let _ = session.shutdown().await;
+}
+
+/// A real disconnect after the sync resubscribes at the watermark —
+/// `?after=9.4`, one live subscriber, and the resubscribe's `All`
+/// invalidation through the shared debounce. The next turn on the new
+/// stream completes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn may_history_sync_a_disconnect_resumes_at_the_watermark() {
+    let dir = ScratchDir::new();
+    let (mock, started, _listener) = started(&dir).await;
+    let session = started.session;
+    let mut outputs = started.outputs;
+    seed_session_db(&dir.path().join(".may").join("history.db"), SESSION, 1);
+    *mock.session_cursor.lock().expect("cursor lock") = "9.4".to_owned();
+    wait_for(&mut outputs, |output| match output {
+        SessionOutput::Started { .. } => Some(()),
+        _ => None,
+    })
+    .await;
+    mock.push("reset", &serde_json::json!({"sessionId": SESSION}));
+    wait_for(&mut outputs, |output| match output {
+        SessionOutput::Event {
+            event: HarnessEvent::MayHistorySynced { .. },
+            ..
+        } => Some(()),
+        _ => None,
+    })
+    .await;
+    // The sync's own `All` lands through the debounce first — then
+    // drop the subscriber: the stream ends and the driver resubscribes.
+    let all = |output: &SessionOutput| match output {
+        SessionOutput::Event {
+            event:
+                HarnessEvent::MayWorkChanged {
+                    section: flyco_core::may::MayWorkSection::All,
+                },
+            ..
+        } => Some(()),
+        _ => None,
+    };
+    wait_for(&mut outputs, all).await;
+    mock.live.lock().expect("live lock").clear();
+    wait_for(&mut outputs, all).await;
+    let opens = mock.requests_to("GET", "/api/sessions/mock-session-1/events");
+    let last = opens.last().expect("the resubscribe");
+    assert!(
+        last.path.contains("after=9.4"),
+        "the resubscribe names the watermark: {}",
+        last.path
+    );
+    assert_eq!(mock.live.lock().expect("live lock").len(), 1);
+    mock.push_indexed(
+        "session_turn",
+        Some("9.9"),
+        &turn_frame("start", &serde_json::json!({"turnId": "t-9"})),
+    );
+    wait_for(&mut outputs, |output| match output {
+        SessionOutput::Event {
+            event: HarnessEvent::TurnStarted { turn_id },
+        } if turn_id == "t-9" => Some(()),
+        _ => None,
+    })
+    .await;
+    mock.push_indexed(
+        "session_turn",
+        Some("9.10"),
+        &turn_frame(
+            "end",
+            &serde_json::json!({"turnId": "t-9", "outcome": "completed"}),
+        ),
+    );
+    wait_for(&mut outputs, |output| match output {
+        SessionOutput::Event {
+            event: HarnessEvent::TurnCompleted { turn_id, .. },
+        } if turn_id == "t-9" => Some(()),
+        _ => None,
+    })
+    .await;
+    let _ = session.shutdown().await;
+}
+
+/// A reset naming another session is a protocol failure too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn may_rewind_a_reset_for_another_session_is_fatal() {
+    let dir = ScratchDir::new();
+    let (mock, started, _listener) = started(&dir).await;
+    let session = started.session;
+    let mut outputs = started.outputs;
+    seed_history_db(
+        &dir.path().join(".may").join("history.db"),
+        "INSERT INTO sessions (id, preview, message_count, pinned, archived, created_at, updated_at)\
+         VALUES ('mock-session-1', NULL, 0, 0, 0, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');",
+    );
+    wait_for(&mut outputs, |output| match output {
+        SessionOutput::Started { .. } => Some(()),
+        _ => None,
+    })
+    .await;
+    mock.push_indexed(
+        "reset",
+        Some("1.9"),
+        &serde_json::json!({"sessionId": "another-session"}),
+    );
+    let fatal = wait_for(&mut outputs, |output| match output {
+        SessionOutput::Fatal { error } => Some(error.clone()),
+        _ => None,
+    })
+    .await;
+    assert!(fatal.contains("another session"), "{fatal}");
+    let _ = session.shutdown().await;
+}
+
+/// The handoff the May import tests carry — `local-name` is a session
+/// the LOCAL daemon named, never a remote lookup.
+fn may_handoff(source: &str) -> flyco_core::HandoffView {
+    flyco_core::HandoffView {
+        harness: flyco_core::HarnessKind::May,
+        session_id: source.to_owned(),
+        base_commit: String::new(),
+        patch_sha256: String::new(),
+        has_transcript: true,
+    }
+}
+
+/// An upload the import tests carry — a `history` dump naming `source`,
+/// two committed user prompts, one assistant answer, and one stored
+/// file the first prompt attaches.
+fn import_dump(source: &str) -> Vec<u8> {
+    let mut out = Vec::new();
+    serde_json::to_writer(
+        &mut out,
+        &serde_json::json!({
+            "type": "history", "applied_seq": -1, "updated_at": "u",
+            "source_session": source,
+        }),
+    )
+    .expect("header serializes");
+    out.push(b'\n');
+    let attachments = stored_attachments(source, &["a.txt"]);
+    let mut first = serde_json::json!({
+        "type": "message", "role": "user", "content": "x", "timestamp": "t",
+    });
+    first["attachments"] = serde_json::Value::String(attachments.to_string());
+    serde_json::to_writer(&mut out, &first).expect("first serializes");
+    out.push(b'\n');
+    for record in [
+        serde_json::json!({"type":"message","role":"assistant","content":"y","timestamp":"t"}),
+        serde_json::json!({"type":"message","role":"recap","content":"r","timestamp":"t"}),
+        serde_json::json!({"type":"message","role":"turn_end","content":"e","timestamp":"t"}),
+        serde_json::json!({"type":"message","role":"user","content":"z","timestamp":"t"}),
+        serde_json::json!({"type":"entry","seq":1,"message_blob":"QUFB","committed_at":"t"}),
+    ] {
+        serde_json::to_writer(&mut out, &record).expect("record serializes");
+        out.push(b'\n');
+    }
+    out.extend_from_slice(file_line("a.txt", b"imported bytes").as_bytes());
+    out
+}
+
+/// A started harness with a handoff view and the fake control plane —
+/// the destination `.may/history.db` is seeded with the row the mock's
+/// `create_session` will mint.
+async fn handoff_started(
+    dir: &ScratchDir,
+    home: &Path,
+    mock: &Arc<MockMay>,
+    control: &ControlFake,
+    resume_session_id: Option<&str>,
+    extra_seed: &str,
+) -> (Started<MaySession>, ListenGuard) {
+    let db = home.join(".may").join("history.db");
+    std::fs::create_dir_all(db.parent().expect("may dir")).expect("may dir");
+    seed_history_db(
+        &db,
+        &format!(
+            "INSERT INTO sessions (id, preview, message_count, pinned, archived, created_at, updated_at)\
+             VALUES ('mock-session-1', NULL, 0, 0, 0, 't0', 't0');\n{extra_seed}"
+        ),
+    );
+    let socket = test_socket(home);
+    let listener = mock.listen(&socket);
+    let program = stub_program(home);
+    let mut config = may_config(home, &program);
+    config.socket = Some(socket);
+    let mount = Mount::new(
+        FlycoServer::of_socket(&dir.path().join("broker.sock")).expect("mount"),
+        Vec::new(),
+        false,
+    );
+    let api = HttpControlApi::new(
+        control.url.clone(),
+        flyco_core::id::SessionId::generate(),
+        "test-token".to_owned(),
+    );
+    let harness = MayHarness::new(config, mount, None, Some(api))
+        .with_handoff(Some(may_handoff("local-name")));
+    let request = StartRequest {
+        workdir: dir.path().join("work"),
+        resume_session_id: resume_session_id.map(str::to_owned),
+        additional_directories: Vec::new(),
+    };
+    (
+        harness.start(request).await.expect("the session starts"),
+        listener,
+    )
+}
+
+/// A local native resume: the uploaded dump imports under the fresh id
+/// the daemon minted — the source name is never looked up, the file
+/// lands byte-exact, the destination's own checkpoint is flushed before
+/// `Started`, and the sync marker follows `Started` before any runtime.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn may_import_handoff_imports_under_a_fresh_id() {
+    let dir = ScratchDir::new();
+    let home = dir.path().to_owned();
+    let dump = import_dump("local-name");
+    // An empty stream, an upload waiting: the transcript is read, the
+    // dump's body never poses as checkpoint chunks.
+    let control = control_fake_with_handoff(0, Bytes::new(), Some(Bytes::from(dump)));
+    let mock = MockMay::new();
+    // A session named `local-name` exists on the local daemon — the
+    // import must never look it up as a remote.
+    mock.known
+        .lock()
+        .expect("known lock")
+        .push("local-name".to_owned());
+    let (started, _listener) = handoff_started(&dir, &home, &mock, &control, None, "").await;
+    // The destination's own checkpoint rode the stream BEFORE start
+    // returned: one PUT at batch 0, already done.
+    let puts: Vec<String> = control
+        .requests
+        .lock()
+        .expect("requests")
+        .iter()
+        .filter(|(path, _)| path.contains("/batches/"))
+        .map(|(path, _)| path.clone())
+        .collect();
+    assert_eq!(puts.len(), 1, "one seeded upload at start: {puts:?}");
+    assert!(puts[0].ends_with("/batches/0"));
+    let mut outputs = started.outputs;
+    let session = started.session;
+    assert_eq!(session.daemon_session_id(), "mock-session-1");
+
+    // `local-name` is a name the local daemon knows — never a remote
+    // lookup: the mock saw a CREATE, never a GET on the source name.
+    assert!(
+        mock.requests_to("GET", "/api/sessions/local-name")
+            .is_empty(),
+        "the local id was looked up"
+    );
+    assert_eq!(mock.created.lock().expect("created").len(), 1);
+    // The upload itself was fetched exactly once, on the daemon scope.
+    let gets = control
+        .requests
+        .lock()
+        .expect("requests")
+        .iter()
+        .filter(|(path, _)| path.contains("handoff/transcript"))
+        .count();
+    assert_eq!(gets, 1, "the transcript is fetched once");
+
+    // `Started` first, then one `MayHistorySynced{2}` — before the
+    // runtime lands — never a `MayRewound`, never a synthesized user
+    // message.
+    await_started(&mut outputs).await;
+    let next = tokio::time::timeout(Duration::from_secs(5), outputs.recv())
+        .await
+        .expect("the marker deadline")
+        .expect("the marker lands");
+    assert!(
+        matches!(
+            next,
+            SessionOutput::Event {
+                event: HarnessEvent::MayHistorySynced {
+                    retained_prompts: 2
+                }
+            }
+        ),
+        "the import marker did not follow Started: {next:?}"
+    );
+
+    // The committed file restored byte-exact under the NEW id — the
+    // display name `f0` is not the leaf.
+    let bytes =
+        std::fs::read(files_dir(&home, "mock-session-1").join("a.txt")).expect("a.txt lands");
+    assert!(bytes == b"imported bytes");
+}
+
+/// Uploads that are not the handoff's own portable dump — a wrong
+/// source, a foreign record kind, a private role, an empty body — fail
+/// the open before a session exists.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn may_import_handoff_rejects_a_dishonest_dump() {
+    let dir = ScratchDir::new();
+    let home = dir.path().to_owned();
+    let mock = MockMay::new();
+    let db = home.join(".may").join("history.db");
+    std::fs::create_dir_all(db.parent().expect("may dir")).expect("may dir");
+    seed_history_db(
+        &db,
+        "INSERT INTO sessions (id, preview, message_count, pinned, archived, created_at, updated_at) VALUES ('mock-session-1', NULL, 0, 0, 0, 't0', 't0');",
+    );
+
+    for (name, dump) in [
+        ("a dump naming another session", import_dump("other-name")),
+        ("a modes record", {
+            let mut d = import_dump("local-name");
+            d.extend_from_slice(b"{\"type\":\"flyco_modes\",\"data\":{}}\n");
+            d
+        }),
+        ("a private role", {
+            let mut d = import_dump("local-name");
+            d.extend_from_slice(
+                b"{\"type\":\"message\",\"role\":\"hidden_context\",\"content\":\"x\",\"timestamp\":\"t\"}\n",
+            );
+            d
+        }),
+        ("no committed prompts", {
+            let mut out = Vec::new();
+            serde_json::to_writer(
+                &mut out,
+                &serde_json::json!({
+                    "type": "history", "applied_seq": -1, "updated_at": "u",
+                    "source_session": "local-name",
+                }),
+            )
+            .expect("header serializes");
+            out.push(b'\n');
+            out
+        }),
+        ("an empty body", Vec::new()),
+        ("a SQLite database", b"SQLite format 3\x00".to_vec()),
+    ] {
+        let control = control_fake(0, Bytes::from(dump));
+        let socket = test_socket(&home);
+        let listener = mock.listen(&socket);
+        let program = stub_program(&home);
+        let mut config = may_config(&home, &program);
+        config.socket = Some(socket);
+        let mount = Mount::new(
+            FlycoServer::of_socket(&dir.path().join("broker.sock")).expect("mount"),
+            Vec::new(),
+            false,
+        );
+        let api = HttpControlApi::new(
+            control.url.clone(),
+            flyco_core::id::SessionId::generate(),
+            "test-token".to_owned(),
+        );
+        let harness = MayHarness::new(config, mount, None, Some(api))
+            .with_handoff(Some(may_handoff("local-name")));
+        assert!(
+            harness
+                .start(StartRequest {
+                    workdir: dir.path().join("work"),
+                    resume_session_id: None,
+                    additional_directories: Vec::new(),
+                })
+                .await
+                .is_err(),
+            "{name} was accepted"
+        );
+        drop(listener);
+    }
+    assert_eq!(
+        mock.created.lock().expect("created").len(),
+        0,
+        "a dishonest dump created a session"
+    );
+}
+
+/// A checkpoint already committed to the stream wins over the upload —
+/// the handoff's transcript is never fetched; the ordinary
+/// machine-change restore still syncs the winner's prompt count.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn may_import_a_committed_checkpoint_wins_over_the_upload() {
+    let dir = ScratchDir::new();
+    let home = dir.path().to_owned();
+    // A peer's complete snapshot already rides the stream — one batch
+    // of chunk records — so the upload is never read.
+    let body = checkpoint::chunk_lines(&import_dump("peer-machine")).concat();
+    let control = control_fake_with_handoff(1, Bytes::from(body), None);
+    let mock = MockMay::new();
+    let (started, _listener) = handoff_started(&dir, &home, &mock, &control, None, "").await;
+    let mut outputs = started.outputs;
+    assert_eq!(started.session.daemon_session_id(), "mock-session-1");
+    await_started(&mut outputs).await;
+    // The handoff still syncs the timeline — the winner's two prompts.
+    let next = tokio::time::timeout(Duration::from_secs(5), outputs.recv())
+        .await
+        .expect("the marker deadline")
+        .expect("the marker lands");
+    assert!(
+        matches!(
+            next,
+            SessionOutput::Event {
+                event: HarnessEvent::MayHistorySynced {
+                    retained_prompts: 2
+                }
+            }
+        ),
+        "the winning snapshot syncs two prompts: {next:?}"
+    );
+    // The upload was never fetched.
+    assert!(
+        control
+            .requests
+            .lock()
+            .expect("requests")
+            .iter()
+            .all(|(path, _)| !path.contains("handoff/transcript")),
+        "the committed snapshot won; the upload stayed unread"
+    );
+    // And the peer's history landed under the fresh id.
+    assert_eq!(
+        history_rows(
+            &home.join(".may/history.db"),
+            "SELECT id FROM messages WHERE session_id='mock-session-1' AND role='user'",
+        )
+        .len(),
+        2,
+        "the winning snapshot's prompts restored"
+    );
+}
+
+/// A recorded resume id always wins over the handoff — no import, no
+/// upload fetch; the idle reattach still syncs the seeded prompt count.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn may_import_a_recorded_id_never_replays_the_handoff() {
+    let dir = ScratchDir::new();
+    let home = dir.path().to_owned();
+    let control = control_fake_with_handoff(0, Bytes::new(), None);
+    let mock = MockMay::new();
+    // The remote already knows this conversation — the resume finds
+    // it, the handoff never runs; and the local store kept the
+    // committed prompts of an earlier import — the reattach syncs that
+    // real count, not the upload's.
+    mock.known
+        .lock()
+        .expect("known lock")
+        .push("mock-session-1".to_owned());
+    let (started, _listener) = handoff_started(
+        &dir,
+        &home,
+        &mock,
+        &control,
+        Some("mock-session-1"),
+        "INSERT INTO messages (session_id, role, content, timestamp)\
+         VALUES ('mock-session-1', 'user', 'one', 't'), ('mock-session-1', 'user', 'two', 't'),\
+                ('mock-session-1', 'assistant', 'a', 't');",
+    )
+    .await;
+    let mut outputs = started.outputs;
+    assert_eq!(started.session.daemon_session_id(), "mock-session-1");
+    await_started(&mut outputs).await;
+    let next = tokio::time::timeout(Duration::from_secs(5), outputs.recv())
+        .await
+        .expect("the marker deadline")
+        .expect("the marker lands");
+    assert!(
+        matches!(
+            next,
+            SessionOutput::Event {
+                event: HarnessEvent::MayHistorySynced {
+                    retained_prompts: 2
+                }
+            }
+        ),
+        "a recorded reattach syncs the seeded count: {next:?}"
+    );
+    assert!(
+        mock.created.lock().expect("created").is_empty(),
+        "the recorded id opened; nothing was created"
+    );
+    assert!(
+        control
+            .requests
+            .lock()
+            .expect("requests")
+            .iter()
+            .all(|(path, _)| !path.contains("handoff/transcript")),
+        "the handoff was never read"
+    );
+    // The import's restore wrote nothing — the seed's rows are the
+    // only ones, untouched.
+    assert_eq!(
+        history_rows(
+            &home.join(".may/history.db"),
+            "SELECT id FROM messages WHERE session_id='mock-session-1' AND role='user'",
+        )
+        .len(),
+        2,
+        "the recorded session kept its own rows, unchanged"
+    );
+}
+
+/// A recorded session that is NOT quiet never syncs — the real
+/// approval the busy runtime carries is delivered instead.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn may_import_a_busy_recorded_session_keeps_its_waits() {
+    let dir = ScratchDir::new();
+    let home = dir.path().to_owned();
+    let control = control_fake_with_handoff(0, Bytes::new(), None);
+    let mock = MockMay::new();
+    mock.known
+        .lock()
+        .expect("known lock")
+        .push("mock-session-1".to_owned());
+    *mock.runtime.lock().expect("runtime lock") = serde_json::json!({
+        "state": "running",
+        "planState": "disabled",
+        "executionMode": {"mode": "standard"},
+        "fusionActiveAgent": null,
+        "yolo": false,
+        "memoryOff": false,
+        "truman": null,
+        "waitingPermission": {
+            "id": "perm-1",
+            "mode": "script",
+            "script": "ls -l"
+        }
+    });
+    let (started, _listener) =
+        handoff_started(&dir, &home, &mock, &control, Some("mock-session-1"), "").await;
+    let mut outputs = started.outputs;
+    await_started(&mut outputs).await;
+    // The approval is delivered; no marker came before it.
+    wait_for(&mut outputs, |output| match output {
+        SessionOutput::Event {
+            event: HarnessEvent::MayHistorySynced { .. },
+        } => panic!("a busy session never syncs history"),
+        SessionOutput::ApprovalRequest { .. } => Some(()),
+        _ => None,
+    })
+    .await;
+    assert!(
+        control
+            .requests
+            .lock()
+            .expect("requests")
+            .iter()
+            .all(|(path, _)| !path.contains("handoff/transcript")),
+        "a recorded reattach never reads the upload"
+    );
+}
+
+/// A scratch harness under a `local-name` handoff — the open MUST
+/// fail, nothing may be created, and no batch may be uploaded.
+async fn rejected_handoff(dir: &ScratchDir, control: &ControlFake, mock: &Arc<MockMay>) {
+    let (home, _db) = scratch_may_at(dir.path(), SESSION);
+    let socket = test_socket(&home);
+    let listener = mock.listen(&socket);
+    let program = stub_program(&home);
+    let mut config = may_config(&home, &program);
+    config.socket = Some(socket);
+    let mount = Mount::new(
+        FlycoServer::of_socket(&dir.path().join("broker.sock")).expect("mount"),
+        Vec::new(),
+        false,
+    );
+    let api = HttpControlApi::new(
+        control.url.clone(),
+        flyco_core::id::SessionId::generate(),
+        "test-token".to_owned(),
+    );
+    let harness = MayHarness::new(config, mount, None, Some(api))
+        .with_handoff(Some(may_handoff("local-name")));
+    assert!(
+        harness
+            .start(StartRequest {
+                workdir: dir.path().join("work"),
+                resume_session_id: None,
+                additional_directories: Vec::new(),
+            })
+            .await
+            .is_err(),
+        "the handoff was accepted"
+    );
+    assert!(
+        mock.created.lock().expect("created").is_empty(),
+        "a session was created for a rejected import"
+    );
+    assert!(
+        control
+            .requests
+            .lock()
+            .expect("requests")
+            .iter()
+            .all(|(path, _)| !path.starts_with("PUT ")),
+        "the upload never POSTed"
+    );
+    drop(listener);
+}
+
+/// A stream whose count and body disagree — batches named with an
+/// empty body or a body with no count — fails closed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn may_import_a_stream_count_disagreement_fails_closed() {
+    let dir = ScratchDir::new();
+    let mock = MockMay::new();
+    // Batches 0 with a nonzero body is malformed, never "the dump".
+    let control = control_fake_with_handoff(
+        0,
+        Bytes::from_static(b"not-chunks"),
+        Some(Bytes::from(import_dump("local-name"))),
+    );
+    rejected_handoff(&dir, &control, &mock).await;
+}
+
+/// A handoff whose transcript is not there — the manifest promised a
+/// body storage does not hold — fails before a session exists.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn may_import_a_missing_transcript_never_posts() {
+    let dir = ScratchDir::new();
+    let mock = MockMay::new();
+    // Empty stream, no upload: the transcript GET answers 404.
+    let control = control_fake_with_handoff(0, Bytes::new(), None);
+    rejected_handoff(&dir, &control, &mock).await;
 }

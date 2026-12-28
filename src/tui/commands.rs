@@ -24,6 +24,12 @@ pub enum SlashCommand {
     ResumeAgy,
     /// Discover and natively resume a local Devin conversation on cloud Devin.
     ResumeDevin,
+    /// Discover and natively resume a local May conversation on cloud May.
+    ResumeMay,
+    /// Import a local Codex transcript into a fresh cloud May session.
+    MayResumeCodex,
+    /// Import a local Claude Code transcript into a fresh cloud May session.
+    MayResumeClaude,
     /// Pick target repository and branch for the next session.
     Repo,
     /// Pick cloud machine, region, and spot mode for the next session.
@@ -70,6 +76,16 @@ pub enum SlashCommand {
     Repositories,
     /// The swarm board the May session is a member of (`/swarm`).
     Swarm,
+    /// The May session's outstanding questions (`/questions`).
+    Questions,
+    /// The May session's queued messages and turn sends (`/queue [text]`).
+    Queue,
+    /// Queue a message that interrupts the running turn (`/steer <text>`).
+    Steer,
+    /// The May session's stored conversation (`/history`).
+    History,
+    /// Rewind the May session at a prompt — opens `/history` (`/rewind`).
+    Rewind,
     /// Print detailed session, machine, budget, and swarm status.
     Status,
     /// Detach from the current session back to the lobby.
@@ -95,7 +111,7 @@ pub struct CommandSpec {
 
 impl SlashCommand {
     /// Ordered table of all TUI slash commands.
-    pub const ALL: [Self; 36] = [
+    pub const ALL: [Self; 44] = [
         Self::Sessions,
         Self::Resume,
         Self::Model,
@@ -105,6 +121,9 @@ impl SlashCommand {
         Self::ResumeClaude,
         Self::ResumeAgy,
         Self::ResumeDevin,
+        Self::ResumeMay,
+        Self::MayResumeCodex,
+        Self::MayResumeClaude,
         Self::Repo,
         Self::Machine,
         Self::Budget,
@@ -128,6 +147,11 @@ impl SlashCommand {
         Self::Tasks,
         Self::Repositories,
         Self::Swarm,
+        Self::Questions,
+        Self::Queue,
+        Self::Steer,
+        Self::History,
+        Self::Rewind,
         Self::Status,
         Self::Detach,
         Self::Help,
@@ -147,6 +171,17 @@ impl SlashCommand {
             Self::ResumeClaude => ("/resume-claude", "[query]", "Resume local Claude session"),
             Self::ResumeAgy => ("/resume-agy", "[query]", "Resume local Antigravity session"),
             Self::ResumeDevin => ("/resume-devin", "[query]", "Resume local Devin session"),
+            Self::ResumeMay => ("/resume-may", "[query]", "Resume local May session"),
+            Self::MayResumeCodex => (
+                "/may-resume-codex",
+                "[query]",
+                "Import Codex transcript into May",
+            ),
+            Self::MayResumeClaude => (
+                "/may-resume-claude",
+                "[query]",
+                "Import Claude Code transcript into May",
+            ),
             Self::Repo => ("/repo", "[owner/repo]", "Select repository"),
             Self::Machine => ("/machine", "", "Select cloud machine"),
             Self::Budget => ("/budget", "<usd>", "Set budget limit"),
@@ -170,6 +205,11 @@ impl SlashCommand {
             Self::Tasks => ("/tasks", "", "Task list"),
             Self::Repositories => ("/repos", "", "Issues, PRs & clones"),
             Self::Swarm => ("/swarm", "", "Swarm board"),
+            Self::Questions => ("/questions", "", "Answer May's questions"),
+            Self::Queue => ("/queue", "[text]", "Queued messages & sends"),
+            Self::Steer => ("/steer", "<text>", "Interrupt the turn with a message"),
+            Self::History => ("/history", "", "The stored conversation"),
+            Self::Rewind => ("/rewind", "", "Rewind at a prompt"),
             Self::Status => ("/status", "", "Session & swarm status"),
             Self::Detach => ("/detach", "", "Detach to lobby"),
             Self::Help => ("/help", "", "Commands & keybindings"),
@@ -217,6 +257,11 @@ impl SlashCommand {
                 | Self::Tasks
                 | Self::Repositories
                 | Self::Swarm
+                | Self::Queue
+                | Self::Steer
+                | Self::History
+                | Self::Rewind
+                | Self::Questions
         )
     }
 
@@ -316,6 +361,28 @@ mod tests {
                 .iter()
                 .any(|m| m.command == SlashCommand::ResumeDevin)
         );
+        // `/resume-may` is a lobby verb — never gated behind a May session.
+        assert_eq!(
+            SlashCommand::filter("/resume-may")[0].command,
+            SlashCommand::ResumeMay
+        );
+        assert!(!SlashCommand::ResumeMay.may_only());
+        assert!(
+            SlashCommand::filter_for("/resume-may", false)
+                .iter()
+                .any(|spec| spec.command == SlashCommand::ResumeMay)
+        );
+        // The foreign import verbs are lobby verbs too.
+        assert_eq!(
+            SlashCommand::filter("/may-resume-codex")[0].command,
+            SlashCommand::MayResumeCodex
+        );
+        assert_eq!(
+            SlashCommand::filter("/may-resume-claude")[0].command,
+            SlashCommand::MayResumeClaude
+        );
+        assert!(!SlashCommand::MayResumeCodex.may_only());
+        assert!(!SlashCommand::MayResumeClaude.may_only());
     }
 
     #[test]
@@ -363,6 +430,11 @@ mod tests {
             ("/tasks", SlashCommand::Tasks),
             ("/repos", SlashCommand::Repositories),
             ("/swarm", SlashCommand::Swarm),
+            ("/questions", SlashCommand::Questions),
+            ("/queue", SlashCommand::Queue),
+            ("/steer", SlashCommand::Steer),
+            ("/history", SlashCommand::History),
+            ("/rewind", SlashCommand::Rewind),
         ] {
             assert_eq!(parse_slash(name), Some((command, "")), "{name} parses");
             assert!(command.may_only(), "{name} is May-only");

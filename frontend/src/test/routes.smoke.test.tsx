@@ -956,6 +956,120 @@ describe("route smoke tests", () => {
     await vi.waitFor(() => expect(backgroundPosts()).toBe(5));
   });
 
+  it("a may_questions_changed frame refreshes only the open questions form", async () => {
+    const session = () =>
+      json({
+        id: "bound-may",
+        title: "Bound May session",
+        repos: [],
+        harness: "may",
+        model: { model: "gpt-5.6-terra", effort: null },
+        model_account_id: "acct-codex",
+        permission_mode: "default",
+        state: "active",
+        machine_origin: "auto",
+        created_at_unix: 0,
+        last_active_unix: 0,
+        budget: { limit: 10_000_000, spent: 0, remaining: 10_000_000, stage: "ok" },
+      });
+    route(
+      (path, method) => method === "GET" && path === "/v1/sessions/bound-may",
+      () => session(),
+    );
+    const posts = vi.mocked(fetch).mock.calls;
+    const questionPosts = () =>
+      posts.filter(([input, init]) => {
+        const url = String(input instanceof Request ? input.url : input);
+        if (!url.endsWith("/v1/sessions/bound-may/may") || init?.method !== "POST") {
+          return false;
+        }
+        return (JSON.parse(String(init.body)) as { action: string }).action === "questions";
+      }).length;
+    route(
+      (path, method) => method === "POST" && path === "/v1/sessions/bound-may/may",
+      () =>
+        json({
+          kind: "questions",
+          requests: [],
+        }),
+    );
+
+    const base = vi.mocked(fetch).getMockImplementation();
+    const encoder = new TextEncoder();
+    const feeds: ReadableStreamDefaultController<Uint8Array>[] = [];
+    vi.mocked(fetch).mockImplementation(async (input, init) => {
+      const url = new URL(String(input instanceof Request ? input.url : input));
+      if (url.pathname === "/v1/events") {
+        return Promise.resolve(
+          new Response(
+            new ReadableStream<Uint8Array>({
+              start(controller) {
+                feeds.push(controller);
+              },
+            }),
+            { status: 200, headers: { "content-type": "text/event-stream" } },
+          ),
+        );
+      }
+      if (url.pathname === "/v1/sessions/bound-may/machine") {
+        return Promise.resolve(
+          json({
+            machine_id: "machine-1",
+            type: "m7g.xlarge",
+            state: "running",
+            hourly: 163_200,
+            spec: { machine_type: "m7g.xlarge", cores: 4, memory_gb: 32, spot: false },
+          }),
+        );
+      }
+      return base!(input, init);
+    });
+
+    const { findByRole } = renderAt("/sessions/bound-may");
+    const chip = await findByRole("button", { name: "May" });
+    chip.click();
+    (await findByRole("button", { name: /Questions/ })).click();
+    await vi.waitFor(() => expect(questionPosts()).toBe(1));
+    await vi.waitFor(() => expect(feeds.length).toBeGreaterThan(0));
+
+    let seq = 0;
+    const push = (pending: number) => {
+      seq += 1;
+      const frame = `id: ${seq}\ndata: ${JSON.stringify({
+        session: "bound-may",
+        seq,
+        event: {
+          type: "harness",
+          event: { type: "may_questions_changed", pending },
+        },
+      })}\n\n`;
+      for (const feed of feeds) {
+        feed.enqueue(encoder.encode(frame));
+      }
+    };
+
+    // Two consecutive events each re-read the open form, and the badge
+    // shows the latest count.
+    push(2);
+    await vi.waitFor(() => expect(questionPosts()).toBe(2));
+    push(1);
+    await vi.waitFor(() => expect(questionPosts()).toBe(3));
+
+    // A closed panel never refreshes.
+    fireEvent.keyDown(document.activeElement ?? document.body, { key: "Escape" });
+    fireEvent.keyDown(document.body, { key: "Escape" });
+    push(0);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(questionPosts()).toBe(3);
+
+    // Reopened, the form reads again — and the next event moves too.
+    chip.click();
+    (await findByRole("button", { name: /Questions/ })).click();
+    await vi.waitFor(() => expect(questionPosts()).toBe(4));
+    push(3);
+    await vi.waitFor(() => expect(questionPosts()).toBe(5));
+  });
+
   it("renders /sessions/:id as a header, a transcript and a composer", async () => {
     const { findByRole, findByText, getByLabelText } = renderAt("/sessions/abc-123");
 
@@ -1747,4 +1861,237 @@ describe("route smoke tests", () => {
     const { getByText } = renderAt("/nope");
     expect(getByText("404")).toBeInTheDocument();
   });
+
+  const boundMaySession = () =>
+    json({
+      id: "bound-may",
+      title: "Bound May session",
+      repos: [],
+      harness: "may",
+      model: { model: "gpt-5.6-terra", effort: null },
+      model_account_id: "acct-codex",
+      permission_mode: "default",
+      state: "active",
+      machine_origin: "auto",
+      created_at_unix: 0,
+      last_active_unix: 0,
+      budget: { limit: 10_000_000, spent: 0, remaining: 10_000_000, stage: "ok" },
+    });
+
+  /** The bound-may route fixtures every retained-read test needs. */
+  function wireBoundMay(
+    answer: (init: RequestInit | undefined) => Response | Promise<Response>,
+  ) {
+    route(
+      (path, method) => method === "GET" && path === "/v1/sessions/bound-may",
+      () => boundMaySession(),
+    );
+    route(
+      (path, method) =>
+        method === "GET" && path === "/v1/sessions/bound-may/events",
+      () =>
+        json({
+          events: [
+            {
+              seq: 1,
+              at_unix: 0,
+              event: {
+                type: "user_message",
+                text: "the old prompt",
+                origin: "user",
+              },
+            },
+          ],
+          more: false,
+        }),
+    );
+    const calls: (RequestInit | undefined)[] = [];
+    route(
+      (path, method) =>
+        method === "POST" && path === "/v1/sessions/bound-may/may",
+      (init) => {
+        const body = JSON.parse(String(init?.body)) as { action: string };
+        if (body.action !== "history") {
+          return json({ kind: "refused", message: "unexpected" });
+        }
+        calls.push(init);
+        // `route` flattens a thenable through Promise.resolve — a held
+        // page is a pending promise by design.
+        return answer(init) as Response;
+      },
+    );
+    const base = vi.mocked(fetch).getMockImplementation();
+    const encoder = new TextEncoder();
+    const feeds: ReadableStreamDefaultController<Uint8Array>[] = [];
+    vi.mocked(fetch).mockImplementation(async (input, init) => {
+      const url = new URL(String(input instanceof Request ? input.url : input));
+      if (url.pathname === "/v1/events") {
+        return Promise.resolve(
+          new Response(
+            new ReadableStream<Uint8Array>({
+              start(controller) {
+                feeds.push(controller);
+              },
+            }),
+            { status: 200, headers: { "content-type": "text/event-stream" } },
+          ),
+        );
+      }
+      return base!(input, init);
+    });
+    let seq = 10;
+    const push = (event: unknown) => {
+      seq += 1;
+      const frame = `id: ${seq}\ndata: ${JSON.stringify({
+        session: "bound-may",
+        seq,
+        event,
+      })}\n\n`;
+      for (const feed of feeds) {
+        feed.enqueue(encoder.encode(frame));
+      }
+    };
+    return { calls, feeds, push };
+  }
+
+  it("a may_rewound marker splices retained history under the live tail", async () => {
+    // The read is held until the test answers it — the live turn lands
+    // while the page is still out.
+    const held: (() => void)[] = [];
+    const { calls, push } = wireBoundMay(
+      () => new Promise<Response>((resolve) => held.push(() => resolve(historyPage()))),
+    );
+    const historyPage = () =>
+      json({
+        kind: "history",
+        entries: [
+          { kind: "user", id: "1", text: "the old prompt", attachments: [] },
+          { kind: "assistant", id: "2", text: "the old reply" },
+        ],
+        before: null,
+        archived: false,
+        revision: "r1",
+      });
+
+    const { findByText, getAllByText, queryByText } = renderAt(
+      "/sessions/bound-may",
+    );
+    await findByText("the old prompt");
+
+    // The marker clears the cut's rows and asks once.
+    push({
+      type: "harness",
+      event: { type: "may_rewound", retained_prompts: 1 },
+    });
+    await vi.waitFor(() => expect(queryByText("the old prompt")).toBeNull());
+    await vi.waitFor(() => expect(calls).toHaveLength(1));
+
+    // A live turn lands while the read is out; an unrelated
+    // invalidation never re-reads.
+    push({ type: "user_message", text: "the fresh prompt", origin: "user" });
+    push({
+      type: "harness",
+      event: { type: "may_work_changed", section: "all" },
+    });
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(calls).toHaveLength(1);
+
+    // The answer splices under the live tail: the old prompt returns
+    // once, its reply shows, the fresh prompt stays.
+    held[0]!();
+    await findByText("the old reply");
+    await findByText("the fresh prompt");
+    // The old prompt's rows exist exactly once — the splice restored
+    // them, the live tail never echoed them.
+    expect(getAllByText("the old prompt")).toHaveLength(1);
+  });
+
+  it("an unmounted route's pending retained read never asks again", async () => {
+    const held: (() => void)[] = [];
+    const { calls, push } = wireBoundMay(
+      () =>
+        new Promise<Response>((resolve) =>
+          held.push(() =>
+            resolve(
+              json({
+                kind: "history",
+                entries: [
+                  { kind: "user", id: "1", text: "the old prompt", attachments: [] },
+                ],
+                before: "5",
+                archived: false,
+                revision: "r1",
+              }),
+            ),
+          ),
+        ),
+    );
+
+    const { findByText, unmount } = renderAt("/sessions/bound-may");
+    await findByText("the old prompt");
+    push({
+      type: "harness",
+      event: { type: "may_rewound", retained_prompts: 1 },
+    });
+    await vi.waitFor(() => expect(calls).toHaveLength(1));
+
+    // The route dies with the page still out — the answer's `before`
+    // must not spend a second request.
+    unmount();
+    held[0]!();
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(calls).toHaveLength(1);
+  });
+
+  it("a refused retained read holds its wait — a marker inside asks nothing", async () => {
+    const { calls, push } = wireBoundMay(
+      () =>
+        new Response(
+          JSON.stringify({
+            type: "https://flyco.dev/problems/request-budget-exhausted",
+            title: "rate limited",
+            status: 429,
+          }),
+          {
+            status: 429,
+            headers: {
+              "content-type": "application/problem+json",
+              "retry-after": "3600",
+            },
+          },
+        ),
+    );
+
+    const { findByText, findByRole, findAllByText } = renderAt(
+      "/sessions/bound-may",
+    );
+    await findByText("the old prompt");
+    push({
+      type: "harness",
+      event: { type: "may_rewound", retained_prompts: 1 },
+    });
+    await vi.waitFor(() => expect(calls).toHaveLength(1));
+
+    // A newer marker inside the wait: the state moves to the new
+    // marker, but not a single extra request goes out.
+    push({
+      type: "harness",
+      event: { type: "may_rewound", retained_prompts: 2 },
+    });
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(calls).toHaveLength(1);
+    // The cooldown error is what's on screen — Retry stays dead.
+    await findByText(/asked us to wait/);
+
+    // The same wait gates the panel's own reads — a History click
+    // inside it shows its own cooldown error and spends nothing.
+    const chip = await findByRole("button", { name: "May" });
+    chip.click();
+    (await findByRole("button", { name: "History" })).click();
+    // The banner's copy and the panel's: two wait notices, one request.
+    expect(await findAllByText(/asked us to wait/)).toHaveLength(2);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(calls).toHaveLength(1);
+  });
+
 });

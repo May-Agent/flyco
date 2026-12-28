@@ -187,6 +187,7 @@ impl Failure {
             Self::Wire(wire) => wire.retry_after(),
             Self::Host(host) => host.retry_after(),
             Self::Skills(skills) => skills.retry_after(),
+            Self::May(flyco_daemon::harness::may::MayError::Control(error)) => error.retry_after(),
             _ => None,
         }
     }
@@ -261,6 +262,10 @@ async fn run(cli: Cli) -> Result<(), Failure> {
 }
 
 /// `flycod run` — one session's daemon from config to shutdown.
+#[expect(
+    clippy::too_many_lines,
+    reason = "the boot table reads top to bottom — stages in the order the machine does them"
+)]
 async fn run_session(path: &std::path::Path, agent_user: Option<String>) -> Result<(), Failure> {
     {
         let mut config = DaemonConfig::load(path)?;
@@ -299,7 +304,11 @@ async fn run_session(path: &std::path::Path, agent_user: Option<String>) -> Resu
             )
         });
         if let Some(api) = api.as_ref() {
-            Box::pin(conversation_to_continue(&mut config, api)).await;
+            report_failure_to(
+                Some(api),
+                Box::pin(conversation_to_continue(&mut config, api)).await,
+            )
+            .await?;
         }
         // A `[gateway]` selection becomes the running listener here —
         // before checkout, because Claude's transcript materialization
@@ -312,9 +321,34 @@ async fn run_session(path: &std::path::Path, agent_user: Option<String>) -> Resu
                 .map_err(Failure::Gateway),
         )
         .await?;
+        // Asked once, before checkout and before the harness — a
+        // handoff's provenance describes the session's first checkout
+        // and May's own transcript import, and every other checkout's
+        // patch lookup is the ordinary kind. Another harness with no
+        // `[[repos]]` never materializes anything, so it never asks.
+        let handoff = if let Some(api) = api.as_ref()
+            && (config.harness == DriverKind::May || !config.repos.is_empty())
+        {
+            report_failure_to(
+                Some(api),
+                api.get_handoff()
+                    .await
+                    .map_err(flyco_daemon::control::WireError::from)
+                    .map_err(Failure::from),
+            )
+            .await?
+        } else {
+            None
+        };
         report_failure_to(
             api.as_ref(),
-            Box::pin(check_out(&config, api.as_ref(), agent.as_ref())).await,
+            Box::pin(check_out(
+                &config,
+                api.as_ref(),
+                agent.as_ref(),
+                handoff.as_ref(),
+            ))
+            .await,
         )
         .await?;
         // The owner's skills land before the harness is built: a
@@ -367,7 +401,15 @@ async fn run_session(path: &std::path::Path, agent_user: Option<String>) -> Resu
             }
             DriverKind::Acp => Box::pin(drive_acp(config, mount, agent, desktop_socket)).await,
             DriverKind::May => {
-                Box::pin(drive_may(config, mount, agent, api.clone(), desktop_socket)).await
+                Box::pin(drive_may(
+                    config,
+                    mount,
+                    agent,
+                    api.clone(),
+                    desktop_socket,
+                    handoff,
+                ))
+                .await
             }
         };
         report_failure_to(api.as_ref(), driven).await
@@ -473,15 +515,28 @@ async fn install_skills(
 /// place. That is the honest fallback rather than a papered-over failure:
 /// on a first boot it is `None` and a fresh session is right, and on a
 /// rebuilt machine the provisioner wrote the id into the file itself.
-async fn conversation_to_continue(config: &mut DaemonConfig, api: &HttpControlApi) {
+///
+/// May is the exception on both ends: its locally recorded id is never
+/// trusted as a remote lookup, so a failed read fails the start, and an
+/// authoritative `None` clears a stale configured id rather than resume
+/// a conversation the control plane says does not exist.
+async fn conversation_to_continue(
+    config: &mut DaemonConfig,
+    api: &HttpControlApi,
+) -> Result<(), Failure> {
     let view = match api.harness_session().await {
         Ok(view) => view,
         Err(error) => {
+            if config.harness == DriverKind::May {
+                // An initial handoff and a restart are indistinguishable
+                // here — either way the remote record is the only word.
+                return Err(flyco_daemon::control::WireError::from(error).into());
+            }
             tracing::warn!(
                 %error,
                 "could not read the harness conversation to continue; using the configured one"
             );
-            return;
+            return Ok(());
         }
     };
 
@@ -511,20 +566,24 @@ async fn conversation_to_continue(config: &mut DaemonConfig, api: &HttpControlAp
         may.permission_mode = view.permission_mode;
     }
 
-    match view.harness_session_id {
-        Some(recorded) => {
-            if config.resume_session_id.as_deref() != Some(recorded.as_str()) {
-                tracing::info!(
-                    session = %recorded,
-                    "continuing the harness conversation the control plane recorded"
-                );
-            }
-            config.resume_session_id = Some(recorded);
+    if let Some(recorded) = view.harness_session_id {
+        if config.resume_session_id.as_deref() != Some(recorded.as_str()) {
+            tracing::info!(
+                session = %recorded,
+                "continuing the harness conversation the control plane recorded"
+            );
         }
-        None => {
-            tracing::info!("this session has no harness conversation yet; starting one");
+        config.resume_session_id = Some(recorded);
+    } else {
+        if config.harness == DriverKind::May && config.resume_session_id.is_some() {
+            // The control plane says no conversation exists — a
+            // locally remembered id is a stale name, cleared rather
+            // than looked up.
+            config.resume_session_id = None;
         }
+        tracing::info!("this session has no harness conversation yet; starting one");
     }
+    Ok(())
 }
 
 /// Puts the session's repositories in the workdir, before anything is
@@ -556,6 +615,7 @@ async fn check_out(
     config: &DaemonConfig,
     api: Option<&HttpControlApi>,
     agent: Option<&AgentUser>,
+    handoff: Option<&flyco_core::HandoffView>,
 ) -> Result<(), Failure> {
     tokio::fs::create_dir_all(&config.workdir)
         .await
@@ -587,17 +647,13 @@ async fn check_out(
         }
     }
 
-    // Asked once, before the loop: a handoff's provenance describes the
-    // session's first checkout — the local repository it was taken from —
-    // and every other checkout's patch lookup is the ordinary kind.
-    let handoff = if let Some(api) = api {
-        api.get_handoff()
-            .await
-            .map_err(flyco_daemon::control::WireError::from)?
-    } else {
-        None
-    };
-
+    // A May handoff carries no local patch — the destination's own
+    // workdir state applies, and the imported transcript lands through
+    // May's native checkpoint path inside the harness, never through a
+    // file drop or the patch manifest's checksum.
+    let patch_handoff = (config.harness != DriverKind::May)
+        .then_some(handoff)
+        .flatten();
     for (index, repo) in config.repos.iter().enumerate() {
         let checkout = repo.checkout_path(&config.workdir);
         if flyco_daemon::git::has_checkout(&checkout).await {
@@ -617,7 +673,7 @@ async fn check_out(
                 api,
                 Some(&repo.dir),
                 &checkout,
-                if index == 0 { handoff.as_ref() } else { None },
+                if index == 0 { patch_handoff } else { None },
             )
             .await?;
         }
@@ -628,7 +684,10 @@ async fn check_out(
                 .map_err(Failure::McpStopped)??;
         }
     }
-    if let Some(api) = api
+    // May never materializes through the file path — its transcript is a
+    // checkpoint dump the resident harness imports over the socket.
+    if config.harness != DriverKind::May
+        && let Some(api) = api
         && let Some(view) = &handoff
         && view.has_transcript
     {
@@ -780,6 +839,7 @@ async fn drive_may(
     agent: Option<AgentUser>,
     api: Option<HttpControlApi>,
     desktop_socket: PathBuf,
+    handoff: Option<flyco_core::HandoffView>,
 ) -> Result<(), Failure> {
     let additional_directories = config
         .repos
@@ -791,7 +851,8 @@ async fn drive_may(
         mount,
         agent.clone(),
         api,
-    );
+    )
+    .with_handoff(handoff);
     let started = harness
         .start(StartRequest {
             workdir: config.workdir.clone(),

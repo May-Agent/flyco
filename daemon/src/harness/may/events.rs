@@ -6,11 +6,14 @@
 //! a frame that does not parse is a protocol failure, not a guessed-at
 //! default.
 
-use flyco_core::may::{MayExecution, MayModes, MayPlan, MayTruman, MayWorkSection};
+use flyco_core::may::{
+    MayExecution, MayModes, MayPlan, MaySecretRequest, MayTruman, MayWorkSection,
+};
 use flyco_core::{ContextCost, ContextUsage, ContextWindow, HarnessEvent, UsageReport};
 
 use super::MayError;
 use super::client::{ContextReport, Event};
+use serde_json::Value;
 
 /// `data` of a `session_turn` frame: which session it belongs to, which
 /// event `data` carries, and the event's own payload.
@@ -93,13 +96,40 @@ struct DoneAssistant {
 
 #[derive(Debug, Default, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct TurnStats {
+pub(super) struct TurnStats {
+    /// `done` names it `promptTokens`; `session_agent`'s usage objects
+    /// carry aither's own `prompt_tokens`.
+    #[serde(default, alias = "prompt_tokens")]
+    pub(super) prompt_tokens: Option<u64>,
+    #[serde(default, alias = "completion_tokens")]
+    pub(super) completion_tokens: Option<u64>,
     #[serde(default)]
-    prompt_tokens: Option<u64>,
-    #[serde(default)]
-    completion_tokens: Option<u64>,
-    #[serde(default)]
-    context_window: Option<u64>,
+    pub(super) context_window: Option<u64>,
+}
+
+/// A turn's collected accounting → its completion report: input and
+/// output tokens, plus the context window when the daemon reported one.
+/// The window's usage is the prompt the request actually sent — the
+/// latest one, which `session_agent` resends whole each time.
+impl From<TurnStats> for UsageReport {
+    fn from(stats: TurnStats) -> Self {
+        let used = stats
+            .prompt_tokens
+            .unwrap_or(0)
+            .saturating_add(stats.completion_tokens.unwrap_or(0));
+        Self {
+            input_tokens: stats.prompt_tokens.unwrap_or(0),
+            output_tokens: stats.completion_tokens.unwrap_or(0),
+            context: stats
+                .context_window
+                .filter(|window| *window > 0)
+                .map(|window| ContextWindow {
+                    used_tokens: used,
+                    size_tokens: window,
+                }),
+            estimated_cost: None,
+        }
+    }
 }
 
 /// `session_turn`/`end` — the run's close, carrying its outcome.
@@ -160,9 +190,19 @@ pub struct RuntimeSnapshot {
     /// A workspace-access request blocking the session.
     #[serde(default)]
     pub waiting_workspace: Option<WorkspaceWait>,
-    /// An ask-user question blocking the session.
+    /// An ask-user question set blocking the session.
     #[serde(default)]
     pub waiting_ask_user: Option<AskUserWait>,
+    /// Ask-user sets open beside the turn — the session runs on while
+    /// they wait for answers.
+    #[serde(default)]
+    pub open_questions: Vec<AskUserWait>,
+    /// The message running next — the queue's head.
+    #[serde(default)]
+    pub pending_immediate: Option<super::turns::WirePending>,
+    /// The messages queued behind it.
+    #[serde(default)]
+    pub queued_messages: Vec<super::turns::WirePending>,
 }
 
 impl RuntimeSnapshot {
@@ -182,10 +222,12 @@ impl RuntimeSnapshot {
 }
 
 /// A permission request `POST /api/interactions/{id}` answers.
-#[derive(Debug, Clone, serde::Deserialize)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PermissionWait {
-    /// The interaction id.
+    /// The interaction id — the client's answer names it; a client's
+    /// view never does.
+    #[serde(skip_serializing)]
     pub id: String,
     /// The script or command the permission covers.
     #[serde(default)]
@@ -193,6 +235,15 @@ pub struct PermissionWait {
     /// The mode being asked for.
     #[serde(default)]
     pub mode: String,
+    /// Why May says it needs the permission, when it says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// The agent asking, when May names it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
+    /// The interpreter running the script, when May names it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interpreter: Option<String>,
 }
 
 /// A workspace request `POST /api/interactions/{id}` answers.
@@ -208,7 +259,7 @@ pub struct WorkspaceWait {
 }
 
 /// An ask-user request `POST /api/interactions/{id}` answers.
-#[derive(Debug, Clone, serde::Deserialize)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AskUserWait {
     /// The interaction id.
@@ -218,7 +269,7 @@ pub struct AskUserWait {
 }
 
 /// One ask-user question.
-#[derive(Debug, Clone, serde::Deserialize)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AskUserQuestion {
     /// The section the question is grouped under — the answers array keys
@@ -232,10 +283,10 @@ pub struct AskUserQuestion {
     /// Whether several options may be chosen.
     #[serde(default)]
     pub multi_select: bool,
-    /// Present when the question asks for a secret — its value never
-    /// enters the transcript; the answer is a decline.
+    /// Present when the question asks for a secret — its name and scope
+    /// only; the value never crosses this boundary.
     #[serde(default)]
-    pub secret: Option<serde_json::Value>,
+    pub secret: Option<MaySecretRequest>,
 }
 
 /// `session_warning`: a notice shown to the user, never part of the
@@ -266,6 +317,18 @@ struct RecapFrame {
     next_action: Option<String>,
 }
 
+/// The canonical May cursor — `epoch.index`. A session snapshot may
+/// name `epoch.0` (nothing published yet in that epoch); a streamed
+/// frame's index is always positive.
+pub fn cursor_parts(id: &str, snapshot: bool) -> Option<(u64, u64)> {
+    let (epoch, index) = id.split_once('.')?;
+    let index = index.parse::<u64>().ok()?;
+    if index == 0 && !snapshot {
+        return None;
+    }
+    Some((epoch.parse::<u64>().ok()?, index))
+}
+
 /// What one SSE frame means to the driver.
 #[derive(Debug)]
 pub enum Frame {
@@ -275,9 +338,16 @@ pub enum Frame {
     Runtime(Box<RuntimeChanged>),
     /// A `session_warning`, shown as local output.
     Notice(String),
-    /// The daemon told this subscriber its history restarted — the
-    /// cursor is stale; the stream must be reopened fresh.
-    Reset,
+    /// The daemon told this subscriber its history restarted — a real
+    /// rewind carries the frame's `epoch.index` id.
+    Reset {
+        /// The frame's `epoch.index` id — the cut's commit cursor.
+        id: String,
+    },
+    /// The daemon's resubscribe preface — a `reset` naming this session
+    /// with no cursor at all: the frames between the last cursor and
+    /// now are gone, the stream itself is sound. Never a rewind.
+    ReplayGap,
     /// A session compaction applied — the checkpoint should be
     /// snapshotted.
     Compacted,
@@ -293,8 +363,25 @@ pub enum Frame {
     /// stable marker each row carries (`key`/`marker`; a `None` marker
     /// is a removal, a `None` key is never deduplicated).
     Work(WorkEvent),
-    /// A kind the driver does not consume (`artifact.*`,
-    /// `session_agent`, heartbeats).
+    /// `session_agent`/`agent` — the usage the main agent's latest
+    /// `RequestEnded` reported; May resends the whole footprint each
+    /// request, so the last one wins.
+    RequestUsage {
+        /// The turn the request belonged to.
+        turn_id: String,
+        /// That request's stats.
+        stats: TurnStats,
+    },
+    /// `session_agent`/`context_window` — the model's window as the
+    /// daemon resolved it, so the turn's usage can be shown against it.
+    ContextWindow {
+        /// The turn the report belongs to.
+        turn_id: String,
+        /// The window, in tokens.
+        tokens: u64,
+    },
+    /// A kind the driver does not consume (`artifact.*`, heartbeats and
+    /// the `session_agent` bodies that are not usage).
     Ignored,
 }
 
@@ -308,6 +395,15 @@ pub mod sections {
     pub const REPOSITORIES: u8 = 4;
     /// The swarm board.
     pub const SWARM: u8 = 8;
+
+    /// The pending-message queue bit.
+    pub const QUEUE: u8 = 16;
+
+    /// The stored-conversation bit.
+    pub const HISTORY: u8 = 32;
+
+    /// Every section — a rewind's whole-timeline invalidation.
+    pub const ALL: u8 = BACKGROUND | TASKS | REPOSITORIES | SWARM | QUEUE | HISTORY;
 }
 
 /// One work-surface event: the sections it dirties and, for a row the
@@ -332,6 +428,8 @@ pub const fn work_section(bits: u8) -> MayWorkSection {
         sections::TASKS => MayWorkSection::Tasks,
         sections::REPOSITORIES => MayWorkSection::Repositories,
         sections::SWARM => MayWorkSection::Swarm,
+        sections::QUEUE => MayWorkSection::Queue,
+        sections::HISTORY => MayWorkSection::History,
         _ => MayWorkSection::All,
     }
 }
@@ -401,7 +499,37 @@ pub fn translate(session: &str, event: &Event) -> Result<Frame, MayError> {
                 ))),
             }
         }
-        "reset" => Ok(Frame::Reset),
+        "session_agent" => translate_agent(session, event),
+        "reset" => {
+            // A reset names its session — one naming another is a wire
+            // fault, never a rewind for us. A cursorless reset is the
+            // gap a resubscribe opens with: never a rewind, and never
+            // fatal — the driver restores committed history. A real
+            // rewind carries the typed `epoch.index` the daemon stamps
+            // on the cut it committed; any other id is a wire fault.
+            let data: Value = parse(&event.data, "reset")?;
+            if data
+                .get("sessionId")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                != session
+            {
+                return Err(MayError::Protocol(
+                    "a `reset` frame named another session".to_owned(),
+                ));
+            }
+            if event.id.is_empty() {
+                return Ok(Frame::ReplayGap);
+            }
+            if cursor_parts(&event.id, false).is_none() {
+                return Err(MayError::Protocol(
+                    "the session's daemon reset its event stream without a cursor".to_owned(),
+                ));
+            }
+            Ok(Frame::Reset {
+                id: event.id.clone(),
+            })
+        }
         "job.upserted" | "job.removed" | "subagent.upserted" | "subagent.removed"
         | "pipeline.upserted" | "pipeline.removed" => translate_work(session, event),
         "issue.upserted" | "issue.removed" | "prs.changed" => {
@@ -411,11 +539,81 @@ pub fn translate(session: &str, event: &Event) -> Result<Frame, MayError> {
     }
 }
 
+/// `session_agent`'s outer envelope — session, turn and the tagged
+/// body; `at` is the daemon's own clock and nothing reads it here.
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AgentFrame {
+    session_id: String,
+    turn_id: String,
+    body: AgentBody,
+}
+
+/// The `session_agent` bodies the turn accounting reads — every other
+/// kind (cards, answers, readings, translations) is `Other`, its
+/// payload never typed and never logged.
+#[derive(Debug, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum AgentBody {
+    /// An aither `TimedEvent` — only its `RequestEnded` is read, and
+    /// only by object lookup, so anything else inside stays opaque.
+    Agent {
+        #[serde(default)]
+        event: serde_json::Value,
+    },
+    /// The model's context window as the daemon resolved it.
+    ContextWindow { tokens: u64 },
+    /// Every body that is not usage.
+    #[serde(other)]
+    Other,
+}
+
+/// One `session_agent` frame → the usage signal it carries, or
+/// [`Frame::Ignored`].
+fn translate_agent(session: &str, event: &Event) -> Result<Frame, MayError> {
+    let frame: AgentFrame = parse(&event.data, "session_agent")?;
+    if frame.session_id != session {
+        return Err(MayError::Protocol(
+            "a `session_agent` frame named another session".to_owned(),
+        ));
+    }
+    match frame.body {
+        AgentBody::ContextWindow { tokens } => Ok(Frame::ContextWindow {
+            turn_id: frame.turn_id,
+            tokens,
+        }),
+        AgentBody::Agent { event } => {
+            // The main agent only: a subagent's forwarded report must
+            // never write the main turn's numbers.
+            if event
+                .get("agent")
+                .and_then(serde_json::Value::as_array)
+                .is_none_or(|agent| !agent.is_empty())
+            {
+                return Ok(Frame::Ignored);
+            }
+            // Only `RequestEnded`'s usage — a request that ended without
+            // one, and every other agent event, changes nothing.
+            let Some(usage) = event
+                .get("event")
+                .and_then(|event| event.get("RequestEnded"))
+                .and_then(|ended| ended.get("usage"))
+            else {
+                return Ok(Frame::Ignored);
+            };
+            match serde_json::from_value::<TurnStats>(usage.clone()) {
+                Ok(stats) => Ok(Frame::RequestUsage {
+                    turn_id: frame.turn_id,
+                    stats,
+                }),
+                Err(_) => Ok(Frame::Ignored),
+            }
+        }
+        AgentBody::Other => Ok(Frame::Ignored),
+    }
+}
+
 /// One `session_turn` frame → its [`HarnessEvent`].
-#[expect(
-    clippy::too_many_lines,
-    reason = "the turn frame's whole table in one place"
-)]
 fn translate_turn(session: &str, event: &Event) -> Result<Frame, MayError> {
     let frame: TurnFrame = parse(&event.data, "session_turn")?;
     if frame.session_id != session {
@@ -470,22 +668,9 @@ fn translate_turn(session: &str, event: &Event) -> Result<Frame, MayError> {
         }
         "done" => {
             let done: DoneData = parse_value(data, "done")?;
-            let stats = done.assistant.stats.unwrap_or_default();
             HarnessEvent::TurnCompleted {
                 turn_id: done.turn_id,
-                usage: UsageReport {
-                    input_tokens: stats.prompt_tokens.unwrap_or(0),
-                    output_tokens: stats.completion_tokens.unwrap_or(0),
-                    context: stats
-                        .context_window
-                        .filter(|window| *window > 0)
-                        .map(|window| ContextWindow {
-                            used_tokens: stats.prompt_tokens.unwrap_or(0)
-                                + stats.completion_tokens.unwrap_or(0),
-                            size_tokens: window,
-                        }),
-                    estimated_cost: None,
-                },
+                usage: done.assistant.stats.unwrap_or_default().into(),
             }
         }
         "error" => {

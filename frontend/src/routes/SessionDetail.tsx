@@ -69,9 +69,17 @@ import {
   type PermissionMode,
 } from "../api/client";
 import { ApiProblem } from "../api/problem";
-import type { ContextUsage, ContextWindow, MayWorkSection, UsageWindow } from "../api/wire";
+import type {
+  ContextUsage,
+  ContextWindow,
+  MayTimelineMarker,
+  MayWorkSection,
+  UsageWindow,
+} from "../api/wire";
+import { isMayTimelineMarker } from "../api/wire";
 import type { MayModes } from "../api/client";
 import { createSessionRelay } from "../api/relay";
+import { retainedMayHistory } from "../lib/mayTimeline";
 import type { HarnessCommand } from "../api/wire";
 import { formatTimeOfDay } from "../lib/dates";
 import { reposLabel } from "../lib/repos";
@@ -92,6 +100,7 @@ import {
   foldTranscript,
   pendingApprovals,
   type TranscriptItem,
+  type RetainedTimeline,
 } from "../lib/transcript";
 import { foldSwarmState } from "../lib/swarm";
 import styles from "./SessionDetail.module.css";
@@ -146,7 +155,11 @@ function SessionView(props: { id: string }) {
   );
 
   const relay = createSessionRelay(props.id);
-  onCleanup(() => relay.dispose());
+  let disposed = false;
+  onCleanup(() => {
+    disposed = true;
+    relay.dispose();
+  });
 
   const [now, setNow] = createSignal(Date.now());
   const ticker = setInterval(() => setNow(Date.now()), TICK_MS);
@@ -245,6 +258,22 @@ function SessionView(props: { id: string }) {
    *   to once a frame without dropping a single event: the callback reads
    *   the event list as it stands when the frame fires.
    */
+  /**
+   * The retained rows the newest `may_rewound` splice restored —
+   * `{marker, entries}` bound to the exact marker object the read
+   * answered, so a marker that is not it still clears the cut's rows
+   * without them.
+   */
+  const [retainedTimeline, setRetainedTimeline] = createSignal<
+    RetainedTimeline | undefined
+  >();
+  /** The retained read's own state — loading, or a failure and its wait. */
+  const [rewindSync, setRewindSync] = createSignal<
+    | { state: "loading" }
+    | { state: "error"; message: string; retryAfterMs: number | undefined }
+    | undefined
+  >();
+  let rewindRetryUntil = 0;
   const [transcript, setTranscript] = createStore<TranscriptItem[]>([]);
   // The empty-state copy below reads `transcript`, which lags the event
   // list by the frame the fold waits on. A fold in flight means items are
@@ -253,18 +282,22 @@ function SessionView(props: { id: string }) {
   const [foldQueued, setFoldQueued] = createSignal(false);
   let foldFrame = 0;
   createEffect(() => {
-    // The effect subscribes to the event list; the fold itself runs in the
+    // The effect subscribes to the event list AND the retained read — a
+    // splice landing refolds the frame; the fold itself runs in the
     // animation frame so a burst costs one fold, not one per event. The
     // first run, on an empty list, folds nothing into nothing — skip it so
     // the empty state does not blink out for a frame on mount.
     const events = relay.events();
+    retainedTimeline();
     if (foldFrame !== 0 || (events.length === 0 && transcript.length === 0)) {
       return;
     }
     setFoldQueued(true);
     foldFrame = requestAnimationFrame(() => {
       foldFrame = 0;
-      setTranscript(reconcile(foldTranscript(relay.events()), { key: "key" }));
+      setTranscript(
+        reconcile(foldTranscript(relay.events(), retainedTimeline()), { key: "key" }),
+      );
       setFoldQueued(false);
     });
   });
@@ -365,6 +398,102 @@ function SessionView(props: { id: string }) {
   });
 
   /**
+   * The newest timeline marker — `may_rewound` or `may_history_synced`
+   * — the same identity rules as `latestMayWork`: each one re-ends the
+   * open panels' paging and confirms, whichever client landed it.
+   */
+  const latestMayRewound = createMemo((): MayTimelineMarker | null => {
+    const events = relay.events();
+    for (let i = events.length - 1; i >= 0; i -= 1) {
+      const entry = events[i];
+      if (
+        entry !== undefined &&
+        entry.event.type === "harness" &&
+        isMayTimelineMarker(entry.event.event)
+      ) {
+        return entry.event.event;
+      }
+    }
+    return null;
+  });
+
+  /**
+   * The read a `may_rewound` marker owes — keyed by the marker object
+   * itself: each rewind asks once, a session switch's `current()` dies
+   * with the page, and a late answer from a superseded read lands on
+   * nothing.
+   */
+  createEffect(
+    on(latestMayRewound, (marker) => {
+      setRetainedTimeline(undefined);
+      if (marker === null) {
+        setRewindSync(undefined);
+        return;
+      }
+      if (marker.retained_prompts === 0) {
+        // A cut to nothing restores nothing — the fold's own clearing
+        // is the whole answer.
+        setRewindSync(undefined);
+        return;
+      }
+      loadRetained(marker);
+    }),
+  );
+
+  /** The retained read, keyed on the marker that asked for it. */
+  function loadRetained(marker: MayTimelineMarker): void {
+    if (Date.now() < rewindRetryUntil) {
+      // Inside the wait a refusal named — the row stays up, Retry
+      // stays dead until it ends.
+      setRewindSync({
+        state: "error",
+        message: "the control plane asked us to wait",
+        retryAfterMs: rewindRetryUntil - Date.now(),
+      });
+      return;
+    }
+    setRewindSync({ state: "loading" });
+    const id = props.id;
+    const current = () => !disposed && latestMayRewound() === marker;
+    void retainedMayHistory(id, marker.retained_prompts, current)
+      .then((entries) => {
+        if (!current()) {
+          return;
+        }
+        setRetainedTimeline({ marker, entries });
+        setRewindSync(undefined);
+      })
+      .catch((error: unknown) => {
+        if (!current()) {
+          // A cancelled read warns nobody.
+          return;
+        }
+        const wait =
+          error instanceof ApiProblem ? error.retryAfterMs : undefined;
+        if (wait !== undefined) {
+          rewindRetryUntil = Date.now() + wait;
+        }
+        setRewindSync({
+          state: "error",
+          message:
+            error instanceof Error
+              ? error.message
+              : "the rewound timeline did not come back",
+          retryAfterMs: wait,
+        });
+      });
+  }
+
+  /** The error row's retry — explicit, and never inside the named wait. */
+  function retryRetained(): void {
+    const marker = latestMayRewound();
+    if (marker === null || Date.now() < rewindRetryUntil) {
+      return;
+    }
+    loadRetained(marker);
+  }
+
+  /**
    * The newest `may_work_changed` event — the wire object itself, so
    * the memo's identity is stable: two consecutive invalidations of the
    * same section are different objects and each refresh, and an
@@ -380,6 +509,35 @@ function SessionView(props: { id: string }) {
         entry !== undefined &&
         entry.event.type === "harness" &&
         entry.event.event.type === "may_work_changed"
+      ) {
+        return entry.event.event;
+      }
+    }
+    return null;
+  });
+
+  /**
+   * The newest `may_questions_changed` wire object — the same identity
+   * rules as `latestMayWork`: successive events are different objects
+   * and each re-read the open form; its `pending` is the badge.
+   */
+  const latestMayQuestions = createMemo(():
+    | { type: "may_questions_changed"; pending: number }
+    | null => {
+    const events = relay.events();
+    for (let i = events.length - 1; i >= 0; i -= 1) {
+      const entry = events[i];
+      if (entry === undefined) {
+        continue;
+      }
+      if (entry.event.type === "harness" && isMayTimelineMarker(entry.event.event)) {
+        // The questions the cut owed went with it — the marker's own
+        // count is what follows.
+        break;
+      }
+      if (
+        entry.event.type === "harness" &&
+        entry.event.event.type === "may_questions_changed"
       ) {
         return entry.event.event;
       }
@@ -409,6 +567,11 @@ function SessionView(props: { id: string }) {
       if (event.type !== "harness") {
         continue;
       }
+      if (isMayTimelineMarker(event.event)) {
+        // The window the cut's turns filled is gone with them — no
+        // roll-back of a metered reading, just no stale one.
+        break;
+      }
       const harness = event.event;
       if (harness.type === "context_usage" && harness.usage.window !== undefined) {
         return harness.usage.window;
@@ -437,8 +600,14 @@ function SessionView(props: { id: string }) {
     const events = relay.events();
     for (let i = events.length - 1; i >= 0; i -= 1) {
       const entry = events[i];
+      if (entry === undefined) {
+        continue;
+      }
+      if (entry.event.type === "harness" && isMayTimelineMarker(entry.event.event)) {
+        // A breakdown the cut belonged to is gone with it.
+        break;
+      }
       if (
-        entry !== undefined &&
         entry.event.type === "harness" &&
         entry.event.event.type === "context_usage"
       ) {
@@ -1024,7 +1193,9 @@ function SessionView(props: { id: string }) {
     const clock = now() / 1000;
     let worked = 0;
     for (const item of transcript) {
-      if (item.kind !== "turn") {
+      // A retained turn's times are the marker's — it has no elapsed
+      // to count.
+      if (item.kind !== "turn" || item.historical === true) {
         continue;
       }
       worked += Math.max(0, (item.endedAtUnix ?? clock) - item.startedAtUnix);
@@ -1110,7 +1281,7 @@ function SessionView(props: { id: string }) {
             hold — when the session was opened — and moves with the clock.
           */}
             <Show
-              when={transcript.length > 0 || foldQueued()}
+              when={transcript.length > 0 || foldQueued() || rewindSync() !== undefined}
               fallback={
                 <Switch>
                   <Match when={session()?.state === "provisioning"}>
@@ -1145,6 +1316,38 @@ function SessionView(props: { id: string }) {
                 now={now()}
                 stoppedAtUnix={stoppedAtUnix()}
               />
+            </Show>
+            {/*
+            The retained read's own state — a marker's splice is part of
+            the transcript's story, so its progress and a failed read's
+            way back sit at the foot where the next line lands. Retry is
+            the user's, never a timer's.
+          */}
+            <Show when={rewindSync()}>
+              {(sync) => (
+                <div class={styles.rewindSync}>
+                  <Show
+                    when={(() => {
+                      const value = sync();
+                      return value.state === "error" ? value : undefined;
+                    })()}
+                    fallback={<p>Loading conversation…</p>}
+                  >
+                    {(error) => (
+                      <p class={styles.rewindError}>
+                        {error().message}
+                        <button
+                          type="button"
+                          onClick={retryRetained}
+                          disabled={now() < rewindRetryUntil}
+                        >
+                          Retry
+                        </button>
+                      </p>
+                    )}
+                  </Show>
+                </div>
+              )}
             </Show>
 
             {/*
@@ -1328,8 +1531,14 @@ function SessionView(props: { id: string }) {
                         models={bound()?.models}
                         modes={latestMayModes()}
                         workSection={latestMayWork()}
+                        questionsEvent={latestMayQuestions()}
+                        rewindEvent={latestMayRewound()}
                         machineUp={machineUp()}
                         relayLive={relay.state() === "live"}
+                        retryUntil={() => rewindRetryUntil}
+                        onRetryUntil={(until) => {
+                          rewindRetryUntil = Math.max(rewindRetryUntil, until);
+                        }}
                       />
                     </Show>
                     <Show when={session()}>

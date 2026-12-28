@@ -8672,6 +8672,189 @@
                         ]
                       }
                     }
+                  },
+                  {
+                    "type": "object",
+                    "description": "The session's outstanding question sets — blocking waits and open\nrequests alike.",
+                    "required": [
+                      "action"
+                    ],
+                    "properties": {
+                      "action": {
+                        "type": "string",
+                        "enum": [
+                          "questions"
+                        ]
+                      }
+                    }
+                  },
+                  {
+                    "type": "object",
+                    "description": "Answers one question set. `request` must be the identity a\n`questions` reply minted — a stale, foreign or guessed one is\nrefused, and a client can never name a native interaction id.\n\nThe command bypasses the persisted queue: answers may carry a\nsecret, so the payload lives only in the room's volatile\nper-activation map until the addressed daemon claims it.",
+                    "required": [
+                      "request",
+                      "answers",
+                      "action"
+                    ],
+                    "properties": {
+                      "action": {
+                        "type": "string",
+                        "enum": [
+                          "answer_questions"
+                        ]
+                      },
+                      "answers": {
+                        "type": "array",
+                        "items": {
+                          "$ref": "#/components/schemas/MayAnswer"
+                        },
+                        "description": "One answer per question, in the set's own order."
+                      },
+                      "request": {
+                        "type": "string",
+                        "description": "The request as it was listed."
+                      }
+                    }
+                  },
+                  {
+                    "type": "object",
+                    "description": "Read the session's pending-message queue — what `steer` would\ninterrupt and what `queue` would wait behind.",
+                    "required": [
+                      "action"
+                    ],
+                    "properties": {
+                      "action": {
+                        "type": "string",
+                        "enum": [
+                          "queue"
+                        ]
+                      }
+                    }
+                  },
+                  {
+                    "type": "object",
+                    "description": "Send one user message — `start` runs it now, `steer` interrupts\nthe running turn, `queue` runs it after. Private like `Btw`: an\nupload's bytes never land in the persisted command stream.",
+                    "required": [
+                      "mode",
+                      "content",
+                      "attachments",
+                      "action"
+                    ],
+                    "properties": {
+                      "action": {
+                        "type": "string",
+                        "enum": [
+                          "send_turn"
+                        ]
+                      },
+                      "attachments": {
+                        "type": "array",
+                        "items": {
+                          "$ref": "#/components/schemas/MayAttachmentInput"
+                        },
+                        "description": "The message's attachments — uploaded bytes or workspace\nmentions."
+                      },
+                      "content": {
+                        "type": "string",
+                        "description": "The message text — may be empty when attachments carry it."
+                      },
+                      "mode": {
+                        "$ref": "#/components/schemas/MayDelivery",
+                        "description": "How the message delivers."
+                      }
+                    }
+                  },
+                  {
+                    "type": "object",
+                    "description": "Remove one pending queue entry — the opaque target a `Queue`\nreply minted.",
+                    "required": [
+                      "target",
+                      "action"
+                    ],
+                    "properties": {
+                      "action": {
+                        "type": "string",
+                        "enum": [
+                          "remove_queued"
+                        ]
+                      },
+                      "target": {
+                        "type": "string",
+                        "description": "The entry's opaque identity."
+                      }
+                    }
+                  },
+                  {
+                    "type": "object",
+                    "description": "Read the session's stored conversation — the newest entries, or\nthe page older than `before`.",
+                    "required": [
+                      "action"
+                    ],
+                    "properties": {
+                      "action": {
+                        "type": "string",
+                        "enum": [
+                          "history"
+                        ]
+                      },
+                      "before": {
+                        "type": [
+                          "string",
+                          "null"
+                        ],
+                        "description": "The oldest entry id already shown — pages walk back from it."
+                      }
+                    }
+                  },
+                  {
+                    "type": "object",
+                    "description": "Archive the session away or reopen it — May's own flag on the\nsession, never flyco's machine archive. `revision` is the\nHistory view's identity the user confirmed against: a view the\ndaemon sees newer refuses.",
+                    "required": [
+                      "archived",
+                      "revision",
+                      "action"
+                    ],
+                    "properties": {
+                      "action": {
+                        "type": "string",
+                        "enum": [
+                          "set_archived"
+                        ]
+                      },
+                      "archived": {
+                        "type": "boolean",
+                        "description": "`true` archives, `false` reopens."
+                      },
+                      "revision": {
+                        "type": "string",
+                        "description": "The opaque History view revision the read carried."
+                      }
+                    }
+                  },
+                  {
+                    "type": "object",
+                    "description": "Rewind the session to before one user prompt — the entry, the\nturns that followed it and the queued messages all go. `revision`\nis the History view's identity the user confirmed against.",
+                    "required": [
+                      "entry_id",
+                      "revision",
+                      "action"
+                    ],
+                    "properties": {
+                      "action": {
+                        "type": "string",
+                        "enum": [
+                          "rewind"
+                        ]
+                      },
+                      "entry_id": {
+                        "type": "string",
+                        "description": "The history entry's id — the user prompt the rewind takes."
+                      },
+                      "revision": {
+                        "type": "string",
+                        "description": "The opaque History view revision the read carried."
+                      }
+                    }
                   }
                 ],
                 "description": "One action a user runs on a May session, outside the conversation."
@@ -9101,6 +9284,135 @@
                           "type": "string",
                           "enum": [
                             "swarm"
+                          ]
+                        }
+                      }
+                    },
+                    {
+                      "type": "object",
+                      "description": "The session's outstanding question sets — the answer to\n[`MayAction::Questions`]. Blocking waits list first.",
+                      "required": [
+                        "requests",
+                        "kind"
+                      ],
+                      "properties": {
+                        "kind": {
+                          "type": "string",
+                          "enum": [
+                            "questions"
+                          ]
+                        },
+                        "requests": {
+                          "type": "array",
+                          "items": {
+                            "$ref": "#/components/schemas/MayQuestionSet"
+                          },
+                          "description": "Requests outstanding."
+                        }
+                      }
+                    },
+                    {
+                      "type": "object",
+                      "description": "The session's pending-message queue — immediate first, then\nqueued oldest-first.",
+                      "required": [
+                        "entries",
+                        "kind"
+                      ],
+                      "properties": {
+                        "entries": {
+                          "type": "array",
+                          "items": {
+                            "$ref": "#/components/schemas/MayQueuedEntry"
+                          },
+                          "description": "The entries."
+                        },
+                        "kind": {
+                          "type": "string",
+                          "enum": [
+                            "queue"
+                          ]
+                        }
+                      }
+                    },
+                    {
+                      "type": "object",
+                      "description": "One page of the session's stored conversation — the entries in\ntranscript order, `before` the page's oldest entry id when more\nremain. Also the answer to [`MayAction::SetArchived`] — the view\nthe flag change left behind.",
+                      "required": [
+                        "entries",
+                        "archived",
+                        "revision",
+                        "kind"
+                      ],
+                      "properties": {
+                        "archived": {
+                          "type": "boolean",
+                          "description": "Whether the session sits archived."
+                        },
+                        "before": {
+                          "type": [
+                            "string",
+                            "null"
+                          ],
+                          "description": "The cursor for the next older page — `None` at the start."
+                        },
+                        "entries": {
+                          "type": "array",
+                          "items": {
+                            "$ref": "#/components/schemas/MayHistoryEntry"
+                          },
+                          "description": "The entries."
+                        },
+                        "kind": {
+                          "type": "string",
+                          "enum": [
+                            "history"
+                          ]
+                        },
+                        "revision": {
+                          "type": "string",
+                          "description": "The view's opaque identity — bound to this open and the\nstate the page was read under; `SetArchived` and rewind must\necho it back so a stale panel can never write over a newer\none."
+                        }
+                      }
+                    },
+                    {
+                      "type": "object",
+                      "description": "The answers were delivered — the answer to\n[`MayAction::AnswerQuestions`]. Carries nothing: the daemon's\nown reply is never returned through.",
+                      "required": [
+                        "kind"
+                      ],
+                      "properties": {
+                        "kind": {
+                          "type": "string",
+                          "enum": [
+                            "answered"
+                          ]
+                        }
+                      }
+                    },
+                    {
+                      "type": "object",
+                      "description": "The rewind landed — the answer to [`MayAction::Rewind`]. Carries\nthe attachments the removed prompt held, as opaque handles the\nnext `SendTurn` may reuse.",
+                      "required": [
+                        "entry_id",
+                        "attachments",
+                        "kind"
+                      ],
+                      "properties": {
+                        "attachments": {
+                          "type": "array",
+                          "items": {
+                            "$ref": "#/components/schemas/MayRestoredAttachment"
+                          },
+                          "description": "The recovered attachments' handles."
+                        },
+                        "entry_id": {
+                          "type": "string",
+                          "description": "The entry the rewind took."
+                        },
+                        "kind": {
+                          "type": "string",
+                          "enum": [
+                            "rewound"
                           ]
                         }
                       }
@@ -14116,7 +14428,7 @@
           },
           {
             "type": "object",
-            "description": "A May session's modes changed — plan state, execution mode,\nTruman, memory or unattended approvals.\n\nState rather than conversation, like [`Models`](Self::Models):\nthe newest snapshot wins and it is what both clients' mode\ncontrols show as in effect — including changes made outside\nflyco's own `/modes` verbs, which a `runtime.changed` frame\nreports the same way. Never rendered as transcript text: it\ncarries settings, not words.",
+            "description": "A May session's modes changed — plan state, execution mode,\nTruman, memory or unattended approvals.\n\nState rather than conversation, like the model catalog: the\nnewest snapshot wins and it is what both clients' mode\ncontrols show as in effect — including changes made outside\nflyco's own `/modes` verbs, which a `runtime.changed` frame\nreports the same way. Never rendered as transcript text: it\ncarries settings, not words.",
             "required": [
               "state",
               "type"
@@ -14150,6 +14462,72 @@
                 "type": "string",
                 "enum": [
                   "may_work_changed"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "The session rewound — a recorded marker only: no chat text,\ntool content, private data, entry ids or drafts ride it, so the\nevent may be logged without leaking the prompt it took.",
+            "required": [
+              "retained_prompts",
+              "type"
+            ],
+            "properties": {
+              "retained_prompts": {
+                "type": "integer",
+                "format": "int64",
+                "description": "How many user prompts survived the rewind.",
+                "minimum": 0
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "may_rewound"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "The May event stream reported a replay gap — the daemon's first\nframe after a resubscribe carries no cursor and the frames\nbetween are gone. The driver restored the committed history:\nlike `MayRewound` the conversation before this marker is the\nstore's, but no rewind happened — no draft, approval or\nattachment side effect rides it.",
+            "required": [
+              "retained_prompts",
+              "type"
+            ],
+            "properties": {
+              "retained_prompts": {
+                "type": "integer",
+                "format": "int64",
+                "description": "How many user prompts the committed history holds.",
+                "minimum": 0
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "may_history_synced"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Part of a May session's question surface changed — a request\narrived, one resolved, or the last cleared.\n\nPayload-free by design like `MayWorkChanged`: the shared event\nstream fans this out to every attached client, so it carries\nonly the count — never a question, a section or an answer — and\na client showing the form re-reads through the private action\nchannel. Never rendered as transcript text.",
+            "required": [
+              "pending",
+              "type"
+            ],
+            "properties": {
+              "pending": {
+                "type": "integer",
+                "format": "int32",
+                "description": "Requests outstanding — `0` when the last resolved.",
+                "minimum": 0
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "may_questions_changed"
                 ]
               }
             }
@@ -15679,9 +16057,330 @@
                 ]
               }
             }
+          },
+          {
+            "type": "object",
+            "description": "The session's outstanding question sets — blocking waits and open\nrequests alike.",
+            "required": [
+              "action"
+            ],
+            "properties": {
+              "action": {
+                "type": "string",
+                "enum": [
+                  "questions"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Answers one question set. `request` must be the identity a\n`questions` reply minted — a stale, foreign or guessed one is\nrefused, and a client can never name a native interaction id.\n\nThe command bypasses the persisted queue: answers may carry a\nsecret, so the payload lives only in the room's volatile\nper-activation map until the addressed daemon claims it.",
+            "required": [
+              "request",
+              "answers",
+              "action"
+            ],
+            "properties": {
+              "action": {
+                "type": "string",
+                "enum": [
+                  "answer_questions"
+                ]
+              },
+              "answers": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/MayAnswer"
+                },
+                "description": "One answer per question, in the set's own order."
+              },
+              "request": {
+                "type": "string",
+                "description": "The request as it was listed."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Read the session's pending-message queue — what `steer` would\ninterrupt and what `queue` would wait behind.",
+            "required": [
+              "action"
+            ],
+            "properties": {
+              "action": {
+                "type": "string",
+                "enum": [
+                  "queue"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Send one user message — `start` runs it now, `steer` interrupts\nthe running turn, `queue` runs it after. Private like `Btw`: an\nupload's bytes never land in the persisted command stream.",
+            "required": [
+              "mode",
+              "content",
+              "attachments",
+              "action"
+            ],
+            "properties": {
+              "action": {
+                "type": "string",
+                "enum": [
+                  "send_turn"
+                ]
+              },
+              "attachments": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/MayAttachmentInput"
+                },
+                "description": "The message's attachments — uploaded bytes or workspace\nmentions."
+              },
+              "content": {
+                "type": "string",
+                "description": "The message text — may be empty when attachments carry it."
+              },
+              "mode": {
+                "$ref": "#/components/schemas/MayDelivery",
+                "description": "How the message delivers."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Remove one pending queue entry — the opaque target a `Queue`\nreply minted.",
+            "required": [
+              "target",
+              "action"
+            ],
+            "properties": {
+              "action": {
+                "type": "string",
+                "enum": [
+                  "remove_queued"
+                ]
+              },
+              "target": {
+                "type": "string",
+                "description": "The entry's opaque identity."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Read the session's stored conversation — the newest entries, or\nthe page older than `before`.",
+            "required": [
+              "action"
+            ],
+            "properties": {
+              "action": {
+                "type": "string",
+                "enum": [
+                  "history"
+                ]
+              },
+              "before": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "The oldest entry id already shown — pages walk back from it."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Archive the session away or reopen it — May's own flag on the\nsession, never flyco's machine archive. `revision` is the\nHistory view's identity the user confirmed against: a view the\ndaemon sees newer refuses.",
+            "required": [
+              "archived",
+              "revision",
+              "action"
+            ],
+            "properties": {
+              "action": {
+                "type": "string",
+                "enum": [
+                  "set_archived"
+                ]
+              },
+              "archived": {
+                "type": "boolean",
+                "description": "`true` archives, `false` reopens."
+              },
+              "revision": {
+                "type": "string",
+                "description": "The opaque History view revision the read carried."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Rewind the session to before one user prompt — the entry, the\nturns that followed it and the queued messages all go. `revision`\nis the History view's identity the user confirmed against.",
+            "required": [
+              "entry_id",
+              "revision",
+              "action"
+            ],
+            "properties": {
+              "action": {
+                "type": "string",
+                "enum": [
+                  "rewind"
+                ]
+              },
+              "entry_id": {
+                "type": "string",
+                "description": "The history entry's id — the user prompt the rewind takes."
+              },
+              "revision": {
+                "type": "string",
+                "description": "The opaque History view revision the read carried."
+              }
+            }
           }
         ],
         "description": "One action a user runs on a May session, outside the conversation."
+      },
+      "MayAnswer": {
+        "oneOf": [
+          {
+            "type": "object",
+            "description": "Options chosen — one unless the question is multi-select.",
+            "required": [
+              "values",
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "selected"
+                ]
+              },
+              "values": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "description": "The chosen option strings, from the question's own list."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "A typed answer — for a secret question, the only way to supply.",
+            "required": [
+              "text",
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "custom"
+                ]
+              },
+              "text": {
+                "type": "string",
+                "description": "The text."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "A refusal — the only answer a secret may take when nothing is\nsupplied, and the only decline a non-secret question never takes.",
+            "required": [
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "declined"
+                ]
+              }
+            }
+          }
+        ],
+        "description": "One answer, by kind — `answers` in\n[`MayAction::AnswerQuestions`](super::MayAction::AnswerQuestions)\nposition themselves against the set's own question order.\n\nThe `Debug` impl never prints a value: a typed answer or a supplied\nsecret is sensitive the moment it exists."
+      },
+      "MayAttachmentInput": {
+        "oneOf": [
+          {
+            "type": "object",
+            "description": "A file the client uploads — `bytes` is standard base64.",
+            "required": [
+              "name",
+              "media_type",
+              "bytes",
+              "kind"
+            ],
+            "properties": {
+              "bytes": {
+                "type": "string",
+                "description": "The file's bytes, base64."
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "upload"
+                ]
+              },
+              "media_type": {
+                "type": "string",
+                "description": "The file's MIME type, sent as the upload's content type."
+              },
+              "name": {
+                "type": "string",
+                "description": "The display name — a simple basename, never a path."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "A file inside the session's workspace, by relative path — the\ndaemon reads it and sends it as inline text.",
+            "required": [
+              "path",
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "mention"
+                ]
+              },
+              "path": {
+                "type": "string",
+                "description": "The workspace-relative path."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "An attachment a [`MayAction::Rewind`] recovered — named only by\nthe opaque handle the rewind minted; the daemon reuses its own\nstored record, never a client-sent URL or body.",
+            "required": [
+              "target",
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "restored"
+                ]
+              },
+              "target": {
+                "type": "string",
+                "description": "The rewind's opaque handle for the attachment."
+              }
+            }
+          }
+        ],
+        "description": "One attachment the client sends — freshly uploaded bytes, or a file\nalready in the session's workspace named by path.\n\n`Debug` never prints `bytes` — an upload's contents are the user's\nfile, not a log line."
       },
       "MayBackground": {
         "type": "object",
@@ -15847,6 +16546,15 @@
           }
         }
       },
+      "MayDelivery": {
+        "type": "string",
+        "description": "How a turn is delivered — the same modes the session's own `/turns`\nendpoint takes.",
+        "enum": [
+          "start",
+          "steer",
+          "queue"
+        ]
+      },
       "MayExecution": {
         "oneOf": [
           {
@@ -15901,6 +16609,143 @@
           }
         ],
         "description": "A session's execution mode — May's own `ExecutionMode`, serialized the\nsame way (`{\"mode\": \"fusion\", \"sidekickModel\": \"…\"}`)."
+      },
+      "MayHistoryEntry": {
+        "oneOf": [
+          {
+            "type": "object",
+            "description": "A message the user sent — accepted prompts included.",
+            "required": [
+              "id",
+              "text",
+              "attachments",
+              "kind"
+            ],
+            "properties": {
+              "attachments": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "description": "The attachments' display names."
+              },
+              "id": {
+                "type": "string",
+                "description": "The native row id — decimal text, stable."
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "user"
+                ]
+              },
+              "text": {
+                "type": "string",
+                "description": "The message text."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "A message the assistant sent.",
+            "required": [
+              "id",
+              "text",
+              "kind"
+            ],
+            "properties": {
+              "id": {
+                "type": "string",
+                "description": "The native row id."
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "assistant"
+                ]
+              },
+              "text": {
+                "type": "string",
+                "description": "The message text."
+              },
+              "thinking": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "The reasoning the assistant recorded, when it did."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "A tool call the turn ran — name, arguments and result as the\ntranscript records them; `ask_user` calls never reach this\nvariant.",
+            "required": [
+              "id",
+              "name",
+              "arguments",
+              "status",
+              "kind"
+            ],
+            "properties": {
+              "arguments": {
+                "type": "string",
+                "description": "The call's arguments, as stored."
+              },
+              "id": {
+                "type": "string",
+                "description": "The native row id."
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "tool"
+                ]
+              },
+              "name": {
+                "type": "string",
+                "description": "The tool's name."
+              },
+              "result": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "The call's recorded result, when it is not redacted."
+              },
+              "status": {
+                "type": "string",
+                "description": "The call's status."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "A recap of compacted history.",
+            "required": [
+              "id",
+              "content",
+              "kind"
+            ],
+            "properties": {
+              "content": {
+                "type": "string",
+                "description": "The recap's content."
+              },
+              "id": {
+                "type": "string",
+                "description": "The native row id."
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "recap"
+                ]
+              }
+            }
+          }
+        ],
+        "description": "One row of the session's stored conversation.\n\nEntries are the transcript's user, assistant, tool and recap rows —\nthe server-side `hiddenContext`, `interactionRequest`,\n`interactionResponse`, `system` and `turnEnd` rows and every unknown\nkind are withheld. A tool call whose card or name is `ask_user` is\nwithheld with it — structured answers never surface here."
       },
       "MayIssue": {
         "type": "object",
@@ -16530,6 +17375,127 @@
           }
         }
       },
+      "MayQuestion": {
+        "type": "object",
+        "description": "One question inside a request.",
+        "required": [
+          "section",
+          "question",
+          "options",
+          "multi_select"
+        ],
+        "properties": {
+          "multi_select": {
+            "type": "boolean",
+            "description": "Whether several options may be chosen."
+          },
+          "options": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The options to choose from — empty means the answer is typed or,\nfor a secret, supplied once."
+          },
+          "question": {
+            "type": "string",
+            "description": "The question text."
+          },
+          "secret": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/MaySecretRequest",
+                "description": "Present when the question asks for a secret — its value never\nenters any stream, history or log; only the name and scope are\nshown."
+              }
+            ]
+          },
+          "section": {
+            "type": "string",
+            "description": "The section the answer keys on — may be blank."
+          }
+        },
+        "additionalProperties": false
+      },
+      "MayQuestionSet": {
+        "type": "object",
+        "description": "One set of questions the session is waiting on.",
+        "required": [
+          "request",
+          "blocking",
+          "questions"
+        ],
+        "properties": {
+          "blocking": {
+            "type": "boolean",
+            "description": "Whether the session blocks on these answers (`waitingAskUser`)\nrather than asking alongside the turn (`openQuestions`)."
+          },
+          "questions": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/MayQuestion"
+            },
+            "description": "The questions, in the order they must be answered."
+          },
+          "request": {
+            "type": "string",
+            "description": "The request's opaque identity — `SHA-256` hex of the wait's own\nfields bound to the session and the open that listed it; a client\nnever learns or supplies the native interaction id."
+          }
+        },
+        "additionalProperties": false
+      },
+      "MayQueueState": {
+        "type": "string",
+        "description": "A queued message's lifecycle, as the native queue reports it —\n`committed` never reaches a client: a committed entry already left\nthe queue.",
+        "enum": [
+          "pending",
+          "claimed",
+          "failed"
+        ]
+      },
+      "MayQueuedEntry": {
+        "type": "object",
+        "description": "One entry of the session's queue — its opaque `target` is the only\nremoval identity.",
+        "required": [
+          "target",
+          "mode",
+          "content",
+          "attachments",
+          "state",
+          "created_at"
+        ],
+        "properties": {
+          "attachments": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The attachments' display names — names only, never contents."
+          },
+          "content": {
+            "type": "string",
+            "description": "The message text."
+          },
+          "created_at": {
+            "type": "string",
+            "description": "When the entry was created, as the native queue reports it."
+          },
+          "mode": {
+            "$ref": "#/components/schemas/MayDelivery",
+            "description": "How the entry delivers."
+          },
+          "state": {
+            "$ref": "#/components/schemas/MayQueueState",
+            "description": "The entry's lifecycle state."
+          },
+          "target": {
+            "type": "string",
+            "description": "The opaque removal target — bound to this open, this session and\nthe entry's own immutable content."
+          }
+        },
+        "additionalProperties": false
+      },
       "MayReply": {
         "oneOf": [
           {
@@ -16952,6 +17918,135 @@
           },
           {
             "type": "object",
+            "description": "The session's outstanding question sets — the answer to\n[`MayAction::Questions`]. Blocking waits list first.",
+            "required": [
+              "requests",
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "questions"
+                ]
+              },
+              "requests": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/MayQuestionSet"
+                },
+                "description": "Requests outstanding."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "The session's pending-message queue — immediate first, then\nqueued oldest-first.",
+            "required": [
+              "entries",
+              "kind"
+            ],
+            "properties": {
+              "entries": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/MayQueuedEntry"
+                },
+                "description": "The entries."
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "queue"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "One page of the session's stored conversation — the entries in\ntranscript order, `before` the page's oldest entry id when more\nremain. Also the answer to [`MayAction::SetArchived`] — the view\nthe flag change left behind.",
+            "required": [
+              "entries",
+              "archived",
+              "revision",
+              "kind"
+            ],
+            "properties": {
+              "archived": {
+                "type": "boolean",
+                "description": "Whether the session sits archived."
+              },
+              "before": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "The cursor for the next older page — `None` at the start."
+              },
+              "entries": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/MayHistoryEntry"
+                },
+                "description": "The entries."
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "history"
+                ]
+              },
+              "revision": {
+                "type": "string",
+                "description": "The view's opaque identity — bound to this open and the\nstate the page was read under; `SetArchived` and rewind must\necho it back so a stale panel can never write over a newer\none."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "The answers were delivered — the answer to\n[`MayAction::AnswerQuestions`]. Carries nothing: the daemon's\nown reply is never returned through.",
+            "required": [
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "answered"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "The rewind landed — the answer to [`MayAction::Rewind`]. Carries\nthe attachments the removed prompt held, as opaque handles the\nnext `SendTurn` may reuse.",
+            "required": [
+              "entry_id",
+              "attachments",
+              "kind"
+            ],
+            "properties": {
+              "attachments": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/MayRestoredAttachment"
+                },
+                "description": "The recovered attachments' handles."
+              },
+              "entry_id": {
+                "type": "string",
+                "description": "The entry the rewind took."
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "rewound"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
             "description": "The daemon would not run the action — paused session, unsupported\nharness, upstream refusal. `message` is the sanitized sentence a\nuser can read, never a raw upstream error.",
             "required": [
               "message",
@@ -16972,6 +18067,25 @@
           }
         ],
         "description": "The answer to a [`MayAction`].\n\nOne flat enum like [`crate::workdir::WorkdirReply`]: a refusal is a\n`kind` of its own rather than a transport error, so the control plane\ncan carry it to the waiting request without inventing a status."
+      },
+      "MayRestoredAttachment": {
+        "type": "object",
+        "description": "One attachment a rewind recovered, as the reply names it — the\ndisplay name and the opaque handle `SendTurn` re-uses it through.",
+        "required": [
+          "name",
+          "target"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "The display name."
+          },
+          "target": {
+            "type": "string",
+            "description": "The opaque handle — the daemon keeps the attachment's own\nrecord server-side."
+          }
+        },
+        "additionalProperties": false
       },
       "MayRoleUsage": {
         "type": "object",
@@ -17072,6 +18186,33 @@
           }
         },
         "additionalProperties": false
+      },
+      "MaySecretRequest": {
+        "type": "object",
+        "description": "A secret the question asks for — name and scope only.",
+        "required": [
+          "name",
+          "scope"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "The secret's name — the value is typed into the form, never\ncarried as text anywhere."
+          },
+          "scope": {
+            "$ref": "#/components/schemas/MaySecretScope",
+            "description": "Where May stores it."
+          }
+        },
+        "additionalProperties": false
+      },
+      "MaySecretScope": {
+        "type": "string",
+        "description": "Where a requested secret is stored — the answer never carries the\nvalue out of the form.",
+        "enum": [
+          "session",
+          "global"
+        ]
       },
       "MayStageStatus": {
         "oneOf": [
@@ -17389,6 +18530,8 @@
           "tasks",
           "repositories",
           "swarm",
+          "queue",
+          "history",
           "all"
         ]
       },

@@ -2,12 +2,14 @@
  * Session creation, on top of the typed client.
  */
 import {
+  completeMayHandoff,
   createSession,
   type HarnessKind,
   type ModelChoice,
   type Runtime,
   type SessionDetail,
 } from "./client";
+import { MAY_TRANSCRIPT_BYTES_MAX } from "../lib/blobs";
 import { dollarsToUsdMicros } from "../lib/money";
 
 /**
@@ -24,6 +26,17 @@ export interface NewSessionRepo {
    */
   branch?: string;
 }
+
+/**
+ * A local May conversation prepared for resume: the source's own session
+ * name and its portable dump — the database itself never rides the wire.
+ */
+export interface MayResumePayload {
+  sourceId: string;
+  transcript: Blob;
+}
+
+
 
 export interface NewSessionInput {
   /**
@@ -78,10 +91,33 @@ export interface NewSessionInput {
    * names a type.
    */
   spot?: boolean;
+  /**
+   * A local May session to resume — history only: the request then needs
+   * a `may` harness, a bound model account and an empty prompt, and the
+   * dump uploads before provisioning starts.
+   */
+  mayResume?: MayResumePayload;
 }
 
-export function requestNewSession(input: NewSessionInput): Promise<SessionDetail> {
-  return createSession({
+export async function requestNewSession(input: NewSessionInput): Promise<SessionDetail> {
+  const resume = input.mayResume;
+  if (resume !== undefined) {
+    if (input.harness !== "may") {
+      throw new Error("a May resume only runs on the `may` harness");
+    }
+    if (input.modelAccountId === undefined) {
+      throw new Error("a May resume needs the model account it bills to");
+    }
+    if (input.prompt.trim() !== "") {
+      throw new Error("a May resume carries no prompt");
+    }
+    // Refused before create so an oversize dump never parks a
+    // provisioned session.
+    if (resume.transcript.size > MAY_TRANSCRIPT_BYTES_MAX) {
+      throw new Error("the local May transcript is over the handoff ceiling");
+    }
+  }
+  const created = await createSession({
     prompt: input.prompt,
     // A branch is sent only when the user picked one: omitted, the control
     // plane reads each repository's default from GitHub and records *that*,
@@ -112,5 +148,22 @@ export function requestNewSession(input: NewSessionInput): Promise<SessionDetail
               : { disk_gib: input.machine.diskGib }),
           },
         }),
+    ...(resume === undefined
+      ? {}
+      : {
+          source: {
+            kind: "local_handoff" as const,
+            harness: "may" as const,
+            session_id: resume.sourceId,
+            base_commit: "",
+            local_workdir: "",
+          },
+        }),
   });
+  if (resume !== undefined) {
+    // PUT cleanup is completeMayHandoff's own: a manifest outcome —
+    // landed or not — is never undone from this side.
+    await completeMayHandoff(created.id, resume.transcript);
+  }
+  return created;
 }

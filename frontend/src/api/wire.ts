@@ -124,7 +124,39 @@ export type HarnessEvent =
    * work panel re-reads it through the private action channel, and it
    * never renders as transcript text.
    */
-  | { type: "may_work_changed"; section: MayWorkSection };
+  | { type: "may_work_changed"; section: MayWorkSection }
+  /**
+   * The questions a May session is waiting on changed — a new set
+   * arrived, a set resolved, or the last was dismissed. The event
+   * carries the outstanding count only: an open questions form
+   * re-reads the surface through the private action channel, and it
+   * never renders as transcript text.
+   */
+  | { type: "may_questions_changed"; pending: number }
+  /**
+   * The session rewound — the prompt, the turns after it and the
+   * queue are gone. A recorded marker only: no chat text, tool
+   * content, private data, entry ids or drafts ride it.
+   */
+  | { type: "may_rewound"; retained_prompts: number }
+  | { type: "may_history_synced"; retained_prompts: number };
+
+/**
+ * A marker whose `retained_prompts` names the committed history — a
+ * rewind (`may_rewound`) or a replay-gap restore (`may_history_synced`);
+ * both clear the conversation before them and splice the retained read.
+ */
+export type MayTimelineMarker = Extract<
+  HarnessEvent,
+  { type: "may_rewound" | "may_history_synced" }
+>;
+
+/** Whether the harness event is a timeline marker (`may_rewound` or `may_history_synced`). */
+export function isMayTimelineMarker(
+  event: HarnessEvent,
+): event is MayTimelineMarker {
+  return event.type === "may_rewound" || event.type === "may_history_synced";
+}
 
 /**
  * One slash command the running harness offers, mirroring

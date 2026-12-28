@@ -127,11 +127,13 @@ pub enum Command {
     /// harness-native session transcript/database directly into the cloud
     /// harness's store. Cross-harness handoff is not supported.
     Handoff {
-        /// Restrict discovery to this harness; the default scans all four.
+        /// Restrict discovery to this harness; the default scans the four
+        /// path-backed ones (`may` needs `--from may`, and uploads no patch).
         #[arg(long, value_parser = parse_harness)]
         from: Option<flyco_core::HarnessKind>,
         /// The local session id to resume — Claude's session UUID, a Codex
-        /// thread id, a Devin session id, or an Antigravity conversation UUID.
+        /// thread id, a Devin session id, an Antigravity conversation UUID,
+        /// or a May session name.
         #[arg(long)]
         session: Option<String>,
         /// An optional follow-up message sent after the session resumes.

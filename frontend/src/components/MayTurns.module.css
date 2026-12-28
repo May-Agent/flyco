@@ -1,0 +1,152 @@
+/* The May turns panel — queue + history inside the May popover. */
+.root {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  min-width: 0;
+}
+.head {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+.title {
+  font-weight: 600;
+}
+.queue,
+.history {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  min-width: 0;
+}
+.entry {
+  display: flex;
+  align-items: baseline;
+  gap: var(--space-1);
+  min-width: 0;
+}
+.row {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 0;
+  padding: var(--space-1) 0;
+}
+.mode,
+.who {
+  color: var(--color-text-faint);
+  font-size: 0.85em;
+  flex-shrink: 0;
+}
+.state {
+  color: var(--color-text-faint);
+  font-size: 0.8em;
+  flex-shrink: 0;
+}
+.state[data-state="failed"] {
+  color: var(--color-danger);
+}
+.text {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.files {
+  color: var(--color-text-faint);
+  font-size: 0.85em;
+}
+.thinking {
+  display: block;
+  color: var(--color-text-faint);
+  font-size: 0.85em;
+}
+.empty {
+  color: var(--color-text-faint);
+  margin: 0;
+}
+.confirm {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+.draft {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  border-top: var(--border-width) solid var(--color-border);
+  padding-top: var(--space-1);
+}
+.chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-1);
+}
+.chip {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  background: var(--color-surface-raised);
+  border: var(--border-width) solid var(--color-border);
+  border-radius: 10px;
+  padding: 0 var(--space-1);
+  font-size: 0.85em;
+}
+.drop {
+  background: none;
+  border: none;
+  color: var(--color-text-faint);
+  cursor: pointer;
+  padding: 0;
+  font-size: 1em;
+}
+.drop:disabled {
+  cursor: default;
+  opacity: 0.5;
+}
+.attachRow,
+.sendRow {
+  display: flex;
+  gap: var(--space-1);
+  flex-wrap: wrap;
+}
+.hiddenInput {
+  display: none;
+}
+.browser {
+  display: flex;
+  flex-direction: column;
+  max-height: 10rem;
+  overflow-y: auto;
+  border: var(--border-width) solid var(--color-border);
+  border-radius: 6px;
+}
+.browseRow {
+  background: none;
+  border: none;
+  color: var(--color-text);
+  text-align: left;
+  padding: var(--space-1) var(--space-2);
+  cursor: pointer;
+}
+.browseRow:disabled {
+  cursor: default;
+  opacity: 0.5;
+}
+.browseRow:hover:not(:disabled),
+.browseRow:focus-visible {
+  background: var(--color-surface-raised);
+}
+.message {
+  width: 100%;
+  min-height: 3rem;
+  resize: vertical;
+}
+
+.rowEnd {
+  margin-inline-start: auto;
+  display: flex;
+  gap: var(--space-1);
+  align-items: center;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}

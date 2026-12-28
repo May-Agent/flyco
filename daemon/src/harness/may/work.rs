@@ -18,14 +18,16 @@ use std::sync::Arc;
 use base64::Engine as _;
 use flyco_core::may::{MayAction, MayReply};
 use flyco_core::may::{
-    MayBackground, MayBoard, MayClone, MayIssue, MayJob, MayJobStatus, MayJobTarget,
+    MayAnswer, MayBackground, MayBoard, MayClone, MayIssue, MayJob, MayJobStatus, MayJobTarget,
     MayOutputTarget, MayPipeline, MayPipelineStage, MayPlan, MayPr, MayPrChecks, MayPrTransition,
-    MayRunTarget, MayStageStatus, MaySubagent, MaySwarmMember, MaySwarmMessage,
+    MayQuestion, MayQuestionSet, MayRunTarget, MayStageStatus, MaySubagent, MaySwarmMember,
+    MaySwarmMessage,
 };
 use hyper::body::Bytes;
 
 use super::MayError;
 use super::client::{MayClient, REQUEST_BUDGET, eventsource_stream, required};
+use super::events;
 
 /// The page of recent board messages a `swarm` read asks for — May's
 /// own default page.
@@ -668,7 +670,7 @@ impl MayClient {
 
 /// `SHA-256` hex of `fields` serialized as a JSON tuple — the binding
 /// between a listed row and the target that may act on it.
-fn identity_of(parts: &serde_json::Value) -> String {
+pub(super) fn identity_of(parts: &serde_json::Value) -> String {
     use sha2::Digest as _;
     let bytes = serde_json::to_vec(parts).expect("a tuple serializes");
     format!("{:x}", sha2::Sha256::digest(&bytes))
@@ -849,6 +851,10 @@ pub async fn perform(context: &WorkContext, action: &MayAction) -> Result<MayRep
         MayAction::SaveTasks { revision, content } => save_tasks(context, revision, content).await,
         MayAction::Repositories => repositories(context).await,
         MayAction::Swarm => swarm(context).await,
+        MayAction::Questions => questions(context).await,
+        MayAction::AnswerQuestions { request, answers } => {
+            answer_questions(context, request, answers).await
+        }
         _ => unreachable!("perform dispatches only work actions"),
     }
 }
@@ -1302,4 +1308,201 @@ async fn swarm(context: &WorkContext) -> Result<MayReply, MayError> {
         });
     }
     Ok(MayReply::Swarm { boards: views })
+}
+
+// ── Questions ────────────────────────────────────────────────────
+
+/// The identity a question request binds to: this open, this session,
+/// the wait's own id and its full question list — a stale or
+/// foreign request never resolves, and a client can never name the
+/// native interaction id.
+fn request_identity(instance: &str, session: &str, wait: &events::AskUserWait) -> String {
+    identity_of(&serde_json::json!([
+        instance,
+        session,
+        wait.id,
+        wait.questions
+            .iter()
+            .map(|question| {
+                serde_json::json!([
+                    question.section,
+                    question.question,
+                    question.option,
+                    question.multi_select,
+                    question
+                        .secret
+                        .as_ref()
+                        .map(|secret| { serde_json::json!([secret.name, secret.scope]) }),
+                ])
+            })
+            .collect::<Vec<_>>(),
+    ]))
+}
+
+/// The runtime's question waits — the blocking `waitingAskUser` first,
+/// then `openQuestions`, same native id listed once. The pending count,
+/// the signature, the GET and the submit all see the same set.
+pub(super) fn waits(
+    runtime: &events::RuntimeSnapshot,
+) -> impl Iterator<Item = (&events::AskUserWait, bool)> {
+    let mut seen = std::collections::HashSet::new();
+    runtime
+        .waiting_ask_user
+        .iter()
+        .map(|wait| (wait, true))
+        .chain(runtime.open_questions.iter().map(|wait| (wait, false)))
+        .filter(move |(wait, _)| seen.insert(wait.id.clone()))
+}
+
+/// One wait as the public set — questions only, the native id folded
+/// into the opaque request.
+fn to_question_set(
+    context: &WorkContext,
+    wait: &events::AskUserWait,
+    blocking: bool,
+) -> MayQuestionSet {
+    MayQuestionSet {
+        request: request_identity(&context.instance, &context.session, wait),
+        blocking,
+        questions: wait
+            .questions
+            .iter()
+            .map(|question| MayQuestion {
+                section: question.section.clone(),
+                question: question.question.clone(),
+                options: question.option.clone(),
+                multi_select: question.multi_select,
+                secret: question.secret.clone(),
+            })
+            .collect(),
+    }
+}
+
+/// `MayAction::Questions` — the runtime's two categories, blocking
+/// first, same-id deduplicated.
+async fn questions(context: &WorkContext) -> Result<MayReply, MayError> {
+    let runtime = context.client.runtime(&context.session).await?;
+    let requests = waits(&runtime)
+        .map(|(wait, blocking)| to_question_set(context, wait, blocking))
+        .collect();
+    Ok(MayReply::Questions { requests })
+}
+
+/// One `{section, answer}` pair in the native `askUser` body — the
+/// answer borrows the client's own value, serialized under its `kind`.
+#[derive(serde::Serialize)]
+struct AnswerEntry<'a> {
+    section: &'a str,
+    answer: &'a MayAnswer,
+}
+
+/// The `POST /api/interactions/{id}` body for an ask-user answer.
+#[derive(serde::Serialize)]
+struct AskUserBody<'a> {
+    kind: &'a str,
+    answers: Vec<AnswerEntry<'a>>,
+}
+
+/// `MayAction::AnswerQuestions` — the gate serializes the
+/// check-and-POST so two answers can never race the same wait.
+async fn answer_questions(
+    context: &WorkContext,
+    request: &str,
+    answers: &[MayAnswer],
+) -> Result<MayReply, MayError> {
+    let _gate = context.write_gate.lock().await;
+    // The request is re-verified against a live runtime read — a reply's
+    // identity is only as fresh as the last snapshot.
+    let runtime = context.client.runtime(&context.session).await?;
+    let wait = waits(&runtime)
+        .map(|(wait, _)| wait)
+        .find(|wait| request_identity(&context.instance, &context.session, wait) == request)
+        .ok_or_else(|| {
+            MayError::Protocol(
+                "the question set is not open — it resolved or was never this session's".to_owned(),
+            )
+        })?;
+    if answers.len() != wait.questions.len() {
+        return Err(MayError::Protocol(format!(
+            "the set asks {} questions — it got {} answers",
+            wait.questions.len(),
+            answers.len()
+        )));
+    }
+    let mut body_answers = Vec::with_capacity(answers.len());
+    for (question, answer) in wait.questions.iter().zip(answers) {
+        match (answer, &question.secret) {
+            // A secret takes a supplied value or an explicit decline —
+            // never an option pick.
+            (MayAnswer::Selected { .. }, Some(_)) => {
+                return Err(MayError::Protocol(
+                    "a secret question takes a value or a decline, not an option".to_owned(),
+                ));
+            }
+            // A non-secret question is never declined — the form's own
+            // decline control exists for secrets alone.
+            (MayAnswer::Declined, None) => {
+                return Err(MayError::Protocol(
+                    "a non-secret question cannot be declined".to_owned(),
+                ));
+            }
+            (MayAnswer::Declined, Some(_)) => {}
+            (MayAnswer::Custom { text }, _) => {
+                if text.trim().is_empty() {
+                    return Err(MayError::Protocol(
+                        "an empty answer is not an answer".to_owned(),
+                    ));
+                }
+            }
+            (MayAnswer::Selected { values }, None) => {
+                if values.is_empty() {
+                    return Err(MayError::Protocol(
+                        "a selected answer names no option".to_owned(),
+                    ));
+                }
+                if values.len() > 1 && !question.multi_select {
+                    return Err(MayError::Protocol(
+                        "the question takes one option, not several".to_owned(),
+                    ));
+                }
+                let mut chosen = std::collections::HashSet::new();
+                for value in values {
+                    if !question.option.contains(value) {
+                        return Err(MayError::Protocol(
+                            "the selection names an option the question does not offer".to_owned(),
+                        ));
+                    }
+                    if !chosen.insert(value) {
+                        return Err(MayError::Protocol(
+                            "the selection names an option twice".to_owned(),
+                        ));
+                    }
+                }
+            }
+        }
+        // The section is the wait's own, in order — never the client's;
+        // the answer itself serializes borrowed, its {kind,…} shape.
+        body_answers.push(AnswerEntry {
+            section: &question.section,
+            answer,
+        });
+    }
+    // The native id can never shape the route: empty and dot segments
+    // are refused outright, everything else is percent-encoded.
+    if wait.id.is_empty() || wait.id == "." || wait.id == ".." {
+        return Err(MayError::Protocol(
+            "the wait's interaction id is malformed".to_owned(),
+        ));
+    }
+    let native_id: String = url::form_urlencoded::byte_serialize(wait.id.as_bytes()).collect();
+    let body = serde_json::to_value(AskUserBody {
+        kind: "askUser",
+        answers: body_answers,
+    })
+    .map_err(|error| MayError::Protocol(error.to_string()))?;
+    context
+        .client
+        .respond_interaction(&native_id, &body)
+        .await?;
+    Ok(MayReply::Answered)
 }

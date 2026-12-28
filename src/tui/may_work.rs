@@ -76,7 +76,9 @@ mod sections {
     pub const TASKS: u8 = 2;
     pub const REPOSITORIES: u8 = 4;
     pub const SWARM: u8 = 8;
-    pub const ALL: u8 = BACKGROUND | TASKS | REPOSITORIES | SWARM;
+    pub const QUEUE: u8 = 16;
+    pub const HISTORY: u8 = 32;
+    pub const ALL: u8 = BACKGROUND | TASKS | REPOSITORIES | SWARM | QUEUE | HISTORY;
 }
 
 /// A `MayWorkSection` as its bit.
@@ -86,6 +88,8 @@ const fn section_bits(section: MayWorkSection) -> u8 {
         MayWorkSection::Tasks => sections::TASKS,
         MayWorkSection::Repositories => sections::REPOSITORIES,
         MayWorkSection::Swarm => sections::SWARM,
+        MayWorkSection::Queue => sections::QUEUE,
+        MayWorkSection::History => sections::HISTORY,
         MayWorkSection::All => sections::ALL,
     }
 }

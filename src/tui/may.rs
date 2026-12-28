@@ -58,6 +58,9 @@ pub struct MayOverlay {
     /// Rows the result area showed at the last render — `wrap_rows` less
     /// this is the scroll's ceiling.
     pub view_rows: Cell<usize>,
+    /// A bottom-title hint overriding the per-state default — the
+    /// approval detail view names its decision keys.
+    pub hint: Option<&'static str>,
 }
 
 impl MayOverlay {
@@ -84,6 +87,7 @@ impl MayOverlay {
             input: Composer::default(),
             wrap_rows: Cell::new(0),
             view_rows: Cell::new(0),
+            hint: None,
         }
     }
 
@@ -173,11 +177,16 @@ pub fn reply_lines(reply: &MayReply) -> Vec<String> {
         }
         MayReply::Modes { state } => modes_lines(state),
         MayReply::Refused { message } => vec![message.clone()],
-        // Work replies land on the work overlay (`/jobs` &co), not on
+        // Work and turns replies land on their own overlays, not on
         // this modal — a stray one here means the reply outlived it.
         MayReply::Background { .. }
+        | MayReply::Queue { .. }
+        | MayReply::History { .. }
+        | MayReply::Rewound { .. }
         | MayReply::Output { .. }
         | MayReply::Stopped
+        | MayReply::Questions { .. }
+        | MayReply::Answered
         | MayReply::Tasks { .. }
         | MayReply::Repositories { .. }
         | MayReply::Swarm { .. } => vec!["That answer belongs to a work view.".to_owned()],
@@ -382,10 +391,10 @@ pub fn draw(frame: &mut Frame<'_>, root: Rect, overlay: &MayOverlay, spinner: &s
         .title(format!(" May — {} ", overlay.title))
         .title_bottom(
             Line::from(Span::styled(
-                match overlay.state {
+                overlay.hint.unwrap_or(match overlay.state {
                     MayOverlayState::Input => " Enter send   Esc cancel ",
                     _ => " ↑/↓ scroll   Esc close ",
-                },
+                }),
                 Style::default().fg(Color::DarkGray),
             ))
             .right_aligned(),

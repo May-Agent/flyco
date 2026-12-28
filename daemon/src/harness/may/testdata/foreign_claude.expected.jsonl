@@ -1,0 +1,11 @@
+{"type":"history","source_session":"import-claude","applied_seq":-1,"updated_at":"2026-11-01T10:00:08.000Z"}
+{"type":"message","role":"user","content":"first prompt","timestamp":"2026-11-01T10:00:00.000Z","tool_call_id":null}
+{"type":"message","role":"assistant","content":"let me look","timestamp":"2026-11-01T10:00:01.000Z","tool_call_id":null,"reasoning":"[{\"provider\":\"anthropic\",\"payload\":\"{\\\"type\\\":\\\"thinking\\\",\\\"thinking\\\":\\\"i should list the files\\\",\\\"signature\\\":\\\"sig1\\\"}\"}]"}
+{"type":"message","role":"tool","content":"{\"stage\":\"start\",\"id\":\"tu_1\",\"name\":\"terminal\",\"arguments\":\"{\\\"description\\\":\\\"list files\\\",\\\"script\\\":\\\"ls -la\\\",\\\"timeout\\\":600}\"}","timestamp":"2026-11-01T10:00:01.000Z","tool_call_id":"tu_1"}
+{"type":"message","role":"tool","content":"{\"stage\":\"end\",\"id\":\"tu_1\",\"name\":\"terminal\",\"result\":{\"kind\":\"text\",\"text\":\"total 0\"},\"refused\":false}","timestamp":"2026-11-01T10:00:02.000Z","tool_call_id":"tu_1"}
+{"type":"message","role":"user","content":"second prompt","timestamp":"2026-11-01T10:00:04.000Z","tool_call_id":null,"attachments":"[{\"id\":\"imported-image-0\",\"name\":\"imported-image-0\",\"type\":\"image\",\"url\":\"/api/sessions/import-claude/files/imported-image-0\",\"textContent\":null}]"}
+{"type":"message","role":"assistant","content":"asking something private","timestamp":"2026-11-01T10:00:05.000Z","tool_call_id":null}
+{"type":"message","role":"tool","content":"{\"stage\":\"start\",\"id\":\"tu_2\",\"name\":\"terminal\",\"arguments\":\"{\\\"description\\\":\\\"read /tmp/work/a.txt\\\",\\\"script\\\":\\\"cat -n '/tmp/work/a.txt'\\\",\\\"timeout\\\":600}\"}","timestamp":"2026-11-01T10:00:05.000Z","tool_call_id":"tu_2"}
+{"type":"message","role":"tool","content":"{\"stage\":\"end\",\"id\":\"tu_2\",\"name\":\"terminal\",\"result\":{\"kind\":\"error\",\"message\":\"file body\"},\"refused\":false}","timestamp":"2026-11-01T10:00:06.000Z","tool_call_id":"tu_2"}
+{"type":"message","role":"assistant","content":"final answer","timestamp":"2026-11-01T10:00:08.000Z","tool_call_id":null}
+{"type":"flyco_file","leaf":"imported-image-0","sha256":"4c4b6a3be1314ab86138bef4314dde022e600960d8689a2c8f8631802d20dab6","data":"iVBORw0KGgo="}

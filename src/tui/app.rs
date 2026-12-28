@@ -37,10 +37,14 @@ use crate::tui::commands::{CommandSpec, SlashCommand, parse_slash};
 use crate::tui::input::Composer;
 use crate::tui::link::{self, LinkCapture, LinkTarget};
 use crate::tui::may::{MayOverlay, MayOverlayState};
+use crate::tui::may_questions::{MayQuestionsOverlay, QuestionsOutcome};
+use crate::tui::may_turns::{MayTurnsOverlay, TurnView, TurnsOutcome};
 use crate::tui::may_work::{MayWorkOverlay, WorkKeyOutcome, WorkView};
 use crate::tui::picker::{Picker, PickerEntry};
 use crate::tui::render;
-use crate::tui::transcript::{Entry, PendingApproval, SessionTranscript, format_model_choice};
+use crate::tui::transcript::{
+    Entry, PendingApproval, SessionTranscript, format_approval, format_model_choice,
+};
 use crate::{Exit, Failure, Outcome};
 
 /// Optional picker to open immediately upon entering the TUI.
@@ -127,6 +131,13 @@ pub enum Overlay {
     MayConfirm(MayConfirm),
     /// A May work view — `/jobs`, `/tasks`, `/repos`, `/swarm`.
     MayWork(Box<MayWorkOverlay>),
+    /// The questions form — May's outstanding question sets.
+    MayQuestions(Box<MayQuestionsOverlay>),
+    /// The turns surface — May's queue and history.
+    MayTurns(Box<MayTurnsOverlay>),
+    /// A pending May approval's detail view — bound to its approval id
+    /// so a replacement front never receives its decision keys.
+    MayApproval(ApprovalId, Box<MayOverlay>),
 }
 
 /// The pick a [`Overlay::MayPicker`] entry stands for — translated to its
@@ -203,9 +214,31 @@ pub struct AppState {
     pub lobby_log: Vec<Entry>,
     /// Non-empty while a background REST or upload operation is in flight.
     pub busy_label: Option<String>,
+    /// The approval the composer's fresh input may decide — bound on
+    /// the first character typed into an empty line while it is front.
+    /// Only `(session, approval)` matching live state may actually
+    /// decide; anything else discards, never spawns.
+    approval_draft: Option<(SessionId, ApprovalId)>,
     /// Which May overlay open this is — bumps on every open so a late
     /// reply can be told stale.
     pub may_generation: u64,
+    /// Which retained-timeline read is current — separate from the
+    /// overlay's generation so an unrelated action never cancels it.
+    may_timeline_generation: u64,
+    /// Whether the retained read is in flight — spins the footer.
+    may_timeline_loading: bool,
+    /// The in-flight read's handle — aborted when a newer marker or a
+    /// session switch supersedes it.
+    may_timeline_abort: Option<tokio::task::AbortHandle>,
+    /// The earliest a retained read may fire again — the `Retry-After`
+    /// a failed one named. Shared with the History panel's reads:
+    /// they hit the same action route.
+    may_timeline_retry_after: Option<std::time::Instant>,
+    /// The generation of a USER-TRIGGERED latest History read
+    /// (panel open on History, or Ctrl-R there) — only its reply may
+    /// seed a pending splice; older pages, auto-refreshes and stale
+    /// generations never do.
+    may_timeline_retry_generation: Option<u64>,
     /// Spinner animation frame index.
     pub spinner_tick: usize,
     /// Set to exit the main loop cleanly.
@@ -251,7 +284,13 @@ impl AppState {
             scroll_from_bottom: 0,
             lobby_log: Vec::new(),
             busy_label: None,
+            approval_draft: None,
             may_generation: 0,
+            may_timeline_generation: 0,
+            may_timeline_loading: false,
+            may_timeline_abort: None,
+            may_timeline_retry_after: None,
+            may_timeline_retry_generation: None,
             spinner_tick: 0,
             should_quit: false,
         }
@@ -263,6 +302,31 @@ impl AppState {
         self.session
             .as_ref()
             .and_then(SessionTranscript::front_approval)
+    }
+
+    /// Binds fresh composer input to the approval it may decide. Only
+    /// the first input into an empty line binds — an approval arriving
+    /// mid-draft can never claim the draft, and a draft cleared and
+    /// retyped binds to whatever front stands then (or clears a stale
+    /// binding when nothing is pending).
+    fn bind_approval_draft(&mut self) {
+        if !self.composer.is_empty() {
+            return;
+        }
+        self.approval_draft = self
+            .session
+            .as_ref()
+            .filter(|session| session.harness == HarnessKind::May)
+            .map(|session| session.id)
+            .zip(self.pending_approval().map(|p| p.id));
+    }
+
+    /// Whether the `MayApproval` detail view still names the live front
+    /// on the attached session — a decided approval, a switch or a
+    /// rewind makes it stale.
+    fn approval_view_stale(&self, bound: ApprovalId, session: SessionId) -> bool {
+        self.session.as_ref().is_none_or(|live| live.id != session)
+            || self.pending_approval().is_none_or(|p| p.id != bound)
     }
 
     /// Matching slash commands for the current composer input (empty unless
@@ -317,6 +381,9 @@ impl AppState {
         self.busy_label.is_some()
             || matches!(&self.overlay, Some(Overlay::May(overlay)) if overlay.state == MayOverlayState::Loading)
             || matches!(&self.overlay, Some(Overlay::MayWork(overlay)) if overlay.loading)
+            || matches!(&self.overlay, Some(Overlay::MayQuestions(overlay)) if overlay.loading)
+            || matches!(&self.overlay, Some(Overlay::MayTurns(overlay)) if overlay.loading)
+            || self.may_timeline_loading
             || self
                 .session
                 .as_ref()
@@ -351,6 +418,7 @@ pub(crate) enum BgResult {
     MachinesLoaded(Outcome<(MachineCatalog, Option<MachineDefault>)>),
     LocalDiscovered {
         harness: HarnessKind,
+        may_import: Option<local_sessions::MayImportSource>,
         query: String,
         result: Outcome<Vec<LocalSession>>,
     },
@@ -402,6 +470,23 @@ pub(crate) enum BgResult {
         /// Which overlay open the answer belongs to.
         generation: u64,
         result: Outcome<MayReply>,
+    },
+    /// The retained history a `may_rewound` marker's read answered —
+    /// spliced under the live tail, only while its session and the
+    /// timeline's own generation still stand.
+    MayTimeline {
+        session: SessionId,
+        generation: u64,
+        result: Outcome<Vec<flyco_core::may::MayHistoryEntry>>,
+    },
+    /// A picked upload's bytes — the path stays in the overlay.
+    TurnUpload {
+        session: SessionId,
+        /// The panel the pick left — a stale completion names it,
+        /// never a reopened panel.
+        panel_id: u64,
+        name: String,
+        result: Result<Vec<u8>, String>,
     },
     DetailRefreshed {
         session_id: SessionId,
@@ -952,13 +1037,16 @@ async fn handle_bg_result<'a>(
         }
         BgResult::LocalDiscovered {
             harness,
+            may_import,
             query,
             result,
         } => {
             app.busy_label = None;
             match result {
                 Ok(sessions) => {
-                    if !query.is_empty() {
+                    // May's source is always a deliberate pick — a path
+                    // is never accepted and one match never auto-resumes.
+                    if harness != HarnessKind::May && !query.is_empty() {
                         let hits: Vec<&LocalSession> = sessions
                             .iter()
                             .filter(|s| {
@@ -977,17 +1065,35 @@ async fn handle_bg_result<'a>(
                         .map(|s| PickerEntry {
                             badge: harness_label(s.harness).to_ascii_uppercase(),
                             primary: s.title.clone(),
-                            secondary: s.cwd.as_ref().map_or_default(|p| shorten_home(p)),
+                            secondary: if s.harness == HarnessKind::May {
+                                format!(
+                                    "{}  {}",
+                                    s.session_id,
+                                    s.cwd.as_ref().map_or_default(|p| shorten_home(p))
+                                )
+                            } else {
+                                s.cwd.as_ref().map_or_default(|p| shorten_home(p))
+                            },
                             trailing: format_age(s.modified),
                             search_extra: s.session_id.clone(),
                             value: s,
                         })
                         .collect();
+                    let title = may_import.map_or_else(
+                        || {
+                            if harness == HarnessKind::May {
+                                "Resume local May session".to_owned()
+                            } else {
+                                format!(
+                                    "Local {} sessions (same-harness resume)",
+                                    harness_label(harness)
+                                )
+                            }
+                        },
+                        |source| format!("Import {} into May", source.label()),
+                    );
                     app.overlay = Some(Overlay::LocalSessions(Picker::new(
-                        format!(
-                            "Local {} sessions (same-harness resume)",
-                            harness_label(harness)
-                        ),
+                        title,
                         entries,
                         &query,
                         format!("No local {} sessions found", harness_label(harness)),
@@ -1004,6 +1110,7 @@ async fn handle_bg_result<'a>(
         } => {
             // Drop any previous stream BEFORE opening the new one (AGENTS.md rule #5).
             *active_follow = None;
+            abort_may_timeline(app);
             let id = detail.summary.id;
             let mut transcript = SessionTranscript::new(detail);
             for item in &replayed {
@@ -1013,6 +1120,10 @@ async fn handle_bg_result<'a>(
             app.session = Some(transcript);
             app.follow_tail = true;
             app.scroll_from_bottom = 0;
+            // A marker replayed in the catch-up owes the retained read
+            // exactly once — before the stream connects so its answer
+            // splices under everything the tail says next.
+            maybe_spawn_may_timeline(api, app, bg_tx, None);
 
             let mut follow = Follow::new(api, id).after(cursor);
             match follow.connect().await {
@@ -1145,6 +1256,172 @@ async fn handle_bg_result<'a>(
                         overlay.fail(&error.text, error.retry_after);
                     }
                 }
+            } else if let Some(Overlay::MayQuestions(overlay)) = &mut app.overlay
+                && overlay.session == session
+                && overlay.generation == generation
+            {
+                match result {
+                    Ok(reply) => {
+                        overlay.apply(&reply);
+                        // A queued invalidation fires exactly one
+                        // trailing refresh.
+                        if overlay.take_queued_refresh() {
+                            let generation = {
+                                app.may_generation += 1;
+                                app.may_generation
+                            };
+                            overlay.generation = generation;
+                            overlay.loading = true;
+                            spawn_may_action(
+                                api.clone(),
+                                session,
+                                MayAction::Questions,
+                                generation,
+                                bg_tx.clone(),
+                            );
+                        }
+                    }
+                    Err(error) => {
+                        overlay.fail(&error.text, error.retry_after);
+                    }
+                }
+            } else if let Some(Overlay::MayTurns(overlay)) = &mut app.overlay
+                && overlay.session == session
+                && overlay.generation == generation
+            {
+                // Seeding is judged on the read that was FIRED, before
+                // `apply` consumes older_pending/discard_stale_read:
+                // a user-triggered latest History read only.
+                let seedable = overlay.can_seed_timeline();
+                let mut seed: Option<MayReply> = None;
+                match result {
+                    Ok(reply) => {
+                        overlay.apply(&reply);
+                        // A pending splice the user re-fires by reading
+                        // history: the page they already hold is the
+                        // newest — the walk continues from it, never
+                        // asks for it twice, and only while no retained
+                        // read is already running.
+                        if seedable
+                            && matches!(&reply, MayReply::History { .. })
+                            && !app.may_timeline_loading
+                            && app.may_timeline_retry_generation == Some(generation)
+                            && app.session.as_ref().is_some_and(|live| {
+                                live.id == session && live.may_rewind_prompts.is_some()
+                            })
+                        {
+                            seed = Some(reply.clone());
+                        }
+                        // A queued invalidation fires exactly one
+                        // trailing refresh.
+                        if overlay.take_queued_refresh() {
+                            let generation = {
+                                app.may_generation += 1;
+                                app.may_generation
+                            };
+                            overlay.generation = generation;
+                            overlay.loading = true;
+                            let action = match reply {
+                                MayReply::History { .. } => MayAction::History { before: None },
+                                _ => MayAction::Queue,
+                            };
+                            spawn_may_action(
+                                api.clone(),
+                                session,
+                                action,
+                                generation,
+                                bg_tx.clone(),
+                            );
+                        }
+                    }
+                    Err(error) => {
+                        // The panel's `429` cools the retained read as
+                        // well — same route, same budget.
+                        if let Some(wait) = error.retry_after {
+                            app.may_timeline_retry_after = Some(std::time::Instant::now() + wait);
+                        }
+                        overlay.fail(&error.text, error.retry_after);
+                    }
+                }
+                if seed.is_some() {
+                    app.may_timeline_retry_generation = None;
+                    maybe_spawn_may_timeline(api, app, bg_tx, seed);
+                }
+            }
+        }
+        BgResult::MayTimeline {
+            session,
+            generation,
+            result,
+        } => {
+            // A superseded or detached read answers nobody — its late
+            // result drops silently, warning and all.
+            if generation != app.may_timeline_generation {
+                return;
+            }
+            app.may_timeline_loading = false;
+            app.may_timeline_abort = None;
+            let Some(live) = &mut app.session else {
+                return;
+            };
+            if live.id != session {
+                return;
+            }
+            match result {
+                Ok(entries) => live.splice_retained(&entries),
+                Err(error) => {
+                    // The splice stays pending — the marker's rows are
+                    // still owed; an explicit /history read re-fires
+                    // after the wait the failure named. The open
+                    // panel's own reads honor the same wait.
+                    if let Some(wait) = error.retry_after {
+                        app.may_timeline_retry_after = Some(std::time::Instant::now() + wait);
+                        if let Some(Overlay::MayTurns(overlay)) = &mut app.overlay {
+                            overlay.cool_with(error.retry_after);
+                        }
+                    }
+                    app.push_warning(format!(
+                        "the rewound timeline did not come back — Refresh /history ({})",
+                        error.text
+                    ));
+                }
+            }
+        }
+        BgResult::TurnUpload {
+            session,
+            panel_id,
+            name,
+            result,
+        } => {
+            if let Some(Overlay::MayTurns(overlay)) = &mut app.overlay
+                && overlay.session == session
+                && overlay.panel_id == panel_id
+                && overlay.awaiting_upload
+            {
+                match result {
+                    Ok(bytes) => {
+                        let media_type = match name
+                            .rsplit('.')
+                            .next()
+                            .unwrap_or_default()
+                            .to_ascii_lowercase()
+                            .as_str()
+                        {
+                            "md" | "markdown" | "txt" | "log" | "rs" | "ts" | "tsx" | "js"
+                            | "jsx" | "py" | "go" | "toml" | "yaml" | "yml" | "sh" | "css"
+                            | "html" => "text/plain",
+                            "json" => "application/json",
+                            "png" => "image/png",
+                            "jpg" | "jpeg" => "image/jpeg",
+                            "gif" => "image/gif",
+                            "pdf" => "application/pdf",
+                            "svg" => "image/svg+xml",
+                            _ => "application/octet-stream",
+                        };
+                        overlay.push_upload(name, media_type.to_owned(), bytes);
+                    }
+                    Err(message) => overlay.upload_refused(&message),
+                }
             }
         }
         BgResult::DetailRefreshed { session_id, result } => {
@@ -1162,6 +1439,10 @@ async fn handle_bg_result<'a>(
     }
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "one polling surface maps every live and replayed item"
+)]
 fn handle_stream_event(
     api: &Api,
     app: &mut AppState,
@@ -1203,8 +1484,31 @@ fn handle_stream_event(
             {
                 session.apply_item(&item, false);
             }
+            // The approval it shows decided or rewound under it — the
+            // view closes rather than answering the new front.
+            if let Some(Overlay::MayApproval(bound, overlay)) = &app.overlay
+                && app.approval_view_stale(*bound, overlay.session)
+            {
+                app.overlay = None;
+            }
+            // A timeline marker for the attached session — a rewind
+            // or a replay-gap sync, live or replayed in a gap-fill —
+            // owes the retained splice; the newest marker's read wins,
+            // another session's is ignored. The same marker resets the
+            // open turns panel's arms below.
+            let timeline_changed = matches!(
+                item.event(),
+                Some(ClientEvent::Harness {
+                    event: flyco_core::HarnessEvent::MayRewound { .. }
+                        | flyco_core::HarnessEvent::MayHistorySynced { .. },
+                })
+            ) && app.session.as_ref().is_some_and(|s| s.id == session_id);
+            if timeline_changed {
+                maybe_spawn_may_timeline(api, app, bg_tx, None);
+            }
             // A replayed may_work coalesces on the open panel; the
             // first live item flushes it into at most one refresh.
+            let timeline_cooling = may_timeline_cooling(app);
             let mut catchup_refresh = false;
             if let Some(Overlay::MayWork(overlay)) = &mut app.overlay
                 && overlay.session == session_id
@@ -1215,6 +1519,73 @@ fn handle_stream_event(
                 if is_live {
                     catchup_refresh = overlay.flush_catchup();
                 }
+            }
+            // A questions surface moving refreshes the open form once —
+            // coalesced while a request is in flight, never past a
+            // failure until the user asks. The badge's count is set by
+            // `apply_item` above.
+            let questions_changed = matches!(
+                item.event(),
+                Some(ClientEvent::Harness {
+                    event: flyco_core::HarnessEvent::MayQuestionsChanged { .. },
+                })
+            );
+            if questions_changed
+                && let Some(Overlay::MayQuestions(overlay)) = &mut app.overlay
+                && overlay.session == session_id
+                && overlay.wants_refresh()
+            {
+                app.may_generation += 1;
+                let generation = app.may_generation;
+                overlay.generation = generation;
+                overlay.loading = true;
+                spawn_may_action(
+                    api.clone(),
+                    session_id,
+                    MayAction::Questions,
+                    generation,
+                    bg_tx.clone(),
+                );
+            }
+            // A queue or history section moving refreshes the matching
+            // open panel once — coalesced, never past a failure.
+            // A marker's recorded cut — whichever client landed it,
+            // the open turns panel's whole timeline is gone.
+            if timeline_changed
+                && let Some(Overlay::MayTurns(overlay)) = &mut app.overlay
+                && overlay.session == session_id
+            {
+                overlay.reset_wind();
+            }
+            let turns_section = work_changed.filter(|section| {
+                matches!(
+                    section,
+                    flyco_core::may::MayWorkSection::Queue
+                        | flyco_core::may::MayWorkSection::History
+                        | flyco_core::may::MayWorkSection::All
+                )
+            });
+            if let Some(section) = turns_section
+                && let Some(Overlay::MayTurns(overlay)) = &mut app.overlay
+                && overlay.session == session_id
+                && (matches!(section, flyco_core::may::MayWorkSection::All)
+                    || matches!(
+                        (section, overlay.view),
+                        (flyco_core::may::MayWorkSection::Queue, TurnView::Queue)
+                            | (flyco_core::may::MayWorkSection::History, TurnView::History)
+                    ))
+                && overlay.wants_refresh()
+                && !(overlay.view == TurnView::History && timeline_cooling)
+            {
+                app.may_generation += 1;
+                let generation = app.may_generation;
+                overlay.generation = generation;
+                overlay.loading = true;
+                let action = match overlay.view {
+                    TurnView::Queue => MayAction::Queue,
+                    TurnView::History => MayAction::History { before: None },
+                };
+                spawn_may_action(api.clone(), session_id, action, generation, bg_tx.clone());
             }
             // A section moving invalidates the open panel for it — one
             // refresh, coalesced while a request is in flight, never
@@ -1300,8 +1671,13 @@ fn handle_terminal_event(
             // The task editor pastes verbatim — a bracketed paste's
             // newlines are content, not submits.
             Some(Overlay::MayWork(overlay)) => overlay.paste(&text),
+            Some(Overlay::MayQuestions(overlay)) => overlay.paste(&text),
+            Some(Overlay::MayTurns(overlay)) => overlay.paste(&text),
             Some(_) => {}
-            None => app.composer.insert_str(&text),
+            None => {
+                app.bind_approval_draft();
+                app.composer.insert_str(&text);
+            }
         },
         Event::Mouse(mouse) if app.overlay.is_none() && app.session.is_some() => match mouse.kind {
             MouseEventKind::ScrollUp => {
@@ -1346,6 +1722,28 @@ fn handle_overlay_key(
     // confirmations and the task editor live in `may_work::key`.
     if matches!(app.overlay, Some(Overlay::MayWork(_))) {
         handle_may_work_key(api, app, bg_tx, key);
+        return;
+    }
+
+    // The questions form owns its key table — picks, the private
+    // editor and the armed submit live in `may_questions::key`.
+    if matches!(app.overlay, Some(Overlay::MayQuestions(_))) {
+        handle_may_questions_key(api, app, bg_tx, key);
+        return;
+    }
+
+    // The turns panel owns its key table — drafts, attachments and
+    // the armed send/remove live in `may_turns::key`.
+    if matches!(app.overlay, Some(Overlay::MayTurns(_))) {
+        handle_may_turns_key(api, app, bg_tx, key);
+        return;
+    }
+
+    // The approval detail view answers only its own bound approval —
+    // every key is guarded against a switched session or a decided
+    // front first.
+    if matches!(app.overlay, Some(Overlay::MayApproval(_, _))) {
+        handle_may_approval_key(api, app, bg_tx, key);
         return;
     }
 
@@ -1470,6 +1868,104 @@ fn handle_may_overlay_key(
     }
 }
 
+/// The approval detail's key table: scrolls, `Esc` closes, `a`/`d`
+/// decide the bound approval — only while that approval is still the
+/// live front on the same session. `Enter` never decides.
+fn handle_may_approval_key(
+    api: &Api,
+    app: &mut AppState,
+    bg_tx: &mpsc::UnboundedSender<BgResult>,
+    key: KeyEvent,
+) {
+    let (bound, overlay_session) = {
+        let Some(Overlay::MayApproval(bound, overlay)) = &app.overlay else {
+            return;
+        };
+        (*bound, overlay.session)
+    };
+    // A decided approval, a session switch or a rewind made the view
+    // stale — close it and swallow the key: nothing of the stale view
+    // may reach the new state.
+    if app.approval_view_stale(bound, overlay_session) {
+        app.overlay = None;
+        return;
+    }
+    let Some(Overlay::MayApproval(_, overlay)) = &mut app.overlay else {
+        return;
+    };
+    match key.code {
+        KeyCode::Esc => {
+            app.overlay = None;
+        }
+        KeyCode::Up => overlay.scroll_up(1),
+        KeyCode::Down => overlay.scroll_down(1),
+        KeyCode::PageUp => overlay.scroll_up(10),
+        KeyCode::PageDown => overlay.scroll_down(10),
+        KeyCode::Char('a' | 'd') if key.modifiers.is_empty() => {
+            let decision = if matches!(key.code, KeyCode::Char('a')) {
+                ApprovalDecision::Approved
+            } else {
+                ApprovalDecision::Denied
+            };
+            app.overlay = None;
+            spawn_approval(api.clone(), bound, decision, bg_tx.clone());
+        }
+        _ => {}
+    }
+}
+
+/// The full detail lines the approval view shows — the tool's name and
+/// every input field verbatim (multiline scripts kept), or
+/// `format_approval`'s headline + detail for the sentence payloads.
+fn approval_detail_lines(payload: &flyco_core::wire::ApprovalPayload) -> Vec<String> {
+    match payload {
+        flyco_core::wire::ApprovalPayload::ToolUse { tool, input } => {
+            let mut lines = vec![format!("Tool: {tool}")];
+            if let Some(fields) = input.as_object() {
+                for (key, value) in fields {
+                    let text = match value {
+                        serde_json::Value::String(s) => s.clone(),
+                        other => serde_json::to_string_pretty(other).unwrap_or_default(),
+                    };
+                    let mut parts = text.split('\n');
+                    if let Some(first) = parts.next() {
+                        lines.push(format!("{key}: {first}"));
+                    }
+                    lines.extend(parts.map(str::to_owned));
+                }
+            } else {
+                lines.push(serde_json::to_string_pretty(input).unwrap_or_default());
+            }
+            lines
+        }
+        other => {
+            let (headline, detail) = format_approval(other);
+            let mut lines = vec![headline];
+            lines.extend(detail.split('\n').map(str::to_owned));
+            lines
+        }
+    }
+}
+
+/// `F2` — the pending May approval's detail view. Only while a May
+/// session is attached with an approval front; the view binds the
+/// approval's id so a replacement front never receives its keys.
+fn open_approval_detail(app: &mut AppState) {
+    let (Some(session), Some(pending)) = (&app.session, app.pending_approval()) else {
+        return;
+    };
+    if session.harness != HarnessKind::May {
+        return;
+    }
+    let id = pending.id;
+    let lines = approval_detail_lines(&pending.payload);
+    let mut overlay = MayOverlay::new("Approval", session.id, 0, false);
+    overlay.lines = lines;
+    overlay.state = MayOverlayState::Done;
+    overlay.hint = Some(" a Allow   d Deny   ↑/↓ scroll   Esc close ");
+    app.overlay = Some(Overlay::MayApproval(id, Box::new(overlay)));
+}
+
 fn with_overlay_picker_mut(app: &mut AppState, f: impl FnOnce(&mut dyn PickerControl)) {
     match &mut app.overlay {
         Some(Overlay::Sessions(p) | Overlay::Resume(p)) => f(p),
@@ -1480,7 +1976,15 @@ fn with_overlay_picker_mut(app: &mut AppState, f: impl FnOnce(&mut dyn PickerCon
         Some(Overlay::Machines(p)) => f(p),
         Some(Overlay::LinkAccounts(p)) => f(p),
         Some(Overlay::MayPicker(p, _)) => f(p),
-        Some(Overlay::May(_) | Overlay::MayConfirm(_) | Overlay::MayWork(_) | Overlay::Help)
+        Some(
+            Overlay::May(_)
+            | Overlay::MayConfirm(_)
+            | Overlay::MayWork(_)
+            | Overlay::MayQuestions(_)
+            | Overlay::MayTurns(_)
+            | Overlay::MayApproval(_, _)
+            | Overlay::Help,
+        )
         | None => {}
     }
 }
@@ -1536,6 +2040,15 @@ fn confirm_overlay_selection(
         // here just puts them back rather than closing empty-handed.
         Overlay::May(overlay) => app.overlay = Some(Overlay::May(overlay)),
         Overlay::MayWork(overlay) => app.overlay = Some(Overlay::MayWork(overlay)),
+        Overlay::MayQuestions(overlay) => {
+            app.overlay = Some(Overlay::MayQuestions(overlay));
+        }
+        Overlay::MayTurns(overlay) => {
+            app.overlay = Some(Overlay::MayTurns(overlay));
+        }
+        Overlay::MayApproval(id, overlay) => {
+            app.overlay = Some(Overlay::MayApproval(id, overlay));
+        }
         Overlay::Sessions(mut picker) => {
             if let Some(summary) = picker.take_selected() {
                 app.busy_label = Some(format!("attaching to {}…", summary.title));
@@ -1604,6 +2117,17 @@ fn confirm_overlay_selection(
         }
         Overlay::LocalSessions(mut picker) => {
             if let Some(local) = picker.take_selected() {
+                // A picker survives a lobby change: a May upload from a
+                // lobby that no longer asks for one never sends.
+                if local.harness == HarnessKind::May
+                    && (app.session.is_some()
+                        || app.lobby.harness != HarnessKind::May
+                        || app.lobby.model_account_id.is_none()
+                        || app.lobby.repo.is_none())
+                {
+                    app.push_warning("the May lobby selection changed — pick again");
+                    return;
+                }
                 start_local_native_resume(api, app, local, bg_tx);
             }
         }
@@ -1658,6 +2182,7 @@ fn handle_main_key(
                 if !app.composer.is_empty() {
                     app.composer.clear();
                     app.palette_selected = 0;
+                    app.approval_draft = None;
                 } else if let Some(session) = &app.session
                     && (session.turn_active
                         || session.active_shell.is_some()
@@ -1722,6 +2247,7 @@ fn handle_main_key(
                 };
             } else {
                 app.composer.history_prev();
+                app.approval_draft = None;
             }
         }
         KeyCode::Down => {
@@ -1729,6 +2255,7 @@ fn handle_main_key(
                 app.palette_selected = (app.palette_selected + 1) % palette.len();
             } else {
                 app.composer.history_next();
+                app.approval_draft = None;
             }
         }
         KeyCode::Tab => {
@@ -1741,6 +2268,7 @@ fn handle_main_key(
                 }
                 app.composer.set_text(text);
                 app.palette_selected = 0;
+                app.approval_draft = None;
             }
         }
         KeyCode::PageUp => {
@@ -1777,6 +2305,7 @@ fn handle_main_key(
             if !app.composer.is_empty() {
                 app.composer.clear();
                 app.palette_selected = 0;
+                app.approval_draft = None;
             }
         }
         KeyCode::Enter => {
@@ -1785,28 +2314,97 @@ fn handle_main_key(
                 let chosen = palette[idx].command;
                 app.composer.clear();
                 app.palette_selected = 0;
+                app.approval_draft = None;
                 execute_slash(api, app, active_follow, bg_tx, chosen, "");
                 return;
             }
-            // `/btw` collects private text — a side question never enters
-            // the conversation, so its words never enter history either.
-            let raw = if matches!(
-                parse_slash(app.composer.text()),
-                Some((SlashCommand::Btw, _))
-            ) {
+            // `/btw` collects a private question; the resume verbs name
+            // a local conversation; a decision synonym typed under a
+            // pending approval — none of them enters the prompt history.
+            let bound = app.approval_draft.take();
+            let decision = approval_decision(app.composer.text()).is_some()
+                && (bound.is_some() || app.pending_approval().is_some());
+            let raw = if decision
+                || matches!(
+                    parse_slash(app.composer.text()),
+                    Some((
+                        SlashCommand::Btw
+                            | SlashCommand::ResumeMay
+                            | SlashCommand::MayResumeCodex
+                            | SlashCommand::MayResumeClaude,
+                        _,
+                    ))
+                ) {
                 app.composer.take_private()
             } else {
                 app.composer.take()
             };
             app.palette_selected = 0;
-            submit_line(api, app, active_follow, bg_tx, raw);
+            submit_line(api, app, active_follow, bg_tx, raw, bound);
         }
+        KeyCode::F(2) => open_approval_detail(app),
         KeyCode::Char(ch) => {
+            app.bind_approval_draft();
             app.composer.insert_char(ch);
             app.palette_selected = 0;
         }
         _ => {}
     }
+}
+
+/// One parser for the decision synonyms — anything else is chat text.
+fn approval_decision(text: &str) -> Option<ApprovalDecision> {
+    match text.trim().to_ascii_lowercase().as_str() {
+        "a" | "allow" | "y" | "yes" => Some(ApprovalDecision::Approved),
+        "d" | "deny" | "n" | "no" => Some(ApprovalDecision::Denied),
+        _ => None,
+    }
+}
+
+/// An inline approval decision is bound to the approval the draft
+/// began under — it decides only if that approval is still the live
+/// front on the same session. A stale binding (decided, replaced or a
+/// session switch) discards the keystroke with a notice: nothing spawns
+/// and nothing reaches the chat. With no binding and nothing pending it
+/// is plain text, not a decision.
+fn try_approval_decision(
+    api: &Api,
+    app: &mut AppState,
+    bg_tx: &mpsc::UnboundedSender<BgResult>,
+    trimmed: &str,
+    bound: Option<(SessionId, ApprovalId)>,
+) -> bool {
+    let Some(decision) = approval_decision(trimmed) else {
+        return false;
+    };
+    if let Some((session_id, approval_id)) = bound {
+        let still = app
+            .session
+            .as_ref()
+            .is_some_and(|live| live.id == session_id)
+            && app.pending_approval().is_some_and(|p| p.id == approval_id);
+        if still {
+            spawn_approval(api.clone(), approval_id, decision, bg_tx.clone());
+        } else {
+            app.push_notice("that approval was already decided — nothing was sent");
+        }
+        return true;
+    }
+    let Some(pending_id) = app.pending_approval().map(|p| p.id) else {
+        return false;
+    };
+    // May demands a bound draft; the other harnesses keep the direct
+    // `a`/`d` against the current front.
+    if app
+        .session
+        .as_ref()
+        .is_some_and(|s| s.harness == HarnessKind::May)
+    {
+        app.push_warning("approval pending — enter `a` to allow, `d` to deny, or a /command");
+    } else {
+        spawn_approval(api.clone(), pending_id, decision, bg_tx.clone());
+    }
+    true
 }
 
 fn submit_line(
@@ -1815,6 +2413,7 @@ fn submit_line(
     active_follow: &mut Option<(SessionId, Follow<'_>)>,
     bg_tx: &mpsc::UnboundedSender<BgResult>,
     raw: String,
+    bound: Option<(SessionId, ApprovalId)>,
 ) {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -1840,18 +2439,14 @@ fn submit_line(
         return;
     }
 
-    // Inline approval response when an approval card is active.
-    if let Some(pending) = app.pending_approval().cloned() {
-        let decision = match trimmed.to_ascii_lowercase().as_str() {
-            "a" | "allow" | "y" | "yes" => Some(ApprovalDecision::Approved),
-            "d" | "deny" | "n" | "no" => Some(ApprovalDecision::Denied),
-            _ => None,
-        };
-        if let Some(decision) = decision {
-            spawn_approval(api.clone(), pending.id, decision, bg_tx.clone());
-        } else {
-            app.push_warning("approval pending — enter `a` to allow, `d` to deny, or a /command");
-        }
+    if try_approval_decision(api, app, bg_tx, trimmed, bound) {
+        return;
+    }
+
+    // Any other line while an approval is front is a warning, not a
+    // chat message.
+    if app.pending_approval().is_some() {
+        app.push_warning("approval pending — enter `a` to allow, `d` to deny, or a /command");
         return;
     }
 
@@ -1952,6 +2547,13 @@ fn execute_slash(
         }
         SlashCommand::ResumeDevin => {
             trigger_local_resume(api, app, HarnessKind::Devin, args, bg_tx);
+        }
+        SlashCommand::ResumeMay => trigger_may_local_resume(app, args, bg_tx),
+        SlashCommand::MayResumeCodex => {
+            trigger_may_import(app, args, local_sessions::MayImportSource::Codex, bg_tx);
+        }
+        SlashCommand::MayResumeClaude => {
+            trigger_may_import(app, args, local_sessions::MayImportSource::Claude, bg_tx);
         }
         SlashCommand::Repo => trigger_repo_picker(api, app, args, bg_tx),
         SlashCommand::Machine => trigger_machine_picker(api, app, bg_tx),
@@ -2092,6 +2694,37 @@ fn execute_slash(
             open_may_action(api, app, bg_tx, "Modes", Some(MayAction::Modes));
         }
         SlashCommand::Jobs => open_may_work(api, app, bg_tx, WorkView::Jobs),
+        SlashCommand::Questions => open_may_questions(api, app, bg_tx),
+        SlashCommand::Queue => {
+            open_may_turns(
+                api,
+                app,
+                bg_tx,
+                TurnView::Queue,
+                args,
+                flyco_core::may::MayDelivery::Queue,
+            );
+        }
+        SlashCommand::Steer => {
+            open_may_turns(
+                api,
+                app,
+                bg_tx,
+                TurnView::Queue,
+                args,
+                flyco_core::may::MayDelivery::Steer,
+            );
+        }
+        SlashCommand::History | SlashCommand::Rewind => {
+            open_may_turns(
+                api,
+                app,
+                bg_tx,
+                TurnView::History,
+                "",
+                flyco_core::may::MayDelivery::Queue,
+            );
+        }
         SlashCommand::Tasks => open_may_work(api, app, bg_tx, WorkView::Tasks),
         SlashCommand::Repositories => {
             open_may_work(api, app, bg_tx, WorkView::Repositories);
@@ -2392,6 +3025,84 @@ fn trigger_local_resume(
         let result = local_sessions::discover(harness, None).await;
         let _ = tx.send(BgResult::LocalDiscovered {
             harness,
+            may_import: None,
+            query,
+            result,
+        });
+    });
+}
+
+/// `/resume-may` — lobby-gated local May resume: a May lobby selection,
+/// the model account it bills to and the repository it runs against all
+/// must be chosen first; the source itself is always picked, never a
+/// path and never auto-resumed off a single match.
+/// The May lobby gate both local-resume triggers share — pushes the
+/// matching warning when a piece is missing.
+fn may_lobby_ready(app: &mut AppState) -> bool {
+    if app.session.is_some() || app.lobby.harness != HarnessKind::May {
+        app.push_warning("select the `may` harness first with `/provider may`");
+        return false;
+    }
+    if app.lobby.model_account_id.is_none() {
+        app.push_warning("May needs a model account — pick one with `/model`");
+        return false;
+    }
+    if app.lobby.repo.is_none() {
+        app.push_warning("pick the repository the session resumes onto with `/repo`");
+        return false;
+    }
+    true
+}
+
+fn trigger_may_local_resume(
+    app: &mut AppState,
+    args: &str,
+    bg_tx: &mpsc::UnboundedSender<BgResult>,
+) {
+    // The command is a lobby verb — a picker left open across a switch
+    // re-checks this gate at confirmation.
+    if !may_lobby_ready(app) {
+        return;
+    }
+    app.busy_label = Some("scanning local May sessions…".to_owned());
+    let tx = bg_tx.clone();
+    let query = args.trim().to_owned();
+    tokio::spawn(async move {
+        let result = local_sessions::discover(HarnessKind::May, None).await;
+        let _ = tx.send(BgResult::LocalDiscovered {
+            harness: HarnessKind::May,
+            may_import: None,
+            query,
+            result,
+        });
+    });
+}
+
+/// `/may-resume-codex` and `/may-resume-claude` — the same May lobby
+/// gates as a native resume, then a picker over foreign transcripts:
+/// a `.jsonl` path resolves to itself, a query filters the discovered
+/// list, and Enter is the only submit — never automatic.
+fn trigger_may_import(
+    app: &mut AppState,
+    args: &str,
+    source: local_sessions::MayImportSource,
+    bg_tx: &mpsc::UnboundedSender<BgResult>,
+) {
+    if !may_lobby_ready(app) {
+        return;
+    }
+    app.busy_label = Some(format!("scanning local {} transcripts…", source.label()));
+    let tx = bg_tx.clone();
+    let query = args.trim().to_owned();
+    tokio::spawn(async move {
+        let result = local_sessions::may_import::candidates(source, query).await;
+        let (query, result) = result.map_or_else(
+            |error| (String::new(), Err(error)),
+            |(query, sessions)| (query, Ok(sessions)),
+        );
+        let _ = tx.send(BgResult::LocalDiscovered {
+            harness: HarnessKind::May,
+            may_import: Some(source),
             query,
             result,
         });
@@ -2423,19 +3134,27 @@ async fn run_local_resume_upload(
     lobby: LobbyConfig,
     tx: mpsc::UnboundedSender<BgResult>,
 ) {
-    let probe_dir = local
-        .cwd
-        .clone()
-        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
-    let local_repo =
+    // May's transcript carries no local patch — its repo is the
+    // lobby's selection, never the source's own checkout.
+    let local_repo = if local.harness == HarnessKind::May {
+        None
+    } else {
+        let probe_dir = local
+            .cwd
+            .clone()
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
         local_sessions::try_local_repo(&probe_dir, lobby.repo.as_deref(), lobby.branch.as_deref())
-            .await;
+            .await
+    };
 
     let mut spec = SessionSpec {
         budget: Some(lobby.budget),
         env: lobby.env.clone(),
         permission_mode: lobby.permission_mode,
         on_demand: !lobby.spot,
+        model_account_id: (local.harness == HarnessKind::May)
+            .then_some(lobby.model_account_id)
+            .flatten(),
         ..SessionSpec::default()
     };
     if let Some(repo) = &lobby.repo {
@@ -2665,6 +3384,7 @@ fn apply_provider_selection(
     }
     if was_attached_other {
         *active_follow = None;
+        abort_may_timeline(app);
         app.session = None;
         app.follow_tail = true;
         app.scroll_from_bottom = 0;
@@ -2723,6 +3443,7 @@ fn apply_budget(
 
 fn detach_to_lobby(app: &mut AppState, active_follow: &mut Option<(SessionId, Follow<'_>)>) {
     *active_follow = None;
+    abort_may_timeline(app);
     if let Some(old) = app.session.take() {
         app.follow_tail = true;
         app.scroll_from_bottom = 0;
@@ -2833,6 +3554,99 @@ fn spawn_may_action(
     });
 }
 
+/// The retained-history read behind a `may_rewound` marker — its own
+/// generation so a newer marker replaces it and no overlay's action
+/// cancels it. A `first` page the turns panel already answered is the
+/// newest page: the walk continues under it, never asks for it twice.
+fn spawn_may_timeline(
+    api: Api,
+    app: &mut AppState,
+    session: SessionId,
+    prompts: u64,
+    first: Option<MayReply>,
+    bg_tx: &mpsc::UnboundedSender<BgResult>,
+) {
+    // A newer marker's read supersedes whatever is in flight.
+    if let Some(handle) = app.may_timeline_abort.take() {
+        handle.abort();
+    }
+    if let Some(session_live) = &mut app.session
+        && session_live.id == session
+    {
+        session_live.may_rewind_prompts = Some(prompts);
+    }
+    app.may_timeline_generation += 1;
+    let generation = app.may_timeline_generation;
+    app.may_timeline_loading = true;
+    let tx = bg_tx.clone();
+    let handle = tokio::spawn(async move {
+        let result = match first {
+            Some(page) => {
+                crate::tui::may_timeline::retained_from(&api, session, prompts, page).await
+            }
+            None => crate::tui::may_timeline::retained(&api, session, prompts).await,
+        };
+        let _ = tx.send(BgResult::MayTimeline {
+            session,
+            generation,
+            result,
+        });
+    });
+    app.may_timeline_abort = Some(handle.abort_handle());
+}
+
+/// Drops the in-flight retained read and its pending flag — the
+/// session it belonged to is gone or the splice already landed.
+fn abort_may_timeline(app: &mut AppState) {
+    if let Some(handle) = app.may_timeline_abort.take() {
+        handle.abort();
+    }
+    app.may_timeline_loading = false;
+    app.may_timeline_generation += 1;
+    // The wait a refusal named survives resets — a marker inside it
+    // still asks for nothing; only the seeding receipt is owned by a
+    // read's lifecycle.
+    app.may_timeline_retry_generation = None;
+}
+
+/// The shared read cooldown — a `429` on the retained read cools the
+/// History panel's reads too (same action route, same budget), and the
+/// panel's own `cooldown_until` covers the reverse direction.
+fn may_timeline_cooling(app: &AppState) -> bool {
+    app.may_timeline_retry_after
+        .is_some_and(|until| std::time::Instant::now() < until)
+}
+
+/// The retained read a marker owes, gated: May session, prompts above
+/// zero, its `Retry-After` slept out.
+fn maybe_spawn_may_timeline(
+    api: &Api,
+    app: &mut AppState,
+    bg_tx: &mpsc::UnboundedSender<BgResult>,
+    first: Option<MayReply>,
+) {
+    let Some(session) = &app.session else { return };
+    let id = session.id;
+    let Some(prompts) = session.may_rewind_prompts else {
+        return;
+    };
+    if prompts == 0 {
+        // A cut to nothing splices nothing — the boundary stands and
+        // the tail is already the whole of it; a previous marker's read
+        // lands on nobody.
+        abort_may_timeline(app);
+        if let Some(session) = &mut app.session {
+            session.may_rewind_boundary = None;
+            session.may_rewind_prompts = None;
+        }
+        return;
+    }
+    if may_timeline_cooling(app) {
+        return;
+    }
+    spawn_may_timeline(api.clone(), app, id, prompts, first, bg_tx);
+}
+
 /// Opens a May work view and fires its first read — same gates as
 /// [`open_may_action`]: attached, May, session-bound.
 fn open_may_work(
@@ -2867,6 +3681,222 @@ fn open_may_work(
         generation,
         bg_tx.clone(),
     );
+}
+
+/// Opens the questions form and fires its first read — the same gates
+/// as [`open_may_work`]: attached, May, session-bound.
+fn open_may_questions(api: &Api, app: &mut AppState, bg_tx: &mpsc::UnboundedSender<BgResult>) {
+    let Some(session) = &app.session else {
+        app.push_warning("not attached to a session");
+        return;
+    };
+    if !matches!(session.harness, HarnessKind::May) {
+        app.push_warning("May actions exist only on May sessions");
+        return;
+    }
+    let session = session.id;
+    app.may_generation += 1;
+    let generation = app.may_generation;
+    app.overlay = Some(Overlay::MayQuestions(Box::new(MayQuestionsOverlay::new(
+        session, generation,
+    ))));
+    spawn_may_action(
+        api.clone(),
+        session,
+        MayAction::Questions,
+        generation,
+        bg_tx.clone(),
+    );
+}
+
+/// Opens the turns panel — `/queue` for the pending queue and drafts,
+/// `/history` for the stored conversation — and fires its first read.
+/// `prefill` seeds a draft when the slash carried text (`/queue hi`,
+/// `/steer go`).
+fn open_may_turns(
+    api: &Api,
+    app: &mut AppState,
+    bg_tx: &mpsc::UnboundedSender<BgResult>,
+    view: TurnView,
+    prefill: &str,
+    mode: flyco_core::may::MayDelivery,
+) {
+    let Some(session) = &app.session else {
+        app.push_warning("not attached to a session");
+        return;
+    };
+    if !matches!(session.harness, HarnessKind::May) {
+        app.push_warning("May actions exist only on May sessions");
+        return;
+    }
+    let session = session.id;
+    app.may_generation += 1;
+    let generation = app.may_generation;
+    let mut overlay = MayTurnsOverlay::new(session, generation, view);
+    if view == TurnView::Queue && !prefill.trim().is_empty() {
+        overlay.prefill(mode, prefill.trim());
+    }
+    // Only a user-triggered latest History read may seed a pending
+    // splice — its generation is the receipt.
+    if view == TurnView::History {
+        app.may_timeline_retry_generation = Some(generation);
+    }
+    app.overlay = Some(Overlay::MayTurns(Box::new(overlay)));
+    if view == TurnView::History && may_timeline_cooling(app) {
+        // The retained read's Retry-After holds this read too.
+        let wait = app
+            .may_timeline_retry_after
+            .map(|u| u.saturating_duration_since(std::time::Instant::now()));
+        if let Some(Overlay::MayTurns(overlay)) = &mut app.overlay {
+            overlay.fail("the history read is cooling down", wait);
+        }
+        return;
+    }
+    spawn_may_action(
+        api.clone(),
+        session,
+        match view {
+            TurnView::Queue => MayAction::Queue,
+            TurnView::History => MayAction::History { before: None },
+        },
+        generation,
+        bg_tx.clone(),
+    );
+}
+
+/// The turns panel's keys — `may_turns::key` maps them, the outcome
+/// drives the overlay, fires the action or starts a file read.
+#[expect(
+    clippy::too_many_lines,
+    reason = "each outcome's dispatch is a row — the table reads whole"
+)]
+fn handle_may_turns_key(
+    api: &Api,
+    app: &mut AppState,
+    bg_tx: &mpsc::UnboundedSender<BgResult>,
+    key: KeyEvent,
+) {
+    // Read the shared cooldown before borrowing the panel.
+    let timeline_cooling = may_timeline_cooling(app);
+    let timeline_wait = app
+        .may_timeline_retry_after
+        .map(|u| u.saturating_duration_since(std::time::Instant::now()));
+    let Some(Overlay::MayTurns(overlay)) = &mut app.overlay else {
+        return;
+    };
+    // The panel is bound to the session that opened it — after a
+    // switch its keys are dead, never another session's.
+    if app.session.as_ref().map(|s| s.id) != Some(overlay.session) {
+        return;
+    }
+    let session = overlay.session;
+    match crate::tui::may_turns::key(overlay, key) {
+        TurnsOutcome::None => {}
+        TurnsOutcome::Close => {
+            app.overlay = None;
+        }
+        TurnsOutcome::Refresh => {
+            if overlay.cooling_down() {
+                return;
+            }
+            if overlay.view == TurnView::History && timeline_cooling {
+                overlay.fail("the history read is cooling down", timeline_wait);
+                return;
+            }
+            app.may_generation += 1;
+            let generation = app.may_generation;
+            overlay.generation = generation;
+            overlay.loading = true;
+            // Only a manual latest History read may seed a pending
+            // splice — its generation is the receipt.
+            if overlay.view == TurnView::History {
+                app.may_timeline_retry_generation = Some(generation);
+            }
+            spawn_may_action(
+                api.clone(),
+                session,
+                match overlay {
+                    overlay if overlay.view == TurnView::History => {
+                        MayAction::History { before: None }
+                    }
+                    _ => MayAction::Queue,
+                },
+                generation,
+                bg_tx.clone(),
+            );
+        }
+        TurnsOutcome::Older => {
+            let Some(before) = overlay.older_cursor() else {
+                return;
+            };
+            app.may_generation += 1;
+            let generation = app.may_generation;
+            overlay.generation = generation;
+            overlay.loading = true;
+            spawn_may_action(
+                api.clone(),
+                session,
+                MayAction::History {
+                    before: Some(before),
+                },
+                generation,
+                bg_tx.clone(),
+            );
+        }
+        TurnsOutcome::Send(action)
+        | TurnsOutcome::Remove(action)
+        | TurnsOutcome::SetArchived(action)
+        | TurnsOutcome::Rewind(action) => {
+            if overlay.cooling_down() {
+                return;
+            }
+            app.may_generation += 1;
+            let generation = app.may_generation;
+            overlay.generation = generation;
+            overlay.loading = true;
+            spawn_may_action(api.clone(), session, action, generation, bg_tx.clone());
+        }
+        TurnsOutcome::PickUpload { path } => {
+            // Read the file off the main loop — regular files only,
+            // bounded: the size check precedes the open and the read
+            // stops at the wire ceiling plus one.
+            let tx = bg_tx.clone();
+            let panel_id = overlay.panel_id;
+            tokio::spawn(async move {
+                let name = std::path::Path::new(&path)
+                    .file_name()
+                    .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+                let limit = crate::tui::may_turns::MAX_UPLOAD_BYTES;
+                let result = match tokio::fs::metadata(&path).await {
+                    Ok(meta) if !meta.is_file() => Err(format!("`{name}` is not a regular file")),
+                    Ok(meta) if meta.len() > limit => Err(format!(
+                        "`{name}` is over the upload ceiling — the wire pays base64"
+                    )),
+                    Ok(_) => match tokio::fs::File::open(&path).await {
+                        Ok(file) => {
+                            use tokio::io::AsyncReadExt;
+                            let mut bytes = Vec::new();
+                            match file.take(limit + 1).read_to_end(&mut bytes).await {
+                                Ok(_) if bytes.len() as u64 > limit => {
+                                    Err(format!("`{name}` is over the upload ceiling"))
+                                }
+                                Ok(_) => Ok(bytes),
+                                Err(error) => Err(format!("could not read `{name}`: {error}")),
+                            }
+                        }
+                        Err(error) => Err(format!("could not read `{name}`: {error}")),
+                    },
+                    Err(error) => Err(format!("could not read `{name}`: {error}")),
+                };
+                let _ = tx.send(BgResult::TurnUpload {
+                    session,
+                    panel_id,
+                    name,
+                    result,
+                });
+            });
+        }
+    }
 }
 
 /// The work overlay's keys — `may_work::key` maps them, the outcome
@@ -2914,6 +3944,50 @@ fn handle_may_work_key(
             let generation = app.may_generation;
             overlay.generation = generation;
             overlay.loading = true;
+            spawn_may_action(api.clone(), session, action, generation, bg_tx.clone());
+        }
+    }
+}
+
+/// The questions form's keys — `may_questions::key` maps them, the
+/// outcome drives the overlay or fires the private action.
+fn handle_may_questions_key(
+    api: &Api,
+    app: &mut AppState,
+    bg_tx: &mpsc::UnboundedSender<BgResult>,
+    key: KeyEvent,
+) {
+    let Some(Overlay::MayQuestions(overlay)) = &mut app.overlay else {
+        return;
+    };
+    // The form is bound to the session that opened it — after a switch
+    // its keys are dead, never another session's.
+    if app.session.as_ref().map(|s| s.id) != Some(overlay.session) {
+        return;
+    }
+    let session = overlay.session;
+    match crate::tui::may_questions::key(overlay, key) {
+        QuestionsOutcome::None => {}
+        QuestionsOutcome::Close => {
+            app.overlay = None;
+        }
+        QuestionsOutcome::Refresh => {
+            app.may_generation += 1;
+            let generation = app.may_generation;
+            overlay.generation = generation;
+            overlay.loading = true;
+            spawn_may_action(
+                api.clone(),
+                session,
+                MayAction::Questions,
+                generation,
+                bg_tx.clone(),
+            );
+        }
+        QuestionsOutcome::Submit(action) => {
+            app.may_generation += 1;
+            let generation = app.may_generation;
+            overlay.generation = generation;
             spawn_may_action(api.clone(), session, action, generation, bg_tx.clone());
         }
     }
@@ -3842,6 +4916,194 @@ mod tests {
     }
 
     #[test]
+    fn a_resume_may_query_never_reaches_the_prompt_history() {
+        let api = Api::new("http://localhost".parse().expect("a url"), None);
+        let mut app = app();
+        let mut follow = None;
+        let (bg_tx, _bg_rx) = mpsc::unbounded_channel();
+
+        // `/resume-may` names a local conversation — recalling the last
+        // line must not hand the name back, and a non-May lobby refuses
+        // before scanning.
+        app.composer.set_text("/resume-may local-name");
+        handle_main_key(
+            &api,
+            &mut app,
+            &mut follow,
+            &bg_tx,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        );
+        app.composer.history_prev();
+        assert!(
+            !app.composer.text().contains("local-name"),
+            "the local name was recalled: {}",
+            app.composer.text()
+        );
+        assert!(
+            lobby_warnings(&app)
+                .iter()
+                .any(|text| text.contains("/provider")),
+            "the lobby gate warned: {:?}",
+            lobby_warnings(&app)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_single_may_match_still_opens_the_picker() {
+        let api = Api::new("http://localhost".parse().expect("a url"), None);
+        let mut bare = app();
+        let mut app = app();
+        app.lobby.harness = HarnessKind::May;
+        app.lobby.model_account_id = Some(flyco_core::ModelAccountId::generate());
+        app.lobby.repo = Some("owner/repo".to_owned());
+        let mut follow = None;
+        let (bg_tx, _bg_rx) = mpsc::unbounded_channel();
+        let local = crate::local_sessions::LocalSession {
+            harness: HarnessKind::May,
+            session_id: "old-session".to_owned(),
+            source_path: std::path::PathBuf::from("/tmp/history.db"),
+            cwd: Some(std::path::PathBuf::from("/w/a")),
+            modified: std::time::UNIX_EPOCH,
+            title: "the conversation".to_owned(),
+            may_import: None,
+        };
+
+        handle_bg_result(
+            &api,
+            &mut app,
+            &mut follow,
+            &bg_tx,
+            BgResult::LocalDiscovered {
+                harness: HarnessKind::May,
+                may_import: None,
+                query: "old".to_owned(),
+                result: Ok(vec![local]),
+            },
+        )
+        .await;
+        let Some(Overlay::LocalSessions(picker)) = &app.overlay else {
+            panic!("a single May match opens the picker, not the upload");
+        };
+        assert_eq!(picker.title, "Resume local May session");
+        assert!(
+            app.busy_label.is_none(),
+            "nothing uploaded: {:?}",
+            app.busy_label
+        );
+
+        // The lobby gates refuse before any scan runs.
+        trigger_may_local_resume(&mut bare, "", &bg_tx);
+        assert!(
+            lobby_warnings(&bare)
+                .iter()
+                .any(|text| text.contains("/provider")),
+            "the harness gate warned: {:?}",
+            lobby_warnings(&bare)
+        );
+        bare.lobby.harness = HarnessKind::May;
+        trigger_may_local_resume(&mut bare, "", &bg_tx);
+        assert!(
+            lobby_warnings(&bare)
+                .iter()
+                .any(|text| text.contains("/model")),
+            "the account gate warned: {:?}",
+            lobby_warnings(&bare)
+        );
+        bare.lobby.model_account_id = Some(flyco_core::ModelAccountId::generate());
+        trigger_may_local_resume(&mut bare, "", &bg_tx);
+        assert!(
+            lobby_warnings(&bare)
+                .iter()
+                .any(|text| text.contains("/repo")),
+            "the repo gate warned: {:?}",
+            lobby_warnings(&bare)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_may_import_pick_uses_the_picker_with_its_own_title() {
+        let api = Api::new("http://localhost".parse().expect("a url"), None);
+        let mut app = app();
+        app.lobby.harness = HarnessKind::May;
+        app.lobby.model_account_id = Some(flyco_core::ModelAccountId::generate());
+        app.lobby.repo = Some("owner/repo".to_owned());
+        let mut follow = None;
+        let (bg_tx, mut bg_rx) = mpsc::unbounded_channel();
+
+        // A real path argument drives the real scan — candidates()
+        // resolves the fixture file to itself off the reactor.
+        trigger_may_import(
+            &mut app,
+            concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/daemon/src/harness/may/testdata/foreign_codex.jsonl"
+            ),
+            crate::local_sessions::MayImportSource::Codex,
+            &bg_tx,
+        );
+        assert!(
+            app.busy_label.is_some(),
+            "the scan is in flight until the result lands"
+        );
+        let result = tokio::time::timeout(std::time::Duration::from_secs(5), bg_rx.recv())
+            .await
+            .expect("the scan answers")
+            .expect("a result");
+        handle_bg_result(&api, &mut app, &mut follow, &bg_tx, result).await;
+
+        let Some(Overlay::LocalSessions(picker)) = &mut app.overlay else {
+            panic!("a foreign import opens the picker");
+        };
+        assert_eq!(picker.title, "Import Codex into May");
+        assert!(
+            app.busy_label.is_none(),
+            "a single foreign hit never auto-uploads"
+        );
+        // Enter is explicit: take_selected hands back the foreign pick
+        // with its import marker and real path — nothing uploads on
+        // selection alone.
+        let pick = picker.take_selected().expect("the pick is explicit");
+        assert_eq!(
+            pick.may_import,
+            Some(crate::local_sessions::MayImportSource::Codex)
+        );
+        assert_eq!(
+            pick.source_path.file_name().and_then(|n| n.to_str()),
+            Some("foreign_codex.jsonl")
+        );
+    }
+
+    #[test]
+    fn a_may_import_query_never_reaches_the_prompt_history() {
+        let api = Api::new("http://localhost".parse().expect("a url"), None);
+        let mut app = app();
+        let mut follow = None;
+        let (bg_tx, _bg_rx) = mpsc::unbounded_channel();
+
+        app.composer.set_text("/may-resume-codex local-name");
+        handle_main_key(
+            &api,
+            &mut app,
+            &mut follow,
+            &bg_tx,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        );
+        app.composer.history_prev();
+        assert!(
+            !app.composer.text().contains("local-name"),
+            "the local name was recalled: {}",
+            app.composer.text()
+        );
+        assert!(
+            lobby_warnings(&app)
+                .iter()
+                .any(|text| text.contains("/provider")),
+            "the lobby gate warned: {:?}",
+            lobby_warnings(&app)
+        );
+    }
+
+    #[test]
     fn a_btw_question_never_reaches_the_prompt_history() {
         let api = Api::new("http://localhost".parse().expect("a url"), None);
         let mut app = app();
@@ -4028,6 +5290,16 @@ mod tests {
             }],
             harnesses: vec![flyco_core::GatewayHarness::May],
         }
+    }
+
+    fn lobby_warnings(app: &AppState) -> Vec<String> {
+        app.lobby_log
+            .iter()
+            .filter_map(|entry| match entry {
+                Entry::Warning { text } | Entry::Error { text } => Some(text.clone()),
+                _ => None,
+            })
+            .collect()
     }
 
     fn warnings(app: &AppState) -> Vec<String> {
@@ -4412,12 +5684,37 @@ mod tests {
             app.overlay = None;
         }
 
+        // `/questions` opens its own form, loading its first read.
+        execute_slash(
+            &api,
+            &mut app,
+            &mut follow,
+            &bg_tx,
+            SlashCommand::Questions,
+            "",
+        );
+        assert!(
+            matches!(&app.overlay, Some(Overlay::MayQuestions(overlay)) if overlay.loading),
+            "/questions opens the form: {:?}",
+            app.overlay.is_some()
+        );
+        app.overlay = None;
+
         // On a non-May session the verbs refuse before any panel.
         let mut detail = may_detail();
         detail.summary.harness = HarnessKind::Codex;
         app.session = Some(SessionTranscript::new(detail));
         execute_slash(&api, &mut app, &mut follow, &bg_tx, SlashCommand::Jobs, "");
         assert!(app.overlay.is_none(), "no panel on a Codex session");
+        execute_slash(
+            &api,
+            &mut app,
+            &mut follow,
+            &bg_tx,
+            SlashCommand::Questions,
+            "",
+        );
+        assert!(app.overlay.is_none(), "no form on a Codex session");
     }
 
     #[tokio::test]
@@ -4717,5 +6014,1096 @@ mod tests {
             Some("low"),
             "a level both take survives the switch"
         );
+    }
+
+    // ── may_rewound main-transcript sync (#459) ─────────────────────
+
+    /// A `!cmd` shell on the timeline, for the marker's survivors.
+    fn shell_item(session: SessionId, run: flyco_core::ShellRunId) -> crate::follow::Item {
+        crate::follow::Item::Live(flyco_core::wire::SessionEvent {
+            session,
+            seq: None,
+            at_unix: 0,
+            event: ClientEvent::ShellCommand {
+                run,
+                command: "ls".to_owned(),
+            },
+        })
+    }
+
+    /// The timeline a `may_rewound` marker lands on: the same prompt thrice (a
+    /// queued repeat echo is why the splice counts native rows), an
+    /// abandoned turn, a pending tool approval, an unrelated merge
+    /// approval and a shell. Returns the two approval ids.
+    fn feed_cut_timeline(
+        transcript: &mut SessionTranscript,
+    ) -> (flyco_core::ApprovalId, flyco_core::ApprovalId) {
+        let session = transcript.id;
+        let item = |event: ClientEvent| {
+            crate::follow::Item::Live(flyco_core::wire::SessionEvent {
+                session,
+                seq: None,
+                at_unix: 0,
+                event,
+            })
+        };
+        for _ in 0..3 {
+            transcript.apply_item(
+                &item(ClientEvent::UserMessage {
+                    text: "same prompt".to_owned(),
+                    origin: flyco_core::MessageOrigin::User,
+                }),
+                false,
+            );
+        }
+        for event in [
+            flyco_core::HarnessEvent::TurnStarted {
+                turn_id: "t1".to_owned(),
+            },
+            flyco_core::HarnessEvent::AssistantDelta {
+                turn_id: "t1".to_owned(),
+                text: "abandoned".to_owned(),
+            },
+            flyco_core::HarnessEvent::ToolStarted {
+                turn_id: "t1".to_owned(),
+                call_id: "call-1".to_owned(),
+                tool: "Bash".to_owned(),
+                input: serde_json::json!({"command": "ls"}),
+            },
+        ] {
+            transcript.apply_item(&item(ClientEvent::Harness { event }), false);
+        }
+        let approval = flyco_core::ApprovalId::generate();
+        let merge = flyco_core::ApprovalId::generate();
+        for (id, payload) in [
+            (
+                approval,
+                flyco_core::wire::ApprovalPayload::ToolUse {
+                    tool: "Bash".to_owned(),
+                    input: serde_json::json!({"command": "ls"}),
+                },
+            ),
+            (
+                merge,
+                flyco_core::wire::ApprovalPayload::Merge {
+                    repo: "o/r".to_owned(),
+                    from_branch: "a".to_owned(),
+                    into_branch: "b".to_owned(),
+                },
+            ),
+        ] {
+            transcript.apply_item(&item(ClientEvent::ApprovalPending { id, payload }), false);
+        }
+        transcript.apply_item(
+            &shell_item(session, flyco_core::ShellRunId::generate()),
+            false,
+        );
+        (approval, merge)
+    }
+
+    /// Two identical prompts, a queued repeat, an abandoned turn, a
+    /// pending tool approval and a shell — the marker keeps prompt one.
+    #[test]
+    fn a_may_rewound_marker_clears_the_cut_and_the_splice_restores_the_survivors() {
+        let mut transcript = SessionTranscript::new(may_detail());
+        let session = transcript.id;
+        let (_approval, merge) = feed_cut_timeline(&mut transcript);
+        let item = |event: ClientEvent| {
+            crate::follow::Item::Live(flyco_core::wire::SessionEvent {
+                session,
+                seq: None,
+                at_unix: 0,
+                event,
+            })
+        };
+
+        transcript.apply_item(
+            &item(ClientEvent::Harness {
+                event: flyco_core::HarnessEvent::MayRewound {
+                    retained_prompts: 1,
+                },
+            }),
+            false,
+        );
+
+        // Every conversation row is gone; the shell, its output index
+        // and the unrelated approval stay. The abandoned turn's
+        // approval is decided — a reattach never resurrects it.
+        assert_eq!(transcript.entries.len(), 1);
+        assert!(matches!(transcript.entries[0], Entry::Shell { .. }));
+        assert_eq!(transcript.may_rewind_boundary, Some(1));
+        assert_eq!(transcript.may_rewind_prompts, Some(1));
+        assert_eq!(transcript.pending_approvals.len(), 1);
+        assert_eq!(transcript.pending_approvals[0].id, merge);
+        assert!(!transcript.turn_active);
+
+        // A post-reset live tail grows past the boundary — the fresh
+        // turn's own prompt echo lands after the marker.
+        transcript.apply_item(
+            &item(ClientEvent::UserMessage {
+                text: "fresh prompt".to_owned(),
+                origin: flyco_core::MessageOrigin::User,
+            }),
+            false,
+        );
+
+        transcript.splice_retained(&retained_fixture());
+
+        // The splice lands at the boundary, before the live tail —
+        // shell first, the retained rows, then the fresh echo.
+        let kinds: Vec<&'static str> = transcript
+            .entries
+            .iter()
+            .map(|entry| match entry {
+                Entry::Shell { .. } => "shell",
+                Entry::User { .. } => "user",
+                Entry::Assistant { .. } => "assistant",
+                Entry::Tool { .. } => "tool",
+                _ => "other",
+            })
+            .collect();
+        assert_eq!(kinds, ["shell", "user", "assistant", "tool", "user"]);
+        assert!(matches!(
+            &transcript.entries[1],
+            Entry::User { text } if text.contains("[notes.txt]")
+        ));
+        assert!(matches!(
+            &transcript.entries[4],
+            Entry::User { text } if text == "fresh prompt"
+        ));
+        assert!(transcript.may_rewind_boundary.is_none());
+        assert!(transcript.may_rewind_prompts.is_none());
+    }
+
+    /// The retained rows a marker's read answers — the prompt that
+    /// stayed, its reply, and the call its turn ran.
+    fn retained_fixture() -> Vec<flyco_core::may::MayHistoryEntry> {
+        vec![
+            flyco_core::may::MayHistoryEntry::User {
+                id: "1".to_owned(),
+                text: "same prompt".to_owned(),
+                attachments: vec!["notes.txt".to_owned()],
+            },
+            flyco_core::may::MayHistoryEntry::Assistant {
+                id: "2".to_owned(),
+                text: "the reply".to_owned(),
+                thinking: None,
+            },
+            flyco_core::may::MayHistoryEntry::Tool {
+                id: "3".to_owned(),
+                name: "Bash".to_owned(),
+                arguments: "{\"command\":\"ls\"}".to_owned(),
+                status: "completed".to_owned(),
+                result: None,
+            },
+        ]
+    }
+
+    /// A replayed marker clears the same way — the catch-up reaches the
+    /// reducer through the same `apply_item`.
+    #[test]
+    fn a_replayed_may_rewound_marker_clears_the_cut_the_same_way() {
+        let mut transcript = SessionTranscript::new(may_detail());
+        let session = transcript.id;
+        transcript.apply_item(
+            &crate::follow::Item::Live(flyco_core::wire::SessionEvent {
+                session,
+                seq: None,
+                at_unix: 0,
+                event: ClientEvent::UserMessage {
+                    text: "prompt".to_owned(),
+                    origin: flyco_core::MessageOrigin::User,
+                },
+            }),
+            true,
+        );
+        transcript.apply_item(
+            &crate::follow::Item::Replayed(flyco_core::wire::StoredEvent {
+                seq: 7,
+                at_unix: 0,
+                event: serde_json::json!({
+                    "type": "harness",
+                    "event": {"type": "may_rewound", "retained_prompts": 0},
+                }),
+            }),
+            true,
+        );
+        assert!(transcript.entries.is_empty());
+        assert_eq!(transcript.may_rewind_boundary, Some(0));
+        assert_eq!(transcript.may_rewind_prompts, Some(0));
+        // A cut to nothing splices nothing — the boundary closes empty.
+        transcript.splice_retained(&[]);
+        assert!(transcript.may_rewind_boundary.is_none());
+    }
+
+    /// A replay-gap `may_history_synced` marker clears the same way —
+    /// no rewind side effect, and the retained splice restores the
+    /// conversation under the post-marker live tail.
+    #[test]
+    fn a_may_history_synced_marker_clears_the_cut_and_the_splice_restores() {
+        let mut transcript = SessionTranscript::new(may_detail());
+        let session = transcript.id;
+        let (_approval, merge) = feed_cut_timeline(&mut transcript);
+        let item = |event: ClientEvent| {
+            crate::follow::Item::Live(flyco_core::wire::SessionEvent {
+                session,
+                seq: None,
+                at_unix: 0,
+                event,
+            })
+        };
+
+        transcript.apply_item(
+            &item(ClientEvent::Harness {
+                event: flyco_core::HarnessEvent::MayHistorySynced {
+                    retained_prompts: 1,
+                },
+            }),
+            false,
+        );
+        assert_eq!(transcript.entries.len(), 1);
+        assert!(matches!(transcript.entries[0], Entry::Shell { .. }));
+        assert_eq!(transcript.may_rewind_boundary, Some(1));
+        assert_eq!(transcript.pending_approvals.len(), 1);
+        assert_eq!(transcript.pending_approvals[0].id, merge);
+
+        // The post-marker live tail precedes the splice's answer.
+        transcript.apply_item(
+            &item(ClientEvent::UserMessage {
+                text: "fresh prompt".to_owned(),
+                origin: flyco_core::MessageOrigin::User,
+            }),
+            false,
+        );
+        transcript.splice_retained(&retained_fixture());
+        let kinds: Vec<&'static str> = transcript
+            .entries
+            .iter()
+            .map(|entry| match entry {
+                Entry::Shell { .. } => "shell",
+                Entry::User { .. } => "user",
+                Entry::Assistant { .. } => "assistant",
+                Entry::Tool { .. } => "tool",
+                _ => "other",
+            })
+            .collect();
+        assert_eq!(kinds, ["shell", "user", "assistant", "tool", "user"]);
+        assert!(transcript.may_rewind_boundary.is_none());
+    }
+
+    /// The `MayTurns` `BgResult` a History read answers with.
+    async fn feed_history_reply<'a>(
+        api: &'a Api,
+        app: &mut AppState,
+        follow: &mut Option<(SessionId, Follow<'a>)>,
+        bg_tx: &mpsc::UnboundedSender<BgResult>,
+        session: SessionId,
+        generation: u64,
+    ) {
+        handle_bg_result(
+            api,
+            app,
+            follow,
+            bg_tx,
+            BgResult::MayReply {
+                session,
+                generation,
+                result: Ok(MayReply::History {
+                    entries: vec![],
+                    before: None,
+                    archived: false,
+                    revision: "r1".to_owned(),
+                }),
+            },
+        )
+        .await;
+    }
+
+    /// Only a user-triggered latest History read may seed a pending
+    /// splice — an older page, a stale-read page or a second call while
+    /// one runs all keep their rows and never restart it.
+    #[tokio::test]
+    async fn a_may_timeline_seed_only_follows_a_user_latest_history_read() {
+        let api = Api::new("http://localhost".parse().expect("a url"), None);
+        let mut app = app();
+        app.session = Some(SessionTranscript::new(may_detail()));
+        let session = app.session.as_ref().expect("a session").id;
+        app.session.as_mut().expect("a session").may_rewind_prompts = Some(2);
+        let (bg_tx, _bg_rx) = mpsc::unbounded_channel::<BgResult>();
+        let mut follow = None;
+
+        // Opening /history is a user-triggered latest read — its reply
+        // seeds the pending splice (and consumes the receipt).
+        open_may_turns(
+            &api,
+            &mut app,
+            &bg_tx,
+            TurnView::History,
+            "",
+            flyco_core::may::MayDelivery::Start,
+        );
+        let Some(Overlay::MayTurns(overlay)) = &app.overlay else {
+            panic!("the panel opened");
+        };
+        let open_gen = overlay.generation;
+        assert_eq!(app.may_timeline_retry_generation, Some(open_gen));
+        feed_history_reply(&api, &mut app, &mut follow, &bg_tx, session, open_gen).await;
+        assert!(
+            app.may_timeline_loading,
+            "the user's latest History read seeds the pending splice"
+        );
+        assert_eq!(app.may_timeline_retry_generation, None);
+        if let Some(handle) = app.may_timeline_abort.take() {
+            handle.abort();
+        }
+
+        // A stale-read page (read fired before the reset) is discarded
+        // by the overlay and never seeds.
+        app.may_timeline_loading = false;
+        let Some(Overlay::MayTurns(overlay)) = &mut app.overlay else {
+            panic!("the panel is open");
+        };
+        overlay.loading = true;
+        overlay.reset_wind(); // arms discard_stale_read
+        app.may_generation += 1;
+        let stale_gen = app.may_generation;
+        overlay.generation = stale_gen;
+        overlay.loading = false;
+        app.may_timeline_retry_generation = Some(stale_gen);
+        feed_history_reply(&api, &mut app, &mut follow, &bg_tx, session, stale_gen).await;
+        assert!(
+            !app.may_timeline_loading,
+            "a discarded stale read never seeds the splice"
+        );
+
+        // An Older page answer — even a successful one — is not the
+        // latest read; it never seeds.
+        let Some(Overlay::MayTurns(overlay)) = &mut app.overlay else {
+            panic!("the panel is open");
+        };
+        overlay.apply(&MayReply::History {
+            entries: vec![],
+            before: Some("5".to_owned()),
+            archived: false,
+            revision: "r1".to_owned(),
+        });
+        let outcome = crate::tui::may_turns::key(
+            overlay,
+            crossterm::event::KeyEvent::new(
+                crossterm::event::KeyCode::Char('o'),
+                crossterm::event::KeyModifiers::NONE,
+            ),
+        );
+        assert!(matches!(
+            outcome,
+            crate::tui::may_turns::TurnsOutcome::Older
+        ));
+        app.may_generation += 1;
+        let older_gen = app.may_generation;
+        overlay.generation = older_gen;
+        app.may_timeline_retry_generation = Some(older_gen);
+        feed_history_reply(&api, &mut app, &mut follow, &bg_tx, session, older_gen).await;
+        assert!(
+            !app.may_timeline_loading,
+            "an older page never seeds the splice"
+        );
+    }
+
+    /// A `may_history_synced` marker through `handle_stream_event`
+    /// does the same work a rewind's marker does: the open History
+    /// panel's armed rewind drops, the retained read starts — and a
+    /// follow-up marker to nothing cancels it.
+    #[tokio::test]
+    async fn a_may_history_synced_marker_resets_the_open_panel_and_reads() {
+        let api = Api::new("http://localhost".parse().expect("a url"), None);
+        let mut app = app();
+        app.session = Some(SessionTranscript::new(may_detail()));
+        let session = app.session.as_ref().expect("a session").id;
+        let (bg_tx, _bg_rx) = mpsc::unbounded_channel::<BgResult>();
+        let mut follow = None;
+
+        open_may_turns(
+            &api,
+            &mut app,
+            &bg_tx,
+            TurnView::History,
+            "",
+            flyco_core::may::MayDelivery::Start,
+        );
+        let open_gen = app
+            .may_timeline_retry_generation
+            .expect("the open's receipt");
+        feed_history_reply(&api, &mut app, &mut follow, &bg_tx, session, open_gen).await;
+        let Some(Overlay::MayTurns(overlay)) = &mut app.overlay else {
+            panic!("the panel opened");
+        };
+        overlay.apply(&MayReply::History {
+            entries: vec![flyco_core::may::MayHistoryEntry::User {
+                id: "3".to_owned(),
+                text: "the prompt".to_owned(),
+                attachments: vec![],
+            }],
+            before: None,
+            archived: false,
+            revision: "r1".to_owned(),
+        });
+        let outcome = crate::tui::may_turns::key(
+            overlay,
+            crossterm::event::KeyEvent::new(
+                crossterm::event::KeyCode::Char('r'),
+                crossterm::event::KeyModifiers::NONE,
+            ),
+        );
+        assert!(matches!(outcome, crate::tui::may_turns::TurnsOutcome::None));
+        assert_eq!(overlay.rewind_armed(), Some("3"));
+
+        let marker = |retained_prompts| {
+            (
+                session,
+                Ok(crate::follow::Item::Live(flyco_core::wire::SessionEvent {
+                    session,
+                    seq: None,
+                    at_unix: 0,
+                    event: ClientEvent::Harness {
+                        event: flyco_core::HarnessEvent::MayHistorySynced { retained_prompts },
+                    },
+                })),
+            )
+        };
+        handle_stream_event(&api, &mut app, &mut follow, &bg_tx, marker(1));
+        let Some(Overlay::MayTurns(overlay)) = &app.overlay else {
+            panic!("the panel is open");
+        };
+        assert_eq!(overlay.rewind_armed(), None, "the marker disarms");
+        assert!(app.may_timeline_loading, "the retained read started");
+        // Nothing to retain: the pending read aborts.
+        handle_stream_event(&api, &mut app, &mut follow, &bg_tx, marker(0));
+        assert!(!app.may_timeline_loading && app.may_timeline_abort.is_none());
+    }
+
+    /// A refused retained read names a wait — a new marker inside it
+    /// must not spend another request.
+    #[tokio::test]
+    async fn a_may_rewound_inside_the_cooldown_asks_nothing() {
+        let api = Api::new("http://localhost".parse().expect("a url"), None);
+        let mut app = app();
+        app.session = Some(SessionTranscript::new(may_detail()));
+        let session = app.session.as_ref().expect("a session").id;
+        app.session.as_mut().expect("a session").may_rewind_prompts = Some(1);
+        let (bg_tx, _bg_rx) = mpsc::unbounded_channel::<BgResult>();
+        let mut follow = None;
+
+        // The failed read latches a wait.
+        app.may_timeline_generation += 1;
+        let timeline_gen = app.may_timeline_generation;
+        app.may_timeline_loading = true;
+        handle_bg_result(
+            &api,
+            &mut app,
+            &mut follow,
+            &bg_tx,
+            BgResult::MayTimeline {
+                session,
+                generation: timeline_gen,
+                result: Err(crate::Failure::refused(
+                    crate::Exit::Problem,
+                    "rate limited",
+                    Some(std::time::Duration::from_secs(3600)),
+                )),
+            },
+        )
+        .await;
+        assert!(app.may_timeline_retry_after.is_some());
+        assert!(!app.may_timeline_loading);
+
+        // Markers inside the wait — a cut to zero then a fresh cut to
+        // three: the reducer records each, no read fires for either.
+        for retained_prompts in [0_u64, 3] {
+            handle_stream_event(
+                &api,
+                &mut app,
+                &mut follow,
+                &bg_tx,
+                (
+                    session,
+                    Ok(crate::follow::Item::Live(flyco_core::wire::SessionEvent {
+                        session,
+                        seq: None,
+                        at_unix: 0,
+                        event: ClientEvent::Harness {
+                            event: flyco_core::HarnessEvent::MayRewound { retained_prompts },
+                        },
+                    })),
+                ),
+            );
+            assert!(
+                !app.may_timeline_loading && app.may_timeline_abort.is_none(),
+                "inside Retry-After a marker asks for nothing"
+            );
+        }
+    }
+
+    /// The stored status maps honestly — running stays running, an
+    /// unknown word is a failure, and success needs a clean result.
+    #[test]
+    fn a_may_rewound_tool_status_maps_honestly() {
+        let mut transcript = SessionTranscript::new(may_detail());
+        let session = transcript.id;
+        transcript.apply_item(
+            &crate::follow::Item::Live(flyco_core::wire::SessionEvent {
+                session,
+                seq: None,
+                at_unix: 0,
+                event: ClientEvent::Harness {
+                    event: flyco_core::HarnessEvent::MayRewound {
+                        retained_prompts: 1,
+                    },
+                },
+            }),
+            false,
+        );
+        let tool =
+            |id: &str, status: &str, result: Option<&str>| flyco_core::may::MayHistoryEntry::Tool {
+                id: id.to_owned(),
+                name: "Bash".to_owned(),
+                arguments: "plain text args".to_owned(),
+                status: status.to_owned(),
+                result: result.map(str::to_owned),
+            };
+        transcript.splice_retained(&[
+            flyco_core::may::MayHistoryEntry::User {
+                id: "1".to_owned(),
+                text: "p".to_owned(),
+                attachments: vec![],
+            },
+            tool("10", "running", None),
+            tool("11", "stopped", None),
+            tool("12", "completed", Some("{\"kind\":\"error\"}")),
+            tool("13", "completed", None),
+            tool("14", "done", Some("{\"kind\":\"ok\"}")),
+        ]);
+        let oks: Vec<(String, Option<bool>)> = transcript
+            .entries
+            .iter()
+            .filter_map(|entry| match entry {
+                Entry::Tool { call_id, ok, .. } => Some((call_id.clone(), *ok)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            oks,
+            [
+                ("may-tool-10".to_owned(), None),
+                ("may-tool-11".to_owned(), Some(false)),
+                ("may-tool-12".to_owned(), Some(false)),
+                ("may-tool-13".to_owned(), Some(true)),
+                ("may-tool-14".to_owned(), Some(true)),
+            ]
+        );
+    }
+
+    /// A stub control plane on an ephemeral loopback port — answers
+    /// `200 {}` and logs every full request so a test can assert the
+    /// exact path and body that went out.
+    async fn stub_api() -> (Api, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind a stub server");
+        let port = listener.local_addr().expect("a bound port").port();
+        let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let shared = std::sync::Arc::clone(&log);
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let log = std::sync::Arc::clone(&shared);
+                tokio::spawn(async move {
+                    let mut request = Vec::new();
+                    let mut chunk = [0_u8; 8192];
+                    let mut expected: Option<usize> = None;
+                    loop {
+                        match socket.read(&mut chunk).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(read) => request.extend_from_slice(&chunk[..read]),
+                        }
+                        let text = String::from_utf8_lossy(&request);
+                        if expected.is_none() {
+                            let Some((head, _)) = text.split_once("\r\n\r\n") else {
+                                continue;
+                            };
+                            let len: usize = head
+                                .lines()
+                                .find_map(|l| l.strip_prefix("content-length: "))
+                                .and_then(|v| v.trim().parse().ok())
+                                .unwrap_or(0);
+                            expected = Some(head.len() + 4 + len);
+                        }
+                        if request.len() >= expected.unwrap_or(usize::MAX) {
+                            break;
+                        }
+                    }
+                    log.lock()
+                        .expect("request log")
+                        .push(String::from_utf8_lossy(&request).to_string());
+                    let _ = socket
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\
+                              content-length: 2\r\nconnection: close\r\n\r\n{}",
+                        )
+                        .await;
+                });
+            }
+        });
+        (
+            Api::new(
+                format!("http://127.0.0.1:{port}").parse().expect("a url"),
+                None,
+            ),
+            log,
+        )
+    }
+
+    /// Attaches a May session when there is none and raises one pending
+    /// approval on it — the current session is always reused.
+    fn app_with_may_and_approval(app: &mut AppState, input: serde_json::Value) -> ApprovalId {
+        if app.session.is_none() {
+            app.session = Some(SessionTranscript::new(may_detail()));
+        }
+        let session = app.session.as_ref().expect("a session").id;
+        let id = ApprovalId::generate();
+        app.session.as_mut().expect("a session").apply_item(
+            &crate::follow::Item::Live(flyco_core::wire::SessionEvent {
+                session,
+                seq: None,
+                at_unix: 0,
+                event: ClientEvent::ApprovalPending {
+                    id,
+                    payload: flyco_core::wire::ApprovalPayload::ToolUse {
+                        tool: "permission:write".to_owned(),
+                        input,
+                    },
+                },
+            }),
+            false,
+        );
+        id
+    }
+
+    /// Decides an approval by event — the way another viewer's answer
+    /// lands on this client.
+    fn decide_approval(app: &mut AppState, id: ApprovalId) {
+        let session = app.session.as_ref().expect("a session").id;
+        app.session.as_mut().expect("a session").apply_item(
+            &crate::follow::Item::Live(flyco_core::wire::SessionEvent {
+                session,
+                seq: None,
+                at_unix: 0,
+                event: ClientEvent::ApprovalDecided {
+                    id,
+                    decision: ApprovalDecision::Denied,
+                },
+            }),
+            false,
+        );
+    }
+
+    /// `a` decides the approval the draft was typed under — over the
+    /// real wire, naming that approval — and the key never lands in the
+    /// prompt history.
+    #[tokio::test]
+    async fn a_may_approval_decides_only_the_bound_front() {
+        let (api, log) = stub_api().await;
+        let mut app = app();
+        let mut follow = None;
+        let (bg_tx, mut bg_rx) = mpsc::unbounded_channel();
+        let id = app_with_may_and_approval(&mut app, serde_json::json!({"script": "ls"}));
+
+        handle_main_key(
+            &api,
+            &mut app,
+            &mut follow,
+            &bg_tx,
+            KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE),
+        );
+        assert_eq!(app.approval_draft.map(|(_, a)| a), Some(id));
+        handle_main_key(
+            &api,
+            &mut app,
+            &mut follow,
+            &bg_tx,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        );
+
+        let result = tokio::time::timeout(std::time::Duration::from_secs(2), bg_rx.recv())
+            .await
+            .expect("the decision goes out")
+            .expect("a result");
+        assert!(matches!(
+            result,
+            BgResult::OutboundDone {
+                action: "approval",
+                result: Ok(()),
+                ..
+            }
+        ));
+        let sent = log.lock().expect("request log");
+        assert_eq!(sent.len(), 1);
+        assert!(
+            sent[0].starts_with(&format!("POST /v1/approvals/{id}/decision")),
+            "the bound approval is named: {}",
+            sent[0]
+        );
+        assert!(
+            sent[0].contains(r#""decision":"approved""#),
+            "approves: {}",
+            sent[0]
+        );
+        drop(sent);
+        app.composer.history_prev();
+        assert_eq!(app.composer.text(), "", "the `a` must not be recallable");
+    }
+
+    /// The front moved while typing (answered elsewhere and replaced):
+    /// the stale `a` is discarded — no request, no chat, one notice.
+    #[tokio::test]
+    async fn a_stale_approval_draft_decides_nothing_on_the_new_front() {
+        let (api, log) = stub_api().await;
+        let mut app = app();
+        let mut follow = None;
+        let (bg_tx, _bg_rx) = mpsc::unbounded_channel();
+        let id = app_with_may_and_approval(&mut app, serde_json::json!({"script": "ls"}));
+
+        handle_main_key(
+            &api,
+            &mut app,
+            &mut follow,
+            &bg_tx,
+            KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE),
+        );
+        decide_approval(&mut app, id);
+        app_with_may_and_approval(&mut app, serde_json::json!({"script": "pwd"}));
+        handle_main_key(
+            &api,
+            &mut app,
+            &mut follow,
+            &bg_tx,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        );
+
+        // Nothing spawned: the sender count never moved on the current
+        // thread — no decision and no chat left the app.
+        assert_eq!(bg_tx.strong_count(), 1, "nothing was spawned");
+        assert!(log.lock().expect("request log").is_empty());
+        let session = app.session.as_ref().expect("a session");
+        assert!(
+            session
+                .entries
+                .iter()
+                .any(|e| matches!(e, Entry::Notice { text } if text.contains("already decided"))),
+            "the discard notice is shown"
+        );
+        app.composer.history_prev();
+        assert_eq!(app.composer.text(), "");
+    }
+
+    /// Same discard when the approval simply goes away with no
+    /// replacement — the stale key dies with a notice.
+    #[tokio::test]
+    async fn a_stale_approval_draft_decides_nothing_when_removed() {
+        let (api, log) = stub_api().await;
+        let mut app = app();
+        let mut follow = None;
+        let (bg_tx, _bg_rx) = mpsc::unbounded_channel();
+        let id = app_with_may_and_approval(&mut app, serde_json::json!({"script": "ls"}));
+
+        handle_main_key(
+            &api,
+            &mut app,
+            &mut follow,
+            &bg_tx,
+            KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE),
+        );
+        decide_approval(&mut app, id);
+        assert!(app.pending_approval().is_none());
+        handle_main_key(
+            &api,
+            &mut app,
+            &mut follow,
+            &bg_tx,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        );
+
+        assert_eq!(bg_tx.strong_count(), 1, "nothing was spawned");
+        assert!(log.lock().expect("request log").is_empty());
+    }
+
+    /// A draft older than the approval is never converted: the lone
+    /// `a` stays a warning, not a decision and not a message.
+    #[tokio::test]
+    async fn an_approval_arriving_mid_draft_cannot_take_the_draft() {
+        let (api, log) = stub_api().await;
+        let mut app = app();
+        let mut follow = None;
+        let (bg_tx, _bg_rx) = mpsc::unbounded_channel();
+        app.session = Some(SessionTranscript::new(may_detail()));
+
+        handle_main_key(
+            &api,
+            &mut app,
+            &mut follow,
+            &bg_tx,
+            KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE),
+        );
+        assert_eq!(app.approval_draft, None);
+        app_with_may_and_approval(&mut app, serde_json::json!({"script": "ls"}));
+        handle_main_key(
+            &api,
+            &mut app,
+            &mut follow,
+            &bg_tx,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        );
+
+        assert_eq!(bg_tx.strong_count(), 1, "nothing was spawned");
+        assert!(log.lock().expect("request log").is_empty());
+    }
+
+    /// Plain `yes`/`no` with nothing pending is chat — regression for
+    /// the synonyms being swallowed outside approvals.
+    #[tokio::test]
+    async fn no_approval_pending_means_yes_and_no_are_chat() {
+        let (api, log) = stub_api().await;
+        let mut app = app();
+        let mut follow = None;
+        let (bg_tx, mut bg_rx) = mpsc::unbounded_channel();
+        app.session = Some(SessionTranscript::new(may_detail()));
+        let session = app.session.as_ref().expect("a session").id;
+
+        for text in ["yes", "no"] {
+            app.composer.set_text(text);
+            handle_main_key(
+                &api,
+                &mut app,
+                &mut follow,
+                &bg_tx,
+                KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            );
+        }
+        tokio::time::timeout(std::time::Duration::from_secs(2), bg_rx.recv())
+            .await
+            .expect("the first message goes out");
+        tokio::time::timeout(std::time::Duration::from_secs(2), bg_rx.recv())
+            .await
+            .expect("the second message goes out");
+        let sent = log.lock().expect("request log");
+        let messages = sent
+            .iter()
+            .filter(|r| r.starts_with(&format!("POST /v1/sessions/{session}/messages")))
+            .count();
+        assert_eq!(messages, 2, "both lines were chat: {sent:?}");
+        drop(sent);
+    }
+
+    /// F2 opens the detail bound to the current front; Enter decides
+    /// nothing, a plain `d` decides the bound id, and a modified `a`
+    /// (Ctrl/Alt) never does.
+    #[tokio::test]
+    async fn f2_approval_view_is_bound_and_only_plain_keys_decide() {
+        let (api, log) = stub_api().await;
+        let mut app = app();
+        let mut follow = None;
+        let (bg_tx, mut bg_rx) = mpsc::unbounded_channel();
+        let id = app_with_may_and_approval(
+            &mut app,
+            serde_json::json!({"script": "rm -rf /tmp/x", "mode": "write"}),
+        );
+
+        let press = |code| Event::Key(KeyEvent::new(code, KeyModifiers::NONE));
+        handle_terminal_event(&api, &mut app, &mut follow, &bg_tx, press(KeyCode::F(2)));
+        assert!(matches!(
+            &app.overlay,
+            Some(Overlay::MayApproval(bound, _)) if *bound == id
+        ));
+
+        handle_terminal_event(&api, &mut app, &mut follow, &bg_tx, press(KeyCode::Enter));
+        assert!(app.overlay.is_some(), "Enter neither closes nor decides");
+        assert_eq!(bg_tx.strong_count(), 1, "Enter spawned nothing");
+
+        // Modified `a` is not an allow.
+        handle_terminal_event(
+            &api,
+            &mut app,
+            &mut follow,
+            &bg_tx,
+            Event::Key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL)),
+        );
+        handle_terminal_event(
+            &api,
+            &mut app,
+            &mut follow,
+            &bg_tx,
+            Event::Key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::ALT)),
+        );
+        assert_eq!(bg_tx.strong_count(), 1, "modified keys spawned nothing");
+        assert!(app.overlay.is_some(), "the view stays open");
+
+        handle_terminal_event(
+            &api,
+            &mut app,
+            &mut follow,
+            &bg_tx,
+            press(KeyCode::Char('d')),
+        );
+        let result = tokio::time::timeout(std::time::Duration::from_secs(2), bg_rx.recv())
+            .await
+            .expect("the decision goes out")
+            .expect("a result");
+        assert!(matches!(
+            result,
+            BgResult::OutboundDone {
+                action: "approval",
+                result: Ok(()),
+                ..
+            }
+        ));
+        assert!(app.overlay.is_none());
+        let sent = log.lock().expect("request log");
+        assert!(
+            sent.iter().any(
+                |r| r.starts_with(&format!("POST /v1/approvals/{id}/decision"))
+                    && r.contains(r#""decision":"denied""#)
+            ),
+            "the bound id was denied: {sent:?}"
+        );
+        drop(sent);
+    }
+
+    /// A view left over a decided approval closes and its decision keys
+    /// never reach the replacement front.
+    #[tokio::test]
+    async fn a_stale_approval_view_closes_and_swallows_keys() {
+        let (api, log) = stub_api().await;
+        let mut app = app();
+        let mut follow = None;
+        let (bg_tx, _bg_rx) = mpsc::unbounded_channel();
+        let id = app_with_may_and_approval(&mut app, serde_json::json!({"script": "ls"}));
+
+        open_approval_detail(&mut app);
+        assert!(app.overlay.is_some());
+
+        decide_approval(&mut app, id);
+        app_with_may_and_approval(&mut app, serde_json::json!({"script": "pwd"}));
+        handle_terminal_event(
+            &api,
+            &mut app,
+            &mut follow,
+            &bg_tx,
+            Event::Key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE)),
+        );
+        assert!(app.overlay.is_none());
+        assert_eq!(bg_tx.strong_count(), 1, "the stale view spawned nothing");
+        assert!(log.lock().expect("request log").is_empty());
+    }
+
+    /// F2 and Esc leave the composer untouched.
+    #[tokio::test]
+    async fn f2_approval_view_and_esc_leave_the_composer_alone() {
+        let (api, _log) = stub_api().await;
+        let mut app = app();
+        let mut follow = None;
+        let (bg_tx, _bg_rx) = mpsc::unbounded_channel();
+        app_with_may_and_approval(&mut app, serde_json::json!({"script": "ls"}));
+        app.composer.set_text("draft");
+
+        let press = |code| Event::Key(KeyEvent::new(code, KeyModifiers::NONE));
+        handle_terminal_event(&api, &mut app, &mut follow, &bg_tx, press(KeyCode::F(2)));
+        assert_eq!(app.composer.text(), "draft");
+        handle_terminal_event(&api, &mut app, &mut follow, &bg_tx, press(KeyCode::Esc));
+        assert_eq!(app.composer.text(), "draft");
+        assert!(app.overlay.is_none());
+    }
+
+    /// The dock offers `[F2] Details` to a May session — even on a
+    /// narrow 60-column terminal — and nothing to other harnesses.
+    #[test]
+    fn the_approval_dock_offers_f2_details_on_may() {
+        use ratatui::{Terminal, backend::TestBackend};
+        let mut app = app();
+        app_with_may_and_approval(&mut app, serde_json::json!({"script": "ls"}));
+
+        let mut terminal = Terminal::new(TestBackend::new(60, 24)).expect("terminal");
+        terminal
+            .draw(|frame| render::draw(frame, &app))
+            .expect("draw");
+        let text = (0..24)
+            .map(|y| {
+                (0..60)
+                    .map(|x| terminal.backend().buffer()[(x, y)].symbol().to_owned())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("[F2] Details"), "the F2 hint is drawn");
+    }
+
+    /// The detail paints the whole payload: with a 35-line script the
+    /// last line is NOT on the first draw and `PageDown` reaches it.
+    #[tokio::test]
+    async fn the_approval_detail_pages_to_the_last_line() {
+        use ratatui::{Terminal, backend::TestBackend};
+        let (api, _log) = stub_api().await;
+        let mut app = app();
+        let mut follow = None;
+        let (bg_tx, _bg_rx) = mpsc::unbounded_channel();
+        let script = (1..=35)
+            .map(|i| format!("line {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        app_with_may_and_approval(
+            &mut app,
+            serde_json::json!({"reason": "needs cleaning", "script": script}),
+        );
+        open_approval_detail(&mut app);
+
+        let mut terminal = Terminal::new(TestBackend::new(90, 30)).expect("terminal");
+        let frame_text = |app: &AppState, terminal: &mut Terminal<TestBackend>| {
+            terminal
+                .draw(|frame| render::draw(frame, app))
+                .expect("draw");
+            (0..30)
+                .map(|y| {
+                    (0..90)
+                        .map(|x| terminal.backend().buffer()[(x, y)].symbol().to_owned())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+        let top = frame_text(&app, &mut terminal);
+        assert!(top.contains("line 1"), "the start shows");
+        assert!(top.contains("needs cleaning"), "the reason shows");
+        assert!(!top.contains("line 35"), "the end is below the fold");
+
+        for _ in 0..4 {
+            handle_terminal_event(
+                &api,
+                &mut app,
+                &mut follow,
+                &bg_tx,
+                Event::Key(KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE)),
+            );
+        }
+        let bottom = frame_text(&app, &mut terminal);
+        assert!(bottom.contains("line 35"), "the last line is reachable");
+    }
+
+    /// A splice with no boundary owes nothing — it never appends a
+    /// guess to the live tail.
+    #[test]
+    fn a_may_rewound_splice_without_a_boundary_lands_nothing() {
+        let mut transcript = SessionTranscript::new(may_detail());
+        transcript.splice_retained(&retained_fixture());
+        assert!(transcript.entries.is_empty());
+        assert!(transcript.may_rewind_prompts.is_none());
     }
 }

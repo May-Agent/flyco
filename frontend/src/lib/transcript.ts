@@ -26,7 +26,8 @@ import type {
   UsageReport,
   UsageWindow,
 } from "../api/wire";
-import type { ApprovalState } from "../api/client";
+import type { ApprovalState, MayHistoryEntry } from "../api/client";
+import type { MayTimelineMarker } from "../api/wire";
 import { formatTimeOfDay } from "./dates";
 import { formatDuration } from "./duration";
 import { formatUsd } from "./money";
@@ -46,6 +47,11 @@ export interface ToolCall {
   startedAtUnix: number;
   /** When it finished, or `null` while it is still running. */
   endedAtUnix: number | null;
+  /**
+   * A retained row a rewind splice restored — its stored time is the
+   * marker's, not a measured run, so no duration is ever drawn for it.
+   */
+  historical?: boolean;
 }
 
 export type TurnStatus = "running" | "completed" | "failed";
@@ -142,6 +148,12 @@ export type TranscriptItem =
       startedAtUnix: number;
       /** When it ended, or `null` while it is still running. */
       endedAtUnix: number | null;
+      /**
+       * A retained turn a rewind splice restored — completed by
+       * definition and with only the marker's time, so no elapsed is
+       * drawn or counted.
+       */
+      historical?: boolean;
     }
   | {
       kind: "approval";
@@ -459,7 +471,20 @@ export function usageLimitText(window: UsageWindow, atUnix: number): string {
 export const TURN_FAILED_NOTE =
   "The turn stopped before it finished. Send a message to continue it.";
 
-export function foldTranscript(events: readonly TimedEvent[]): TranscriptItem[] {
+/**
+ * The retained rows a `may_rewound` splice brings, bound to the exact
+ * marker wire object they answer. A marker whose own object this is not
+ * still clears the cut's rows; only the matching one restores rows.
+ */
+export interface RetainedTimeline {
+  marker: MayTimelineMarker;
+  entries: readonly MayHistoryEntry[];
+}
+
+export function foldTranscript(
+  events: readonly TimedEvent[],
+  retained?: RetainedTimeline,
+): TranscriptItem[] {
   const items: TranscriptItem[] = [];
   let noticeSeq = 0;
 
@@ -585,6 +610,32 @@ export function foldTranscript(events: readonly TimedEvent[]): TranscriptItem[] 
             // happened, so the transcript keeps no card of it
             // (docs/ux.md §9.3).
             break;
+          case "may_rewound":
+          case "may_history_synced": {
+            // The cut's rows go whole — prompts, the turns under them,
+            // and the tool approvals the old timeline owed. Shell,
+            // machine, provisioning and every unrelated approval stay;
+            // the retained splice restores rows only under the exact
+            // marker object the read answered.
+            for (let index = items.length - 1; index >= 0; index -= 1) {
+              const item = items[index]!;
+              if (
+                item.kind === "user_message" ||
+                item.kind === "turn" ||
+                (item.kind === "approval" &&
+                  item.state === "pending" &&
+                  item.payload.kind === "tool_use")
+              ) {
+                items.splice(index, 1);
+              }
+            }
+            if (retained !== undefined && retained.marker === harness) {
+              for (const item of foldRetained(retained.entries, atUnix)) {
+                items.push(item);
+              }
+            }
+            break;
+          }
         }
         break;
       }
@@ -698,6 +749,109 @@ export function foldTranscript(events: readonly TimedEvent[]): TranscriptItem[] 
   }
 
   return items;
+}
+
+/** A stored row's JSON field, parsed — plain text stays a string. */
+function parseStoredJson(raw: string | null | undefined): unknown {
+  if (raw === null || raw === undefined) {
+    return undefined;
+  }
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return raw;
+  }
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/**
+ * The stored rows a rewind splice restores — folded like the live
+ * equivalents but sealed: every turn reads completed (the cut ended
+ * them all), carries no usage, and sits at the marker's time rather
+ * than an elapsed guess. `may-` keys keep the rows distinct from the
+ * live tail's, so a re-fetched page can never collide with a streamed
+ * turn.
+ */
+function foldRetained(
+  entries: readonly MayHistoryEntry[],
+  atUnix: number,
+): TranscriptItem[] {
+  const out: TranscriptItem[] = [];
+  for (const entry of entries) {
+    if (entry.kind === "user") {
+      out.push({
+        kind: "user_message",
+        key: `may-user-${entry.id}`,
+        text:
+          entry.attachments.length === 0
+            ? entry.text
+            : `${entry.text} [${entry.attachments.join(", ")}]`,
+        atUnix,
+        origin: "user",
+      });
+      continue;
+    }
+    // Adjacent reply rows group into one turn — the splice's own frame.
+    let turn = out.at(-1);
+    if (turn === undefined || turn.kind !== "turn") {
+      turn = {
+        kind: "turn",
+        key: `may-turn-${entry.id}`,
+        turnId: `may-${entry.id}`,
+        parts: [],
+        status: "completed",
+        error: null,
+        usage: null,
+        startedAtUnix: atUnix,
+        endedAtUnix: atUnix,
+        historical: true,
+      };
+      out.push(turn);
+    }
+    if (entry.kind === "assistant" || entry.kind === "recap") {
+      const text = entry.kind === "assistant" ? entry.text : entry.content;
+      const last = turn.parts.at(-1);
+      if (last !== undefined && last.kind === "text") {
+        last.text = `${last.text}
+
+${text}`;
+      } else {
+        turn.parts.push({ kind: "text", key: turn.parts.length, text });
+      }
+    } else {
+      // A stored row's status is terminal or "running" — success is
+      // only "done"/"completed" without an error result; an unknown
+      // word reads failed, never guessed.
+      const parsedResult = parseStoredJson(entry.result);
+      const isError =
+        isPlainObject(parsedResult) && parsedResult.kind === "error";
+      const call: ToolCall = {
+        key: `may-tool-${entry.id}`,
+        callId: entry.id,
+        tool: entry.name,
+        input: parseStoredJson(entry.arguments) ?? entry.arguments,
+        ok:
+          entry.status === "running"
+            ? null
+            : entry.status === "done" || entry.status === "completed"
+              ? !isError
+              : false,
+        startedAtUnix: atUnix,
+        endedAtUnix: atUnix,
+        historical: true,
+      };
+      const last = turn.parts.at(-1);
+      if (last !== undefined && last.kind === "tools") {
+        last.calls.push(call);
+      } else {
+        turn.parts.push({ kind: "tools", key: turn.parts.length, calls: [call] });
+      }
+    }
+  }
+  return out;
 }
 
 type MachineChange = Extract<TranscriptItem, { kind: "machine_change" }>;
