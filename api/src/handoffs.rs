@@ -268,10 +268,9 @@ pub async fn get_transcript(
         .map(|object| object.body))
 }
 
-/// Reads the handoff transcript verified against the manifest the
-/// completed handoff recorded — the checksum is the row's, not the
-/// object's, so a swapped body fails before the daemon trusts it.
-/// One manifest read; `None` when the completed handoff carried none.
+/// Verifies the stored transcript against the completed handoff's checksum.
+///
+/// Reads the manifest once. Returns `None` when there is no transcript.
 ///
 /// # Errors
 ///

@@ -755,7 +755,7 @@ async fn a_may_patch_refuses_a_body_and_accepts_empty(
     client
         .put(&format!("/v1/sessions/{session}/handoff/patch"))
         .bearer(&caller.token)
-        .body("".as_bytes())
+        .body(b"".as_slice())
         .send()
         .await
         .assert_status(204);
@@ -781,7 +781,7 @@ async fn a_tampered_may_transcript_fails_its_manifest(
     client
         .put(&format!("/v1/sessions/{session}/handoff/patch"))
         .bearer(&caller.token)
-        .body("".as_bytes())
+        .body(b"".as_slice())
         .send()
         .await
         .assert_status(204);

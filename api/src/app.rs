@@ -500,6 +500,7 @@ async fn record_pending_handoff(
 fn check_handoff_source(
     source: Option<&flyco_core::SessionSource>,
     harness: HarnessKind,
+    prompt: &str,
 ) -> Result<(), ApiError> {
     let Some(flyco_core::SessionSource::LocalHandoff(handoff)) = source else {
         return Ok(());
@@ -516,6 +517,14 @@ fn check_handoff_source(
         ));
     }
     if harness == HarnessKind::May {
+        // May's local resume has no first turn: its history syncs out
+        // of the handoff, and a prompt echoed into the room ahead of
+        // it would sit above a conversation it was never part of.
+        if !prompt.is_empty() {
+            return Err(ApiError::InvalidModelSource(
+                "a May local resume takes no initial prompt — history syncs from the handoff",
+            ));
+        }
         // The source id names a row in the local daemon's store — May
         // issues word names. Anything else is a path or a payload.
         if handoff.session_id.is_empty()
@@ -558,24 +567,10 @@ async fn resolve_request(
     kv: &Kv,
     queue: &Queue,
 ) -> Result<ResolvedSession, ApiError> {
-    check_handoff_source(request.source.as_ref(), request.harness)?;
     let prompt = request.prompt.trim();
+    check_handoff_source(request.source.as_ref(), request.harness, prompt)?;
     if prompt.is_empty() && request.source.is_none() {
         return Err(ApiError::EmptyMessage);
-    }
-    // May's local resume has no first turn: its history syncs out of the
-    // handoff, and a prompt echoed into the room ahead of it would sit
-    // above a conversation it was never part of.
-    if !prompt.is_empty()
-        && matches!(
-            request.source,
-            Some(flyco_core::SessionSource::LocalHandoff(ref handoff))
-                if handoff.harness == HarnessKind::May
-        )
-    {
-        return Err(ApiError::InvalidModelSource(
-            "a May local resume takes no initial prompt — history syncs from the handoff",
-        ));
     }
     let repos = resolve_repos(github, config, db, user, &request.repos).await?;
 
