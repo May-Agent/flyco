@@ -24,6 +24,8 @@ pub enum SlashCommand {
     ResumeAgy,
     /// Discover and natively resume a local Devin conversation on cloud Devin.
     ResumeDevin,
+    /// Discover and natively resume a local May conversation on cloud May.
+    ResumeMay,
     /// Pick target repository and branch for the next session.
     Repo,
     /// Pick cloud machine, region, and spot mode for the next session.
@@ -105,7 +107,7 @@ pub struct CommandSpec {
 
 impl SlashCommand {
     /// Ordered table of all TUI slash commands.
-    pub const ALL: [Self; 41] = [
+    pub const ALL: [Self; 42] = [
         Self::Sessions,
         Self::Resume,
         Self::Model,
@@ -115,6 +117,7 @@ impl SlashCommand {
         Self::ResumeClaude,
         Self::ResumeAgy,
         Self::ResumeDevin,
+        Self::ResumeMay,
         Self::Repo,
         Self::Machine,
         Self::Budget,
@@ -162,6 +165,7 @@ impl SlashCommand {
             Self::ResumeClaude => ("/resume-claude", "[query]", "Resume local Claude session"),
             Self::ResumeAgy => ("/resume-agy", "[query]", "Resume local Antigravity session"),
             Self::ResumeDevin => ("/resume-devin", "[query]", "Resume local Devin session"),
+            Self::ResumeMay => ("/resume-may", "[query]", "Resume local May session"),
             Self::Repo => ("/repo", "[owner/repo]", "Select repository"),
             Self::Machine => ("/machine", "", "Select cloud machine"),
             Self::Budget => ("/budget", "<usd>", "Set budget limit"),
@@ -340,6 +344,17 @@ mod tests {
             matches
                 .iter()
                 .any(|m| m.command == SlashCommand::ResumeDevin)
+        );
+        // `/resume-may` is a lobby verb — never gated behind a May session.
+        assert_eq!(
+            SlashCommand::filter("/resume-may")[0].command,
+            SlashCommand::ResumeMay
+        );
+        assert!(!SlashCommand::ResumeMay.may_only());
+        assert!(
+            SlashCommand::filter_for("/resume-may", false)
+                .iter()
+                .any(|spec| spec.command == SlashCommand::ResumeMay)
         );
     }
 

@@ -621,3 +621,211 @@ async fn local_resume_allows_empty_prompt(ctx: TestContext, kv: Kv, db: Db, queu
     let created: SessionDetail = response.json();
     assert!(created.summary.title.contains("rollout-abc"));
 }
+
+/// A May handoff's session create — no prompt, no local patch, a sane
+/// source name, on the linked account May bills to.
+async fn open_may(
+    client: &TestClient<Router>,
+    caller: &Caller,
+    model_account: flyco_core::ModelAccountId,
+) -> SessionDetail {
+    let response = client
+        .post("/v1/sessions")
+        .bearer(&caller.token)
+        .json(&CreateSession {
+            source: Some(SessionSource::LocalHandoff(LocalHandoff {
+                harness: HarnessKind::May,
+                session_id: "may-source-7".to_owned(),
+                base_commit: String::new(),
+                local_workdir: String::new(),
+            })),
+            prompt: String::new(),
+            harness: HarnessKind::May,
+            repos: vec![flyco_core::RepoSelection {
+                repo: REPO.to_owned(),
+                branch: None,
+            }],
+            budget_limit: Usd::from_dollars(10),
+            machine: Some(machine_choice(caller.account)),
+            spot: true,
+            model: None,
+            permission_mode: None,
+            model_account_id: Some(model_account),
+        })
+        .send()
+        .await;
+    response.assert_status(201);
+    response.json()
+}
+
+/// A portable checkpoint dump naming `may-source-7` — what a real
+/// `may`-side upload carries.
+const MAY_DUMP: &[u8] = include_bytes!("../../fixtures/may_handoff_dump.jsonl");
+
+#[skyzen::test]
+async fn a_may_transcript_is_validated_before_it_is_stored(
+    ctx: TestContext,
+    kv: Kv,
+    db: Db,
+    queue: Queue,
+    storage: Storage,
+) {
+    let router = migrated_router_on(&db, queue.clone()).await;
+    let caller = sign_in(&kv, &db, seed_user(&db).await).await;
+    let client = ctx.client(router);
+    let model_account =
+        crate::testing::seed_model_account(&db, caller.user.id, flyco_core::ModelProvider::OpenAi)
+            .await;
+    let session = open_may(&client, &caller, model_account).await.summary.id;
+    let key = format!("handoffs/{session}/transcript");
+
+    for bad in [
+        // A SQLite session database is not the portable dump.
+        b"SQLite format 3\x00".as_slice(),
+        // A dump naming another session is not this handoff's.
+        b"{\"type\":\"checkpoint\",\"source_session\":\"may-other\"}\n".as_slice(),
+        // A header that is not a dump header at all.
+        b"{\"type\":\"message\",\"role\":\"user\"}\n".as_slice(),
+        // Blank.
+        b"".as_slice(),
+    ] {
+        let response = client
+            .put(&format!("/v1/sessions/{session}/handoff/transcript"))
+            .bearer(&caller.token)
+            .body(bad)
+            .send()
+            .await;
+        response.assert_status(400);
+        let problem: Problem = response.json();
+        assert!(
+            problem.kind.ends_with("/invalid-model-source"),
+            "the body was accepted: {problem:?}"
+        );
+        assert!(
+            storage.get(&key).await.expect("read storage").is_none(),
+            "a refused body is never stored"
+        );
+    }
+
+    // The good upload: header naming the handoff's own source.
+    client
+        .put(&format!("/v1/sessions/{session}/handoff/transcript"))
+        .bearer(&caller.token)
+        .body(MAY_DUMP)
+        .send()
+        .await
+        .assert_status(204);
+}
+
+#[skyzen::test]
+async fn a_may_patch_refuses_a_body_and_accepts_empty(
+    ctx: TestContext,
+    kv: Kv,
+    db: Db,
+    queue: Queue,
+    storage: Storage,
+) {
+    let router = migrated_router_on(&db, queue.clone()).await;
+    let caller = sign_in(&kv, &db, seed_user(&db).await).await;
+    let client = ctx.client(router);
+    let model_account =
+        crate::testing::seed_model_account(&db, caller.user.id, flyco_core::ModelProvider::OpenAi)
+            .await;
+    let session = open_may(&client, &caller, model_account).await.summary.id;
+
+    // May carries no local patch — a body is refused before a byte
+    // lands, the empty one is the legal shape.
+    let response = client
+        .put(&format!("/v1/sessions/{session}/handoff/patch"))
+        .bearer(&caller.token)
+        .body(PATCH)
+        .send()
+        .await;
+    response.assert_status(400);
+    let problem: Problem = response.json();
+    assert!(problem.kind.ends_with("/invalid-model-source"));
+    assert!(
+        storage
+            .get(&format!("workdirs/{session}/flyco/uncommitted.patch"))
+            .await
+            .expect("read the patch object")
+            .is_none(),
+        "a refused patch is never stored"
+    );
+    client
+        .put(&format!("/v1/sessions/{session}/handoff/patch"))
+        .bearer(&caller.token)
+        .body("".as_bytes())
+        .send()
+        .await
+        .assert_status(204);
+}
+
+#[skyzen::test]
+async fn a_tampered_may_transcript_fails_its_manifest(
+    ctx: TestContext,
+    kv: Kv,
+    db: Db,
+    queue: Queue,
+    storage: Storage,
+) {
+    let router = migrated_router_on(&db, queue.clone()).await;
+    let caller = sign_in(&kv, &db, seed_user(&db).await).await;
+    let client = ctx.client(router);
+    let model_account =
+        crate::testing::seed_model_account(&db, caller.user.id, flyco_core::ModelProvider::OpenAi)
+            .await;
+    let session = open_may(&client, &caller, model_account).await.summary.id;
+
+    // May carries no local patch: its manifest names an empty patch.
+    client
+        .put(&format!("/v1/sessions/{session}/handoff/patch"))
+        .bearer(&caller.token)
+        .body("".as_bytes())
+        .send()
+        .await
+        .assert_status(204);
+    client
+        .put(&format!("/v1/sessions/{session}/handoff/transcript"))
+        .bearer(&caller.token)
+        .body(MAY_DUMP)
+        .send()
+        .await
+        .assert_status(204);
+    client
+        .post(&format!("/v1/sessions/{session}/handoff/complete"))
+        .bearer(&caller.token)
+        .json(&manifest(b"".as_slice(), MAY_DUMP))
+        .send()
+        .await
+        .assert_status(204);
+
+    let daemon = daemon_tokens::issue(&db, caller.user.id, session)
+        .await
+        .expect("mint a daemon token")
+        .token;
+    client
+        .get(&format!("/v1/sessions/{session}/handoff/transcript"))
+        .bearer(&daemon)
+        .send()
+        .await
+        .assert_status(200);
+
+    // Swap the stored body out from under the manifest — the daemon's
+    // read must refuse rather than stream bytes it cannot trust.
+    storage
+        .put(
+            &format!("handoffs/{session}/transcript"),
+            b"swapped".to_vec(),
+        )
+        .await
+        .expect("tamper the object");
+    let tampered = client
+        .get(&format!("/v1/sessions/{session}/handoff/transcript"))
+        .bearer(&daemon)
+        .send()
+        .await;
+    tampered.assert_status(422);
+    let problem: Problem = tampered.json();
+    assert!(problem.kind.ends_with("/handoff-checksum-mismatch"));
+}

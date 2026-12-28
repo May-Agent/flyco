@@ -1006,7 +1006,9 @@ async fn handle_bg_result<'a>(
             app.busy_label = None;
             match result {
                 Ok(sessions) => {
-                    if !query.is_empty() {
+                    // May's source is always a deliberate pick — a path
+                    // is never accepted and one match never auto-resumes.
+                    if harness != HarnessKind::May && !query.is_empty() {
                         let hits: Vec<&LocalSession> = sessions
                             .iter()
                             .filter(|s| {
@@ -1025,17 +1027,30 @@ async fn handle_bg_result<'a>(
                         .map(|s| PickerEntry {
                             badge: harness_label(s.harness).to_ascii_uppercase(),
                             primary: s.title.clone(),
-                            secondary: s.cwd.as_ref().map_or_default(|p| shorten_home(p)),
+                            secondary: if s.harness == HarnessKind::May {
+                                format!(
+                                    "{}  {}",
+                                    s.session_id,
+                                    s.cwd.as_ref().map_or_default(|p| shorten_home(p))
+                                )
+                            } else {
+                                s.cwd.as_ref().map_or_default(|p| shorten_home(p))
+                            },
                             trailing: format_age(s.modified),
                             search_extra: s.session_id.clone(),
                             value: s,
                         })
                         .collect();
-                    app.overlay = Some(Overlay::LocalSessions(Picker::new(
+                    let title = if harness == HarnessKind::May {
+                        "Resume local May session".to_owned()
+                    } else {
                         format!(
                             "Local {} sessions (same-harness resume)",
                             harness_label(harness)
-                        ),
+                        )
+                    };
+                    app.overlay = Some(Overlay::LocalSessions(Picker::new(
+                        title,
                         entries,
                         &query,
                         format!("No local {} sessions found", harness_label(harness)),
@@ -1939,6 +1954,17 @@ fn confirm_overlay_selection(
         }
         Overlay::LocalSessions(mut picker) => {
             if let Some(local) = picker.take_selected() {
+                // A picker survives a lobby change: a May upload from a
+                // lobby that no longer asks for one never sends.
+                if local.harness == HarnessKind::May
+                    && (app.session.is_some()
+                        || app.lobby.harness != HarnessKind::May
+                        || app.lobby.model_account_id.is_none()
+                        || app.lobby.repo.is_none())
+                {
+                    app.push_warning("the May lobby selection changed — pick again");
+                    return;
+                }
                 start_local_native_resume(api, app, local, bg_tx);
             }
         }
@@ -2125,9 +2151,11 @@ fn handle_main_key(
             }
             // `/btw` collects private text — a side question never enters
             // the conversation, so its words never enter history either.
+            // `/btw` collects a private question; `/resume-may` names a
+            // local conversation — neither enters the prompt history.
             let raw = if matches!(
                 parse_slash(app.composer.text()),
-                Some((SlashCommand::Btw, _))
+                Some((SlashCommand::Btw | SlashCommand::ResumeMay, _))
             ) {
                 app.composer.take_private()
             } else {
@@ -2288,6 +2316,7 @@ fn execute_slash(
         SlashCommand::ResumeDevin => {
             trigger_local_resume(api, app, HarnessKind::Devin, args, bg_tx);
         }
+        SlashCommand::ResumeMay => trigger_may_local_resume(app, args, bg_tx),
         SlashCommand::Repo => trigger_repo_picker(api, app, args, bg_tx),
         SlashCommand::Machine => trigger_machine_picker(api, app, bg_tx),
         SlashCommand::Budget => apply_budget(api, app, args, bg_tx),
@@ -2764,6 +2793,42 @@ fn trigger_local_resume(
     });
 }
 
+/// `/resume-may` — lobby-gated local May resume: a May lobby selection,
+/// the model account it bills to and the repository it runs against all
+/// must be chosen first; the source itself is always picked, never a
+/// path and never auto-resumed off a single match.
+fn trigger_may_local_resume(
+    app: &mut AppState,
+    args: &str,
+    bg_tx: &mpsc::UnboundedSender<BgResult>,
+) {
+    // The command is a lobby verb — a picker left open across a switch
+    // re-checks this gate at confirmation.
+    if app.session.is_some() || app.lobby.harness != HarnessKind::May {
+        app.push_warning("select the `may` harness first with `/provider may`");
+        return;
+    }
+    if app.lobby.model_account_id.is_none() {
+        app.push_warning("May needs a model account — pick one with `/model`");
+        return;
+    }
+    if app.lobby.repo.is_none() {
+        app.push_warning("pick the repository the session resumes onto with `/repo`");
+        return;
+    }
+    app.busy_label = Some("scanning local May sessions…".to_owned());
+    let tx = bg_tx.clone();
+    let query = args.trim().to_owned();
+    tokio::spawn(async move {
+        let result = local_sessions::discover(HarnessKind::May, None).await;
+        let _ = tx.send(BgResult::LocalDiscovered {
+            harness: HarnessKind::May,
+            query,
+            result,
+        });
+    });
+}
+
 fn start_local_native_resume(
     api: &Api,
     app: &mut AppState,
@@ -2789,19 +2854,27 @@ async fn run_local_resume_upload(
     lobby: LobbyConfig,
     tx: mpsc::UnboundedSender<BgResult>,
 ) {
-    let probe_dir = local
-        .cwd
-        .clone()
-        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
-    let local_repo =
+    // May's transcript carries no local patch — its repo is the
+    // lobby's selection, never the source's own checkout.
+    let local_repo = if local.harness == HarnessKind::May {
+        None
+    } else {
+        let probe_dir = local
+            .cwd
+            .clone()
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
         local_sessions::try_local_repo(&probe_dir, lobby.repo.as_deref(), lobby.branch.as_deref())
-            .await;
+            .await
+    };
 
     let mut spec = SessionSpec {
         budget: Some(lobby.budget),
         env: lobby.env.clone(),
         permission_mode: lobby.permission_mode,
         on_demand: !lobby.spot,
+        model_account_id: (local.harness == HarnessKind::May)
+            .then_some(lobby.model_account_id)
+            .flatten(),
         ..SessionSpec::default()
     };
     if let Some(repo) = &lobby.repo {
@@ -4563,6 +4636,109 @@ mod tests {
     }
 
     #[test]
+    fn a_resume_may_query_never_reaches_the_prompt_history() {
+        let api = Api::new("http://localhost".parse().expect("a url"), None);
+        let mut app = app();
+        let mut follow = None;
+        let (bg_tx, _bg_rx) = mpsc::unbounded_channel();
+
+        // `/resume-may` names a local conversation — recalling the last
+        // line must not hand the name back, and a non-May lobby refuses
+        // before scanning.
+        app.composer.set_text("/resume-may local-name");
+        handle_main_key(
+            &api,
+            &mut app,
+            &mut follow,
+            &bg_tx,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        );
+        app.composer.history_prev();
+        assert!(
+            !app.composer.text().contains("local-name"),
+            "the local name was recalled: {}",
+            app.composer.text()
+        );
+        assert!(
+            lobby_warnings(&app)
+                .iter()
+                .any(|text| text.contains("/provider")),
+            "the lobby gate warned: {:?}",
+            lobby_warnings(&app)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_single_may_match_still_opens_the_picker() {
+        let api = Api::new("http://localhost".parse().expect("a url"), None);
+        let mut bare = app();
+        let mut app = app();
+        app.lobby.harness = HarnessKind::May;
+        app.lobby.model_account_id = Some(flyco_core::ModelAccountId::generate());
+        app.lobby.repo = Some("owner/repo".to_owned());
+        let mut follow = None;
+        let (bg_tx, _bg_rx) = mpsc::unbounded_channel();
+        let local = crate::local_sessions::LocalSession {
+            harness: HarnessKind::May,
+            session_id: "old-session".to_owned(),
+            source_path: std::path::PathBuf::from("/tmp/history.db"),
+            cwd: Some(std::path::PathBuf::from("/w/a")),
+            modified: std::time::UNIX_EPOCH,
+            title: "the conversation".to_owned(),
+        };
+
+        handle_bg_result(
+            &api,
+            &mut app,
+            &mut follow,
+            &bg_tx,
+            BgResult::LocalDiscovered {
+                harness: HarnessKind::May,
+                query: "old".to_owned(),
+                result: Ok(vec![local]),
+            },
+        )
+        .await;
+        let Some(Overlay::LocalSessions(picker)) = &app.overlay else {
+            panic!("a single May match opens the picker, not the upload");
+        };
+        assert_eq!(picker.title, "Resume local May session");
+        assert!(
+            app.busy_label.is_none(),
+            "nothing uploaded: {:?}",
+            app.busy_label
+        );
+
+        // The lobby gates refuse before any scan runs.
+        trigger_may_local_resume(&mut bare, "", &bg_tx);
+        assert!(
+            lobby_warnings(&bare)
+                .iter()
+                .any(|text| text.contains("/provider")),
+            "the harness gate warned: {:?}",
+            lobby_warnings(&bare)
+        );
+        bare.lobby.harness = HarnessKind::May;
+        trigger_may_local_resume(&mut bare, "", &bg_tx);
+        assert!(
+            lobby_warnings(&bare)
+                .iter()
+                .any(|text| text.contains("/model")),
+            "the account gate warned: {:?}",
+            lobby_warnings(&bare)
+        );
+        bare.lobby.model_account_id = Some(flyco_core::ModelAccountId::generate());
+        trigger_may_local_resume(&mut bare, "", &bg_tx);
+        assert!(
+            lobby_warnings(&bare)
+                .iter()
+                .any(|text| text.contains("/repo")),
+            "the repo gate warned: {:?}",
+            lobby_warnings(&bare)
+        );
+    }
+
+    #[test]
     fn a_btw_question_never_reaches_the_prompt_history() {
         let api = Api::new("http://localhost".parse().expect("a url"), None);
         let mut app = app();
@@ -4749,6 +4925,16 @@ mod tests {
             }],
             harnesses: vec![flyco_core::GatewayHarness::May],
         }
+    }
+
+    fn lobby_warnings(app: &AppState) -> Vec<String> {
+        app.lobby_log
+            .iter()
+            .filter_map(|entry| match entry {
+                Entry::Warning { text } | Entry::Error { text } => Some(text.clone()),
+                _ => None,
+            })
+            .collect()
     }
 
     fn warnings(app: &AppState) -> Vec<String> {

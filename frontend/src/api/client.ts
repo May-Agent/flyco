@@ -20,7 +20,8 @@
  */
 import type { components, operations } from "./schema";
 import { clearSessionToken, getSessionToken } from "../lib/session";
-import { NetworkError, problemFromResponse } from "./problem";
+import { readBlob, sha256Hex } from "../lib/blobs";
+import { ApiProblem, NetworkError, problemFromResponse } from "./problem";
 
 type Schemas = components["schemas"];
 export type CurrentUser = Schemas["CurrentUser"];
@@ -360,6 +361,50 @@ export function archiveSession(
     query: {
       discard_uncommitted: options.discardUncommitted === true ? true : null,
     },
+  });
+}
+
+/**
+ * Finishes a May local-resume handoff on a created session: the patch
+ * slot's mandatory-but-empty upload, the portable transcript, then the
+ * manifest whose SHA-256 the control plane verifies the bytes against.
+ *
+ * A PUT that fails — transport or refusal — archives the unprovisioned
+ * reservation it leaves behind, except a `429`: the request budget's
+ * wait forbids spending another request on cleanup. The manifest's own
+ * outcome is never undone — a lost `complete` could have landed, and an
+ * archived-over resume would orphan real uploaded state.
+ */
+export async function completeMayHandoff(
+  id: string,
+  transcript: Blob,
+): Promise<void> {
+  const transcriptBytes = await readBlob(transcript);
+  const [patchSha256, transcriptSha256] = await Promise.all([
+    sha256Hex(new Uint8Array()),
+    sha256Hex(new Uint8Array(transcriptBytes)),
+  ]);
+  const manifest: Schemas["HandoffManifest"] = {
+    patch_sha256: patchSha256,
+    patch_bytes: 0,
+    transcript_sha256: transcriptSha256,
+    transcript_bytes: transcriptBytes.byteLength,
+  };
+  try {
+    await send("PUT", apiPath`/v1/sessions/${id}/handoff/patch`, {
+      octetStream: new Blob([]),
+    });
+    await send("PUT", apiPath`/v1/sessions/${id}/handoff/transcript`, {
+      octetStream: transcript,
+    });
+  } catch (failure) {
+    if (!(failure instanceof ApiProblem && failure.status === 429)) {
+      await archiveSession(id).catch(() => undefined);
+    }
+    throw failure;
+  }
+  await requestVoid("POST", apiPath`/v1/sessions/${id}/handoff/complete`, {
+    json: manifest,
   });
 }
 

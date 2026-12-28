@@ -1,0 +1,3 @@
+{"type": "checkpoint", "checkpoint_blob": "Q1RY", "applied_seq": 1, "updated_at": "t", "format_version": 3, "archived": false, "source_session": "may-source-7"}
+{"type": "entry", "seq": 2, "message_blob": "RU5UUlk=", "committed_at": "t"}
+{"type": "message", "role": "user", "content": "handed off prompt", "timestamp": "t", "tool_call_id": null, "provider_id": null, "prompt_tokens": null, "completion_tokens": null, "total_tokens": null, "cache_read_tokens": null, "cache_write_tokens": null, "context_window": null, "elapsed_ms": null, "attachments": null, "reasoning": null, "tool_calls": null, "translation": null, "thinking": null, "transcript_seq": null}

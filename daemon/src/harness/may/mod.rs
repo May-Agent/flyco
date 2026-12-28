@@ -143,6 +143,9 @@ pub struct MayHarness {
     mount: Mount,
     agent: Option<AgentUser>,
     api: Option<HttpControlApi>,
+    /// A completed handoff's view, when the session is a local native
+    /// resume — the uploaded transcript the open imports.
+    handoff: Option<flyco_core::HandoffView>,
 }
 
 impl MayHarness {
@@ -160,7 +163,16 @@ impl MayHarness {
             mount,
             agent,
             api,
+            handoff: None,
         }
+    }
+
+    /// The handoff a local native resume carries — read once, at open,
+    /// never when a recorded resume id already names the conversation.
+    #[must_use]
+    pub fn with_handoff(mut self, handoff: Option<flyco_core::HandoffView>) -> Self {
+        self.handoff = handoff;
+        self
     }
 }
 
@@ -199,19 +211,75 @@ impl crate::harness::Harness for MayHarness {
         let client = MayClient::new(socket);
         wait_ready(&client).await?;
 
-        let opened = open_session(
-            &client,
-            &request,
-            &model,
-            self.config.effort.as_deref(),
-            &gateway.provider.models(),
-            RestoreHome {
-                home: &home,
-                agent: self.agent.as_ref(),
-                api: self.api.as_ref(),
-            },
-        )
-        .await?;
+        // A handoff's view must be May's own completed transcript — a
+        // row this session cannot trust is a failed open, never a
+        // skipped import. The recorded resume id still wins below.
+        if let Some(view) = &self.handoff
+            && (view.harness != flyco_core::HarnessKind::May || !view.has_transcript)
+        {
+            return Err(MayError::Protocol(
+                "a May session's completed handoff is not a May transcript".to_owned(),
+            ));
+        }
+        let restore = RestoreHome {
+            home: &home,
+            agent: self.agent.as_ref(),
+            api: self.api.as_ref(),
+        };
+        let (opened, import_seq, import_files) =
+            if let (Some(view), None) = (&self.handoff, &request.resume_session_id) {
+                let imported = import_handoff(
+                    &client,
+                    &request,
+                    &model,
+                    self.config.effort.as_deref(),
+                    &gateway.provider.models(),
+                    restore,
+                    view,
+                )
+                .await?;
+                (imported.session, Some(imported.seq), imported.files)
+            } else {
+                (
+                    open_session(
+                        &client,
+                        &request,
+                        &model,
+                        self.config.effort.as_deref(),
+                        &gateway.provider.models(),
+                        restore,
+                    )
+                    .await?,
+                    None,
+                    checkpoint::FileIndex::new(),
+                )
+            };
+        // Every handoff open — fresh import, checkpoint-won restore or
+        // recorded-id reattach — syncs the client's timeline when the
+        // destination is quiet. A busy recorded session keeps its real
+        // approvals instead; a fresh restore that answers busy is the
+        // runtime disagreeing with its own rows — a failed open.
+        let handoff_prompts = if self.handoff.is_some() {
+            match opened
+                .runtime
+                .as_ref()
+                .map(|runtime| runtime.state.as_str())
+            {
+                Some("idle") => Some(
+                    checkpoint::history_state(&home, &opened.id, None, self.agent.as_ref())
+                        .await?
+                        .prompts,
+                ),
+                _ if import_seq.is_some() => {
+                    return Err(MayError::Protocol(
+                        "the restored session came up busy before its first turn".to_owned(),
+                    ));
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
         // The stream subscribes before `Started` leaves — a turn that
         // begins against an unsubscribed session has already lost its
         // opening events.
@@ -246,9 +314,9 @@ impl crate::harness::Harness for MayHarness {
             last_runtime_state: None,
             models: gateway.provider.models(),
             last_modes: None,
-            checkpoint_seq: None,
+            checkpoint_seq: import_seq,
             checkpoint_digest: None,
-            checkpoint_files: checkpoint::FileIndex::new(),
+            checkpoint_files: import_files,
             control_wait: None,
             checkpoint_dirty: false,
             initial_runtime,
@@ -262,6 +330,7 @@ impl crate::harness::Harness for MayHarness {
             gap_snapshot: None,
             gap_through: None,
             awaiting_start_after_gap: false,
+            handoff_prompts,
             swarm_stream: None,
             swarm_pending: None,
             swarm_sig: None,
@@ -987,6 +1056,10 @@ struct Driver {
     /// pre-gap turn can still arrive — orphan turn frames stay
     /// suppressed until a real `TurnStarted` or a real reset.
     awaiting_start_after_gap: bool,
+    /// A handoff import's committed prompt count — the
+    /// `MayHistorySynced` emitted once, right after `Started`, before
+    /// the initial runtime lands. `None` on every ordinary open.
+    handoff_prompts: Option<u64>,
     /// The runtime snapshot `GET /api/sessions/{id}` already carried —
     /// applied once at startup so waits pending before the subscribe
     /// are not skipped by `?after=`.
@@ -1038,6 +1111,20 @@ impl Driver {
             },
         )
         .await
+        {
+            return;
+        }
+        // A handoff import's sync marker — after `Started`, before any
+        // runtime or questions land, so the client's timeline replays
+        // the committed history this open brought.
+        if let Some(retained_prompts) = self.handoff_prompts.take()
+            && !emit(
+                &self.outputs,
+                SessionOutput::Event {
+                    event: HarnessEvent::MayHistorySynced { retained_prompts },
+                },
+            )
+            .await
         {
             return;
         }
@@ -2618,74 +2705,10 @@ async fn open_session(
                      survives it — the conversation cannot be resumed here"
                 )));
             };
-            let fresh = client.create_session(&qualified, &request.workdir).await?;
-            // The flag rides the header — parsed before the restore so
-            // a malformed dump never writes a row.
-            let restore_archived = checkpoint::dump_archived(&dump)?;
-            checkpoint::restore(home, &fresh, &dump, agent).await?;
-            // The modes the dump carried are reapplied through the
-            // session PATCH — model and effort stay the config's, which
-            // is the account's authoritative selection, and a companion
-            // outside the bound catalog is never sent. Unattended
-            // approvals are flyco's policy, so `of_modes` never replays
-            // a recorded `yolo`.
-            // The modes PATCH's answer is the readback — checked
-            // field-by-field; only a dump with no modes needs the GET.
-            let session = if let Some(modes) = checkpoint::modes_record(&dump)? {
-                check_modes_companions(models, &modes)?;
-                let patch = client::SessionPatch::of_modes(&modes);
-                let actual = client.patch_session(&fresh, &patch).await?;
-                check_patch_readback(&patch, &actual)?;
-                actual
-            } else {
-                client.get_session(&fresh).await?.ok_or_else(|| {
-                    MayError::Protocol(
-                        "the restored session vanished between create and read".to_owned(),
-                    )
-                })?
-            };
-            // The task list the dump carried is rewritten through the
-            // native PUT with the plan the restored session is actually
-            // under — the file's text migrates, the plan stays the
-            // runtime's.
-            if let Some(content) = checkpoint::tasks_record(&dump)? {
-                let plan = session
-                    .runtime
-                    .as_ref()
-                    .map_or_default(|runtime| runtime.plan_state);
-                let expected = work::SessionTasks {
-                    content,
-                    plan_state: plan,
-                };
-                let saved = client.put_tasks(&fresh, &expected).await?;
-                if saved.plan_state != plan || saved.content != expected.content {
-                    return Err(MayError::Protocol(
-                        "the restored session did not echo the task list the PUT carried"
-                            .to_owned(),
-                    ));
-                }
-            }
-            let session = reconcile_model(client, session, &qualified, effort).await?;
-            let session = normalize_policy(client, session).await?;
-            // The archive flag the dump carried rides the session's own
-            // PATCH — last, after modes, tasks and policy settled; never
-            // a row write. The PATCH's own session is the one returned —
-            // its cursor is the stream's real resume point.
-            if restore_archived {
-                let patch = client::SessionPatch {
-                    archived: Some(true),
-                    ..client::SessionPatch::default()
-                };
-                let session = client.patch_session(&fresh, &patch).await?;
-                let state = checkpoint::history_state(home, &fresh, None, agent).await?;
-                if !state.archived {
-                    return Err(MayError::Protocol(
-                        "the restored session's archive flag did not read back".to_owned(),
-                    ));
-                }
-                return Ok(session);
-            }
-            return Ok(session);
+            return restore_dump_session(
+                client, request, models, home, agent, &qualified, effort, &dump,
+            )
+            .await;
         }
     }
     let id = client.create_session(&qualified, &request.workdir).await?;
@@ -2694,6 +2717,273 @@ async fn open_session(
     })?;
     let session = reconcile_model(client, session, &qualified, effort).await?;
     normalize_policy(client, session).await
+}
+
+/// The dump a machine change or a checkpoint-wins handoff restores —
+/// modes, tasks and the archive flag all replay through the session's
+/// own APIs under a fresh id.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the restore shares the open's model, catalog and agent plumbing"
+)]
+async fn restore_dump_session(
+    client: &MayClient,
+    request: &StartRequest,
+    models: &[ModelOption],
+    home: &Path,
+    agent: Option<&AgentUser>,
+    qualified: &str,
+    effort: Option<&str>,
+    dump: &[u8],
+) -> Result<client::ApiSession, MayError> {
+    let fresh = client.create_session(qualified, &request.workdir).await?;
+    // The flag rides the header — parsed before the restore so
+    // a malformed dump never writes a row.
+    let restore_archived = checkpoint::dump_archived(dump)?;
+    checkpoint::restore(home, &fresh, dump, agent).await?;
+    // The modes the dump carried are reapplied through the
+    // session PATCH — model and effort stay the config's, which
+    // is the account's authoritative selection, and a companion
+    // outside the bound catalog is never sent. Unattended
+    // approvals are flyco's policy, so `of_modes` never replays
+    // a recorded `yolo`.
+    // The modes PATCH's answer is the readback — checked
+    // field-by-field; only a dump with no modes needs the GET.
+    let session = if let Some(modes) = checkpoint::modes_record(dump)? {
+        check_modes_companions(models, &modes)?;
+        let patch = client::SessionPatch::of_modes(&modes);
+        let actual = client.patch_session(&fresh, &patch).await?;
+        check_patch_readback(&patch, &actual)?;
+        actual
+    } else {
+        client.get_session(&fresh).await?.ok_or_else(|| {
+            MayError::Protocol("the restored session vanished between create and read".to_owned())
+        })?
+    };
+    // The task list the dump carried is rewritten through the
+    // native PUT with the plan the restored session is actually
+    // under — the file's text migrates, the plan stays the
+    // runtime's.
+    if let Some(content) = checkpoint::tasks_record(dump)? {
+        let plan = session
+            .runtime
+            .as_ref()
+            .map_or_default(|runtime| runtime.plan_state);
+        let expected = work::SessionTasks {
+            content,
+            plan_state: plan,
+        };
+        let saved = client.put_tasks(&fresh, &expected).await?;
+        if saved.plan_state != plan || saved.content != expected.content {
+            return Err(MayError::Protocol(
+                "the restored session did not echo the task list the PUT carried".to_owned(),
+            ));
+        }
+    }
+    let session = reconcile_model(client, session, qualified, effort).await?;
+    let session = normalize_policy(client, session).await?;
+    // The archive flag the dump carried rides the session's own
+    // PATCH — last, after modes, tasks and policy settled; never
+    // a row write. The PATCH's own session is the one returned —
+    // its cursor is the stream's real resume point.
+    if restore_archived {
+        let patch = client::SessionPatch {
+            archived: Some(true),
+            ..client::SessionPatch::default()
+        };
+        let session = client.patch_session(&fresh, &patch).await?;
+        let state = checkpoint::history_state(home, &fresh, None, agent).await?;
+        if !state.archived {
+            return Err(MayError::Protocol(
+                "the restored session's archive flag did not read back".to_owned(),
+            ));
+        }
+        return Ok(session);
+    }
+    Ok(session)
+}
+
+/// What a handoff's open leaves for the driver — the stream position
+/// its upload numbered from and the digests it sent.
+struct ImportedHandoff {
+    /// The session the import opened — always a fresh id.
+    session: client::ApiSession,
+    /// The checkpoint stream's batch count after the seeded upload.
+    seq: u64,
+    /// The digests the seeded upload confirmed durable.
+    files: checkpoint::FileIndex,
+}
+
+/// The first line of an imported transcript — its source must be the
+/// session the handoff declared.
+#[derive(serde::Deserialize)]
+struct ImportHeader<'a> {
+    /// `checkpoint` or `history` — anything else is not a May dump.
+    #[serde(rename = "type")]
+    kind: &'a str,
+    /// The session the dump was taken from.
+    source_session: &'a str,
+}
+
+/// The type tag alone, for records after the header — a `message`
+/// line's role rides the same parse.
+#[derive(serde::Deserialize)]
+struct ImportTag<'a> {
+    /// The record's `type`.
+    #[serde(rename = "type")]
+    kind: &'a str,
+    /// A `message` line's role; absent on every other record.
+    role: Option<&'a str>,
+}
+
+/// The untrusted-upload gate — a handoff's transcript is validated
+/// before it writes a row: a `checkpoint`/`history` header naming the
+/// handoff's own source, then only `entry`, `message` and `flyco_file`
+/// records (modes, tasks and private roles are the machine-change
+/// stream's business, not an upload's), with at least one committed
+/// user prompt. Nothing of the content is logged or echoed.
+fn validate_import_dump(dump: &[u8], source: &str) -> Result<(), MayError> {
+    let mut lines = dump
+        .split(|byte| *byte == b'\n')
+        .filter(|line| !line.is_empty());
+    let first = lines
+        .next()
+        .ok_or_else(|| MayError::Protocol("the handoff transcript is empty".to_owned()))?;
+    let header: ImportHeader = serde_json::from_slice(first).map_err(|_| {
+        MayError::Protocol("the handoff transcript's header did not parse".to_owned())
+    })?;
+    if !matches!(header.kind, "checkpoint" | "history") || header.source_session != source {
+        return Err(MayError::Protocol(
+            "the uploaded transcript does not name the handoff's session".to_owned(),
+        ));
+    }
+    let mut prompts = 0u64;
+    for line in lines {
+        let tag: Option<ImportTag> = serde_json::from_slice(line).ok();
+        let Some(tag) = tag else {
+            return Err(MayError::Protocol(
+                "a handoff transcript line did not parse".to_owned(),
+            ));
+        };
+        match tag.kind {
+            "entry" | "flyco_file" => {}
+            "message" => match tag.role {
+                Some("user") => prompts += 1,
+                Some("assistant" | "tool" | "recap" | "turn_end") => {}
+                _ => {
+                    return Err(MayError::Protocol(
+                        "the uploaded transcript carries a private record".to_owned(),
+                    ));
+                }
+            },
+            _ => {
+                return Err(MayError::Protocol(
+                    "the uploaded transcript carries a record a fresh import must not replay"
+                        .to_owned(),
+                ));
+            }
+        }
+    }
+    if prompts == 0 {
+        return Err(MayError::Protocol(
+            "the uploaded transcript commits no user prompts".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+/// A local native resume's open: the checkpoint stream answers first —
+/// a complete snapshot a peer already flushed wins over the handoff's
+/// own upload — else the uploaded transcript imports under a fresh id.
+/// The source name is never looked up against the local daemon.
+///
+/// # Errors
+///
+/// Returns [`MayError`] on a control-plane refusal, a missing or
+/// invalid transcript, or a restore the daemon rejects.
+async fn import_handoff(
+    client: &MayClient,
+    request: &StartRequest,
+    model: &str,
+    effort: Option<&str>,
+    models: &[ModelOption],
+    restore: RestoreHome<'_>,
+    view: &flyco_core::HandoffView,
+) -> Result<ImportedHandoff, MayError> {
+    let RestoreHome { home, agent, api } = restore;
+    let api = api.ok_or(MayError::Config(
+        "a handoff import needs the checkpoint stream",
+    ))?;
+    let qualified = format!("flyco::{model}");
+    let read = api
+        .get_transcript(checkpoint::stream())
+        .await
+        .map_err(MayError::Control)?;
+    // The count and the body must agree: a header naming batches with
+    // nothing behind them, or a body without a count, is not a stream
+    // to import over.
+    if read.body.is_empty() != (read.batches == 0) {
+        return Err(MayError::Protocol(
+            "the checkpoint stream's count disagrees with its body".to_owned(),
+        ));
+    }
+    let mut files = checkpoint::FileIndex::new();
+    files.seed(&read.body)?;
+    if let Some(dump) = checkpoint::decode(&read.body)? {
+        // A newer complete snapshot already committed — the ordinary
+        // machine-change restore applies, and the handoff's own upload
+        // is never read.
+        let session = restore_dump_session(
+            client, request, models, home, agent, &qualified, effort, &dump,
+        )
+        .await?;
+        return Ok(ImportedHandoff {
+            session,
+            seq: read.batches,
+            files,
+        });
+    }
+    // Nothing committed to the stream — the uploaded transcript is the
+    // conversation, fetched once.
+    let Some(bytes) = api
+        .get_handoff_transcript()
+        .await
+        .map_err(MayError::Control)?
+    else {
+        return Err(MayError::Protocol(
+            "the handoff announces a transcript that is not stored".to_owned(),
+        ));
+    };
+    validate_import_dump(&bytes, &view.session_id)?;
+    // The destination is a NEW session — `create_session`, never
+    // `get_session` on the source name: a local id is not a remote
+    // lookup.
+    let fresh = client.create_session(&qualified, &request.workdir).await?;
+    checkpoint::restore(home, &fresh, &bytes, agent).await?;
+    let session = client.get_session(&fresh).await?.ok_or_else(|| {
+        MayError::Protocol("the created session could not be read back".to_owned())
+    })?;
+    let session = reconcile_model(client, session, &qualified, effort).await?;
+    let session = normalize_policy(client, session).await?;
+    // The destination's own dump rides the stream immediately —
+    // numbered from the batch count the first GET already read — so a
+    // machine change before the first turn still has history.
+    let Some(dump) = checkpoint::read(home, &fresh, agent).await? else {
+        return Err(MayError::Protocol(
+            "the restored session produced no checkpoint".to_owned(),
+        ));
+    };
+    let (compact, included) = files.prepare(&dump.jsonl)?;
+    let mut seq = read.batches;
+    checkpoint::upload(api, &mut seq, &compact)
+        .await
+        .map_err(MayError::Control)?;
+    files.confirm(included);
+    Ok(ImportedHandoff {
+        session,
+        seq,
+        files,
+    })
 }
 
 /// A session May left running unattended approvals is normalized at

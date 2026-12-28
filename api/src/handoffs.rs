@@ -268,6 +268,40 @@ pub async fn get_transcript(
         .map(|object| object.body))
 }
 
+/// Reads the handoff transcript verified against the manifest the
+/// completed handoff recorded — the checksum is the row's, not the
+/// object's, so a swapped body fails before the daemon trusts it.
+/// One manifest read; `None` when the completed handoff carried none.
+///
+/// # Errors
+///
+/// Returns [`ApiError::HandoffChecksumMismatch`] when the stored body
+/// does not hash to the recorded digest, [`ApiError::SessionNotFound`]
+/// when the session is no completed handoff, or [`ApiError`] if the
+/// database or store fails.
+pub async fn get_verified_transcript(
+    db: &Db,
+    storage: &Storage,
+    session: flyco_core::SessionId,
+) -> Result<Option<Vec<u8>>, ApiError> {
+    let row = find(db, session)
+        .await?
+        .filter(|row| row.completed_at_unix.is_some())
+        .ok_or(ApiError::SessionNotFound)?;
+    let Some(expected) = row.transcript_sha256 else {
+        return Ok(None);
+    };
+    let Some(body) = get_transcript(storage, session).await? else {
+        return Ok(None);
+    };
+    if hex::encode(Sha256::digest(&body)) != expected {
+        return Err(ApiError::HandoffChecksumMismatch {
+            object: "transcript",
+        });
+    }
+    Ok(Some(body))
+}
+
 /// Marks a pending handoff complete, answering whether this call did it.
 ///
 /// The manifest the sender declares must match what the upload routes

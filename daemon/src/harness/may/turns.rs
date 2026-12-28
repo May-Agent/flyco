@@ -18,8 +18,9 @@ use hyper::body::Bytes;
 use super::MayError;
 use super::work::{WorkContext, identity_of};
 
-/// The largest an upload may be — the May command frame's own ceiling.
-pub(super) const MAX_UPLOAD_BYTES: usize = 1024 * 1024;
+/// The largest an upload may be — the May command frame's own ceiling,
+/// shared with the CLI's local transcript read.
+pub(super) use flyco_core::may::MAY_UPLOAD_BYTES_MAX as MAX_UPLOAD_BYTES;
 
 /// How many uploads run at once — bounded, order kept.
 const UPLOAD_PARALLEL: usize = 4;

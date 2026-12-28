@@ -105,6 +105,11 @@ pub fn check_may_companion<'a>(
 /// refusal that always fits.
 pub const MAY_REPLY_BYTES_MAX: usize = 1024 * 1024 - 4096;
 
+/// The largest a stored attachment upload may be — the May command
+/// frame's own wire ceiling, shared by the daemon's upload path and the
+/// CLI's local transcript read.
+pub const MAY_UPLOAD_BYTES_MAX: usize = 1024 * 1024;
+
 /// One action a user runs on a May session, outside the conversation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]

@@ -33,6 +33,7 @@ import Popover from "./Popover";
 import SearchField from "./SearchField";
 import RepoBranchPicker from "./RepoBranchPicker";
 import Logomark, { HARNESS_MARK, PROVIDER_MARK } from "./Logomark";
+import MayResume from "./MayResume";
 import ProblemNotice from "./ProblemNotice";
 import { useReadiness } from "./Readiness";
 import {
@@ -51,7 +52,7 @@ import {
 import { beginGithubLogin, githubTokenRevoked } from "../api/auth";
 import { isBudgetExhausted } from "../api/events";
 import { ApiProblem } from "../api/problem";
-import type { NewSessionInput, NewSessionRepo } from "../api/sessions";
+import type { MayResumePayload, NewSessionInput, NewSessionRepo } from "../api/sessions";
 import { cx } from "../lib/cx";
 import { HARNESS_LABEL } from "../lib/harnesses";
 import { defaultChoice, optionOf } from "../lib/models";
@@ -97,6 +98,14 @@ export default function Composer(props: ComposerProps) {
   const readiness = useReadiness();
 
   const [prompt, setPrompt] = createSignal("");
+  /** A prepared local May resume — the dump the composer sends instead of a prompt. */
+  const [resume, setResume] = createSignal<MayResumePayload | null>(null);
+  /** Whether the resume picker is open — the draft locks while it is. */
+  const [resumePicking, setResumePicking] = createSignal(false);
+  /** A 429's `Retry-After` gates resubmission until the timer lifts it. */
+  const [rateLimitedWait, setRateLimitedWait] = createSignal<string | null>(null);
+  let rateLimitTimer: ReturnType<typeof setTimeout> | undefined;
+  onCleanup(() => clearTimeout(rateLimitTimer));
   /**
    * The repositories the session will work across, in the order the user
    * picked them: `repos()[0]` is primary — the one the session's header
@@ -309,6 +318,15 @@ export default function Composer(props: ComposerProps) {
     return offered[0] ?? "claude_code";
   });
 
+  // An implicit harness change — the account list arriving, an agent
+  // unlinking — resets resume state exactly like a deliberate switch.
+  createEffect(() => {
+    if (harness() !== "may") {
+      setResume(null);
+      setResumePicking(false);
+    }
+  });
+
   /** The native account the chosen agent would run on, when linked. */
   const nativeAccount = createMemo(
     () =>
@@ -438,7 +456,14 @@ export default function Composer(props: ComposerProps) {
     if (repos().length === 0) {
       return "Pick a repository first";
     }
-    if (prompt().trim() === "") {
+    const limited = rateLimitedWait();
+    if (limited !== null) {
+      return limited;
+    }
+    if (resumePicking() && resume() === null) {
+      return "Pick the session to resume first";
+    }
+    if (prompt().trim() === "" && resume() === null) {
       return "Describe a task first";
     }
     return null;
@@ -453,6 +478,10 @@ export default function Composer(props: ComposerProps) {
   function chooseHarness(next: HarnessKind): void {
     if (next === harness()) {
       return;
+    }
+    if (next !== "may") {
+      setResume(null);
+      setResumePicking(false);
     }
     const where = resolved();
     setHarnessChoice(next);
@@ -541,8 +570,10 @@ export default function Composer(props: ComposerProps) {
         !(nativeAccount()?.models ?? []).some((model) => model.id === chosenModel.model)
           ? projected()
           : where;
+      const payload = resume();
       await props.onSend({
-        prompt: prompt().trim(),
+        prompt: payload === null ? prompt().trim() : "",
+        ...(payload === null ? {} : { mayResume: payload }),
         repos: picked,
         ...(chosenModel === null ? {} : { model: chosenModel }),
         harness: harness(),
@@ -562,9 +593,19 @@ export default function Composer(props: ComposerProps) {
             }
           : { spot: spot() }),
       });
-      setPrompt("");
+      setResume(null);
+      // A resume never carried the draft — it stays in the box.
+      if (payload === null && prompt().trim() !== "") {
+        setPrompt("");
+      }
     } catch (failure) {
       setError(failure);
+      if (failure instanceof ApiProblem && failure.retryAfterMs !== undefined) {
+        const seconds = Math.max(1, Math.ceil(failure.retryAfterMs / 1000));
+        setRateLimitedWait(`Rate limited — retry in ${seconds}s`);
+        clearTimeout(rateLimitTimer);
+        rateLimitTimer = setTimeout(() => setRateLimitedWait(null), failure.retryAfterMs);
+      }
     } finally {
       setSending(false);
     }
@@ -577,7 +618,7 @@ export default function Composer(props: ComposerProps) {
       onSubmit={() => void send()}
       placeholder="Describe a task"
       label="Describe a task"
-      disabled={sending()}
+      disabled={sending() || resumePicking()}
       controls={
         <>
           <HarnessChip harness={harness()} agents={agents()} onChoose={chooseHarness} />
@@ -614,8 +655,8 @@ export default function Composer(props: ComposerProps) {
           type="button"
           class={styles.send}
           disabled={blocker() !== null || sending()}
-          title={blocker() ?? "Start session"}
-          aria-label={blocker() ?? "Start session"}
+          title={blocker() ?? (resume() === null ? "Start session" : "Resume May session")}
+          aria-label={blocker() ?? (resume() === null ? "Start session" : "Resume May session")}
           onClick={() => void send()}
         >
           <ArrowUp size={16} aria-hidden="true" />
@@ -653,6 +694,9 @@ export default function Composer(props: ComposerProps) {
         </>
       }
     >
+      <Show when={harness() === "may"}>
+        <MayResume onPrepared={setResume} onActive={setResumePicking} />
+      </Show>
       <Show when={licenseNotice()}>
         {(sentence) => (
           <p class={styles.licence}>

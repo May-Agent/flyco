@@ -3779,6 +3779,12 @@ impl Drop for ControlFake {
 /// `GET`/`PUT /v1/sessions/{id}/transcript/...` — `batches` is the count
 /// `x-flyco-transcript-batches` reports; PUTs are recorded verbatim.
 fn control_fake(batches: u64, body: Bytes) -> ControlFake {
+    control_fake_with_handoff(batches, body, None)
+}
+
+/// The fake, plus what `GET …/handoff/transcript` answers: `Some` is
+/// the uploaded body, `None` a 404.
+fn control_fake_with_handoff(batches: u64, body: Bytes, handoff: Option<Bytes>) -> ControlFake {
     let requests = Arc::new(Mutex::new(Vec::new()));
     let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
         .expect("control fake binds");
@@ -3794,10 +3800,12 @@ fn control_fake(batches: u64, body: Bytes) -> ControlFake {
                 };
                 let requests = requests.clone();
                 let body = body.clone();
+                let handoff = handoff.clone();
                 tokio::spawn(async move {
                     let service = service_fn(move |request: Request<Incoming>| {
                         let requests = requests.clone();
                         let body = body.clone();
+                        let handoff = handoff.clone();
                         async move {
                             let (parts, incoming) = request.into_parts();
                             let collected = incoming
@@ -3808,7 +3816,9 @@ fn control_fake(batches: u64, body: Bytes) -> ControlFake {
                                 format!("{} {}", parts.method, parts.uri.path()),
                                 collected.to_vec(),
                             ));
-                            let response = if parts.method == "GET" {
+                            let handoff_path = parts.uri.path().ends_with("/handoff/transcript");
+                            let handoff = handoff.clone();
+                            let response = if parts.method == "GET" && !handoff_path {
                                 Response::builder()
                                     .header("x-flyco-transcript-batches", batches.to_string())
                                     .body(
@@ -3817,6 +3827,26 @@ fn control_fake(batches: u64, body: Bytes) -> ControlFake {
                                             .boxed_unsync(),
                                     )
                                     .expect("get response")
+                            } else if parts.method == "GET" {
+                                handoff.map_or_else(
+                                    || {
+                                        Response::builder()
+                                            .status(404)
+                                            .body(
+                                                http_body_util::Full::new(Bytes::new())
+                                                    .map_err(|never: Infallible| match never {})
+                                                    .boxed_unsync(),
+                                            )
+                                            .expect("not found")
+                                    },
+                                    |bytes| {
+                                        Response::new(
+                                            http_body_util::Full::new(bytes)
+                                                .map_err(|never: Infallible| match never {})
+                                                .boxed_unsync(),
+                                        )
+                                    },
+                                )
                             } else {
                                 Response::new(
                                     http_body_util::Full::new(Bytes::from_static(b"{}"))
@@ -7363,4 +7393,512 @@ async fn may_rewind_a_reset_for_another_session_is_fatal() {
     .await;
     assert!(fatal.contains("another session"), "{fatal}");
     let _ = session.shutdown().await;
+}
+
+/// The handoff the May import tests carry — `local-name` is a session
+/// the LOCAL daemon named, never a remote lookup.
+fn may_handoff(source: &str) -> flyco_core::HandoffView {
+    flyco_core::HandoffView {
+        harness: flyco_core::HarnessKind::May,
+        session_id: source.to_owned(),
+        base_commit: String::new(),
+        patch_sha256: String::new(),
+        has_transcript: true,
+    }
+}
+
+/// An upload the import tests carry — a `history` dump naming `source`,
+/// two committed user prompts, one assistant answer, and one stored
+/// file the first prompt attaches.
+fn import_dump(source: &str) -> Vec<u8> {
+    let mut out = Vec::new();
+    serde_json::to_writer(
+        &mut out,
+        &serde_json::json!({
+            "type": "history", "applied_seq": -1, "updated_at": "u",
+            "source_session": source,
+        }),
+    )
+    .expect("header serializes");
+    out.push(b'\n');
+    let attachments = stored_attachments(source, &["a.txt"]);
+    let mut first = serde_json::json!({
+        "type": "message", "role": "user", "content": "x", "timestamp": "t",
+    });
+    first["attachments"] = serde_json::Value::String(attachments.to_string());
+    serde_json::to_writer(&mut out, &first).expect("first serializes");
+    out.push(b'\n');
+    for record in [
+        serde_json::json!({"type":"message","role":"assistant","content":"y","timestamp":"t"}),
+        serde_json::json!({"type":"message","role":"recap","content":"r","timestamp":"t"}),
+        serde_json::json!({"type":"message","role":"turn_end","content":"e","timestamp":"t"}),
+        serde_json::json!({"type":"message","role":"user","content":"z","timestamp":"t"}),
+        serde_json::json!({"type":"entry","seq":1,"message_blob":"QUFB","committed_at":"t"}),
+    ] {
+        serde_json::to_writer(&mut out, &record).expect("record serializes");
+        out.push(b'\n');
+    }
+    out.extend_from_slice(file_line("a.txt", b"imported bytes").as_bytes());
+    out
+}
+
+/// A started harness with a handoff view and the fake control plane —
+/// the destination `.may/history.db` is seeded with the row the mock's
+/// `create_session` will mint.
+async fn handoff_started(
+    dir: &ScratchDir,
+    home: &Path,
+    mock: &Arc<MockMay>,
+    control: &ControlFake,
+    resume_session_id: Option<&str>,
+    extra_seed: &str,
+) -> (Started<MaySession>, ListenGuard) {
+    let db = home.join(".may").join("history.db");
+    std::fs::create_dir_all(db.parent().expect("may dir")).expect("may dir");
+    seed_history_db(
+        &db,
+        &format!(
+            "INSERT INTO sessions (id, preview, message_count, pinned, archived, created_at, updated_at)\
+             VALUES ('mock-session-1', NULL, 0, 0, 0, 't0', 't0');\n{extra_seed}"
+        ),
+    );
+    let socket = test_socket(home);
+    let listener = mock.listen(&socket);
+    let program = stub_program(home);
+    let mut config = may_config(home, &program);
+    config.socket = Some(socket);
+    let mount = Mount::new(
+        FlycoServer::of_socket(&dir.path().join("broker.sock")).expect("mount"),
+        Vec::new(),
+        false,
+    );
+    let api = HttpControlApi::new(
+        control.url.clone(),
+        flyco_core::id::SessionId::generate(),
+        "test-token".to_owned(),
+    );
+    let harness = MayHarness::new(config, mount, None, Some(api))
+        .with_handoff(Some(may_handoff("local-name")));
+    let request = StartRequest {
+        workdir: dir.path().join("work"),
+        resume_session_id: resume_session_id.map(str::to_owned),
+        additional_directories: Vec::new(),
+    };
+    (
+        harness.start(request).await.expect("the session starts"),
+        listener,
+    )
+}
+
+/// A local native resume: the uploaded dump imports under the fresh id
+/// the daemon minted — the source name is never looked up, the file
+/// lands byte-exact, the destination's own checkpoint is flushed before
+/// `Started`, and the sync marker follows `Started` before any runtime.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn may_import_handoff_imports_under_a_fresh_id() {
+    let dir = ScratchDir::new();
+    let home = dir.path().to_owned();
+    let dump = import_dump("local-name");
+    // An empty stream, an upload waiting: the transcript is read, the
+    // dump's body never poses as checkpoint chunks.
+    let control = control_fake_with_handoff(0, Bytes::new(), Some(Bytes::from(dump)));
+    let mock = MockMay::new();
+    // A session named `local-name` exists on the local daemon — the
+    // import must never look it up as a remote.
+    mock.known
+        .lock()
+        .expect("known lock")
+        .push("local-name".to_owned());
+    let (started, _listener) = handoff_started(&dir, &home, &mock, &control, None, "").await;
+    // The destination's own checkpoint rode the stream BEFORE start
+    // returned: one PUT at batch 0, already done.
+    let puts: Vec<String> = control
+        .requests
+        .lock()
+        .expect("requests")
+        .iter()
+        .filter(|(path, _)| path.contains("/batches/"))
+        .map(|(path, _)| path.clone())
+        .collect();
+    assert_eq!(puts.len(), 1, "one seeded upload at start: {puts:?}");
+    assert!(puts[0].ends_with("/batches/0"));
+    let mut outputs = started.outputs;
+    let session = started.session;
+    assert_eq!(session.daemon_session_id(), "mock-session-1");
+
+    // `local-name` is a name the local daemon knows — never a remote
+    // lookup: the mock saw a CREATE, never a GET on the source name.
+    assert!(
+        mock.requests_to("GET", "/api/sessions/local-name")
+            .is_empty(),
+        "the local id was looked up"
+    );
+    assert_eq!(mock.created.lock().expect("created").len(), 1);
+    // The upload itself was fetched exactly once, on the daemon scope.
+    let gets = control
+        .requests
+        .lock()
+        .expect("requests")
+        .iter()
+        .filter(|(path, _)| path.contains("handoff/transcript"))
+        .count();
+    assert_eq!(gets, 1, "the transcript is fetched once");
+
+    // `Started` first, then one `MayHistorySynced{2}` — before the
+    // runtime lands — never a `MayRewound`, never a synthesized user
+    // message.
+    await_started(&mut outputs).await;
+    let next = tokio::time::timeout(Duration::from_secs(5), outputs.recv())
+        .await
+        .expect("the marker deadline")
+        .expect("the marker lands");
+    assert!(
+        matches!(
+            next,
+            SessionOutput::Event {
+                event: HarnessEvent::MayHistorySynced {
+                    retained_prompts: 2
+                }
+            }
+        ),
+        "the import marker did not follow Started: {next:?}"
+    );
+
+    // The committed file restored byte-exact under the NEW id — the
+    // display name `f0` is not the leaf.
+    let bytes =
+        std::fs::read(files_dir(&home, "mock-session-1").join("a.txt")).expect("a.txt lands");
+    assert!(bytes == b"imported bytes");
+}
+
+/// Uploads that are not the handoff's own portable dump — a wrong
+/// source, a foreign record kind, a private role, an empty body — fail
+/// the open before a session exists.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn may_import_handoff_rejects_a_dishonest_dump() {
+    let dir = ScratchDir::new();
+    let home = dir.path().to_owned();
+    let mock = MockMay::new();
+    let db = home.join(".may").join("history.db");
+    std::fs::create_dir_all(db.parent().expect("may dir")).expect("may dir");
+    seed_history_db(
+        &db,
+        "INSERT INTO sessions (id, preview, message_count, pinned, archived, created_at, updated_at) VALUES ('mock-session-1', NULL, 0, 0, 0, 't0', 't0');",
+    );
+
+    for (name, dump) in [
+        ("a dump naming another session", import_dump("other-name")),
+        ("a modes record", {
+            let mut d = import_dump("local-name");
+            d.extend_from_slice(b"{\"type\":\"flyco_modes\",\"data\":{}}\n");
+            d
+        }),
+        ("a private role", {
+            let mut d = import_dump("local-name");
+            d.extend_from_slice(
+                b"{\"type\":\"message\",\"role\":\"hidden_context\",\"content\":\"x\",\"timestamp\":\"t\"}\n",
+            );
+            d
+        }),
+        ("no committed prompts", {
+            let mut out = Vec::new();
+            serde_json::to_writer(
+                &mut out,
+                &serde_json::json!({
+                    "type": "history", "applied_seq": -1, "updated_at": "u",
+                    "source_session": "local-name",
+                }),
+            )
+            .expect("header serializes");
+            out.push(b'\n');
+            out
+        }),
+        ("an empty body", Vec::new()),
+        ("a SQLite database", b"SQLite format 3\x00".to_vec()),
+    ] {
+        let control = control_fake(0, Bytes::from(dump));
+        let socket = test_socket(&home);
+        let listener = mock.listen(&socket);
+        let program = stub_program(&home);
+        let mut config = may_config(&home, &program);
+        config.socket = Some(socket);
+        let mount = Mount::new(
+            FlycoServer::of_socket(&dir.path().join("broker.sock")).expect("mount"),
+            Vec::new(),
+            false,
+        );
+        let api = HttpControlApi::new(
+            control.url.clone(),
+            flyco_core::id::SessionId::generate(),
+            "test-token".to_owned(),
+        );
+        let harness = MayHarness::new(config, mount, None, Some(api))
+            .with_handoff(Some(may_handoff("local-name")));
+        assert!(
+            harness
+                .start(StartRequest {
+                    workdir: dir.path().join("work"),
+                    resume_session_id: None,
+                    additional_directories: Vec::new(),
+                })
+                .await
+                .is_err(),
+            "{name} was accepted"
+        );
+        drop(listener);
+    }
+    assert_eq!(
+        mock.created.lock().expect("created").len(),
+        0,
+        "a dishonest dump created a session"
+    );
+}
+
+/// A checkpoint already committed to the stream wins over the upload —
+/// the handoff's transcript is never fetched; the ordinary
+/// machine-change restore still syncs the winner's prompt count.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn may_import_a_committed_checkpoint_wins_over_the_upload() {
+    let dir = ScratchDir::new();
+    let home = dir.path().to_owned();
+    // A peer's complete snapshot already rides the stream — one batch
+    // of chunk records — so the upload is never read.
+    let body = checkpoint::chunk_lines(&import_dump("peer-machine")).concat();
+    let control = control_fake_with_handoff(1, Bytes::from(body), None);
+    let mock = MockMay::new();
+    let (started, _listener) = handoff_started(&dir, &home, &mock, &control, None, "").await;
+    let mut outputs = started.outputs;
+    assert_eq!(started.session.daemon_session_id(), "mock-session-1");
+    await_started(&mut outputs).await;
+    // The handoff still syncs the timeline — the winner's two prompts.
+    let next = tokio::time::timeout(Duration::from_secs(5), outputs.recv())
+        .await
+        .expect("the marker deadline")
+        .expect("the marker lands");
+    assert!(
+        matches!(
+            next,
+            SessionOutput::Event {
+                event: HarnessEvent::MayHistorySynced {
+                    retained_prompts: 2
+                }
+            }
+        ),
+        "the winning snapshot syncs two prompts: {next:?}"
+    );
+    // The upload was never fetched.
+    assert!(
+        control
+            .requests
+            .lock()
+            .expect("requests")
+            .iter()
+            .all(|(path, _)| !path.contains("handoff/transcript")),
+        "the committed snapshot won; the upload stayed unread"
+    );
+    // And the peer's history landed under the fresh id.
+    assert_eq!(
+        history_rows(
+            &home.join(".may/history.db"),
+            "SELECT id FROM messages WHERE session_id='mock-session-1' AND role='user'",
+        )
+        .len(),
+        2,
+        "the winning snapshot's prompts restored"
+    );
+}
+
+/// A recorded resume id always wins over the handoff — no import, no
+/// upload fetch; the idle reattach still syncs the seeded prompt count.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn may_import_a_recorded_id_never_replays_the_handoff() {
+    let dir = ScratchDir::new();
+    let home = dir.path().to_owned();
+    let control = control_fake_with_handoff(0, Bytes::new(), None);
+    let mock = MockMay::new();
+    // The remote already knows this conversation — the resume finds
+    // it, the handoff never runs; and the local store kept the
+    // committed prompts of an earlier import — the reattach syncs that
+    // real count, not the upload's.
+    mock.known
+        .lock()
+        .expect("known lock")
+        .push("mock-session-1".to_owned());
+    let (started, _listener) = handoff_started(
+        &dir,
+        &home,
+        &mock,
+        &control,
+        Some("mock-session-1"),
+        "INSERT INTO messages (session_id, role, content, timestamp)\
+         VALUES ('mock-session-1', 'user', 'one', 't'), ('mock-session-1', 'user', 'two', 't'),\
+                ('mock-session-1', 'assistant', 'a', 't');",
+    )
+    .await;
+    let mut outputs = started.outputs;
+    assert_eq!(started.session.daemon_session_id(), "mock-session-1");
+    await_started(&mut outputs).await;
+    let next = tokio::time::timeout(Duration::from_secs(5), outputs.recv())
+        .await
+        .expect("the marker deadline")
+        .expect("the marker lands");
+    assert!(
+        matches!(
+            next,
+            SessionOutput::Event {
+                event: HarnessEvent::MayHistorySynced {
+                    retained_prompts: 2
+                }
+            }
+        ),
+        "a recorded reattach syncs the seeded count: {next:?}"
+    );
+    assert!(
+        mock.created.lock().expect("created").is_empty(),
+        "the recorded id opened; nothing was created"
+    );
+    assert!(
+        control
+            .requests
+            .lock()
+            .expect("requests")
+            .iter()
+            .all(|(path, _)| !path.contains("handoff/transcript")),
+        "the handoff was never read"
+    );
+    // The import's restore wrote nothing — the seed's rows are the
+    // only ones, untouched.
+    assert_eq!(
+        history_rows(
+            &home.join(".may/history.db"),
+            "SELECT id FROM messages WHERE session_id='mock-session-1' AND role='user'",
+        )
+        .len(),
+        2,
+        "the recorded session kept its own rows, unchanged"
+    );
+}
+
+/// A recorded session that is NOT quiet never syncs — the real
+/// approval the busy runtime carries is delivered instead.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn may_import_a_busy_recorded_session_keeps_its_waits() {
+    let dir = ScratchDir::new();
+    let home = dir.path().to_owned();
+    let control = control_fake_with_handoff(0, Bytes::new(), None);
+    let mock = MockMay::new();
+    mock.known
+        .lock()
+        .expect("known lock")
+        .push("mock-session-1".to_owned());
+    *mock.runtime.lock().expect("runtime lock") = serde_json::json!({
+        "state": "running",
+        "planState": "disabled",
+        "executionMode": {"mode": "standard"},
+        "fusionActiveAgent": null,
+        "yolo": false,
+        "memoryOff": false,
+        "truman": null,
+        "waitingPermission": {
+            "id": "perm-1",
+            "mode": "script",
+            "script": "ls -l"
+        }
+    });
+    let (started, _listener) =
+        handoff_started(&dir, &home, &mock, &control, Some("mock-session-1"), "").await;
+    let mut outputs = started.outputs;
+    await_started(&mut outputs).await;
+    // The approval is delivered; no marker came before it.
+    wait_for(&mut outputs, |output| match output {
+        SessionOutput::Event {
+            event: HarnessEvent::MayHistorySynced { .. },
+        } => panic!("a busy session never syncs history"),
+        SessionOutput::ApprovalRequest { .. } => Some(()),
+        _ => None,
+    })
+    .await;
+    assert!(
+        control
+            .requests
+            .lock()
+            .expect("requests")
+            .iter()
+            .all(|(path, _)| !path.contains("handoff/transcript")),
+        "a recorded reattach never reads the upload"
+    );
+}
+
+/// A scratch harness under a `local-name` handoff — the open MUST
+/// fail, nothing may be created, and no batch may be uploaded.
+async fn rejected_handoff(dir: &ScratchDir, control: &ControlFake, mock: &Arc<MockMay>) {
+    let (home, _db) = scratch_may_at(dir.path(), SESSION);
+    let socket = test_socket(&home);
+    let listener = mock.listen(&socket);
+    let program = stub_program(&home);
+    let mut config = may_config(&home, &program);
+    config.socket = Some(socket);
+    let mount = Mount::new(
+        FlycoServer::of_socket(&dir.path().join("broker.sock")).expect("mount"),
+        Vec::new(),
+        false,
+    );
+    let api = HttpControlApi::new(
+        control.url.clone(),
+        flyco_core::id::SessionId::generate(),
+        "test-token".to_owned(),
+    );
+    let harness = MayHarness::new(config, mount, None, Some(api))
+        .with_handoff(Some(may_handoff("local-name")));
+    assert!(
+        harness
+            .start(StartRequest {
+                workdir: dir.path().join("work"),
+                resume_session_id: None,
+                additional_directories: Vec::new(),
+            })
+            .await
+            .is_err(),
+        "the handoff was accepted"
+    );
+    assert!(
+        mock.created.lock().expect("created").is_empty(),
+        "a session was created for a rejected import"
+    );
+    assert!(
+        control
+            .requests
+            .lock()
+            .expect("requests")
+            .iter()
+            .all(|(path, _)| !path.starts_with("PUT ")),
+        "the upload never POSTed"
+    );
+    drop(listener);
+}
+
+/// A stream whose count and body disagree — batches named with an
+/// empty body or a body with no count — fails closed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn may_import_a_stream_count_disagreement_fails_closed() {
+    let dir = ScratchDir::new();
+    let mock = MockMay::new();
+    // Batches 0 with a nonzero body is malformed, never "the dump".
+    let control = control_fake_with_handoff(
+        0,
+        Bytes::from_static(b"not-chunks"),
+        Some(Bytes::from(import_dump("local-name"))),
+    );
+    rejected_handoff(&dir, &control, &mock).await;
+}
+
+/// A handoff whose transcript is not there — the manifest promised a
+/// body storage does not hold — fails before a session exists.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn may_import_a_missing_transcript_never_posts() {
+    let dir = ScratchDir::new();
+    let mock = MockMay::new();
+    // Empty stream, no upload: the transcript GET answers 404.
+    let control = control_fake_with_handoff(0, Bytes::new(), None);
+    rejected_handoff(&dir, &control, &mock).await;
 }
