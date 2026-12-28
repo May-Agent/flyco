@@ -380,6 +380,22 @@ pub(super) fn check_upload_url(
         || leaf == ".."
         || name.is_empty()
         || id.is_empty()
+        // Encoded separators, traversal, NUL and the double-encoded
+        // percent — a raw `%` is a legitimate name (`100%.txt`); the
+        // leaf is used raw, never decoded, so only the encodings bite.
+        || leaf.bytes().enumerate().any(|(at, byte)| {
+            byte == b'%'
+                && leaf
+                    .as_bytes()
+                    .get(at + 1..at + 3)
+                    .is_some_and(|pair| {
+                        matches!(
+                            [pair[0].to_ascii_lowercase(), pair[1].to_ascii_lowercase()],
+                            [b'2', b'f' | b'e' | b'5'] | [b'5', b'c'] | [b'0', b'0']
+                        )
+                    })
+        })
+        || leaf.chars().any(char::is_control)
     {
         return Err(MayError::Protocol(
             "the session's daemon answered an unsafe attachment URL".to_owned(),

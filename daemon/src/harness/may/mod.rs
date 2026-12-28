@@ -248,6 +248,7 @@ impl crate::harness::Harness for MayHarness {
             last_modes: None,
             checkpoint_seq: None,
             checkpoint_digest: None,
+            checkpoint_files: checkpoint::FileIndex::new(),
             control_wait: None,
             checkpoint_dirty: false,
             initial_runtime,
@@ -958,6 +959,9 @@ struct Driver {
     /// The sha2 digest of the last uploaded dump — an unchanged one
     /// never uploads twice.
     checkpoint_digest: Option<[u8; 32]>,
+    /// The file digests the checkpoint stream already durably holds —
+    /// a `flyco_file` record's bytes are sent only the first time.
+    checkpoint_files: checkpoint::FileIndex,
     /// The cooldown a `429` latched — while it lasts a checkpoint
     /// write surfaces the exhaustion instead of spending requests.
     control_wait: Option<tokio::time::Instant>,
@@ -2303,10 +2307,17 @@ impl Driver {
                     return Err(MayError::Control(error));
                 }
             };
+            // Digests the stream's complete snapshots already carry —
+            // the wire dedup's reference check, seeded off the same
+            // read (no extra request). Only a clean fold earns the
+            // batch position — a corrupt stored stream fails before it
+            // is numbered from.
+            self.checkpoint_files.seed(&read.body)?;
             self.checkpoint_seq = Some(read.batches);
         }
+        let (compact, included) = self.checkpoint_files.prepare(&dump.jsonl)?;
         if let Some(seq) = self.checkpoint_seq.as_mut()
-            && let Err(error) = checkpoint::upload(api, seq, &dump.jsonl).await
+            && let Err(error) = checkpoint::upload(api, seq, &compact).await
         {
             // `seq` already moved past the puts that landed — whether
             // the refused one did too is unknowable, so the seeded
@@ -2317,6 +2328,9 @@ impl Driver {
             }
             return Err(MayError::Control(error));
         }
+        // Bytes are durable only after every chunk landed — a refused
+        // upload never marks a digest sent.
+        self.checkpoint_files.confirm(included);
         self.checkpoint_digest = Some(digest);
         self.checkpoint_dirty = false;
         Ok(())

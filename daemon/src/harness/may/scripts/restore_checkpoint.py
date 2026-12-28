@@ -10,9 +10,10 @@
 # `entry` lines and the visible `message` records. Runs `python3 -I` as
 # the session's agent user.
 #
-# argv: <history.db> <new-session-id>
+# argv: <history.db> <new-session-id> <max-upload-bytes>
 import base64
 import json
+import os
 import sqlite3
 import sys
 
@@ -25,8 +26,12 @@ PREVIEW_MAX_CHARS = 100
 VISIBLE_ROLES = ("user", "assistant", "tool", "recap", "turn_end")
 
 # Record types the dump may carry — flyco's own trailing records are the
-# Rust side's business; May's tables never see them.
-KNOWN_TYPES = ("checkpoint", "history", "entry", "message", "flyco_modes", "flyco_tasks")
+# Rust side's business; May's tables never see them. `flyco_file` is a
+# stored attachment's bytes — installed to the filesystem, never a row.
+KNOWN_TYPES = (
+    "checkpoint", "history", "entry", "message", "flyco_modes", "flyco_tasks",
+    "flyco_file",
+)
 
 
 def truncate_preview(content):
@@ -62,9 +67,9 @@ def rewrite_attachments(raw, source_session, session_id):
 
 
 def main() -> int:
-    if len(sys.argv) != 3:
+    if len(sys.argv) != 4:
         return 2
-    path, session_id = sys.argv[1], sys.argv[2]
+    path, session_id, limit = sys.argv[1], sys.argv[2], int(sys.argv[3])
     connection = sqlite3.connect(path)
     try:
         # Every write runs under this one deferred transaction — a
@@ -93,6 +98,18 @@ def main() -> int:
         last_seq = None
         visible = 0
         preview = None
+        # The stored files the dump references — leaves the committed
+        # user rows name (validated as the source's served names), and
+        # the `flyco_file` payloads the dump's tail carried.
+        expected_leaves = set()
+        payloads = {}
+        # The files THIS restore made — `(leaf, dev, ino)` so a failure
+        # unlinks exactly them; anything that predates the attempt or
+        # was swapped under us stays. The `files` fd is opened once and
+        # rides through commit or rollback.
+        installed = []
+        may_fd = None
+        files_fd = None
         try:
             for at, line in enumerate(
                 json.loads(raw) for raw in sys.stdin.buffer if raw.strip()
@@ -168,6 +185,10 @@ def main() -> int:
                     content = line.get("content")
                     if not isinstance(content, str):
                         raise ValueError(f"message line {at} has no content")
+                    if role == "user":
+                        expected_leaves.update(
+                            attachment_leaves(line.get("attachments"), source_session)
+                        )
                     attachments = rewrite_attachments(
                         line.get("attachments"), source_session, session_id
                     )
@@ -212,6 +233,11 @@ def main() -> int:
                     if role in ("user", "assistant"):
                         visible += 1
                         preview = truncate_preview(content)
+                elif kind == "flyco_file":
+                    leaf, _sha, data = parse_file_record(line, limit)
+                    if leaf in payloads:
+                        raise ValueError("the dump carries a file twice")
+                    payloads[leaf] = data
                 # flyco_modes / flyco_tasks: Rust replays them through the
                 # session's own APIs — never rows in history.db.
             if not header_seen:
@@ -228,10 +254,39 @@ def main() -> int:
                     " VALUES (?, ?)",
                     (session_id, rewind_alert),
                 )
+            # The stored files: every record validated (digest, size,
+            # leaf) and the dump must carry exactly the set the
+            # committed user rows reference — a missing file fails
+            # honestly, an unreferenced one is never installed.
+            if set(payloads) != expected_leaves:
+                raise ValueError(
+                    "the dump's file records do not match its attachments"
+                )
+            if payloads:
+                # The destination's own profile — never the dump's.
+                profile_id = connection.execute(
+                    "SELECT profile_id FROM sessions WHERE id = ?", (session_id,)
+                ).fetchone()[0]
+                may_fd = may_dir_fd(path)
+                files_fd = open_files_dir(
+                    may_fd, profile_id, session_id, create=True
+                )
+                for leaf in sorted(payloads):
+                    write_stored_file(files_fd, leaf, payloads[leaf], installed)
             connection.execute("COMMIT")
         except Exception:
             connection.execute("ROLLBACK")
+            # Only the files this attempt created — matched by their
+            # recorded (dev, ino) — go; a preexisting or swapped leaf
+            # is never touched.
+            if installed and files_fd is not None:
+                unlink_own_files(files_fd, installed)
             return 5
+        finally:
+            if files_fd is not None:
+                os.close(files_fd)
+            if may_fd is not None:
+                os.close(may_fd)
     finally:
         connection.close()
     return 0

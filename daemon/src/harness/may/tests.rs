@@ -1981,6 +1981,26 @@ async fn may_checkpoint_history_survives_machine_change() {
     std::fs::create_dir_all(db.parent().expect("may dir")).expect("may dir");
 
     seed_history_db(&db, MACHINE_CHANGE_SEED);
+    // The source session sits under a profile — the destination's own
+    // profile differs; the file lands under each side's own root.
+    seed_history_db(
+        &db,
+        "UPDATE sessions SET profile_id='p-src' WHERE id='old-session';",
+    );
+    // The committed user row's stored file — binary bytes, stored under
+    // a name (`a.txt`) that differs from its display name (`f.txt`).
+    let fixture: &[u8] = b"\x00\xffbinary\x01\x02fixture";
+    let files_dir = home
+        .join(".may")
+        .join("profiles")
+        .join("p-src")
+        .join("sessions")
+        .join("old-session")
+        .join("files");
+    std::fs::create_dir_all(&files_dir).expect("files dir");
+    std::fs::write(files_dir.join("a.txt"), fixture).expect("the stored file");
+    // A file nothing references never crosses.
+    std::fs::write(files_dir.join("unreferenced.bin"), b"stay").expect("the foreign file");
 
     let dump = checkpoint::read(&home, "old-session", None)
         .await
@@ -2022,6 +2042,20 @@ async fn may_checkpoint_history_survives_machine_change() {
     assert_eq!(messages[0]["transcript_seq"], 8, "the watermark rides");
     assert_eq!(messages[2]["thinking"], "中文 日本語 한국어");
     assert_eq!(messages[2]["provider_id"], "prov");
+    // The one referenced file crosses exactly once — the unreferenced
+    // sibling never does. The assertion names leaf and digest only,
+    // never the bytes.
+    let files: Vec<&serde_json::Value> = records
+        .iter()
+        .filter(|line| line["type"] == "flyco_file")
+        .collect();
+    assert_eq!(files.len(), 1, "one referenced file, once");
+    assert_eq!(files[0]["leaf"], "a.txt");
+    assert_eq!(
+        files[0]["sha256"].as_str().expect("hex").len(),
+        64,
+        "a real sha256, lowercase hex"
+    );
 
     // A second machine — a different db whose own row keeps the
     // AUTOINCREMENT ids from colliding.
@@ -2032,12 +2066,29 @@ async fn may_checkpoint_history_survives_machine_change() {
         &dest_db,
         "INSERT INTO sessions (id, preview, message_count, pinned, archived, created_at, updated_at)\
          VALUES ('new-session', NULL, 0, 0, 0, '2026-01-02T00:00:00Z', '2026-01-02T00:00:00Z');\n\
+         UPDATE sessions SET profile_id='p-dest' WHERE id='new-session';\n\
          INSERT INTO messages (session_id, role, content, timestamp)\
          VALUES ('other', 'user', 'this db already ran', '2026-01-01T00:00:00Z');",
     );
     checkpoint::restore(&dest, "new-session", &dump.jsonl, None)
         .await
         .expect("restore succeeds");
+    // The file lands under the DESTINATION's own profile path — exact
+    // bytes, compared as a bool so a failure prints no payload.
+    let dest_file = dest
+        .join(".may")
+        .join("profiles")
+        .join("p-dest")
+        .join("sessions")
+        .join("new-session")
+        .join("files")
+        .join("a.txt");
+    let dest_bytes = std::fs::read(&dest_file).expect("the restored file exists");
+    assert!(dest_bytes == fixture, "the stored bytes cross intact");
+    assert!(
+        !dest_file.with_file_name("unreferenced.bin").exists(),
+        "an unreferenced file stays home"
+    );
 
     let restored = history_rows(
         &dest_db,
@@ -2090,6 +2141,645 @@ async fn may_checkpoint_history_survives_machine_change() {
         ]
     );
 }
+
+/// A scratch home at `path` seeded with `session` — `.may/history.db`
+/// plus the session row every restore expects. The file tests share it.
+fn scratch_may_at(
+    path: &std::path::Path,
+    session: &str,
+) -> (std::path::PathBuf, std::path::PathBuf) {
+    let home = path.to_owned();
+    let db = home.join(".may").join("history.db");
+    std::fs::create_dir_all(db.parent().expect("may dir")).expect("may dir");
+    seed_history_db(
+        &db,
+        &format!(
+            "INSERT INTO sessions (id, preview, message_count, pinned, archived, created_at, updated_at)\
+             VALUES ('{session}', NULL, 0, 0, 0, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');"
+        ),
+    );
+    (home, db)
+}
+
+/// The session's `files` directory under a scratch home.
+fn files_dir(home: &std::path::Path, session: &str) -> std::path::PathBuf {
+    home.join(".may")
+        .join("sessions")
+        .join(session)
+        .join("files")
+}
+
+/// One `flyco_file` dump line the way the read helper emits it —
+/// compact separators, `type` first.
+fn file_line(leaf: &str, data: &[u8]) -> String {
+    use base64::Engine as _;
+    use sha2::Digest as _;
+    let sha256 = format!("{:x}", sha2::Sha256::digest(data));
+    checkpoint::file_record_line(
+        leaf,
+        &sha256,
+        Some(&base64::engine::general_purpose::STANDARD.encode(data)),
+    )
+}
+
+/// A `flyco_file` reference line — no `data` field.
+fn file_ref_line(leaf: &str, data: &[u8]) -> String {
+    use sha2::Digest as _;
+    let sha256 = format!("{:x}", sha2::Sha256::digest(data));
+    checkpoint::file_record_line(leaf, &sha256, None)
+}
+
+/// A dump the file tests build — a `history` header, then the records
+/// given — serialized through `serde_json`, never escaped strings.
+fn files_dump(attachments: Option<&serde_json::Value>, files: &[String]) -> Vec<u8> {
+    let mut out = Vec::new();
+    serde_json::to_writer(
+        &mut out,
+        &serde_json::json!({
+            "type": "history", "applied_seq": -1, "updated_at": "u",
+            "source_session": "src",
+        }),
+    )
+    .expect("header serializes");
+    out.push(b'\n');
+    let mut message = serde_json::json!({
+        "type": "message", "role": "user", "content": "x", "timestamp": "t",
+    });
+    if let Some(attachments) = attachments {
+        message["attachments"] = serde_json::Value::String(attachments.to_string());
+    }
+    serde_json::to_writer(&mut out, &message).expect("message serializes");
+    out.push(b'\n');
+    for file in files {
+        out.extend_from_slice(file.as_bytes());
+    }
+    out
+}
+
+/// An attachments array referencing the session's stored `leaves`.
+fn stored_attachments(source: &str, leaves: &[&str]) -> serde_json::Value {
+    serde_json::Value::Array(
+        leaves
+            .iter()
+            .enumerate()
+            .map(|(index, leaf)| {
+                serde_json::json!({
+                    "id": format!("a{index}"), "name": format!("f{index}"),
+                    "type": "file",
+                    "url": format!("/api/sessions/{source}/files/{leaf}"),
+                })
+            })
+            .collect(),
+    )
+}
+
+/// End to end: a real `checkpoint::read` with two stored files (one
+/// zero-byte, one a raw-percent leaf, one re-referenced, one
+/// unreferenced), uploaded through `FileIndex`; a second dump's files
+/// all dedup; the stream's winner restores byte-exact.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn may_file_records_transfer_end_to_end() {
+    let dir = ScratchDir::new();
+    let home = dir.path().to_owned();
+    let db = home.join(".may").join("history.db");
+    std::fs::create_dir_all(db.parent().expect("may dir")).expect("may dir");
+    seed_history_db(&db, FILES_TRANSFER_SEED);
+
+    let files = files_dir(&home, "old-session");
+    std::fs::create_dir_all(&files).expect("files dir");
+    let bytes_a: &[u8] = b"the first file\x00\x01";
+    std::fs::write(files.join("a.txt"), bytes_a).expect("a.txt");
+    std::fs::write(files.join("100%.txt"), b"").expect("the zero-byte percent file");
+    std::fs::write(files.join("unreferenced.bin"), b"stay").expect("unreferenced");
+
+    // The first dump: two distinct leaves once each — `a.txt` is
+    // referenced by two prompts but crosses once; the unreferenced
+    // sibling and the inline mention never touch the filesystem.
+    let dump = checkpoint::read(&home, "old-session", None)
+        .await
+        .expect("read succeeds")
+        .expect("a checkpoint exists");
+    let records = dump_records(&dump.jsonl);
+    let file_records: Vec<&serde_json::Value> = records
+        .iter()
+        .filter(|line| line["type"] == "flyco_file")
+        .collect();
+    assert_eq!(file_records.len(), 2, "two distinct leaves, once each");
+    let leaves: Vec<&str> = file_records
+        .iter()
+        .map(|line| line["leaf"].as_str().expect("leaf"))
+        .collect();
+    assert_eq!(leaves, ["100%.txt", "a.txt"], "sorted, deterministic");
+
+    // Driver-side upload one: prepare, frame, confirm.
+    let mut index = checkpoint::FileIndex::new();
+    let (compact, included) = index.prepare(&dump.jsonl).expect("prepare");
+    assert_eq!(included.len(), 2, "two new digests ride");
+    let stream1 = checkpoint::chunk_lines(&compact).concat();
+    index.confirm(included);
+
+    // Another machine seeds its index off the stored stream — digests
+    // only, the bytes never linger.
+    let mut seeded = checkpoint::FileIndex::new();
+    seeded.seed(stream1.as_bytes()).expect("seed");
+
+    // A later dump — a changed prompt, the same attachments — carries
+    // references only.
+    seed_history_db(
+        &db,
+        "INSERT INTO messages (session_id, role, content, timestamp)\
+         VALUES ('old-session', 'user', 'a third prompt', '2026-01-01T00:00:03Z');\n\
+         UPDATE sessions SET updated_at='2026-01-01T00:00:04Z' WHERE id='old-session';",
+    );
+    let dump2 = checkpoint::read(&home, "old-session", None)
+        .await
+        .expect("read succeeds")
+        .expect("a checkpoint exists");
+    let (compact2, included2) = seeded.prepare(&dump2.jsonl).expect("prepare");
+    assert!(included2.is_empty(), "every digest already durable");
+    let records2 = dump_records(&compact2);
+    let refs: Vec<&serde_json::Value> = records2
+        .iter()
+        .filter(|line| line["type"] == "flyco_file")
+        .collect();
+    assert_eq!(refs.len(), 2);
+    assert!(
+        refs.iter().all(|line| line["data"].is_null()),
+        "a later dump carries references only"
+    );
+    let stream2 = checkpoint::chunk_lines(&compact2).concat();
+
+    // The stored stream decodes to a self-contained dump — references
+    // materialized — and restores both files byte-exact.
+    let stream = format!("{stream1}{stream2}");
+    let decoded = checkpoint::decode(stream.as_bytes())
+        .expect("the stream parses")
+        .expect("a snapshot decodes");
+    let (dest_home, _dest_db) = scratch_may_at(&dir.path().join("dest"), "new-session");
+    checkpoint::restore(&dest_home, "new-session", &decoded, None)
+        .await
+        .expect("restore succeeds");
+    let dest_files = files_dir(&dest_home, "new-session");
+    assert!(std::fs::read(dest_files.join("a.txt")).expect("a.txt") == bytes_a);
+    assert!(std::fs::read(dest_files.join("100%.txt")).expect("percent") == b"");
+    assert!(!dest_files.join("unreferenced.bin").exists());
+
+    // A reference naming data no earlier line carried fails, never
+    // materializes.
+    let forward = format!(
+        "{}{}",
+        file_ref_line("a.txt", bytes_a),
+        file_line("b.txt", bytes_a)
+    );
+    let dump3 = {
+        let mut d = b"{\"type\":\"history\"}\n".to_vec();
+        d.extend_from_slice(forward.as_bytes());
+        d
+    };
+    let stream3 = checkpoint::chunk_lines(&dump3).concat();
+    assert!(
+        checkpoint::decode(stream3.as_bytes()).is_err(),
+        "a forward reference cannot materialize"
+    );
+}
+
+/// A profiled source's stored file restores under a destination that
+/// sits under NO profile — each side anchors its own root.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn may_checkpoint_files_profile_to_unprofiled() {
+    let dir = ScratchDir::new();
+    let (home, db) = scratch_may_at(dir.path(), "old-session");
+    seed_history_db(
+        &db,
+        "UPDATE sessions SET profile_id='p-src' WHERE id='old-session';\n\
+         INSERT INTO session_context_snapshots VALUES ('old-session', X'53', 0, '2026-01-01T00:00:00Z', 3);\n\
+         INSERT INTO messages (session_id, role, content, timestamp, attachments)\
+         VALUES ('old-session', 'user', 'see file', '2026-01-01T00:00:00Z',\
+         '[{\"id\":\"a1\",\"name\":\"f.txt\",\"type\":\"file\",\"url\":\"/api/sessions/old-session/files/a.txt\"}]');",
+    );
+    let fixture: &[u8] = b"profiled\x00bytes";
+    let src_files = home
+        .join(".may")
+        .join("profiles")
+        .join("p-src")
+        .join("sessions")
+        .join("old-session")
+        .join("files");
+    std::fs::create_dir_all(&src_files).expect("files dir");
+    std::fs::write(src_files.join("a.txt"), fixture).expect("the stored file");
+
+    let dump = checkpoint::read(&home, "old-session", None)
+        .await
+        .expect("read succeeds")
+        .expect("a checkpoint exists");
+
+    let dest = dir.path().join("dest");
+    let (dest_home, _dest_db) = scratch_may_at(&dest, "new-session");
+    checkpoint::restore(&dest_home, "new-session", &dump.jsonl, None)
+        .await
+        .expect("restore succeeds");
+    let dest_file = files_dir(&dest_home, "new-session").join("a.txt");
+    assert!(std::fs::read(&dest_file).expect("the file landed") == fixture);
+    assert!(
+        !dest_home.join(".may").join("profiles").exists(),
+        "the dump never dictates a profile"
+    );
+}
+
+/// An attachments record whose items are all inline (empty `url` on a
+/// `text` kind with `textContent`) references no file — no
+/// `flyco_file` records, nothing installed, the record intact.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn may_checkpoint_inline_mentions_carry_no_file() {
+    let dir = ScratchDir::new();
+    let (home, db) = scratch_may_at(dir.path(), "old-session");
+    seed_history_db(
+        &db,
+        "INSERT INTO messages (session_id, role, content, timestamp, attachments)\
+         VALUES ('old-session', 'user', 'inline', '2026-01-01T00:00:00Z',\
+         '[{\"id\":\"a1\",\"name\":\"note\",\"type\":\"text\",\"url\":\"\",\"textContent\":\"the mention text\"}]');",
+    );
+    let dump = checkpoint::read(&home, "old-session", None)
+        .await
+        .expect("read succeeds")
+        .expect("a checkpoint exists");
+    let records = dump_records(&dump.jsonl);
+    assert!(
+        records.iter().all(|line| line["type"] != "flyco_file"),
+        "an inline mention enumerates no file"
+    );
+
+    let dest = dir.path().join("dest");
+    let (dest_home, dest_db) = scratch_may_at(&dest, "new-session");
+    checkpoint::restore(&dest_home, "new-session", &dump.jsonl, None)
+        .await
+        .expect("restore succeeds");
+    let rows = history_rows(
+        &dest_db,
+        "SELECT attachments FROM messages WHERE session_id='new-session'",
+    );
+    let attachments: serde_json::Value =
+        serde_json::from_str(rows[0][0].as_str().expect("attachments")).expect("parse");
+    assert_eq!(
+        attachments[0]["textContent"], "the mention text",
+        "the inline record survives verbatim"
+    );
+}
+
+/// The wire dedup: a digest the stream already holds rides as a
+/// reference; equal content under a second leaf sends once per dump;
+/// `decode` re-materializes the winning dump's references.
+#[test]
+fn may_file_records_dedup_across_snapshots() {
+    let bytes_a: &[u8] = b"alpha";
+    let bytes_b: &[u8] = b"beta";
+    let message = |n: u32| {
+        let mut line = serde_json::to_string(&serde_json::json!({"type":"message","seq":n}))
+            .expect("serializes");
+        line.push('\n');
+        line
+    };
+
+    // First upload: two leaves, same bytes — the second is a reference
+    // inside this very dump.
+    let dump1 = format!(
+        "{}{}{}",
+        message(1),
+        file_line("a.txt", bytes_a),
+        file_line("b.txt", bytes_a)
+    );
+    let mut index = checkpoint::FileIndex::new();
+    let (compact, included) = index.prepare(dump1.as_bytes()).expect("prepare");
+    assert_eq!(included.len(), 1, "the shared digest rides once");
+    let compact_records = dump_records(&compact);
+    let file_lines: Vec<&serde_json::Value> = compact_records
+        .iter()
+        .filter(|line| line["type"] == "flyco_file")
+        .collect();
+    assert_eq!(file_lines.len(), 2, "both leaves keep a record");
+    assert!(file_lines[0]["data"].is_string(), "the first carries bytes");
+    assert!(file_lines[1]["data"].is_null(), "the second dedups in-dump");
+    let stream1 = checkpoint::chunk_lines(&compact).concat();
+    index.confirm(included);
+
+    // Second upload: a.txt rides as a reference; c/d are new bytes.
+    let dump2 = format!(
+        "{}{}{}{}",
+        message(2),
+        file_line("a.txt", bytes_a),
+        file_line("c.txt", bytes_b),
+        file_line("d.txt", bytes_b)
+    );
+    let (compact2, included2) = index.prepare(dump2.as_bytes()).expect("prepare");
+    assert_eq!(included2.len(), 1, "only the new digest rides");
+    let stream = format!("{}{}", stream1, checkpoint::chunk_lines(&compact2).concat());
+    let decoded = checkpoint::decode(stream.as_bytes())
+        .expect("the stream parses")
+        .expect("a snapshot decodes");
+    let decoded_records = dump_records(&decoded);
+    let datas: Vec<&serde_json::Value> = decoded_records
+        .iter()
+        .filter(|line| line["type"] == "flyco_file")
+        .map(|line| &line["data"])
+        .collect();
+    assert_eq!(datas.len(), 3);
+    assert!(
+        datas.iter().all(|data| data.is_string()),
+        "every reference materializes"
+    );
+}
+
+/// A torn snapshot's bytes never donate: a reference naming data only
+/// a torn tail carried has nothing to resolve against — and a
+/// reference that precedes its data inside one snapshot fails the
+/// same way.
+#[test]
+fn may_file_reference_to_a_torn_snapshot_fails() {
+    let full = file_line("a.txt", b"lost bytes");
+    let chunk_a = checkpoint::chunk_lines(full.as_bytes());
+    let torn = chunk_a[0].replacen("\"last\":true", "\"last\":false", 1);
+    let dump_b = format!(
+        "{}{}",
+        serde_json::to_string(&serde_json::json!({"type":"message"})).expect("serializes") + "\n",
+        file_ref_line("a.txt", b"lost bytes")
+    );
+    let stream = format!(
+        "{}{}",
+        torn,
+        checkpoint::chunk_lines(dump_b.as_bytes()).concat()
+    );
+    assert!(
+        checkpoint::decode(stream.as_bytes()).is_err(),
+        "a reference to torn bytes cannot materialize"
+    );
+
+    // A reference with no data anywhere fails the same way.
+    let dump_c = file_ref_line("a.txt", b"never seen");
+    let stream = checkpoint::chunk_lines(dump_c.as_bytes()).concat();
+    assert!(
+        checkpoint::decode(stream.as_bytes()).is_err(),
+        "a reference with no data anywhere fails"
+    );
+}
+
+/// A restore whose dump references files refuses honestly when the
+/// records are missing, corrupt or off-digest — and writes no rows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn may_checkpoint_corrupt_file_records_roll_back() {
+    let dir = ScratchDir::new();
+    let (home, db) = scratch_may_at(dir.path(), "new-session");
+    let attachments = stored_attachments("src", &["a.txt"]);
+    let sha_of = |data: &[u8]| {
+        use sha2::Digest as _;
+        format!("{:x}", sha2::Sha256::digest(data))
+    };
+    let attempt = |files: Vec<String>| {
+        let dump = files_dump(Some(&attachments), &files);
+        let home = home.clone();
+        async move {
+            checkpoint::restore(&home, "new-session", &dump, None)
+                .await
+                .is_err()
+        }
+    };
+
+    // A data-less reference — the wire dedup's record on a dump that
+    // never carried the bytes — is a missing file.
+    assert!(
+        attempt(vec![checkpoint::file_record_line(
+            "a.txt",
+            &sha_of(b"x"),
+            None
+        )])
+        .await,
+        "a data-less reference refuses"
+    );
+    // Corrupt base64.
+    assert!(
+        attempt(vec![checkpoint::file_record_line(
+            "a.txt",
+            &sha_of(b"x"),
+            Some("!!!")
+        )])
+        .await,
+        "corrupt base64 refuses"
+    );
+    // A digest that does not match the bytes.
+    assert!(
+        attempt(vec![checkpoint::file_record_line(
+            "a.txt",
+            &sha_of(b"other"),
+            Some(&base64::Engine::encode(
+                &base64::engine::general_purpose::STANDARD,
+                b"x"
+            ))
+        )])
+        .await,
+        "a mismatched digest refuses"
+    );
+    // A traversal leaf.
+    assert!(
+        attempt(vec![file_line("../evil", b"x")]).await,
+        "a traversal leaf refuses"
+    );
+    // Nothing landed — no rows, no files.
+    let rows = history_rows(
+        &db,
+        "SELECT id FROM messages WHERE session_id='new-session'",
+    );
+    assert!(rows.is_empty(), "a refused restore writes nothing");
+    assert!(
+        !files_dir(&home, "new-session").join("a.txt").exists(),
+        "no file was installed"
+    );
+}
+
+/// A leaf already present at the destination refuses — sorted order
+/// installs `a.txt` first, `b.txt` collides: the rollback unlinks only
+/// the file THIS attempt created; the preexisting leaf and the
+/// database are untouched.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn may_checkpoint_a_file_collision_rolls_back() {
+    let dir = ScratchDir::new();
+    let (home, db) = scratch_may_at(dir.path(), "new-session");
+    let files = files_dir(&home, "new-session");
+    std::fs::create_dir_all(&files).expect("files dir");
+    std::fs::write(files.join("b.txt"), b"mine").expect("the preexisting file");
+
+    let attachments = stored_attachments("src", &["a.txt", "b.txt"]);
+    let dump = files_dump(
+        Some(&attachments),
+        &[file_line("a.txt", b"new-a"), file_line("b.txt", b"new-b")],
+    );
+    assert!(
+        checkpoint::restore(&home, "new-session", &dump, None)
+            .await
+            .is_err(),
+        "a colliding leaf refuses"
+    );
+    // `a.txt` — installed this attempt — is unlinked; `b.txt` stands.
+    assert!(!files.join("a.txt").exists(), "only own files unlink");
+    assert!(std::fs::read(files.join("b.txt")).expect("preexisting") == b"mine");
+    let rows = history_rows(
+        &db,
+        "SELECT id FROM messages WHERE session_id='new-session'",
+    );
+    assert!(rows.is_empty(), "the database rolled back too");
+}
+
+/// Unsafe stored names refuse on BOTH gates — the restore helper's
+/// leaf check and `turns::check_upload_url` — and never write a row.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn may_file_unsafe_names_never_restore() {
+    let dir = ScratchDir::new();
+    let (home, db) = scratch_may_at(dir.path(), "new-session");
+
+    // A url that is not the source session's own is never rewritten or
+    // followed.
+    let foreign = stored_attachments("foreign-session", &["a.txt"]);
+    let dump = files_dump(Some(&foreign), &[file_line("a.txt", b"x")]);
+    assert!(
+        checkpoint::restore(&home, "new-session", &dump, None)
+            .await
+            .is_err(),
+        "a foreign url refuses"
+    );
+    // Encoded traversal, separators, NUL and the double-encoded
+    // percent — the leaf is used raw, so only the encodings bite.
+    for leaf in ["%2E%2e", "x%2fy", "x%5Cy", "a%00", "x%252f"] {
+        let attachments = stored_attachments("src", &[leaf]);
+        let dump = files_dump(Some(&attachments), &[file_line(leaf, b"x")]);
+        assert!(
+            checkpoint::restore(&home, "new-session", &dump, None)
+                .await
+                .is_err(),
+            "encoded leaf {leaf:?} refuses"
+        );
+        let url = format!("/api/sessions/src/files/{leaf}");
+        assert!(
+            turns::check_upload_url("src", &url, "f.txt", "a1").is_err(),
+            "the upload gate refuses {leaf:?} too"
+        );
+    }
+    // `100%.txt` — a raw percent — is a legitimate stored name on both.
+    assert!(
+        turns::check_upload_url("src", "/api/sessions/src/files/100%.txt", "f.txt", "a1").is_ok(),
+        "a raw percent is a real name"
+    );
+    let allowed = files_dump(
+        Some(&stored_attachments("src", &["100%.txt"])),
+        &[file_line("100%.txt", b"legal")],
+    );
+    checkpoint::restore(&home, "new-session", &allowed, None)
+        .await
+        .expect("a raw-percent leaf restores");
+    assert!(
+        std::fs::read(files_dir(&home, "new-session").join("100%.txt")).expect("landed")
+            == b"legal"
+    );
+    // The refused attempts left nothing behind.
+    assert_eq!(
+        history_rows(
+            &db,
+            "SELECT id FROM messages WHERE session_id='new-session'"
+        )
+        .len(),
+        1,
+        "only the legal restore wrote rows"
+    );
+}
+
+/// A symlink anywhere under `.may` — a component or the leaf itself —
+/// is refused, never followed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn may_checkpoint_files_symlinks_are_refused() {
+    let dir = ScratchDir::new();
+    let (home, _db) = scratch_may_at(dir.path(), "old-session");
+    seed_history_db(
+        &home.join(".may").join("history.db"),
+        "INSERT INTO messages (session_id, role, content, timestamp, attachments)\
+         VALUES ('old-session', 'user', 'x', '2026-01-01T00:00:00Z',\
+         '[{\"id\":\"a1\",\"name\":\"f\",\"type\":\"file\",\"url\":\"/api/sessions/old-session/files/a.txt\"}]');",
+    );
+    let files = files_dir(&home, "old-session");
+    std::fs::create_dir_all(&files).expect("files dir");
+    // A symlinked leaf — read refuses to follow it out. The target is
+    // another scratch file, never a system path.
+    let target = dir.path().join("outside.txt");
+    std::fs::write(&target, b"outside").expect("target");
+    std::os::unix::fs::symlink(&target, files.join("a.txt")).expect("link");
+    assert!(
+        checkpoint::read(&home, "old-session", None).await.is_err(),
+        "a symlinked leaf refuses"
+    );
+    std::fs::remove_file(files.join("a.txt")).expect("cleanup");
+    std::fs::write(files.join("a.txt"), b"real").expect("real file");
+    // A multiply-linked source is never read.
+    std::fs::hard_link(files.join("a.txt"), files.join("b.txt")).expect("hardlink");
+    assert!(
+        checkpoint::read(&home, "old-session", None).await.is_err(),
+        "a multiply-linked leaf refuses"
+    );
+    std::fs::remove_file(files.join("b.txt")).expect("cleanup");
+    // A symlinked path component — `sessions` itself is a link.
+    let sessions_dir = home.join(".may").join("sessions");
+    let real = home.join(".may").join("sessions-real");
+    std::fs::rename(&sessions_dir, &real).expect("move");
+    std::os::unix::fs::symlink(&real, &sessions_dir).expect("link dir");
+    assert!(
+        checkpoint::read(&home, "old-session", None).await.is_err(),
+        "a symlinked component refuses"
+    );
+    // And the `.may` root itself — the dir_fd anchor refuses it too.
+    std::fs::remove_file(&sessions_dir).expect("unlink");
+    let may_dir = home.join(".may");
+    let may_real = home.join("may-real");
+    std::fs::rename(&may_dir, &may_real).expect("move");
+    std::os::unix::fs::symlink(&may_real, &may_dir).expect("link root");
+    assert!(
+        checkpoint::read(&home, "old-session", None).await.is_err(),
+        "a symlinked .may root refuses"
+    );
+}
+
+/// A rewound session's new dump — a `history` header carrying no
+/// attachments — wins over an earlier snapshot whose file records it
+/// drops: the stream decodes to the newer, file-less dump and restoring
+/// it installs nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn may_checkpoint_a_rewound_snapshot_carries_no_old_files() {
+    let dir = ScratchDir::new();
+    let (home, db) = scratch_may_at(dir.path(), "new-session");
+    // The earlier complete snapshot carried a file; the newer snapshot
+    // is a rewind — no attachments, no file records.
+    let older = files_dump(
+        Some(&stored_attachments("src", &["a.txt"])),
+        &[file_line("a.txt", b"old bytes")],
+    );
+    let rewound = files_dump(None, &[]);
+    let stream = format!(
+        "{}{}",
+        checkpoint::chunk_lines(&older).concat(),
+        checkpoint::chunk_lines(&rewound).concat()
+    );
+    let decoded = checkpoint::decode(stream.as_bytes())
+        .expect("the stream parses")
+        .expect("the newer snapshot wins");
+    checkpoint::restore(&home, "new-session", &decoded, None)
+        .await
+        .expect("the rewound snapshot restores");
+    assert!(
+        !files_dir(&home, "new-session").join("a.txt").exists(),
+        "a rewound snapshot installs nothing"
+    );
+    let rows = history_rows(
+        &db,
+        "SELECT content FROM messages WHERE session_id='new-session'",
+    );
+    assert_eq!(rows.len(), 1, "the newer dump's own rows landed");
+}
+
+const FILES_TRANSFER_SEED: &str = include_str!("testdata/files_transfer_seed.sql");
 
 /// A session rewound past its snapshot dumps a `history` header with
 /// `applied_seq: -1`; its stream record wins over an earlier full

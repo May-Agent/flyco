@@ -9,19 +9,23 @@
 # Runs `python3 -I` as the session's agent user; the database path and
 # session id arrive as argv, never interpolated.
 #
-# argv: <history.db> <session-id>
+# argv: <history.db> <session-id> <max-upload-bytes>
 import base64
 import json
+import os
 import sqlite3
 import sys
+from pathlib import Path
 
 
 def main() -> int:
-    if len(sys.argv) != 3:
+    if len(sys.argv) != 4:
         return 2
-    path, session_id = sys.argv[1], sys.argv[2]
+    path, session_id, limit = sys.argv[1], sys.argv[2], int(sys.argv[3])
     # Read-only so a checkpoint read can never alter the daemon's own db.
-    connection = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+    connection = sqlite3.connect(
+        Path(path).absolute().as_uri() + "?mode=ro", uri=True
+    )
     try:
         connection.execute("BEGIN")
         row = connection.execute(
@@ -33,10 +37,12 @@ def main() -> int:
         # of dumps nothing, snapshot or not — and its archived flag rides
         # either header.
         meta = connection.execute(
-            "SELECT updated_at, archived FROM sessions WHERE id = ?", (session_id,)
+            "SELECT updated_at, archived, profile_id FROM sessions WHERE id = ?",
+            (session_id,),
         ).fetchone()
         if meta is None:
             return 0
+        profile_id = meta[2]
         if row is not None:
             checkpoint_blob, applied_seq, updated_at, format_version = row
             header = {
@@ -120,6 +126,10 @@ def main() -> int:
         # completion whose start never landed (a torn row, a suppressed
         # call) is never copied.
         started = set()
+        # The stored leaves committed user attachments name — the only
+        # files ever carried; a hidden row, a tool record or another
+        # session's row never enumerates the filesystem.
+        user_leaves = set()
         for (
             role,
             content,
@@ -173,6 +183,8 @@ def main() -> int:
                     # Anything else — an unmatched completion, a record
                     # with no stage — never leaves the machine.
                     continue
+            if role == "user":
+                user_leaves.update(attachment_leaves(attachments, session_id))
             print(
                 json.dumps(
                     {
@@ -198,6 +210,25 @@ def main() -> int:
                     }
                 )
             )
+        # The stored files those committed user attachments reference —
+        # once per distinct leaf, in a deterministic order, after every
+        # message. `attachment_leaves` already refused anything that is
+        # not exactly the session's own served name; the read itself
+        # opens by dir_fd under `.may` so nothing outside it can open.
+        if user_leaves:
+            may_fd = may_dir_fd(path)
+            files_fd = None
+            try:
+                files_fd = open_files_dir(may_fd, profile_id, session_id)
+                for leaf in sorted(user_leaves):
+                    data = read_stored_file(files_fd, leaf, limit)
+                    print(
+                        json.dumps(file_record(leaf, data), separators=(",", ":"))
+                    )
+            finally:
+                if files_fd is not None:
+                    os.close(files_fd)
+                os.close(may_fd)
     finally:
         connection.close()
     return 0
