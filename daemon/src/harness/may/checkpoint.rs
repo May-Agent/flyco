@@ -29,6 +29,11 @@ const READ_CHECKPOINT: &str = include_str!("scripts/read_checkpoint.py");
 /// session id, in one transaction.
 const RESTORE_CHECKPOINT: &str = include_str!("scripts/restore_checkpoint.py");
 
+/// `python3 -I`, reading one session's archive-relevant row out of
+/// `history.db` — the flag itself, its freshness marker and the message
+/// head.
+const HISTORY_STATE: &str = include_str!("scripts/history_state.py");
+
 /// The transcript stream a session's May checkpoint rides under.
 const CHECKPOINT_STREAM: &str = "may-checkpoint";
 
@@ -73,6 +78,89 @@ impl core::fmt::Debug for CheckpointDump {
 #[must_use]
 pub fn history_db(home: &Path) -> PathBuf {
     home.join(".may").join("history.db")
+}
+
+/// The session row pieces the History view's identity rides on — what
+/// `scripts/history_state.py` prints: the flag, the row's freshness
+/// marker and the newest message id.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub(super) struct HistoryState {
+    /// Whether the session sits archived.
+    pub archived: bool,
+    /// The row's own `updated_at` — every write the daemon makes moves it.
+    pub updated_at: String,
+    /// The newest message row — `None` on a session with no visible rows.
+    pub head: Option<i64>,
+    /// Whether the session is pinned.
+    pub pinned: bool,
+    /// The folder the session sits in, when any.
+    pub folder: Option<String>,
+}
+
+impl HistoryState {
+    /// The view's opaque identity — this open, this session and the
+    /// state the read saw; a panel quoting anything else is stale.
+    pub(super) fn revision(&self, instance: &str, session: &str) -> String {
+        super::work::identity_of(&serde_json::json!([instance, session, self]))
+    }
+}
+
+/// `session_id`'s archive-relevant state — a session `history.db` never
+/// heard of is an error, never a guessed row.
+///
+/// # Errors
+///
+/// Returns [`MayError`] when the helper fails or the session is unknown.
+pub(super) async fn history_state(
+    home: &Path,
+    session_id: &str,
+    agent: Option<&AgentUser>,
+) -> Result<HistoryState, MayError> {
+    let stdout = run_helper(
+        HISTORY_STATE,
+        &[
+            history_db(home).to_string_lossy().into_owned(),
+            session_id.to_owned(),
+        ],
+        Vec::new(),
+        home,
+        agent,
+    )
+    .await?;
+    serde_json::from_slice(&stdout).map_err(|source| MayError::Malformed {
+        context: "the history-state helper printed no state",
+        source,
+    })
+}
+
+/// The header's flag, typed — an `archived` that is not a bool is a
+/// malformed dump, never silently `false`.
+#[derive(serde::Deserialize)]
+struct ArchiveHeader {
+    /// The flag; absent on dumps predating the field.
+    #[serde(default)]
+    archived: bool,
+}
+
+/// The `archived` flag a dump's header carried — absent on dumps
+/// predating the field, so they default to `false`.
+///
+/// # Errors
+///
+/// Returns [`MayError`] when the first line is not a header or its flag
+/// is malformed — checked before any restore writes.
+pub fn dump_archived(dump: &[u8]) -> Result<bool, MayError> {
+    let line = dump
+        .split(|byte| *byte == b'\n')
+        .next()
+        .filter(|line| !line.is_empty())
+        .ok_or_else(|| MayError::Protocol("the dump carried no header".to_owned()))?;
+    let header: ArchiveHeader =
+        serde_json::from_slice(line).map_err(|source| MayError::Malformed {
+            context: "the dump's header did not parse",
+            source,
+        })?;
+    Ok(header.archived)
 }
 
 /// One `python3 -I` helper run — as the agent user when the session runs

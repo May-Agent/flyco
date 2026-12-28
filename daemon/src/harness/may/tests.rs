@@ -57,6 +57,10 @@ struct MockMay {
     /// Session ids `GET /api/sessions/{id}` knows — a resume onto a new
     /// machine finds the recorded id absent.
     known: Mutex<Vec<String>>,
+    /// The isolated `history.db` a `PATCH archived` settles on — the
+    /// native route's side effect, simulated by the fixture script
+    /// since the mock owns no database of its own.
+    archive_db: Mutex<Option<PathBuf>>,
     /// The model each known session runs — `GET`/`PATCH` echo it back
     /// for the driver's sanity check.
     models: Mutex<std::collections::HashMap<String, String>>,
@@ -126,6 +130,7 @@ impl MockMay {
             frames: Mutex::new(VecDeque::new()),
             live: Mutex::new(Vec::new()),
             next_id: Mutex::new(1),
+            archive_db: Mutex::new(None),
             known: Mutex::new(Vec::new()),
             models: Mutex::new(std::collections::HashMap::new()),
             efforts: Mutex::new(std::collections::HashMap::new()),
@@ -726,6 +731,22 @@ async fn route(
             }
             let update: serde_json::Value =
                 serde_json::from_slice(&body).unwrap_or_else(|_| serde_json::json!({}));
+            if let Some(flag) = update.get("archived").and_then(serde_json::Value::as_bool)
+                && let Some(db) = mock.archive_db.lock().expect("archive db lock").clone()
+            {
+                // May's route writes its own db — the fixture's isolated
+                // copy of that write: flag, unpin, unfolder.
+                let status = std::process::Command::new("python3")
+                    .arg("-I")
+                    .arg("-c")
+                    .arg(include_str!("scripts/archive_session.py"))
+                    .arg(&db)
+                    .arg(id)
+                    .arg(if flag { "1" } else { "0" })
+                    .status()
+                    .expect("the archive fixture runs");
+                assert!(status.success(), "the archive fixture settled");
+            }
             {
                 let mut runtime = mock.runtime.lock().expect("runtime lock");
                 if let (Some(rt), Some(p)) = (runtime.as_object_mut(), update.as_object()) {
@@ -1649,7 +1670,9 @@ async fn may_checkpoint_round_trips_through_the_helpers() {
     seed_history_db(
         &db,
         &format!(
-            "INSERT INTO session_context_snapshots VALUES ('old-session', {blob}, 7, '2026-01-01T00:00:00Z', 3);\n\
+            "INSERT INTO sessions (id, preview, message_count, pinned, archived, created_at, updated_at)\
+             VALUES ('old-session', NULL, 0, 0, 0, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');\n\
+             INSERT INTO session_context_snapshots VALUES ('old-session', {blob}, 7, '2026-01-01T00:00:00Z', 3);\n\
              INSERT INTO session_transcript_entries VALUES ('old-session', 5, {five}, '2026-01-01T00:00:00Z');\n\
              INSERT INTO session_transcript_entries VALUES ('old-session', 8, {eight}, '2026-01-01T00:00:01Z');\n\
              INSERT INTO session_transcript_entries VALUES ('old-session', 9, {nine}, '2026-01-01T00:00:02Z');\n\
@@ -3020,6 +3043,21 @@ fn seed_history_db(db: &Path, statements: &str) {
     );
 }
 
+/// A `history.db` carrying `session`'s row and one message so
+/// `MAX(messages.id)` sits at `head` — the state the History view's
+/// revision and the latest-page check read.
+fn seed_session_db(db: &Path, session: &str, head: i64) {
+    seed_history_db(
+        db,
+        &format!(
+            "INSERT INTO sessions (id, preview, message_count, pinned, archived, created_at, updated_at)\
+             VALUES ('{session}', NULL, 0, 0, 0, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');\n\
+             INSERT INTO messages (id, session_id, role, content, timestamp)\
+             VALUES ({head}, '{session}', 'user', 'x', '2026-01-01T00:00:00Z');"
+        ),
+    );
+}
+
 /// A blob literal for a seed statement — `X'hex'`, SQLite's own form.
 fn sql_blob(text: &str) -> String {
     format!(
@@ -3068,7 +3106,9 @@ async fn may_checkpoint_upload_continues_the_stream_count() {
     seed_history_db(
         &db,
         &format!(
-            "INSERT INTO session_context_snapshots VALUES ('mock-session-1', {blob}, -1, 't0', 3);",
+            "INSERT INTO sessions (id, preview, message_count, pinned, archived, created_at, updated_at)\
+             VALUES ('mock-session-1', NULL, 0, 0, 0, 't0', 't0');\n\
+             INSERT INTO session_context_snapshots VALUES ('mock-session-1', {blob}, -1, 't0', 3);",
             blob = sql_blob("BLOB"),
         ),
     );
@@ -4756,7 +4796,9 @@ async fn may_restored_dump_rewrites_the_task_list() {
     seed_history_db(
         &db,
         &format!(
-            "INSERT INTO session_context_snapshots VALUES ('old-session', {blob}, 7, '2026-01-01T00:00:00Z', 3);\n\
+            "INSERT INTO sessions (id, preview, message_count, pinned, archived, created_at, updated_at)\
+             VALUES ('old-session', NULL, 0, 0, 0, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');\n\
+             INSERT INTO session_context_snapshots VALUES ('old-session', {blob}, 7, '2026-01-01T00:00:00Z', 3);\n\
              INSERT INTO sessions (id, preview, message_count, pinned, archived, created_at, updated_at)\
              VALUES ('mock-session-1', NULL, 0, 0, 0, '2026-01-02T00:00:00Z', '2026-01-02T00:00:00Z');",
             blob = sql_blob("CHECKPOINT-BYTES"),
@@ -5067,6 +5109,7 @@ async fn may_history_pages_and_redacts_interactions() {
     let (mock, started, _listener) = started(&dir).await;
     let session = started.session;
     let mut outputs = started.outputs;
+    seed_session_db(&dir.path().join(".may").join("history.db"), SESSION, 14);
 
     wait_for(&mut outputs, |output| match output {
         SessionOutput::Started { .. } => Some(()),
@@ -5096,9 +5139,18 @@ async fn may_history_pages_and_redacts_interactions() {
         .perform(&MayAction::History { before: None })
         .await
         .expect("history answers");
-    let MayReply::History { entries, before } = &reply else {
+    let MayReply::History {
+        entries,
+        before,
+        archived,
+        revision,
+        ..
+    } = &reply
+    else {
         panic!("history answered: {reply:?}");
     };
+    assert!(!archived, "a live session is not archived");
+    assert!(!revision.is_empty(), "the view's revision travels");
     // ids 1,2,7,8,11,12 survive — hidden, interactions, the ask_user
     // tool, turnEnd and system never surface.
     let ids: Vec<&str> = entries
@@ -5161,6 +5213,7 @@ async fn may_history_an_all_hidden_page_still_advances() {
     let (mock, started, _listener) = started(&dir).await;
     let session = started.session;
     let mut outputs = started.outputs;
+    seed_session_db(&dir.path().join(".may").join("history.db"), SESSION, 32);
 
     wait_for(&mut outputs, |output| match output {
         SessionOutput::Started { .. } => Some(()),
@@ -5185,7 +5238,12 @@ async fn may_history_an_all_hidden_page_still_advances() {
     *mock.transcript.lock().expect("transcript lock") = rows;
 
     let actions = session.may_actions().expect("a May session offers actions");
-    let MayReply::History { entries, before } = actions
+    let MayReply::History {
+        entries,
+        before,
+        revision,
+        ..
+    } = actions
         .perform(&MayAction::History { before: None })
         .await
         .expect("page one answers")
@@ -5203,8 +5261,14 @@ async fn may_history_an_all_hidden_page_still_advances() {
         "the cursor is the page's first raw row"
     );
 
-    // The older page reads strictly under it.
-    let MayReply::History { entries, before } = actions
+    // The older page reads strictly under it — still this state's own
+    // revision: a client verifying it stays quiet.
+    let MayReply::History {
+        entries,
+        before,
+        revision: revision_two,
+        ..
+    } = actions
         .perform(&MayAction::History {
             before: Some("3".to_owned()),
         })
@@ -5213,6 +5277,7 @@ async fn may_history_an_all_hidden_page_still_advances() {
     else {
         panic!("page two answered");
     };
+    assert_eq!(revision_two, *revision, "one state, one revision");
     let ids: Vec<&str> = entries
         .iter()
         .map(flyco_core::may::MayHistoryEntry::id)
@@ -5220,6 +5285,217 @@ async fn may_history_an_all_hidden_page_still_advances() {
     assert_eq!(ids, ["1", "2"], "the older page: {ids:?}");
     assert_eq!(before, None, "no older page remains");
     session.shutdown().await.expect("shutdown");
+}
+
+/// The archive flag travels May's own `PATCH` — gated on the History
+/// view's revision, verified by reading the session row back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn may_archive_and_reopen_through_the_native_patch() {
+    let dir = ScratchDir::new();
+    let (mock, started, _listener) = started(&dir).await;
+    let session = started.session;
+    let db = dir.path().join(".may").join("history.db");
+    // A pinned, foldered session — the native write unpins and
+    // unfolders it, like May's own route does.
+    seed_history_db(
+        &db,
+        "INSERT INTO sessions (id, preview, message_count, pinned, archived, created_at, updated_at)\
+         VALUES ('mock-session-1', NULL, 0, 1, 0, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');\n\
+         INSERT INTO messages (id, session_id, role, content, timestamp)\
+         VALUES (1, 'mock-session-1', 'user', 'hi', '2026-01-01T00:00:00Z');",
+    );
+    *mock.archive_db.lock().expect("archive db lock") = Some(db.clone());
+
+    let actions = session.may_actions().expect("a May session offers actions");
+    let MayReply::History {
+        archived, revision, ..
+    } = actions
+        .perform(&MayAction::History { before: None })
+        .await
+        .expect("history answers")
+    else {
+        panic!("history answered");
+    };
+    assert!(!archived, "a live session is not archived");
+
+    let reply = actions
+        .perform(&MayAction::SetArchived {
+            archived: true,
+            revision,
+        })
+        .await
+        .expect("the archive answers");
+    let MayReply::History {
+        archived, revision, ..
+    } = &reply
+    else {
+        panic!("the archive answered a History view: {reply:?}");
+    };
+    assert_eq!(archived, &true);
+
+    // The PATCH named the flag and nothing else — one field on the
+    // session's own route.
+    let patches = mock.requests_to("PATCH", "/api/sessions/mock-session-1");
+    assert_eq!(patches.len(), 1, "{patches:?}");
+    let patch: serde_json::Value = serde_json::from_slice(&patches[0].body).expect("patch body");
+    assert_eq!(patch, serde_json::json!({"archived": true}));
+    // The native side effects are visible in the row itself: archived,
+    // unpinned, unfoldered.
+    let row = history_rows(
+        &db,
+        "SELECT archived, pinned, folder_id FROM sessions WHERE id='mock-session-1'",
+    );
+    assert_eq!(row, [serde_json::json!([1, 0, null])], "{row:?}");
+
+    // Reopening rides the same route under the newer revision.
+    let reply = actions
+        .perform(&MayAction::SetArchived {
+            archived: false,
+            revision: revision.clone(),
+        })
+        .await
+        .expect("the reopen answers");
+    let MayReply::History { archived, .. } = &reply else {
+        panic!("the reopen answered a History view: {reply:?}");
+    };
+    assert_eq!(archived, &false);
+    let patches = mock.requests_to("PATCH", "/api/sessions/mock-session-1");
+    assert_eq!(patches.len(), 2);
+
+    // Already-asked state is a no-op — no third PATCH.
+    let reply = actions
+        .perform(&MayAction::SetArchived {
+            archived: false,
+            revision: reply_revision(&reply),
+        })
+        .await
+        .expect("the no-op answers");
+    assert!(matches!(reply, MayReply::History { .. }));
+    assert_eq!(
+        mock.requests_to("PATCH", "/api/sessions/mock-session-1")
+            .len(),
+        2,
+        "a matching state never PATCHes"
+    );
+
+    session.shutdown().await.expect("shutdown");
+}
+
+fn reply_revision(reply: &MayReply) -> String {
+    let MayReply::History { revision, .. } = reply else {
+        panic!("a History reply");
+    };
+    revision.clone()
+}
+
+/// A revision that is not this view's refuses before the wire — the
+/// PATCH never leaves.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn may_archive_a_stale_revision_never_patches() {
+    let dir = ScratchDir::new();
+    let (mock, started, _listener) = started(&dir).await;
+    let session = started.session;
+    seed_session_db(&dir.path().join(".may").join("history.db"), SESSION, 1);
+    *mock.archive_db.lock().expect("archive db lock") =
+        Some(dir.path().join(".may").join("history.db"));
+
+    let actions = session.may_actions().expect("a May session offers actions");
+    let reply = actions
+        .perform(&MayAction::SetArchived {
+            archived: true,
+            revision: "minted-by-a-former-open".to_owned(),
+        })
+        .await
+        .expect("the refusal answers");
+    assert!(
+        matches!(reply, MayReply::Refused { .. }),
+        "a stale revision refuses: {reply:?}"
+    );
+    assert!(
+        mock.requests_to("PATCH", "/api/sessions/mock-session-1")
+            .is_empty(),
+        "no PATCH left"
+    );
+
+    session.shutdown().await.expect("shutdown");
+}
+
+/// A dump that carries `archived` settles the flag on the restored
+/// session — through the native PATCH, verified against the session's
+/// own row.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn may_archived_checkpoint_restores_through_native_patch() {
+    let dir = ScratchDir::new();
+    let home = dir.path().to_owned();
+    let db = home.join(".may").join("history.db");
+    std::fs::create_dir_all(db.parent().expect("may dir")).expect("may dir");
+
+    // The previous host's session — archived there — plus the
+    // destination row the fresh session will own.
+    seed_history_db(
+        &db,
+        &format!(
+            "INSERT INTO sessions (id, preview, message_count, pinned, archived, created_at, updated_at)\
+             VALUES ('old-session', NULL, 0, 0, 1, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');\n\
+             INSERT INTO session_context_snapshots VALUES ('old-session', {blob}, 7, '2026-01-01T00:00:00Z', 3);\n\
+             INSERT INTO sessions (id, preview, message_count, pinned, archived, created_at, updated_at)\
+             VALUES ('mock-session-1', NULL, 0, 0, 0, '2026-01-02T00:00:00Z', '2026-01-02T00:00:00Z');",
+            blob = sql_blob("CHECKPOINT-BYTES"),
+        ),
+    );
+    let dump = checkpoint::read(&home, "old-session", None)
+        .await
+        .expect("read succeeds")
+        .expect("a checkpoint exists");
+    assert!(checkpoint::dump_archived(&dump.jsonl).expect("the flag parses"));
+    let body = checkpoint::chunk_lines(&dump.jsonl).concat();
+    let control = control_fake(1, Bytes::from(body));
+    let api = HttpControlApi::new(
+        control.url.clone(),
+        flyco_core::id::SessionId::generate(),
+        "test-token".to_owned(),
+    );
+
+    let socket = test_socket(&home);
+    let mock = MockMay::new();
+    *mock.archive_db.lock().expect("archive db lock") = Some(db.clone());
+    let listener = mock.listen(&socket);
+    let program = stub_program(&home);
+    let mut config = may_config(&home, &program);
+    config.socket = Some(socket);
+    let mount = Mount::new(
+        FlycoServer::of_socket(&dir.path().join("broker.sock")).expect("mount"),
+        Vec::new(),
+        false,
+    );
+    let harness = MayHarness::new(config, mount, None, Some(api));
+    let request = StartRequest {
+        workdir: dir.path().join("work"),
+        resume_session_id: Some("session-from-another-machine".to_owned()),
+        additional_directories: Vec::new(),
+    };
+    let started = harness.start(request).await.expect("the session restores");
+
+    // The flag rode the native PATCH — the fixture's row shows it, and
+    // the read-back verified it.
+    let patches = mock.requests_to("PATCH", "/api/sessions/mock-session-1");
+    assert!(
+        patches.iter().any(|patch| {
+            serde_json::from_slice::<serde_json::Value>(&patch.body)
+                .is_ok_and(|body| body["archived"] == true)
+        }),
+        "an archived PATCH: {patches:?}"
+    );
+    assert_eq!(
+        history_rows(
+            &db,
+            "SELECT archived FROM sessions WHERE id='mock-session-1'",
+        ),
+        [serde_json::json!([1])]
+    );
+    let _ = started;
+    let _ = listener;
+    let _ = control;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

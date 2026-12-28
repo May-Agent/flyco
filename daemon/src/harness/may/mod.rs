@@ -168,6 +168,10 @@ impl crate::harness::Harness for MayHarness {
     type Session = MaySession;
     type Error = MayError;
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "open, stream subscribe and driver construction read as one table"
+    )]
     async fn start(self, request: StartRequest) -> Result<Started<MaySession>, MayError> {
         let gateway = self.config.gateway.clone().ok_or(MayError::Config(
             "a may session runs only on a model gateway",
@@ -219,6 +223,7 @@ impl crate::harness::Harness for MayHarness {
         let (commands, inbox) = mpsc::channel(CHANNEL_DEPTH);
         let command_tx = commands.clone();
         let (outputs, output_rx) = mpsc::channel(CHANNEL_DEPTH);
+        let actions_home = home.clone();
         let driver = Driver {
             client: client.clone(),
             session: session_id.clone(),
@@ -268,6 +273,8 @@ impl crate::harness::Harness for MayHarness {
                     instance: uuid::Uuid::new_v4().to_string(),
                     write_gate: std::sync::Arc::new(tokio::sync::Mutex::new(())),
                     command_tx,
+                    home: actions_home,
+                    agent: self.agent.clone(),
                 },
             },
             outputs: output_rx,
@@ -314,6 +321,11 @@ pub struct MayActions {
     /// The driver's command channel — a successful task save posts its
     /// flush here so the checkpoint write stays driver-side.
     command_tx: mpsc::Sender<Command>,
+    /// The May home — `history_state` reads this session's row out of
+    /// its `history.db`.
+    home: PathBuf,
+    /// The session's agent user — the helper runs as it.
+    agent: Option<AgentUser>,
 }
 
 impl MayActions {
@@ -515,10 +527,87 @@ impl MayActions {
             MayAction::RemoveQueued { target } => {
                 turns::remove_queued(&self.work(), target).await?
             }
-            MayAction::History { before } => {
-                turns::history(&self.work(), before.as_deref()).await?
+            MayAction::History { before } => self.history(before.as_deref()).await?,
+            MayAction::SetArchived { archived, revision } => {
+                self.set_archived(*archived, revision).await?
             }
         })
+    }
+
+    /// The stored conversation one page at a time — the transcript and
+    /// the session's archive-state row read together, so the view's
+    /// revision is the state the page was actually read under.
+    async fn history(&self, before: Option<&str>) -> Result<MayReply, MayError> {
+        let work = self.work();
+        let (state, page) = tokio::try_join!(
+            checkpoint::history_state(&self.home, &work.session, self.agent.as_ref()),
+            turns::transcript_page(&work, before),
+        )?;
+        // A latest page whose newest row already sits past the state's
+        // head means the two reads raced — refuse rather than mint a
+        // revision out of two different moments.
+        if before.is_none()
+            && let Some(newest) = page
+                .entries
+                .last()
+                .and_then(|entry| entry.id.parse::<i64>().ok())
+        {
+            match state.head {
+                Some(head) if newest <= head => {}
+                _ => {
+                    return Ok(MayReply::refused(
+                        "the history moved while it was read — refresh".to_owned(),
+                    ));
+                }
+            }
+        }
+        turns::history_reply(&work, &page, &state)
+    }
+
+    /// `PATCH`es May's own `archived` flag — the History view's revision
+    /// must be the state's own first: a panel quoting an old one never
+    /// writes over a newer view.
+    async fn set_archived(&self, archived: bool, revision: &str) -> Result<MayReply, MayError> {
+        let _gate = self.write_gate.lock().await;
+        let state =
+            checkpoint::history_state(&self.home, &self.session, self.agent.as_ref()).await?;
+        if state.revision(&self.instance, &self.session) != revision {
+            return Ok(MayReply::refused(
+                "the history view changed — refresh it before archiving".to_owned(),
+            ));
+        }
+        if state.archived != archived {
+            // Unpinning and folder cleanup are May's own side effects —
+            // the native PATCH settles them or refuses the write.
+            let patch = client::SessionPatch {
+                archived: Some(archived),
+                ..client::SessionPatch::default()
+            };
+            self.client.patch_session(&self.session, &patch).await?;
+            // The flag must read back as asked — a PATCH that answered
+            // 200 without settling it is a protocol failure.
+            let after =
+                checkpoint::history_state(&self.home, &self.session, self.agent.as_ref()).await?;
+            if after.archived != archived {
+                return Err(MayError::Protocol(
+                    "the archive flag did not read back as asked".to_owned(),
+                ));
+            }
+            // The driver's own flush — the checkpoint dump carries the
+            // flag and the History view wants a refresh.
+            let (ack, landed) = tokio::sync::oneshot::channel();
+            self.command_tx
+                .send(Command::ArchiveChanged { ack })
+                .await
+                .map_err(|_| MayError::Stopped)?;
+            landed
+                .await
+                .map_err(|_| MayError::Stopped)?
+                .map_err(|error| {
+                    MayError::Protocol(format!("the archive flag did not checkpoint: {error}"))
+                })?;
+        }
+        self.history(None).await
     }
 
     /// `PATCH`es the session, then answers the modes the patched
@@ -747,6 +836,12 @@ enum Command {
     /// A task-list save landed — the driver flushes the checkpoint and
     /// invalidates the work sections, never the action beside the loop.
     TasksSaved {
+        /// Where the flush's outcome is sent back.
+        ack: oneshot::Sender<Result<(), MayError>>,
+    },
+    /// An archive flag change landed — the History view moved and the
+    /// checkpoint carries the flag.
+    ArchiveChanged {
         /// Where the flush's outcome is sent back.
         ack: oneshot::Sender<Result<(), MayError>>,
     },
@@ -1053,6 +1148,9 @@ impl Driver {
             }
             Command::TasksSaved { ack } => {
                 let _ = ack.send(self.tasks_saved().await);
+            }
+            Command::ArchiveChanged { ack } => {
+                let _ = ack.send(self.archive_changed().await);
             }
         }
         true
@@ -1692,6 +1790,17 @@ impl Driver {
         Ok(())
     }
 
+    /// An archive flag change's flush: the History view shows the flag
+    /// and the checkpoint dump carries it — one signal on the open
+    /// connection, never a poll.
+    async fn archive_changed(&mut self) -> Result<(), MayError> {
+        self.checkpoint_dirty = true;
+        self.work_dirty |= events::sections::HISTORY;
+        self.work_dirty_at
+            .get_or_insert_with(|| tokio::time::Instant::now() + WORK_DEBOUNCE);
+        self.checkpoint_if_dirty().await
+    }
+
     /// A task-list save's flush: dirty the checkpoint so the restore
     /// carries the new file, invalidate the panels it changes, then
     /// run the snapshot — all inside the loop, never beside it.
@@ -1950,6 +2059,9 @@ async fn open_session(
                 )));
             };
             let fresh = client.create_session(&qualified, &request.workdir).await?;
+            // The flag rides the header — parsed before the restore so
+            // a malformed dump never writes a row.
+            let restore_archived = checkpoint::dump_archived(&dump)?;
             checkpoint::restore(home, &fresh, &dump, agent).await?;
             // The modes the dump carried are reapplied through the
             // session PATCH — model and effort stay the config's, which
@@ -1994,7 +2106,26 @@ async fn open_session(
                 }
             }
             let session = reconcile_model(client, session, &qualified, effort).await?;
-            return normalize_policy(client, session).await;
+            let session = normalize_policy(client, session).await?;
+            // The archive flag the dump carried rides the session's own
+            // PATCH — last, after modes, tasks and policy settled; never
+            // a row write. The PATCH's own session is the one returned —
+            // its cursor is the stream's real resume point.
+            if restore_archived {
+                let patch = client::SessionPatch {
+                    archived: Some(true),
+                    ..client::SessionPatch::default()
+                };
+                let session = client.patch_session(&fresh, &patch).await?;
+                let state = checkpoint::history_state(home, &fresh, agent).await?;
+                if !state.archived {
+                    return Err(MayError::Protocol(
+                        "the restored session's archive flag did not read back".to_owned(),
+                    ));
+                }
+                return Ok(session);
+            }
+            return Ok(session);
         }
     }
     let id = client.create_session(&qualified, &request.workdir).await?;

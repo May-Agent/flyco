@@ -8805,6 +8805,31 @@
                         "description": "The oldest entry id already shown — pages walk back from it."
                       }
                     }
+                  },
+                  {
+                    "type": "object",
+                    "description": "Archive the session away or reopen it — May's own flag on the\nsession, never flyco's machine archive. `revision` is the\nHistory view's identity the user confirmed against: a view the\ndaemon sees newer refuses.",
+                    "required": [
+                      "archived",
+                      "revision",
+                      "action"
+                    ],
+                    "properties": {
+                      "action": {
+                        "type": "string",
+                        "enum": [
+                          "set_archived"
+                        ]
+                      },
+                      "archived": {
+                        "type": "boolean",
+                        "description": "`true` archives, `false` reopens."
+                      },
+                      "revision": {
+                        "type": "string",
+                        "description": "The opaque History view revision the read carried."
+                      }
+                    }
                   }
                 ],
                 "description": "One action a user runs on a May session, outside the conversation."
@@ -9286,12 +9311,18 @@
                     },
                     {
                       "type": "object",
-                      "description": "One page of the session's stored conversation — the entries in\ntranscript order, `before` the page's oldest entry id when more\nremain.",
+                      "description": "One page of the session's stored conversation — the entries in\ntranscript order, `before` the page's oldest entry id when more\nremain. Also the answer to [`MayAction::SetArchived`] — the view\nthe flag change left behind.",
                       "required": [
                         "entries",
+                        "archived",
+                        "revision",
                         "kind"
                       ],
                       "properties": {
+                        "archived": {
+                          "type": "boolean",
+                          "description": "Whether the session sits archived."
+                        },
                         "before": {
                           "type": [
                             "string",
@@ -9311,6 +9342,10 @@
                           "enum": [
                             "history"
                           ]
+                        },
+                        "revision": {
+                          "type": "string",
+                          "description": "The view's opaque identity — bound to this open and the\nstate the page was read under; `SetArchived` and rewind must\necho it back so a stale panel can never write over a newer\none."
                         }
                       }
                     },
@@ -16058,6 +16093,31 @@
                 "description": "The oldest entry id already shown — pages walk back from it."
               }
             }
+          },
+          {
+            "type": "object",
+            "description": "Archive the session away or reopen it — May's own flag on the\nsession, never flyco's machine archive. `revision` is the\nHistory view's identity the user confirmed against: a view the\ndaemon sees newer refuses.",
+            "required": [
+              "archived",
+              "revision",
+              "action"
+            ],
+            "properties": {
+              "action": {
+                "type": "string",
+                "enum": [
+                  "set_archived"
+                ]
+              },
+              "archived": {
+                "type": "boolean",
+                "description": "`true` archives, `false` reopens."
+              },
+              "revision": {
+                "type": "string",
+                "description": "The opaque History view revision the read carried."
+              }
+            }
           }
         ],
         "description": "One action a user runs on a May session, outside the conversation."
@@ -17762,12 +17822,18 @@
           },
           {
             "type": "object",
-            "description": "One page of the session's stored conversation — the entries in\ntranscript order, `before` the page's oldest entry id when more\nremain.",
+            "description": "One page of the session's stored conversation — the entries in\ntranscript order, `before` the page's oldest entry id when more\nremain. Also the answer to [`MayAction::SetArchived`] — the view\nthe flag change left behind.",
             "required": [
               "entries",
+              "archived",
+              "revision",
               "kind"
             ],
             "properties": {
+              "archived": {
+                "type": "boolean",
+                "description": "Whether the session sits archived."
+              },
               "before": {
                 "type": [
                   "string",
@@ -17787,6 +17853,10 @@
                 "enum": [
                   "history"
                 ]
+              },
+              "revision": {
+                "type": "string",
+                "description": "The view's opaque identity — bound to this open and the\nstate the page was read under; `SetArchived` and rewind must\necho it back so a stale panel can never write over a newer\none."
               }
             }
           },

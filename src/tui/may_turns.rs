@@ -92,6 +92,8 @@ pub enum TurnsOutcome {
     Send(MayAction),
     /// The confirmed queue removal — one `remove_queued` call.
     Remove(MayAction),
+    /// The confirmed archive or reopen — one `set_archived` call.
+    SetArchived(MayAction),
     /// A file picked — the app reads it off the main loop and answers
     /// with `push_upload`.
     PickUpload {
@@ -156,6 +158,15 @@ pub struct MayTurnsOverlay {
     history: Vec<MayHistoryEntry>,
     /// The cursor for the next older history page.
     history_before: Option<String>,
+    /// Whether the session sits archived — as the last History reply
+    /// reported it.
+    archived: bool,
+    /// The view's opaque revision — the last History reply's mint; an
+    /// older page must echo it to prepend, `set_archived` must echo it
+    /// to write.
+    history_revision: Option<String>,
+    /// The armed archive/reopen — cleared by any History answer.
+    confirming_archive: bool,
     /// The focused row — a queue entry or a history row.
     selection: usize,
     /// The draft's composer — `Some` while a send is being written; a
@@ -235,6 +246,9 @@ impl MayTurnsOverlay {
             entries: Vec::new(),
             history: Vec::new(),
             history_before: None,
+            archived: false,
+            history_revision: None,
+            confirming_archive: false,
             selection: 0,
             draft: None,
             editing: None,
@@ -351,17 +365,42 @@ impl MayTurnsOverlay {
                 });
                 self.clamp();
             }
-            MayReply::History { entries, before } => {
+            MayReply::History {
+                entries,
+                before,
+                archived,
+                revision,
+            } => {
                 if matches!(self.refresh, Refresh::Blocked) {
                     self.refresh = Refresh::Open;
                 }
                 self.failure = None;
                 self.cooldown_until = None;
-                // An asked-for older page prepends — the user keeps
-                // their scroll; a refresh of the newest page replaces
-                // only its own.
+                // Any History answer disarms the confirm — the view it
+                // quoted is gone.
+                self.confirming_archive = false;
                 if self.older_pending {
                     self.older_pending = false;
+                    // An older page belongs to the view it was read
+                    // under — a revision that moved means it answers a
+                    // different state: discard it and ask for a manual
+                    // latest read rather than prepend another moment.
+                    if self.history_revision.as_deref() != Some(revision.as_str()) {
+                        // The page answers a different moment than the
+                        // view — its rows stay out AND its state does
+                        // not become the view's: the entries stay
+                        // readable, but no cursor, revision or flag from
+                        // the other moment is adopted. Automatic
+                        // refresh blocks until an explicit latest read.
+                        let _ = (archived, revision);
+                        self.history_before = None;
+                        self.history_revision = None;
+                        self.paged_back = false;
+                        self.refresh = Refresh::Blocked;
+                        self.failure = Some("the history changed — refresh".to_owned());
+                        self.clamp();
+                        return;
+                    }
                     let mut page = entries.clone();
                     page.append(&mut self.history);
                     self.history = page;
@@ -371,6 +410,8 @@ impl MayTurnsOverlay {
                     self.history.clone_from(entries);
                     self.paged_back = false;
                 }
+                self.archived = *archived;
+                self.history_revision = Some(revision.clone());
                 self.history_before.clone_from(before);
                 self.clamp();
             }
@@ -397,6 +438,7 @@ impl MayTurnsOverlay {
         self.refresh = Refresh::Blocked;
         self.confirming_remove = None;
         self.confirming_send = false;
+        self.confirming_archive = false;
         self.cooldown_until =
             retry_after.map(|wait| std::time::Instant::now() + wait.max(MIN_COOLDOWN));
         self.failure = Some(message.to_owned());
@@ -620,6 +662,30 @@ pub fn key(overlay: &mut MayTurnsOverlay, key: KeyEvent) -> TurnsOutcome {
         }
         return TurnsOutcome::None;
     }
+    if overlay.confirming_archive {
+        match key.code {
+            KeyCode::Enter | KeyCode::Char('y') => {
+                overlay.confirming_archive = false;
+                if overlay.loading || overlay.cooling_down() {
+                    return TurnsOutcome::None;
+                }
+                // The view's own revision signs the write — a panel
+                // that never read one cannot fire it.
+                if let Some(revision) = overlay.history_revision.clone() {
+                    overlay.loading = true;
+                    return TurnsOutcome::SetArchived(MayAction::SetArchived {
+                        archived: !overlay.archived,
+                        revision,
+                    });
+                }
+            }
+            KeyCode::Esc | KeyCode::Char('n') => {
+                overlay.confirming_archive = false;
+            }
+            _ => {}
+        }
+        return TurnsOutcome::None;
+    }
 
     match key.code {
         KeyCode::Esc => return TurnsOutcome::Close,
@@ -692,6 +758,13 @@ pub fn key(overlay: &mut MayTurnsOverlay, key: KeyEvent) -> TurnsOutcome {
             if overlay.draft.is_some() {
                 overlay.editing = Some(Editing::Text);
             }
+        }
+        // `a` on the history view arms the native archive/reopen — the
+        // confirm names the state the user confirmed against.
+        KeyCode::Char('a')
+            if overlay.view == TurnView::History && overlay.history_revision.is_some() =>
+        {
+            overlay.confirming_archive = true;
         }
         // `a` asks for a local file's path — the app reads the bytes
         // off the main loop.
@@ -949,6 +1022,12 @@ pub fn draw(frame: &mut Frame<'_>, area: Rect, overlay: &MayTurnsOverlay) {
         "Remove this queued message? Enter confirm   n / Esc hold".to_owned()
     } else if overlay.confirming_send {
         "Send? Enter confirm   n / Esc hold".to_owned()
+    } else if overlay.confirming_archive {
+        if overlay.archived {
+            "Reopen May session? Enter confirm   n / Esc hold".to_owned()
+        } else {
+            "Archive May session and unpin? Enter confirm   n / Esc hold".to_owned()
+        }
     } else if let Some(failure) = &overlay.failure {
         format!("✗ {failure}")
     } else {
@@ -957,7 +1036,12 @@ pub fn draw(frame: &mut Frame<'_>, area: Rect, overlay: &MayTurnsOverlay) {
                 "↑↓ move   d remove   n new   e text   m mode   a file   @ mention   x drop   s send   Ctrl-R refresh   Esc close".to_owned()
             }
             TurnView::History => {
-                "↑↓ move   o older   Ctrl-R refresh   Esc close".to_owned()
+                if overlay.archived {
+                    "archived   ↑↓ move   o older   a reopen   Ctrl-R refresh   Esc close"
+                        .to_owned()
+                } else {
+                    "↑↓ move   o older   a archive   Ctrl-R refresh   Esc close".to_owned()
+                }
             }
         }
     };
@@ -1126,6 +1210,8 @@ mod tests {
                 },
             ],
             before: Some("40".to_owned()),
+            archived: false,
+            revision: "r1".to_owned(),
         });
         assert!(matches!(
             key(&mut overlay, press(KeyCode::Char('o'))),
@@ -1141,6 +1227,8 @@ mod tests {
                 result: Some("ok".to_owned()),
             }],
             before: Some("39".to_owned()),
+            archived: false,
+            revision: "r1".to_owned(),
         });
         assert_eq!(overlay.history.len(), 3);
         assert_eq!(overlay.history[0].id(), "39");
@@ -1285,6 +1373,8 @@ mod tests {
         overlay.apply(&MayReply::History {
             entries: vec![],
             before: Some("7".to_owned()),
+            archived: false,
+            revision: "r1".to_owned(),
         });
         assert!(matches!(
             key(&mut overlay, press(KeyCode::Char('o'))),
@@ -1296,15 +1386,167 @@ mod tests {
         overlay.apply(&MayReply::History {
             entries: vec![],
             before: Some("3".to_owned()),
+            archived: false,
+            revision: "r1".to_owned(),
         });
         assert!(!overlay.wants_refresh());
         // The manual latest refresh ends the pause — events flow again.
         overlay.apply(&MayReply::History {
             entries: vec![],
             before: None,
+            archived: false,
+            revision: "r2".to_owned(),
         });
         assert!(overlay.wants_refresh() || !overlay.loading);
     }
+    /// `a` arms the native archive — the confirm signs the view's own
+    /// revision, and the reply's flag flips the label to reopen.
+    #[test]
+    fn the_history_view_archives_and_reopens_through_confirmation() {
+        let mut overlay = MayTurnsOverlay::new(SessionId::generate(), 1, TurnView::History);
+        overlay.apply(&MayReply::History {
+            entries: vec![MayHistoryEntry::User {
+                id: "40".to_owned(),
+                text: "newest".to_owned(),
+                attachments: vec![],
+            }],
+            before: None,
+            archived: false,
+            revision: "r1".to_owned(),
+        });
+
+        // `a` arms — Enter fires SetArchived against THIS view.
+        key(&mut overlay, press(KeyCode::Char('a')));
+        assert!(overlay.confirming_archive);
+        let outcome = key(&mut overlay, press(KeyCode::Enter));
+        let TurnsOutcome::SetArchived(MayAction::SetArchived { archived, revision }) = outcome
+        else {
+            panic!("archive: {outcome:?}");
+        };
+        assert!(archived);
+        assert_eq!(revision, "r1");
+
+        // The reply flips the flag — `a` now arms the reopen.
+        overlay.apply(&MayReply::History {
+            entries: vec![MayHistoryEntry::User {
+                id: "40".to_owned(),
+                text: "newest".to_owned(),
+                attachments: vec![],
+            }],
+            before: None,
+            archived: true,
+            revision: "r2".to_owned(),
+        });
+        key(&mut overlay, press(KeyCode::Char('a')));
+        let outcome = key(&mut overlay, press(KeyCode::Char('y')));
+        let TurnsOutcome::SetArchived(MayAction::SetArchived { archived, revision }) = outcome
+        else {
+            panic!("reopen: {outcome:?}");
+        };
+        assert!(!archived);
+        assert_eq!(revision, "r2", "the confirm rode the fresh view");
+    }
+
+    /// `n` and `Esc` disarm without firing — and a History answer
+    /// landing mid-arm ends the arm's view.
+    #[test]
+    fn an_archive_confirm_cancels_and_disarms_on_a_fresh_view() {
+        let mut overlay = MayTurnsOverlay::new(SessionId::generate(), 1, TurnView::History);
+        overlay.apply(&MayReply::History {
+            entries: vec![],
+            before: None,
+            archived: false,
+            revision: "r1".to_owned(),
+        });
+        key(&mut overlay, press(KeyCode::Char('a')));
+        key(&mut overlay, press(KeyCode::Char('n')));
+        assert!(!overlay.confirming_archive);
+        assert!(matches!(
+            key(&mut overlay, press(KeyCode::Enter)),
+            TurnsOutcome::None
+        ));
+
+        // Armed, then a refresh answers first — the arm dies with the
+        // view it quoted.
+        key(&mut overlay, press(KeyCode::Char('a')));
+        assert!(overlay.confirming_archive);
+        overlay.apply(&MayReply::History {
+            entries: vec![],
+            before: None,
+            archived: false,
+            revision: "r2".to_owned(),
+        });
+        assert!(!overlay.confirming_archive);
+
+        // `a` again — the fresh view's revision fires.
+        key(&mut overlay, press(KeyCode::Char('a')));
+        let outcome = key(&mut overlay, press(KeyCode::Enter));
+        let TurnsOutcome::SetArchived(MayAction::SetArchived { revision, .. }) = outcome else {
+            panic!("archive: {outcome:?}");
+        };
+        assert_eq!(revision, "r2");
+    }
+
+    /// An older page that echoes another moment's revision is refused —
+    /// nothing prepends, the failure asks for a refresh.
+    #[test]
+    fn an_older_page_under_another_revision_never_prepends() {
+        let mut overlay = MayTurnsOverlay::new(SessionId::generate(), 1, TurnView::History);
+        overlay.apply(&MayReply::History {
+            entries: vec![MayHistoryEntry::User {
+                id: "40".to_owned(),
+                text: "newest".to_owned(),
+                attachments: vec![],
+            }],
+            before: Some("40".to_owned()),
+            archived: false,
+            revision: "r1".to_owned(),
+        });
+        key(&mut overlay, press(KeyCode::Char('o')));
+        assert!(overlay.older_pending);
+        // The page arrives under a different view's revision.
+        overlay.apply(&MayReply::History {
+            entries: vec![MayHistoryEntry::User {
+                id: "39".to_owned(),
+                text: "stale page".to_owned(),
+                attachments: vec![],
+            }],
+            before: Some("39".to_owned()),
+            archived: false,
+            revision: "r-other".to_owned(),
+        });
+        assert_eq!(overlay.history.len(), 1, "nothing prepended");
+        assert_eq!(overlay.history[0].id(), "40");
+        assert!(overlay.failure.is_some());
+        assert!(!overlay.paged_back, "the pause ends on a failed page");
+        // Nothing from the other moment is adopted: no cursor, no
+        // revision — `o` and `a` are both dead until a manual latest
+        // read, and no event refresh runs meanwhile.
+        assert_eq!(overlay.older_cursor(), None);
+        assert!(!overlay.wants_refresh());
+        key(&mut overlay, press(KeyCode::Char('a')));
+        assert!(!overlay.confirming_archive, "no revision, no archive");
+        assert!(matches!(
+            key(&mut overlay, press(KeyCode::Char('o'))),
+            TurnsOutcome::None
+        ));
+        // The manual latest read restores the cursor and revision.
+        overlay.apply(&MayReply::History {
+            entries: vec![MayHistoryEntry::User {
+                id: "42".to_owned(),
+                text: "fresh".to_owned(),
+                attachments: vec![],
+            }],
+            before: Some("42".to_owned()),
+            archived: true,
+            revision: "r3".to_owned(),
+        });
+        assert_eq!(overlay.older_cursor().as_deref(), Some("42"));
+        assert!(overlay.archived);
+        key(&mut overlay, press(KeyCode::Char('a')));
+        assert!(overlay.confirming_archive, "the fresh view arms again");
+    }
+
     /// A narrow viewport scrolls to the focused row — the wrapped
     /// middle line's height is the draw's own.
     #[test]
@@ -1326,6 +1568,8 @@ mod tests {
                 },
             ],
             before: None,
+            archived: false,
+            revision: "r1".to_owned(),
         });
         let mut terminal = Terminal::new(TestBackend::new(30, 10)).unwrap();
         terminal

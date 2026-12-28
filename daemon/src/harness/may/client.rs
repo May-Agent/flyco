@@ -929,6 +929,10 @@ pub struct SessionPatch {
     /// Unattended approvals.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub yolo: Option<bool>,
+    /// The session's archive flag — May's own, settled by the native
+    /// route (unpinning and folder cleanup are its side effects).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub archived: Option<bool>,
 }
 
 impl SessionPatch {

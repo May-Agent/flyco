@@ -249,6 +249,16 @@ pub enum MayAction {
         /// The oldest entry id already shown — pages walk back from it.
         before: Option<String>,
     },
+    /// Archive the session away or reopen it — May's own flag on the
+    /// session, never flyco's machine archive. `revision` is the
+    /// History view's identity the user confirmed against: a view the
+    /// daemon sees newer refuses.
+    SetArchived {
+        /// `true` archives, `false` reopens.
+        archived: bool,
+        /// The opaque History view revision the read carried.
+        revision: String,
+    },
 }
 
 /// The answer to a [`MayAction`].
@@ -393,12 +403,20 @@ pub enum MayReply {
     },
     /// One page of the session's stored conversation — the entries in
     /// transcript order, `before` the page's oldest entry id when more
-    /// remain.
+    /// remain. Also the answer to [`MayAction::SetArchived`] — the view
+    /// the flag change left behind.
     History {
         /// The entries.
         entries: Vec<MayHistoryEntry>,
         /// The cursor for the next older page — `None` at the start.
         before: Option<String>,
+        /// Whether the session sits archived.
+        archived: bool,
+        /// The view's opaque identity — bound to this open and the
+        /// state the page was read under; `SetArchived` and rewind must
+        /// echo it back so a stale panel can never write over a newer
+        /// one.
+        revision: String,
     },
     /// The answers were delivered — the answer to
     /// [`MayAction::AnswerQuestions`]. Carries nothing: the daemon's

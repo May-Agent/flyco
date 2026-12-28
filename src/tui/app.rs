@@ -3175,6 +3175,10 @@ fn open_may_turns(
 
 /// The turns panel's keys — `may_turns::key` maps them, the outcome
 /// drives the overlay, fires the action or starts a file read.
+#[expect(
+    clippy::too_many_lines,
+    reason = "each outcome's dispatch is a row — the table reads whole"
+)]
 fn handle_may_turns_key(
     api: &Api,
     app: &mut AppState,
@@ -3234,7 +3238,9 @@ fn handle_may_turns_key(
                 bg_tx.clone(),
             );
         }
-        TurnsOutcome::Send(action) | TurnsOutcome::Remove(action) => {
+        TurnsOutcome::Send(action)
+        | TurnsOutcome::Remove(action)
+        | TurnsOutcome::SetArchived(action) => {
             if overlay.cooling_down() {
                 return;
             }

@@ -591,15 +591,14 @@ pub async fn remove_queued(context: &WorkContext, target: &str) -> Result<MayRep
     Ok(queues_view(context, &queues))
 }
 
-/// `MayAction::History` — one page of the stored conversation. `before`
-/// names the oldest entry already shown: decimal, positive, and the
-/// page must actually sit below it — a repeat or an out-of-order cursor
-/// is refused rather than paged under.
-#[expect(
-    clippy::too_many_lines,
-    reason = "each transcript kind's mapping stays in the one table"
-)]
-pub async fn history(context: &WorkContext, before: Option<&str>) -> Result<MayReply, MayError> {
+/// One transcript page — fetched and validated: `before` names the
+/// oldest entry already shown: decimal, positive, and the page must
+/// actually sit below it — a repeat or an out-of-order cursor is
+/// refused rather than paged under.
+pub async fn transcript_page(
+    context: &WorkContext,
+    before: Option<&str>,
+) -> Result<WireTranscriptPage, MayError> {
     let before_row = before
         .map(|value| {
             let row = value
@@ -643,6 +642,17 @@ pub async fn history(context: &WorkContext, before: Option<&str>) -> Result<MayR
         }
         previous = row;
     }
+    Ok(page)
+}
+
+/// `MayAction::History`'s reply — the page mapped against the state
+/// `history_state` read beside it: `archived` and the opaque `revision`
+/// it mints travel to the panel.
+pub fn history_reply(
+    context: &WorkContext,
+    page: &WireTranscriptPage,
+    state: &super::checkpoint::HistoryState,
+) -> Result<MayReply, MayError> {
     let mut entries = Vec::new();
     for entry in &page.entries {
         let mapped = match &entry.body {
@@ -714,6 +724,8 @@ pub async fn history(context: &WorkContext, before: Option<&str>) -> Result<MayR
     Ok(MayReply::History {
         entries,
         before: next,
+        archived: state.archived,
+        revision: state.revision(&context.instance, &context.session),
     })
 }
 

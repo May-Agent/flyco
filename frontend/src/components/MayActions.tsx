@@ -431,6 +431,10 @@ export default function MayActions(props: MayActionsProps) {
   const [queueData, setQueueData] = createSignal<MayQueuedEntry[]>();
   const [historyData, setHistoryData] = createSignal<MayHistoryEntry[]>();
   const [historyBefore, setHistoryBefore] = createSignal<string>();
+  // The session's own archive flag and the view's opaque revision —
+  // `set_archived` signs the write with it, an older page must echo it.
+  const [archived, setArchived] = createSignal<boolean | undefined>();
+  const [historyRevision, setHistoryRevision] = createSignal<string>();
   // The request a submit is in flight for — its `answered` drops the set.
   let answeringRequest: string | undefined;
   const [questionsNotice, setQuestionsNotice] = createSignal<string>();
@@ -528,6 +532,8 @@ export default function MayActions(props: MayActionsProps) {
         setQueueData(undefined);
         setHistoryData(undefined);
         setHistoryBefore(undefined);
+        setArchived(undefined);
+        setHistoryRevision(undefined);
         historyPagedBack = false;
         setTasksState(undefined);
         setDraft("");
@@ -675,13 +681,37 @@ export default function MayActions(props: MayActionsProps) {
           // A send's or removal's reply IS the fresh queue.
           setQueueData(r.entries);
         } else if (r.kind === "history") {
-          // An older page prepends; the newest refresh replaces.
-          if (action.action === "history" && action.before != null) {
-            setHistoryData((current) => [...r.entries, ...(current ?? [])]);
+          const older = action.action === "history" && action.before != null;
+          if (older && r.revision !== historyRevision()) {
+            // The page answers a different moment than the view — its
+            // rows stay out AND its state is never adopted: the shown
+            // rows stay readable but no paging or archive may ride them,
+            // and automatic refresh blocks until an explicit latest read.
+            setHistoryBefore(undefined);
+            setHistoryRevision(undefined);
+            setArchived(undefined);
+            historyPagedBack = false;
+            autosBlocked = true;
+            setError("the history changed — refresh");
           } else {
-            setHistoryData(r.entries);
+            if (older) {
+              setHistoryData((current) => [...r.entries, ...(current ?? [])]);
+            } else {
+              // A latest read — explicit refresh or the archive
+              // write's own reply — re-reads the head and ends the
+              // paged-back pause.
+              setHistoryData(r.entries);
+              historyPagedBack = false;
+            }
+            setHistoryBefore(r.before ?? undefined);
+            setArchived(r.archived);
+            setHistoryRevision(r.revision);
           }
-          setHistoryBefore(r.before ?? undefined);
+          // Any History answer ends an armed archive — the view it
+          // quoted is gone either way.
+          if (confirming() === "archive") {
+            setConfirming(undefined);
+          }
         } else {
           setReply(r);
         }
@@ -695,6 +725,9 @@ export default function MayActions(props: MayActionsProps) {
         // queued one — the next read is the user's, never a timer's.
         autosBlocked = true;
         refreshQueued = false;
+        if (confirming() === "archive") {
+          setConfirming(undefined);
+        }
         if (cause instanceof ApiProblem && cause.retryAfterMs != null) {
           retryCooldownUntil = Date.now() + cause.retryAfterMs;
           setError(
@@ -773,6 +806,8 @@ export default function MayActions(props: MayActionsProps) {
     } else {
       setHistoryData(undefined);
       setHistoryBefore(undefined);
+      setArchived(undefined);
+      setHistoryRevision(undefined);
       historyPagedBack = false;
     }
     setView(which);
@@ -809,6 +844,30 @@ export default function MayActions(props: MayActionsProps) {
   /** A confirmed queue removal. */
   function removeQueued(target: string) {
     void run("Removing", { action: "remove_queued", target });
+  }
+
+  /** Drops the armed archive — the same state a cancel confirms. */
+  function cancelArchive() {
+    setConfirming(undefined);
+  }
+
+  /** The native archive/reopen — confirmed against the view's own
+   * revision; a view that never read one cannot fire it. */
+  function archiveSession() {
+    const revision = historyRevision();
+    if (revision === undefined) {
+      return;
+    }
+    if (confirming() !== "archive") {
+      setConfirming("archive");
+      return;
+    }
+    setConfirming(undefined);
+    const next = !archived();
+    void run(
+      next ? "Archiving" : "Reopening",
+      { action: "set_archived", archived: next, revision },
+    );
   }
 
   /** The next older history page — `before` the last reply's cursor.
@@ -1696,6 +1755,8 @@ export default function MayActions(props: MayActionsProps) {
               entries={queueData()}
               history={historyData()}
               historyBefore={historyBefore()}
+              archived={archived()}
+              archiveArmed={confirming() === "archive"}
               pending={pending()}
               notice={questionsNotice()}
               onBack={() => {
@@ -1704,6 +1765,8 @@ export default function MayActions(props: MayActionsProps) {
               }}
               onRefresh={() => latestTurns(view() as "queue" | "history")}
               onOlder={olderHistory}
+              onArchive={archiveSession}
+              onCancelArchive={cancelArchive}
               onSend={sendTurn}
               onRemove={removeQueued}
             />

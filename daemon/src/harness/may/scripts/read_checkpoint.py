@@ -29,6 +29,14 @@ def main() -> int:
             " FROM session_context_snapshots WHERE session_id = ?",
             (session_id,),
         ).fetchone()
+        # The session row is the authority: a session the db never heard
+        # of dumps nothing, snapshot or not — and its archived flag rides
+        # either header.
+        meta = connection.execute(
+            "SELECT updated_at, archived FROM sessions WHERE id = ?", (session_id,)
+        ).fetchone()
+        if meta is None:
+            return 0
         if row is not None:
             checkpoint_blob, applied_seq, updated_at, format_version = row
             header = {
@@ -37,21 +45,17 @@ def main() -> int:
                 "applied_seq": applied_seq,
                 "updated_at": updated_at,
                 "format_version": format_version,
+                "archived": bool(meta[1]),
             }
         else:
             # No model snapshot — a session that only has transcript
             # history, or one rewound past its snapshot, still dumps its
-            # history under a `history` header; a session the db never
-            # heard of dumps nothing.
-            meta = connection.execute(
-                "SELECT updated_at FROM sessions WHERE id = ?", (session_id,)
-            ).fetchone()
-            if meta is None:
-                return 0
+            # history under a `history` header.
             header = {
                 "type": "history",
                 "applied_seq": -1,
                 "updated_at": meta[0],
+                "archived": bool(meta[1]),
             }
         # The restore rewrites attachment urls off this prefix — it is
         # data for that rewrite, never a lookup key anywhere else.

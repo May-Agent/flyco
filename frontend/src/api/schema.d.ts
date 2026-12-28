@@ -5955,6 +5955,13 @@ export interface components {
             action: "history";
             /** @description The oldest entry id already shown — pages walk back from it. */
             before?: string | null;
+        } | {
+            /** @enum {string} */
+            action: "set_archived";
+            /** @description `true` archives, `false` reopens. */
+            archived: boolean;
+            /** @description The opaque History view revision the read carried. */
+            revision: string;
         };
         /**
          * @description One answer, by kind — `answers` in
@@ -6670,12 +6677,21 @@ export interface components {
             /** @enum {string} */
             kind: "queue";
         } | {
+            /** @description Whether the session sits archived. */
+            archived: boolean;
             /** @description The cursor for the next older page — `None` at the start. */
             before?: string | null;
             /** @description The entries. */
             entries: components["schemas"]["MayHistoryEntry"][];
             /** @enum {string} */
             kind: "history";
+            /**
+             * @description The view's opaque identity — bound to this open and the
+             *     state the page was read under; `SetArchived` and rewind must
+             *     echo it back so a stale panel can never write over a newer
+             *     one.
+             */
+            revision: string;
         } | {
             /** @enum {string} */
             kind: "answered";
@@ -13799,6 +13815,13 @@ export interface operations {
                     action: "history";
                     /** @description The oldest entry id already shown — pages walk back from it. */
                     before?: string | null;
+                } | {
+                    /** @enum {string} */
+                    action: "set_archived";
+                    /** @description `true` archives, `false` reopens. */
+                    archived: boolean;
+                    /** @description The opaque History view revision the read carried. */
+                    revision: string;
                 };
             };
         };
@@ -13956,12 +13979,21 @@ export interface operations {
                         /** @enum {string} */
                         kind: "queue";
                     } | {
+                        /** @description Whether the session sits archived. */
+                        archived: boolean;
                         /** @description The cursor for the next older page — `None` at the start. */
                         before?: string | null;
                         /** @description The entries. */
                         entries: components["schemas"]["MayHistoryEntry"][];
                         /** @enum {string} */
                         kind: "history";
+                        /**
+                         * @description The view's opaque identity — bound to this open and the
+                         *     state the page was read under; `SetArchived` and rewind must
+                         *     echo it back so a stale panel can never write over a newer
+                         *     one.
+                         */
+                        revision: string;
                     } | {
                         /** @enum {string} */
                         kind: "answered";

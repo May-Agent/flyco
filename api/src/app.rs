@@ -2077,6 +2077,14 @@ fn may_reply_matches(command: &ControlToDaemon, reply: &MayReply) -> bool {
         (MayAction::ReadOutput { target: asked, .. }, MayReply::Output { target: got, .. }) => {
             asked == got
         }
+        // The archive write's echo is the state it left behind — a
+        // History view showing the flag it was asked to set.
+        (
+            MayAction::SetArchived {
+                archived: wanted, ..
+            },
+            MayReply::History { archived: got, .. },
+        ) => wanted == got,
         _ => false,
     }
 }
@@ -4556,6 +4564,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::too_many_lines, reason = "the match table reads whole")]
     fn may_reply_matches_its_actions_own_kind() {
         let work = MayReply::Background {
             work: Box::new(MayBackground {
@@ -4608,6 +4617,29 @@ mod tests {
         assert!(!may_reply_matches(
             &may_command(MayAction::ReadOutput { target, cursor: 0 }),
             &other,
+        ));
+
+        // The archive write accepts the History view showing the flag
+        // it asked for — never the old state.
+        let view = |archived| MayReply::History {
+            entries: vec![],
+            before: None,
+            archived,
+            revision: "r1".to_owned(),
+        };
+        assert!(may_reply_matches(
+            &may_command(MayAction::SetArchived {
+                archived: true,
+                revision: "r1".to_owned(),
+            }),
+            &view(true),
+        ));
+        assert!(!may_reply_matches(
+            &may_command(MayAction::SetArchived {
+                archived: true,
+                revision: "r1".to_owned(),
+            }),
+            &view(false),
         ));
 
         assert!(may_reply_matches(

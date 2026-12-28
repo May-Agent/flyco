@@ -37,6 +37,8 @@ function base(over: Partial<Parameters<typeof MayTurns>[0]> = {}) {
     entries: [ENTRY],
     history: undefined,
     historyBefore: undefined,
+    archived: undefined,
+    archiveArmed: false,
     pending: undefined,
     notice: undefined,
     onBack: () => {},
@@ -44,6 +46,8 @@ function base(over: Partial<Parameters<typeof MayTurns>[0]> = {}) {
     onOlder: () => {},
     onSend: vi.fn(),
     onRemove: vi.fn(),
+    onArchive: () => {},
+    onCancelArchive: () => {},
     ...over,
   };
 }
@@ -142,5 +146,47 @@ describe("MayTurns history", () => {
     expect(view.getByText(/terminal ls \[done\] ⇒ ok/)).toBeTruthy();
     fireEvent.click(view.getByRole("button", { name: "Older" }));
     expect(onOlder).toHaveBeenCalled();
+  });
+
+  it("offers the native archive, armed with the confirm's own label", () => {
+    const onArchive = vi.fn();
+    const view = render(() => (
+      <MayTurns
+        {...base({
+          which: "history",
+          entries: undefined,
+          history: [],
+          archived: false,
+          onArchive,
+        })}
+      />
+    ));
+    fireEvent.click(view.getByRole("button", { name: "Archive" }));
+    expect(onArchive).toHaveBeenCalled();
+    // Armed — the confirm names the side effect, not just the verb.
+    const armed = render(() => (
+      <MayTurns
+        {...base({
+          which: "history",
+          entries: undefined,
+          history: [],
+          archived: false,
+          archiveArmed: true,
+        })}
+      />
+    ));
+    expect(armed.getByRole("button", { name: "Archive May session and unpin?" })).toBeTruthy();
+    const reopen = render(() => (
+      <MayTurns
+        {...base({
+          which: "history",
+          entries: undefined,
+          history: [],
+          archived: true,
+          archiveArmed: true,
+        })}
+      />
+    ));
+    expect(reopen.getByRole("button", { name: "Reopen May session?" })).toBeTruthy();
   });
 });

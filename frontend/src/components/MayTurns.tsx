@@ -417,9 +417,13 @@ function QueuePanel(props: {
 function HistoryPanel(props: {
   entries: MayHistoryEntry[] | undefined;
   before: string | undefined;
+  archived: boolean | undefined;
+  archiveArmed: boolean;
   pending: string | undefined;
   onOlder: () => void;
   onRefresh: () => void;
+  onArchive: () => void;
+  onCancelArchive: () => void;
 }) {
   return (
     <div class={styles.history}>
@@ -470,6 +474,32 @@ function HistoryPanel(props: {
         <p class={styles.empty}>nothing stored yet</p>
       </Show>
       <div class={styles.attachRow}>
+        <Show when={props.archived !== undefined}>
+          <button
+            type="button"
+            class={actions.action}
+            disabled={props.pending !== undefined}
+            onClick={props.onArchive}
+          >
+            {props.archiveArmed
+              ? props.archived
+                ? "Reopen May session?"
+                : "Archive May session and unpin?"
+              : props.archived
+                ? "Reopen"
+                : "Archive"}
+          </button>
+        </Show>
+        <Show when={props.archiveArmed}>
+          <button
+            type="button"
+            class={actions.action}
+            disabled={props.pending !== undefined}
+            onClick={props.onCancelArchive}
+          >
+            Cancel
+          </button>
+        </Show>
         <Show when={props.before !== undefined}>
           <button
             type="button"
@@ -500,6 +530,8 @@ export default function MayTurns(props: {
   entries: MayQueuedEntry[] | undefined;
   history: MayHistoryEntry[] | undefined;
   historyBefore: string | undefined;
+  archived: boolean | undefined;
+  archiveArmed: boolean;
   pending: string | undefined;
   notice: string | undefined;
   onBack: () => void;
@@ -512,6 +544,8 @@ export default function MayTurns(props: {
     onSent: () => void,
   ) => void;
   onRemove: (target: string) => void;
+  onArchive: () => void;
+  onCancelArchive: () => void;
 }) {
   return (
     <div class={styles.root}>
@@ -532,9 +566,13 @@ export default function MayTurns(props: {
           <HistoryPanel
             entries={props.history}
             before={props.historyBefore}
+            archived={props.archived}
+            archiveArmed={props.archiveArmed}
             pending={props.pending}
             onOlder={props.onOlder}
             onRefresh={props.onRefresh}
+            onArchive={props.onArchive}
+            onCancelArchive={props.onCancelArchive}
           />
         }
       >
