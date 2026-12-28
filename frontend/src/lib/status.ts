@@ -282,6 +282,9 @@ export function deriveStatus(
  */
 export function liveSignalsFrom(events: readonly TimedEvent[]): LiveSignals {
   const undecided = new Set<string>();
+  // The pending approvals a `may_rewound` marker decides — the old
+  // timeline's tool calls; every other kind stays askable.
+  const undecidedTools = new Set<string>();
   let turnInFlight = false;
   /** Whether the most recent conversational move was the agent finishing. */
   let agentSpokeLast = false;
@@ -299,9 +302,13 @@ export function liveSignalsFrom(events: readonly TimedEvent[]): LiveSignals {
         break;
       case "approval_pending":
         undecided.add(event.id);
+        if (event.payload.kind === "tool_use") {
+          undecidedTools.add(event.id);
+        }
         break;
       case "approval_decided":
         undecided.delete(event.id);
+        undecidedTools.delete(event.id);
         break;
       case "machine_connection":
         machineOffline = !event.connected;
@@ -316,6 +323,17 @@ export function liveSignalsFrom(events: readonly TimedEvent[]): LiveSignals {
           case "turn_failed":
             turnInFlight = false;
             agentSpokeLast = true;
+            break;
+          case "may_rewound":
+            // The cut closed the turn that was in flight and decided
+            // its tool calls — nothing about it stays in flight or
+            // owed to the user.
+            turnInFlight = false;
+            agentSpokeLast = false;
+            for (const id of undecidedTools) {
+              undecided.delete(id);
+            }
+            undecidedTools.clear();
             break;
           default:
             break;

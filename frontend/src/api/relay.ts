@@ -75,7 +75,7 @@ const RECENT_WINDOW = 256;
  * the cursor — the control plane is paging forever, which on a free-plan
  * request budget is a bug that spends the day.
  */
-const MAX_CATCH_UP_PAGES = 200;
+export const MAX_CATCH_UP_PAGES = 200;
 
 /**
  * A key for an event that does not depend on how its JSON was ordered.

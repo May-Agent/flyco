@@ -6,7 +6,13 @@ import type {
   UsageLimitPause,
 } from "../api/client";
 import { formatTimeOfDay } from "./dates";
-import { REFUSING, type SessionStatus, deriveStatus, sessionNotice } from "./status";
+import {
+  REFUSING,
+  type SessionStatus,
+  deriveStatus,
+  liveSignalsFrom,
+  sessionNotice,
+} from "./status";
 
 /** A fixed instant, so nothing here depends on when the suite runs. */
 const NOW_UNIX = 1_800_000_000;
@@ -325,5 +331,56 @@ describe("deriveStatus, from the summary's activity", () => {
     expect(deriveStatus({ ...session("provisioning"), activity: "working" }, NOW).status).toBe(
       "provisioning",
     );
+  });
+});
+
+describe("liveSignalsFrom, on a may_rewound marker", () => {
+  // The cut closes the turn in flight and decides its tool calls; the
+  // unrelated approval stays owed.
+  const T0 = 1_800_000_000;
+  const event = (offset: number, e: Parameters<typeof liveSignalsFrom>[0][number]["event"]) => ({
+    event: e,
+    atUnix: T0 + offset,
+  });
+
+  it("drops the in-flight turn, the agent's word and the cut's tool approvals", () => {
+    const signals = liveSignalsFrom([
+      event(0, { type: "user_message", text: "go", origin: "user" }),
+      event(1, { type: "harness", event: { type: "turn_started", turn_id: "t1" } }),
+      event(2, {
+        type: "approval_pending",
+        id: "ap-1",
+        payload: { kind: "tool_use", tool: "Bash", input: {} },
+      }),
+      event(3, {
+        type: "approval_pending",
+        id: "ap-2",
+        payload: { kind: "merge", repo: "o/r", from_branch: "a", into_branch: "b" },
+      }),
+      event(4, { type: "harness", event: { type: "may_rewound", retained_prompts: 0 } }),
+    ]);
+    expect(signals.turnInFlight).toBe(false);
+    // ap-2 stays — the merge approval was never the cut's.
+    expect(signals.awaitingUser).toBe(true);
+  });
+
+  it("leaves awaitingUser false when only the cut's approvals were owed", () => {
+    const signals = liveSignalsFrom([
+      event(0, {
+        type: "approval_pending",
+        id: "ap-1",
+        payload: { kind: "tool_use", tool: "Bash", input: {} },
+      }),
+      event(1, {
+        type: "harness",
+        event: {
+          type: "turn_completed",
+          turn_id: "t1",
+          usage: { input_tokens: 1, output_tokens: 1, estimated_cost: null, context: null },
+        },
+      }),
+      event(2, { type: "harness", event: { type: "may_rewound", retained_prompts: 1 } }),
+    ]);
+    expect(signals.awaitingUser).toBe(false);
   });
 });

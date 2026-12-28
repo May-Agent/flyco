@@ -562,6 +562,24 @@ impl MayTurnsOverlay {
         self.failure = Some(message.to_owned());
     }
 
+    /// Whether a `History` reply landing NOW may seed a pending
+    /// retained-timeline read — only a user-triggered latest read ever
+    /// does: an older page, a stale-read page or another view's answer
+    /// never restarts the splice. Checked by the caller BEFORE `apply`
+    /// consumes the flags.
+    pub(super) fn can_seed_timeline(&self) -> bool {
+        self.view == TurnView::History && !self.older_pending && !self.discard_stale_read
+    }
+
+    /// The retained read's `Retry-After` cools this panel too — a
+    /// refused timeline read and a panel read hit the same budget.
+    pub(super) fn cool_with(&mut self, retry_after: Option<std::time::Duration>) {
+        if let Some(wait) = retry_after {
+            let until = std::time::Instant::now() + wait.max(MIN_COOLDOWN);
+            self.cooldown_until = Some(self.cooldown_until.map_or(until, |old| old.max(until)));
+        }
+    }
+
     /// Whether an action or refresh may fire — a `429` holds the gate.
     pub(super) fn cooling_down(&self) -> bool {
         self.cooldown_until

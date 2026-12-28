@@ -225,6 +225,26 @@
   }
 }
 
+/*
+ * The retained read's progress row — quiet until it fails, when the
+ * retry sits beside the sentence.
+ */
+.rewindSync {
+  margin: var(--space-4) 0;
+  color: var(--color-text-faint);
+  font-size: var(--text-sm);
+}
+
+.rewindSync p {
+  margin: 0;
+}
+
+.rewindError {
+  display: flex;
+  align-items: center;
+  gap: var(--space-4);
+}
+
 .empty {
   margin: var(--space-6) 0;
   color: var(--color-text-faint);

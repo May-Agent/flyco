@@ -71,6 +71,10 @@ function stageLabel(
  * the falsy-epoch case out of the JSX.
  */
 function workedFor(turn: Extract<TranscriptItem, { kind: "turn" }>): string | null {
+  // A retained turn's times are the marker's, not a measured run.
+  if (turn.historical === true) {
+    return null;
+  }
   const ended = turn.endedAtUnix;
   return ended === null ? null : formatDuration(ended - turn.startedAtUnix);
 }
@@ -259,6 +263,10 @@ export default function Transcript(props: TranscriptProps) {
  */
 function ToolRow(props: { tool: ToolCall }) {
   const duration = () => {
+    // A retained row's times are the marker's, not a measured run.
+    if (props.tool.historical === true) {
+      return null;
+    }
     const ended = props.tool.endedAtUnix;
     return ended === null ? null : formatDuration(ended - props.tool.startedAtUnix);
   };

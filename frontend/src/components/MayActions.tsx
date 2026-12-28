@@ -84,6 +84,17 @@ export interface MayActionsProps {
   machineUp?: boolean;
   /** The relay's link — a rising edge re-reads an open panel too. */
   relayLive?: boolean;
+  /**
+   * The parent's shared read cooldown (ms epoch) — a refused
+   * retained-timeline read's wait gates this panel's reads too, same
+   * route and budget.
+   */
+  retryUntil?: () => number;
+  /**
+   * Reports this panel's own `Retry-After` deadline up — the timeline
+   * read honors it the same way.
+   */
+  onRetryUntil?: (deadline: number) => void;
 }
 
 /** One action button's wire body, and the panel label it answers under. */
@@ -593,8 +604,14 @@ export default function MayActions(props: MayActionsProps) {
 
   const run = (label: string, action: MayAction, then?: (reply: MayReply) => void) => {
     // A `429`'s wait gates the call itself — a queued or manual read
-    // inside the window simply does not fire.
-    if (props.disabled || pending() !== undefined || Date.now() < retryCooldownUntil) {
+    // inside the window simply does not fire. The parent's deadline
+    // (the retained-timeline read's refusal) gates the same way; an
+    // explicit attempt inside it says so rather than doing nothing.
+    const cooling = Date.now() < Math.max(retryCooldownUntil, props.retryUntil?.() ?? 0);
+    if (props.disabled || pending() !== undefined || cooling) {
+      if (cooling) {
+        setError("the control plane asked us to wait");
+      }
       return;
     }
     const gen = ++generation;
@@ -814,6 +831,8 @@ export default function MayActions(props: MayActionsProps) {
         }
         if (cause instanceof ApiProblem && cause.retryAfterMs != null) {
           retryCooldownUntil = Date.now() + cause.retryAfterMs;
+          // The panel's wait is the timeline's wait too — report it.
+          props.onRetryUntil?.(retryCooldownUntil);
           setError(
             `${cause.message} — try again after ${Math.ceil(cause.retryAfterMs / 1000)}s`,
           );

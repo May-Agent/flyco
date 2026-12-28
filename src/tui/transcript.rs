@@ -6,6 +6,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
+use flyco_core::may::MayHistoryEntry;
 use flyco_core::wire::{
     ApprovalPayload, ClientEvent, DesktopStatus, HarnessCommand, MessageOrigin, ProvisioningStage,
     ShellOutcome, ShellStream,
@@ -170,6 +171,13 @@ pub struct SessionTranscript {
     pub provisioning_stage: Option<ProvisioningStage>,
     /// Latest virtual desktop status.
     pub desktop_status: Option<DesktopStatus>,
+    /// Where a rewind splice lands — the index the survivor tail
+    /// starts at, recorded when the marker cleared the cut's rows;
+    /// `None` when no splice is pending.
+    pub may_rewind_boundary: Option<usize>,
+    /// The prompts the newest `may_rewound` says survived — drives the
+    /// retained read the app spawns; cleared when its splice lands.
+    pub may_rewind_prompts: Option<u64>,
 }
 
 impl SessionTranscript {
@@ -211,6 +219,8 @@ impl SessionTranscript {
             shell_index: HashMap::new(),
             provisioning_stage: None,
             desktop_status: None,
+            may_rewind_boundary: None,
+            may_rewind_prompts: None,
         }
     }
 
@@ -507,15 +517,8 @@ impl SessionTranscript {
                 // newest snapshot wins and stays out of the transcript.
                 self.may_modes = Some(state.clone());
             }
-            HarnessEvent::MayRewound { .. } => {
-                // The timeline it names is gone — every count and
-                // in-flight marker resets; the composer's draft is the
-                // user's and stays out of it.
-                self.questions_pending = 0;
-                self.latest_context = None;
-                self.latest_usage = None;
-                self.streaming_text.clear();
-                self.turn_active = false;
+            HarnessEvent::MayRewound { retained_prompts } => {
+                self.apply_rewound(*retained_prompts);
             }
             HarnessEvent::MayWorkChanged { .. } => {
                 // The open work panel refreshes itself — the transcript
@@ -532,6 +535,87 @@ impl SessionTranscript {
                 self.push_notice(content.clone());
             }
         }
+    }
+
+    /// A `may_rewound` marker: the timeline it names is gone — every
+    /// count and in-flight marker resets; the composer's draft is the
+    /// user's and stays out of it.
+    fn apply_rewound(&mut self, retained_prompts: u64) {
+        self.questions_pending = 0;
+        self.latest_context = None;
+        self.latest_usage = None;
+        self.streaming_text.clear();
+        self.turn_active = false;
+        // The cut's rows go whole — prompts, answers and the calls they
+        // ran. Shell, swarm, machine and notice rows were never the
+        // conversation: they stay.
+        self.entries.retain(|entry| {
+            !matches!(
+                entry,
+                Entry::User { .. } | Entry::Assistant { .. } | Entry::Tool { .. }
+            )
+        });
+        self.rebuild_indices();
+        // The splice lands here, before whatever the live stream says
+        // from now on.
+        self.may_rewind_boundary = Some(self.entries.len());
+        self.may_rewind_prompts = Some(retained_prompts);
+        // Tool approvals the old timeline owed are decided — a reattach
+        // never resurrects them. Merge, resize and every unrelated
+        // approval stays askable.
+        let decided: Vec<ApprovalId> = self
+            .pending_approvals
+            .iter()
+            .filter(|p| matches!(p.payload, ApprovalPayload::ToolUse { .. }))
+            .map(|p| p.id)
+            .collect();
+        self.decided_approvals.extend(decided);
+        self.pending_approvals
+            .retain(|p| !matches!(p.payload, ApprovalPayload::ToolUse { .. }));
+    }
+
+    /// `tool_index` and `shell_index` rebuilt over the whole list —
+    /// after a bulk removal or a splice, positions have all shifted.
+    fn rebuild_indices(&mut self) {
+        self.tool_index = self
+            .entries
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, entry)| {
+                if let Entry::Tool { call_id, .. } = entry {
+                    Some((call_id.clone(), idx))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        self.shell_index = self
+            .entries
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, entry)| {
+                if let Entry::Shell { id, .. } = entry {
+                    Some((*id, idx))
+                } else {
+                    None
+                }
+            })
+            .collect();
+    }
+
+    /// The rows a retained read answered, spliced at the boundary the
+    /// marker recorded — before whatever post-reset tail the live
+    /// stream already produced. No boundary means no marker's rows are
+    /// owed: never append a guess to the end.
+    pub fn splice_retained(&mut self, retained: &[MayHistoryEntry]) {
+        let Some(boundary) = self.may_rewind_boundary.take() else {
+            return;
+        };
+        let boundary = boundary.min(self.entries.len());
+        let mapped: Vec<Entry> = retained.iter().map(map_retained_entry).collect();
+        self.entries.splice(boundary..boundary, mapped);
+        self.rebuild_indices();
+        self.may_rewind_prompts = None;
     }
 
     fn flush_streaming(&mut self) {
@@ -655,6 +739,62 @@ fn summarize_tool_input(name: &str, input: &serde_json::Value) -> (String, Vec<S
         (name.to_owned(), details)
     } else {
         (truncate_chars(&compact, MAX_TOOL_SUMMARY_CHARS), details)
+    }
+}
+
+/// One stored row as the splice's own entry — a prompt with its
+/// attachment names, a reply, the call a turn ran, or the summary a
+/// compaction left. The row's native id names its tool call: it
+/// collides with no live call's id, and nothing else carries it.
+fn map_retained_entry(entry: &MayHistoryEntry) -> Entry {
+    match entry {
+        MayHistoryEntry::User {
+            text, attachments, ..
+        } => Entry::User {
+            text: if attachments.is_empty() {
+                text.clone()
+            } else {
+                format!("{text} [{}]", attachments.join(", "))
+            },
+        },
+        MayHistoryEntry::Assistant { text, .. } | MayHistoryEntry::Recap { content: text, .. } => {
+            Entry::Assistant { text: text.clone() }
+        }
+        MayHistoryEntry::Tool {
+            id,
+            name,
+            arguments,
+            status,
+            result,
+        } => {
+            // Stored arguments are JSON text; a row holding plain text
+            // keeps it as a string value — never null.
+            let input = serde_json::from_str::<serde_json::Value>(arguments)
+                .unwrap_or_else(|_| serde_json::Value::String(arguments.clone()));
+            let is_error = result
+                .as_deref()
+                .and_then(|r| serde_json::from_str::<serde_json::Value>(r).ok())
+                .and_then(|v| v.get("kind").and_then(|k| k.as_str()).map(str::to_owned))
+                .is_some_and(|kind| kind == "error");
+            // A stored row's status is terminal or "running" — never
+            // fabricate success from an unknown word.
+            let ok = match status.as_str() {
+                "running" => None,
+                "done" | "completed" => Some(!is_error),
+                _ => Some(false),
+            };
+            let (summary, detail_lines) = summarize_tool_input(name, &input);
+            Entry::Tool {
+                // `may-tool-` keeps a restored row's id space away from
+                // the live stream's call ids.
+                call_id: format!("may-tool-{id}"),
+                name: name.clone(),
+                summary,
+                detail_lines,
+                ok,
+                result_excerpt: result.clone(),
+            }
+        }
     }
 }
 
