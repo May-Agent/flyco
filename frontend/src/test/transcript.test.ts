@@ -799,6 +799,40 @@ describe("foldTranscript, on a may_rewound marker", () => {
     );
   });
 
+  it("a may_history_synced marker clears and restores the same way", () => {
+    const { events } = rewoundEvents();
+    // Same timeline, a gap restore's marker in place of the rewind's.
+    const synced = {
+      type: "may_history_synced" as const,
+      retained_prompts: 1,
+    };
+    const timeline = events.map((entry) =>
+      entry.event === events[7]!.event
+        ? ({ ...entry, event: { type: "harness" as const, event: synced } })
+        : entry,
+    );
+
+    const bare = foldTranscript(timeline);
+    expect(bare.filter((item) => item.kind === "user_message")).toHaveLength(0);
+    expect(
+      bare.filter((item) => item.kind === "approval").map((item) => item.key),
+    ).toEqual(["approval-ap-2"]);
+
+    const items = foldTranscript(timeline, {
+      marker: synced,
+      entries: [
+        { kind: "user", id: "1", text: "same", attachments: ["notes.txt"] },
+        { kind: "assistant", id: "2", text: "the reply" },
+      ],
+    });
+    const kinds = items.map((item) => item.kind);
+    expect(kinds).toEqual(["approval", "shell", "user_message", "turn", "turn"]);
+    // The live tail's turn still lands after the splice.
+    expect(items[4]?.kind === "turn" && items[4].key.startsWith("may-")).toBe(
+      false,
+    );
+  });
+
   it("a marker that is not the read's marker clears without restoring", () => {
     const { events } = rewoundEvents();
     const other = { type: "may_rewound" as const, retained_prompts: 0 };

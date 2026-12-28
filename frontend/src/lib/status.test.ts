@@ -364,6 +364,29 @@ describe("liveSignalsFrom, on a may_rewound marker", () => {
     expect(signals.awaitingUser).toBe(true);
   });
 
+  it("a may_history_synced marker drops the same signals", () => {
+    const signals = liveSignalsFrom([
+      event(0, { type: "user_message", text: "go", origin: "user" }),
+      event(1, { type: "harness", event: { type: "turn_started", turn_id: "t1" } }),
+      event(2, {
+        type: "approval_pending",
+        id: "ap-1",
+        payload: { kind: "tool_use", tool: "Bash", input: {} },
+      }),
+      event(3, {
+        type: "approval_pending",
+        id: "ap-2",
+        payload: { kind: "merge", repo: "o/r", from_branch: "a", into_branch: "b" },
+      }),
+      event(4, {
+        type: "harness",
+        event: { type: "may_history_synced", retained_prompts: 1 },
+      }),
+    ]);
+    expect(signals.turnInFlight).toBe(false);
+    expect(signals.awaitingUser).toBe(true);
+  });
+
   it("leaves awaitingUser false when only the cut's approvals were owed", () => {
     const signals = liveSignalsFrom([
       event(0, {

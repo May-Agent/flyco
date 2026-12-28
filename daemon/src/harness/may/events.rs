@@ -306,6 +306,18 @@ struct RecapFrame {
     next_action: Option<String>,
 }
 
+/// The canonical May cursor — `epoch.index`. A session snapshot may
+/// name `epoch.0` (nothing published yet in that epoch); a streamed
+/// frame's index is always positive.
+pub fn cursor_parts(id: &str, snapshot: bool) -> Option<(u64, u64)> {
+    let (epoch, index) = id.split_once('.')?;
+    let index = index.parse::<u64>().ok()?;
+    if index == 0 && !snapshot {
+        return None;
+    }
+    Some((epoch.parse::<u64>().ok()?, index))
+}
+
 /// What one SSE frame means to the driver.
 #[derive(Debug)]
 pub enum Frame {
@@ -316,12 +328,15 @@ pub enum Frame {
     /// A `session_warning`, shown as local output.
     Notice(String),
     /// The daemon told this subscriber its history restarted — a real
-    /// rewind carries the frame's `epoch.index` id; the gap May emits
-    /// on a reconnect carries none, and keeps its old fatal meaning.
+    /// rewind carries the frame's `epoch.index` id.
     Reset {
-        /// The frame's `epoch.index` id — empty on a gap reset.
+        /// The frame's `epoch.index` id — the cut's commit cursor.
         id: String,
     },
+    /// The daemon's resubscribe preface — a `reset` naming this session
+    /// with no cursor at all: the frames between the last cursor and
+    /// now are gone, the stream itself is sound. Never a rewind.
+    ReplayGap,
     /// A session compaction applied — the checkpoint should be
     /// snapshotted.
     Compacted,
@@ -476,10 +491,11 @@ pub fn translate(session: &str, event: &Event) -> Result<Frame, MayError> {
         "session_agent" => translate_agent(session, event),
         "reset" => {
             // A reset names its session — one naming another is a wire
-            // fault, never a rewind for us. And its cursor is the typed
-            // `epoch.index` the daemon stamps on the cut it committed —
-            // anything else is the gap a reconnect signals: never a
-            // rewind, and the caller keeps its old fatal meaning.
+            // fault, never a rewind for us. A cursorless reset is the
+            // gap a resubscribe opens with: never a rewind, and never
+            // fatal — the driver restores committed history. A real
+            // rewind carries the typed `epoch.index` the daemon stamps
+            // on the cut it committed; any other id is a wire fault.
             let data: Value = parse(&event.data, "reset")?;
             if data
                 .get("sessionId")
@@ -491,10 +507,10 @@ pub fn translate(session: &str, event: &Event) -> Result<Frame, MayError> {
                     "a `reset` frame named another session".to_owned(),
                 ));
             }
-            let valid = event.id.split_once('.').is_some_and(|(epoch, index)| {
-                epoch.parse::<u64>().is_ok() && index.parse::<u64>().is_ok_and(|n| n > 0)
-            });
-            if !valid {
+            if event.id.is_empty() {
+                return Ok(Frame::ReplayGap);
+            }
+            if cursor_parts(&event.id, false).is_none() {
                 return Err(MayError::Protocol(
                     "the session's daemon reset its event stream without a cursor".to_owned(),
                 ));

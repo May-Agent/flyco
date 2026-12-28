@@ -69,7 +69,14 @@ import {
   type PermissionMode,
 } from "../api/client";
 import { ApiProblem } from "../api/problem";
-import type { ContextUsage, ContextWindow, MayWorkSection, UsageWindow } from "../api/wire";
+import type {
+  ContextUsage,
+  ContextWindow,
+  MayTimelineMarker,
+  MayWorkSection,
+  UsageWindow,
+} from "../api/wire";
+import { isMayTimelineMarker } from "../api/wire";
 import type { MayModes } from "../api/client";
 import { createSessionRelay } from "../api/relay";
 import { retainedMayHistory } from "../lib/mayTimeline";
@@ -391,20 +398,18 @@ function SessionView(props: { id: string }) {
   });
 
   /**
-   * The newest `may_rewound` wire object — the same identity rules as
-   * `latestMayWork`: each rewind re-ends the open panels' paging and
-   * confirms, whichever client landed it.
+   * The newest timeline marker — `may_rewound` or `may_history_synced`
+   * — the same identity rules as `latestMayWork`: each one re-ends the
+   * open panels' paging and confirms, whichever client landed it.
    */
-  const latestMayRewound = createMemo(():
-    | { type: "may_rewound"; retained_prompts: number }
-    | null => {
+  const latestMayRewound = createMemo((): MayTimelineMarker | null => {
     const events = relay.events();
     for (let i = events.length - 1; i >= 0; i -= 1) {
       const entry = events[i];
       if (
         entry !== undefined &&
         entry.event.type === "harness" &&
-        entry.event.event.type === "may_rewound"
+        isMayTimelineMarker(entry.event.event)
       ) {
         return entry.event.event;
       }
@@ -436,10 +441,7 @@ function SessionView(props: { id: string }) {
   );
 
   /** The retained read, keyed on the marker that asked for it. */
-  function loadRetained(marker: {
-    type: "may_rewound";
-    retained_prompts: number;
-  }): void {
+  function loadRetained(marker: MayTimelineMarker): void {
     if (Date.now() < rewindRetryUntil) {
       // Inside the wait a refusal named — the row stays up, Retry
       // stays dead until it ends.
@@ -528,7 +530,7 @@ function SessionView(props: { id: string }) {
       if (entry === undefined) {
         continue;
       }
-      if (entry.event.type === "harness" && entry.event.event.type === "may_rewound") {
+      if (entry.event.type === "harness" && isMayTimelineMarker(entry.event.event)) {
         // The questions the cut owed went with it — the marker's own
         // count is what follows.
         break;
@@ -565,7 +567,7 @@ function SessionView(props: { id: string }) {
       if (event.type !== "harness") {
         continue;
       }
-      if (event.event.type === "may_rewound") {
+      if (isMayTimelineMarker(event.event)) {
         // The window the cut's turns filled is gone with them — no
         // roll-back of a metered reading, just no stale one.
         break;
@@ -601,7 +603,7 @@ function SessionView(props: { id: string }) {
       if (entry === undefined) {
         continue;
       }
-      if (entry.event.type === "harness" && entry.event.event.type === "may_rewound") {
+      if (entry.event.type === "harness" && isMayTimelineMarker(entry.event.event)) {
         // A breakdown the cut belonged to is gone with it.
         break;
       }

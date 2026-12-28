@@ -5088,6 +5088,14 @@ export interface components {
             type: "may_rewound";
         } | {
             /**
+             * Format: int64
+             * @description How many user prompts the committed history holds.
+             */
+            retained_prompts: number;
+            /** @enum {string} */
+            type: "may_history_synced";
+        } | {
+            /**
              * Format: int32
              * @description Requests outstanding — `0` when the last resolved.
              */

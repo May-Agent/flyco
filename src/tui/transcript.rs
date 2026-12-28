@@ -517,7 +517,11 @@ impl SessionTranscript {
                 // newest snapshot wins and stays out of the transcript.
                 self.may_modes = Some(state.clone());
             }
-            HarnessEvent::MayRewound { retained_prompts } => {
+            HarnessEvent::MayRewound { retained_prompts }
+            | HarnessEvent::MayHistorySynced { retained_prompts } => {
+                // A gap's history sync replaces the conversation the
+                // same way a rewind does — no draft touched, no
+                // rewind implied.
                 self.apply_rewound(*retained_prompts);
             }
             HarnessEvent::MayWorkChanged { .. } => {

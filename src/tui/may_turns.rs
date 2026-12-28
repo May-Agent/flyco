@@ -562,6 +562,12 @@ impl MayTurnsOverlay {
         self.failure = Some(message.to_owned());
     }
 
+    /// The armed rewind's entry id — `None` when none is armed.
+    #[cfg(test)]
+    pub(super) fn rewind_armed(&self) -> Option<&str> {
+        self.confirming_rewind.as_deref()
+    }
+
     /// Whether a `History` reply landing NOW may seed a pending
     /// retained-timeline read — only a user-triggered latest read ever
     /// does: an older page, a stale-read page or another view's answer

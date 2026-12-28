@@ -25,8 +25,8 @@ use super::*;
 use crate::harness::{Harness as _, HarnessSession as _, StartRequest};
 use crate::mount::{FlycoServer, Mount};
 
-/// One request the mock answered: method, path, and the bounded body it
-/// carried.
+/// One request the mock answered: method, path with its query, and the
+/// bounded body it carried.
 #[derive(Debug, Clone)]
 struct Recorded {
     method: String,
@@ -81,6 +81,9 @@ struct MockMay {
     /// The runtime snapshot `GET /runtime` answers and `PATCH` mutates —
     /// the modes readback mirror.
     runtime: Mutex<serde_json::Value>,
+    /// The `?after=` cursor `GET /api/sessions/{id}` echoes — a gap
+    /// recovery's watermark.
+    session_cursor: Mutex<String>,
     /// `true` makes `PATCH` answer a session that kept its old model —
     /// a daemon that says nothing changed is detected by the readback.
     freeze_model: Mutex<bool>,
@@ -142,6 +145,7 @@ impl MockMay {
             conflicts: Mutex::new(std::collections::HashSet::new()),
             usage_session: Mutex::new(None),
             freeze_model: Mutex::new(false),
+            session_cursor: Mutex::new("1.0".to_owned()),
             runtime: Mutex::new(serde_json::json!({
                 "state": "idle",
                 "planState": "disabled",
@@ -489,10 +493,7 @@ async fn route(
                     .get(id)
                     .cloned()
                     .unwrap_or_else(|| "flyco::mock-model".to_owned());
-                let mut runtime = mock.runtime.lock().expect("runtime lock").clone();
-                if let Some(rt) = runtime.as_object_mut() {
-                    rt.insert("state".to_owned(), serde_json::json!("idle"));
-                }
+                let runtime = mock.runtime.lock().expect("runtime lock").clone();
                 let effort = mock
                     .efforts
                     .lock()
@@ -500,11 +501,12 @@ async fn route(
                     .get(id)
                     .cloned()
                     .unwrap_or(None);
+                let cursor = mock.session_cursor.lock().expect("cursor lock").clone();
                 let mut body = serde_json::json!({
                     "id": id,
                     "title": "mock",
                     "model": model,
-                    "cursor": "1.0",
+                    "cursor": cursor,
                     "runtime": runtime,
                 });
                 if let Some(effort) = effort {
@@ -1163,6 +1165,65 @@ async fn wait_for<T>(
             return found;
         }
     }
+}
+
+/// The gap is genuinely busy: an indexed `9.5` `runtime.changed`
+/// carrying a `waitingPermission` surfaces one `ApprovalRequest` on
+/// the same stream — and proves no `MayHistorySynced` fires early.
+async fn observe_busy_gap(mock: &MockMay, outputs: &mut mpsc::Receiver<SessionOutput>) {
+    mock.push_indexed(
+        "runtime.changed",
+        Some("9.5"),
+        &runtime_frame(
+            "running",
+            &serde_json::json!({
+                "waitingPermission": {
+                    "id": "perm-gap",
+                    "mode": "script",
+                    "script": "ls -l"
+                }
+            }),
+        ),
+    );
+    wait_for(outputs, |output| match output {
+        SessionOutput::ApprovalRequest { .. } => Some(()),
+        SessionOutput::Event {
+            event: HarnessEvent::MayHistorySynced { .. },
+            ..
+        } => panic!("a busy session never syncs"),
+        SessionOutput::Fatal { error } => panic!("the gap killed the driver: {error}"),
+        _ => None,
+    })
+    .await;
+}
+
+/// A full mock runtime snapshot in `state` — the fields a healthy
+/// daemon always names.
+fn set_runtime(mock: &MockMay, state: &str) {
+    *mock.runtime.lock().expect("runtime lock") = serde_json::json!({
+        "state": state,
+        "planState": "disabled",
+        "executionMode": {"mode": "standard"},
+        "fusionActiveAgent": null,
+        "yolo": false,
+        "memoryOff": false,
+        "truman": null,
+    });
+}
+
+/// A `runtime.changed` frame in `state` — `extra` merges waits and
+/// question sets into the runtime object.
+fn runtime_frame(state: &str, extra: &serde_json::Value) -> serde_json::Value {
+    let mut runtime = serde_json::json!({
+        "state": state,
+        "executionMode": {"mode": "standard"},
+    });
+    if let (Some(rt), Some(x)) = (runtime.as_object_mut(), extra.as_object()) {
+        for (key, value) in x {
+            rt.insert(key.clone(), value.clone());
+        }
+    }
+    serde_json::json!({"sessionId": SESSION, "runtime": runtime})
 }
 
 fn turn_frame(event: &str, data: &serde_json::Value) -> serde_json::Value {
@@ -6113,36 +6174,473 @@ async fn may_rewind_an_unsolicited_indexed_reset_resyncs() {
     let _ = session.shutdown().await;
 }
 
-/// A reset whose cursor is no `epoch.index` — an explicitly empty id,
-/// a gap marker — is a protocol failure, never a rewind.
+/// A reset with no cursor at all — the daemon's resubscribe preface —
+/// is a replay gap, never a rewind and never fatal: committed history
+/// restores on this same channel as one `MayHistorySynced`, and the
+/// session's next turn still completes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn may_rewind_a_reset_without_a_cursor_is_fatal() {
-    // The explicitly empty cursor.
+async fn may_history_sync_a_cursorless_reset_restores_committed_history() {
     let dir = ScratchDir::new();
-    let (mock, started, _listener) = crate::harness::may::tests::started(&dir).await;
+    let (mock, started, _listener) = started(&dir).await;
     let session = started.session;
     let mut outputs = started.outputs;
     seed_history_db(
         &dir.path().join(".may").join("history.db"),
         "INSERT INTO sessions (id, preview, message_count, pinned, archived, created_at, updated_at)\
-         VALUES ('mock-session-1', NULL, 0, 0, 0, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');",
+         VALUES ('mock-session-1', NULL, 2, 0, 0, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');\
+         INSERT INTO messages (id, session_id, role, content, timestamp) VALUES\
+         (1, 'mock-session-1', 'user', 'first', '2026-01-01T00:00:00Z'),\
+         (2, 'mock-session-1', 'assistant', 'one', '2026-01-01T00:00:01Z'),\
+         (3, 'mock-session-1', 'user', 'second', '2026-01-01T00:00:02Z'),\
+         (4, 'mock-session-1', 'assistant', 'two', '2026-01-01T00:00:03Z');",
     );
     wait_for(&mut outputs, |output| match output {
         SessionOutput::Started { .. } => Some(()),
         _ => None,
     })
     .await;
+
+    // The snapshot's watermark — the cursor `get_session` returns.
+    *mock.session_cursor.lock().expect("cursor lock") = "9.4".to_owned();
+    // `push` writes no `id:` line — the frame the daemon opens a
+    // resubscribe with.
+    mock.push("reset", &serde_json::json!({"sessionId": SESSION}));
+    let prompts = wait_for(&mut outputs, |output| match output {
+        SessionOutput::Event {
+            event: HarnessEvent::MayHistorySynced { retained_prompts },
+            ..
+        } => Some(*retained_prompts),
+        SessionOutput::Event {
+            event: HarnessEvent::MayRewound { .. },
+            ..
+        } => panic!("a gap is never a rewind"),
+        SessionOutput::Fatal { error } => panic!("the gap killed the driver: {error}"),
+        _ => None,
+    })
+    .await;
+    // Two user prompts survive in the committed store — the marker's
+    // only payload.
+    assert_eq!(prompts, 2);
+
+    // A buffered re-delivery at or under the watermark is dropped —
+    // pushed before the first live frame, while the barrier stands.
+    mock.push_indexed(
+        "session_turn",
+        Some("9.2"),
+        &turn_frame("start", &serde_json::json!({"turnId": "stale"})),
+    );
+    // The question surface still moves on the fresh runtime — one
+    // refresh after the sync.
+    mock.push_indexed(
+        "runtime.changed",
+        Some("9.6"),
+        &runtime_frame(
+            "idle",
+            &serde_json::json!({
+                "waitingAskUser": {
+                    "id": "ask-1",
+                    "questions": [{"section": "s", "question": "q", "option": []}]
+                }
+            }),
+        ),
+    );
+    // The sync's own forced count may read 0 first — the fresh wait
+    // still lands its real count after. Had the `9.2` frame escaped the
+    // barrier, its `TurnStarted` would surface here.
+    wait_for(&mut outputs, |output| match output {
+        SessionOutput::Event {
+            event: HarnessEvent::MayQuestionsChanged { pending },
+            ..
+        } if *pending > 0 => Some(()),
+        SessionOutput::Event {
+            event: HarnessEvent::TurnStarted { turn_id },
+        } if turn_id == "stale" => panic!("the stale frame escaped the barrier"),
+        _ => None,
+    })
+    .await;
+
+    // Stream order proves the stale frame was consumed first: had it
+    // landed, its `TurnStarted` would name `stale`, not `t-9`.
+    mock.push_indexed(
+        "session_turn",
+        Some("9.9"),
+        &turn_frame("start", &serde_json::json!({"turnId": "t-9"})),
+    );
+    let turn = wait_for(&mut outputs, |output| match output {
+        SessionOutput::Event {
+            event: HarnessEvent::TurnStarted { turn_id },
+        } => Some(turn_id.clone()),
+        _ => None,
+    })
+    .await;
+    assert_eq!(turn, "t-9");
+    mock.push_indexed(
+        "session_turn",
+        Some("9.10"),
+        &turn_frame(
+            "end",
+            &serde_json::json!({"turnId": "t-9", "outcome": "completed"}),
+        ),
+    );
+    wait_for(&mut outputs, |output| match output {
+        SessionOutput::Event {
+            event: HarnessEvent::TurnCompleted { turn_id, .. },
+        } if turn_id == "t-9" => Some(()),
+        _ => None,
+    })
+    .await;
+    let _ = session.shutdown().await;
+}
+
+/// A gap while the session runs stays pending — real waits still
+/// surface on the same stream — until the runtime reads idle; repeated
+/// closes and idles emit exactly one `MayHistorySynced`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn may_history_sync_a_busy_session_waits_for_idle() {
+    let dir = ScratchDir::new();
+    let (mock, started, _listener) = started(&dir).await;
+    let session = started.session;
+    let mut outputs = started.outputs;
+    seed_history_db(
+        &dir.path().join(".may").join("history.db"),
+        "INSERT INTO sessions (id, preview, message_count, pinned, archived, created_at, updated_at)\
+         VALUES ('mock-session-1', NULL, 1, 0, 0, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');\
+         INSERT INTO messages (id, session_id, role, content, timestamp) VALUES\
+         (1, 'mock-session-1', 'user', 'kept', '2026-01-01T00:00:00Z');",
+    );
+    // The snapshot the gap recovery reads reports the session busy.
+    set_runtime(&mock, "running");
+    *mock.session_cursor.lock().expect("cursor lock") = "9.4".to_owned();
+    wait_for(&mut outputs, |output| match output {
+        SessionOutput::Started { .. } => Some(()),
+        _ => None,
+    })
+    .await;
+    mock.push("reset", &serde_json::json!({"sessionId": SESSION}));
+
+    // A real wait mid-gap surfaces on the same stream — and is the
+    // sentinel proving the gap reset was consumed without a marker.
+    observe_busy_gap(&mock, &mut outputs).await;
+
+    // Idle — the pending gap resolves: one marker, before the
+    // runtime's own counts.
+    set_runtime(&mock, "idle");
+    mock.push_indexed(
+        "runtime.changed",
+        Some("9.6"),
+        &runtime_frame("idle", &serde_json::json!({})),
+    );
+    let prompts = wait_for(&mut outputs, |output| match output {
+        SessionOutput::Event {
+            event: HarnessEvent::MayHistorySynced { retained_prompts },
+            ..
+        } => Some(*retained_prompts),
+        SessionOutput::Fatal { error } => panic!("the gap killed the driver: {error}"),
+        _ => None,
+    })
+    .await;
+    assert_eq!(prompts, 1);
+
+    // A second idle — and a turn close after — never double the sync.
+    // The sentinel turn's start is the bounded wait: the stream's
+    // order proves every earlier frame was already consumed.
+    mock.push_indexed(
+        "runtime.changed",
+        Some("9.7"),
+        &runtime_frame("idle", &serde_json::json!({})),
+    );
+    mock.push_indexed(
+        "session_turn",
+        Some("9.8"),
+        &turn_frame(
+            "end",
+            &serde_json::json!({"turnId": "none", "outcome": "completed"}),
+        ),
+    );
+    mock.push_indexed(
+        "session_turn",
+        Some("9.10"),
+        &turn_frame("start", &serde_json::json!({"turnId": "t-2"})),
+    );
+    wait_for(&mut outputs, |output| match output {
+        SessionOutput::Event {
+            event: HarnessEvent::TurnStarted { turn_id },
+        } if turn_id == "t-2" => Some(()),
+        SessionOutput::Event {
+            event: HarnessEvent::MayHistorySynced { .. },
+            ..
+        } => panic!("one gap syncs once"),
+        _ => None,
+    })
+    .await;
+    let _ = session.shutdown().await;
+}
+
+/// May publishes `idle` BEFORE the pre-gap turn's `done`/`end` — a busy
+/// gap's idle resolves the sync, and the terminal frames that follow
+/// for the removed turn never re-create it nor emit a second marker.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn may_history_sync_the_late_done_and_end_never_recreate_a_turn() {
+    let dir = ScratchDir::new();
+    let (mock, started, _listener) = started(&dir).await;
+    let session = started.session;
+    let mut outputs = started.outputs;
+    seed_session_db(&dir.path().join(".may").join("history.db"), SESSION, 1);
+    set_runtime(&mock, "running");
+    *mock.session_cursor.lock().expect("cursor lock") = "9.4".to_owned();
+    wait_for(&mut outputs, |output| match output {
+        SessionOutput::Started { .. } => Some(()),
+        _ => None,
+    })
+    .await;
+
+    // The pre-gap turn was open when the stream reported the gap.
+    mock.push_indexed(
+        "session_turn",
+        Some("8.9"),
+        &turn_frame("start", &serde_json::json!({"turnId": "t-1"})),
+    );
+    wait_for(&mut outputs, |output| match output {
+        SessionOutput::Event {
+            event: HarnessEvent::TurnStarted { turn_id },
+        } if turn_id == "t-1" => Some(()),
+        _ => None,
+    })
+    .await;
+    // An explicit empty `id:` — SSE last-event-id is sticky, and the
+    // indexed frames above would otherwise lend it theirs.
     mock.push_indexed(
         "reset",
         Some(""),
         &serde_json::json!({"sessionId": SESSION}),
     );
-    let fatal = wait_for(&mut outputs, |output| match output {
-        SessionOutput::Fatal { error } => Some(error.clone()),
+
+    // The gap is genuinely busy first — a real wait surfaces while
+    // no marker may yet. The daemon then publishes idle before the
+    // turn's terminal frames, exactly its real order: the fresh read
+    // at the recheck now reports idle.
+    observe_busy_gap(&mock, &mut outputs).await;
+    set_runtime(&mock, "idle");
+    mock.push_indexed(
+        "runtime.changed",
+        Some("9.6"),
+        &runtime_frame("idle", &serde_json::json!({})),
+    );
+    let prompts = wait_for(&mut outputs, |output| match output {
+        SessionOutput::Event {
+            event: HarnessEvent::MayHistorySynced { retained_prompts },
+            ..
+        } => Some(*retained_prompts),
+        SessionOutput::Fatal { error } => panic!("the gap killed the driver: {error}"),
         _ => None,
     })
     .await;
-    assert!(fatal.contains("reset"), "{fatal}");
+    assert_eq!(prompts, 1);
+
+    // The pre-gap turn's terminal frames arrive late, indexed past the
+    // watermark — still the lost stretch's leftovers: no terminal is
+    // synthesized for them, no second sync.
+    mock.push_indexed(
+        "session_turn",
+        Some("9.7"),
+        &turn_frame("done", &serde_json::json!({
+            "turnId": "t-1",
+            "assistant": {"stats": {"promptTokens": 1, "completionTokens": 1, "contextWindow": 100}}
+        })),
+    );
+    mock.push_indexed(
+        "session_turn",
+        Some("9.8"),
+        &turn_frame(
+            "end",
+            &serde_json::json!({"turnId": "t-1", "outcome": "completed"}),
+        ),
+    );
+    // The next real turn is the sentinel — everything before it was
+    // consumed, and only one marker ever fired.
+    mock.push_indexed(
+        "session_turn",
+        Some("9.10"),
+        &turn_frame("start", &serde_json::json!({"turnId": "t-2"})),
+    );
+    wait_for(&mut outputs, |output| match output {
+        SessionOutput::Event {
+            event: HarnessEvent::TurnStarted { turn_id },
+        } if turn_id == "t-2" => Some(()),
+        SessionOutput::Event {
+            event:
+                HarnessEvent::TurnCompleted { turn_id, .. }
+                | HarnessEvent::TurnFailed { turn_id, .. },
+        } if turn_id == "t-1" => panic!("the pre-gap turn's terminal was synthesized"),
+        SessionOutput::Event {
+            event: HarnessEvent::MayHistorySynced { .. },
+            ..
+        } => panic!("one gap syncs once"),
+        _ => None,
+    })
+    .await;
+    let _ = session.shutdown().await;
+}
+
+/// An idle snapshot resolves the gap at once — the turn that was open
+/// client-side is removed; its stale `done`/`end` afterwards are the
+/// leftover stretch's orphans, never a completed turn.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn may_history_sync_an_idle_gap_suppresses_the_stale_terminal() {
+    let dir = ScratchDir::new();
+    let (mock, started, _listener) = started(&dir).await;
+    let session = started.session;
+    let mut outputs = started.outputs;
+    seed_session_db(&dir.path().join(".may").join("history.db"), SESSION, 1);
+    *mock.session_cursor.lock().expect("cursor lock") = "9.4".to_owned();
+    wait_for(&mut outputs, |output| match output {
+        SessionOutput::Started { .. } => Some(()),
+        _ => None,
+    })
+    .await;
+    mock.push_indexed(
+        "session_turn",
+        Some("8.8"),
+        &turn_frame("start", &serde_json::json!({"turnId": "t-1"})),
+    );
+    wait_for(&mut outputs, |output| match output {
+        SessionOutput::Event {
+            event: HarnessEvent::TurnStarted { turn_id },
+        } if turn_id == "t-1" => Some(()),
+        _ => None,
+    })
+    .await;
+
+    // An explicit empty `id:` — SSE last-event-id is sticky, and the
+    // indexed frames above would otherwise lend it theirs.
+    mock.push_indexed(
+        "reset",
+        Some(""),
+        &serde_json::json!({"sessionId": SESSION}),
+    );
+    wait_for(&mut outputs, |output| match output {
+        SessionOutput::Event {
+            event: HarnessEvent::MayHistorySynced { .. },
+            ..
+        } => Some(()),
+        SessionOutput::Fatal { error } => panic!("the gap killed the driver: {error}"),
+        _ => None,
+    })
+    .await;
+
+    // Stale terminals for the removed turn — suppressed, not emitted.
+    mock.push_indexed(
+        "session_turn",
+        Some("9.5"),
+        &turn_frame("done", &serde_json::json!({
+            "turnId": "t-1",
+            "assistant": {"stats": {"promptTokens": 1, "completionTokens": 1, "contextWindow": 100}}
+        })),
+    );
+    mock.push_indexed(
+        "session_turn",
+        Some("9.6"),
+        &turn_frame(
+            "end",
+            &serde_json::json!({"turnId": "t-1", "outcome": "completed"}),
+        ),
+    );
+    mock.push_indexed(
+        "session_turn",
+        Some("9.7"),
+        &turn_frame("start", &serde_json::json!({"turnId": "t-2"})),
+    );
+    wait_for(&mut outputs, |output| match output {
+        SessionOutput::Event {
+            event: HarnessEvent::TurnStarted { turn_id },
+        } if turn_id == "t-2" => Some(()),
+        SessionOutput::Event {
+            event:
+                HarnessEvent::TurnCompleted { turn_id, .. }
+                | HarnessEvent::TurnFailed { turn_id, .. },
+        } if turn_id == "t-1" => panic!("the stale terminal escaped"),
+        _ => None,
+    })
+    .await;
+    let _ = session.shutdown().await;
+}
+
+/// A real disconnect after the sync resubscribes at the watermark —
+/// `?after=9.4`, one live subscriber, and the resubscribe's `All`
+/// invalidation through the shared debounce. The next turn on the new
+/// stream completes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn may_history_sync_a_disconnect_resumes_at_the_watermark() {
+    let dir = ScratchDir::new();
+    let (mock, started, _listener) = started(&dir).await;
+    let session = started.session;
+    let mut outputs = started.outputs;
+    seed_session_db(&dir.path().join(".may").join("history.db"), SESSION, 1);
+    *mock.session_cursor.lock().expect("cursor lock") = "9.4".to_owned();
+    wait_for(&mut outputs, |output| match output {
+        SessionOutput::Started { .. } => Some(()),
+        _ => None,
+    })
+    .await;
+    mock.push("reset", &serde_json::json!({"sessionId": SESSION}));
+    wait_for(&mut outputs, |output| match output {
+        SessionOutput::Event {
+            event: HarnessEvent::MayHistorySynced { .. },
+            ..
+        } => Some(()),
+        _ => None,
+    })
+    .await;
+    // The sync's own `All` lands through the debounce first — then
+    // drop the subscriber: the stream ends and the driver resubscribes.
+    let all = |output: &SessionOutput| match output {
+        SessionOutput::Event {
+            event:
+                HarnessEvent::MayWorkChanged {
+                    section: flyco_core::may::MayWorkSection::All,
+                },
+            ..
+        } => Some(()),
+        _ => None,
+    };
+    wait_for(&mut outputs, all).await;
+    mock.live.lock().expect("live lock").clear();
+    wait_for(&mut outputs, all).await;
+    let opens = mock.requests_to("GET", "/api/sessions/mock-session-1/events");
+    let last = opens.last().expect("the resubscribe");
+    assert!(
+        last.path.contains("after=9.4"),
+        "the resubscribe names the watermark: {}",
+        last.path
+    );
+    assert_eq!(mock.live.lock().expect("live lock").len(), 1);
+    mock.push_indexed(
+        "session_turn",
+        Some("9.9"),
+        &turn_frame("start", &serde_json::json!({"turnId": "t-9"})),
+    );
+    wait_for(&mut outputs, |output| match output {
+        SessionOutput::Event {
+            event: HarnessEvent::TurnStarted { turn_id },
+        } if turn_id == "t-9" => Some(()),
+        _ => None,
+    })
+    .await;
+    mock.push_indexed(
+        "session_turn",
+        Some("9.10"),
+        &turn_frame(
+            "end",
+            &serde_json::json!({"turnId": "t-9", "outcome": "completed"}),
+        ),
+    );
+    wait_for(&mut outputs, |output| match output {
+        SessionOutput::Event {
+            event: HarnessEvent::TurnCompleted { turn_id, .. },
+        } if turn_id == "t-9" => Some(()),
+        _ => None,
+    })
+    .await;
     let _ = session.shutdown().await;
 }
 

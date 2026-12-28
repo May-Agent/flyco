@@ -1067,6 +1067,16 @@ pub enum HarnessEvent {
         /// How many user prompts survived the rewind.
         retained_prompts: u64,
     },
+    /// The May event stream reported a replay gap — the daemon's first
+    /// frame after a resubscribe carries no cursor and the frames
+    /// between are gone. The driver restored the committed history:
+    /// like `MayRewound` the conversation before this marker is the
+    /// store's, but no rewind happened — no draft, approval or
+    /// attachment side effect rides it.
+    MayHistorySynced {
+        /// How many user prompts the committed history holds.
+        retained_prompts: u64,
+    },
     /// Part of a May session's question surface changed — a request
     /// arrived, one resolved, or the last cleared.
     ///

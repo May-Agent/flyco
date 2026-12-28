@@ -17,7 +17,6 @@
 import type { TimedEvent } from "../api/relay";
 import type {
   ApprovalPayload,
-  HarnessEvent,
   MessageOrigin,
   ModelChoice,
   PermissionMode,
@@ -28,6 +27,7 @@ import type {
   UsageWindow,
 } from "../api/wire";
 import type { ApprovalState, MayHistoryEntry } from "../api/client";
+import type { MayTimelineMarker } from "../api/wire";
 import { formatTimeOfDay } from "./dates";
 import { formatDuration } from "./duration";
 import { formatUsd } from "./money";
@@ -477,7 +477,7 @@ export const TURN_FAILED_NOTE =
  * still clears the cut's rows; only the matching one restores rows.
  */
 export interface RetainedTimeline {
-  marker: Extract<HarnessEvent, { type: "may_rewound" }>;
+  marker: MayTimelineMarker;
   entries: readonly MayHistoryEntry[];
 }
 
@@ -610,7 +610,8 @@ export function foldTranscript(
             // happened, so the transcript keeps no card of it
             // (docs/ux.md §9.3).
             break;
-          case "may_rewound": {
+          case "may_rewound":
+          case "may_history_synced": {
             // The cut's rows go whole — prompts, the turns under them,
             // and the tool approvals the old timeline owed. Shell,
             // machine, provisioning and every unrelated approval stay;

@@ -1426,16 +1426,19 @@ fn handle_stream_event(
             {
                 session.apply_item(&item, false);
             }
-            // A `may_rewound` for the attached session — live or
-            // replayed in a gap-fill — owes the retained splice; the
-            // newest marker's read wins, another session's is ignored.
-            if matches!(
+            // A timeline marker for the attached session — a rewind
+            // or a replay-gap sync, live or replayed in a gap-fill —
+            // owes the retained splice; the newest marker's read wins,
+            // another session's is ignored. The same marker resets the
+            // open turns panel's arms below.
+            let timeline_changed = matches!(
                 item.event(),
                 Some(ClientEvent::Harness {
-                    event: flyco_core::HarnessEvent::MayRewound { .. },
+                    event: flyco_core::HarnessEvent::MayRewound { .. }
+                        | flyco_core::HarnessEvent::MayHistorySynced { .. },
                 })
-            ) && app.session.as_ref().is_some_and(|s| s.id == session_id)
-            {
+            ) && app.session.as_ref().is_some_and(|s| s.id == session_id);
+            if timeline_changed {
                 maybe_spawn_may_timeline(api, app, bg_tx, None);
             }
             // A replayed may_work coalesces on the open panel; the
@@ -1481,14 +1484,10 @@ fn handle_stream_event(
             }
             // A queue or history section moving refreshes the matching
             // open panel once — coalesced, never past a failure.
-            // A rewind's recorded marker — whichever client landed it,
+            // A marker's recorded cut — whichever client landed it,
             // the open turns panel's whole timeline is gone.
-            if matches!(
-                item.event(),
-                Some(ClientEvent::Harness {
-                    event: flyco_core::HarnessEvent::MayRewound { .. },
-                })
-            ) && let Some(Overlay::MayTurns(overlay)) = &mut app.overlay
+            if timeline_changed
+                && let Some(Overlay::MayTurns(overlay)) = &mut app.overlay
                 && overlay.session == session_id
             {
                 overlay.reset_wind();
@@ -5686,6 +5685,61 @@ mod tests {
         assert!(transcript.may_rewind_boundary.is_none());
     }
 
+    /// A replay-gap `may_history_synced` marker clears the same way —
+    /// no rewind side effect, and the retained splice restores the
+    /// conversation under the post-marker live tail.
+    #[test]
+    fn a_may_history_synced_marker_clears_the_cut_and_the_splice_restores() {
+        let mut transcript = SessionTranscript::new(may_detail());
+        let session = transcript.id;
+        let (_approval, merge) = feed_cut_timeline(&mut transcript);
+        let item = |event: ClientEvent| {
+            crate::follow::Item::Live(flyco_core::wire::SessionEvent {
+                session,
+                seq: None,
+                at_unix: 0,
+                event,
+            })
+        };
+
+        transcript.apply_item(
+            &item(ClientEvent::Harness {
+                event: flyco_core::HarnessEvent::MayHistorySynced {
+                    retained_prompts: 1,
+                },
+            }),
+            false,
+        );
+        assert_eq!(transcript.entries.len(), 1);
+        assert!(matches!(transcript.entries[0], Entry::Shell { .. }));
+        assert_eq!(transcript.may_rewind_boundary, Some(1));
+        assert_eq!(transcript.pending_approvals.len(), 1);
+        assert_eq!(transcript.pending_approvals[0].id, merge);
+
+        // The post-marker live tail precedes the splice's answer.
+        transcript.apply_item(
+            &item(ClientEvent::UserMessage {
+                text: "fresh prompt".to_owned(),
+                origin: flyco_core::MessageOrigin::User,
+            }),
+            false,
+        );
+        transcript.splice_retained(&retained_fixture());
+        let kinds: Vec<&'static str> = transcript
+            .entries
+            .iter()
+            .map(|entry| match entry {
+                Entry::Shell { .. } => "shell",
+                Entry::User { .. } => "user",
+                Entry::Assistant { .. } => "assistant",
+                Entry::Tool { .. } => "tool",
+                _ => "other",
+            })
+            .collect();
+        assert_eq!(kinds, ["shell", "user", "assistant", "tool", "user"]);
+        assert!(transcript.may_rewind_boundary.is_none());
+    }
+
     /// The `MayTurns` `BgResult` a History read answers with.
     async fn feed_history_reply<'a>(
         api: &'a Api,
@@ -5802,6 +5856,78 @@ mod tests {
             !app.may_timeline_loading,
             "an older page never seeds the splice"
         );
+    }
+
+    /// A `may_history_synced` marker through `handle_stream_event`
+    /// does the same work a rewind's marker does: the open History
+    /// panel's armed rewind drops, the retained read starts — and a
+    /// follow-up marker to nothing cancels it.
+    #[tokio::test]
+    async fn a_may_history_synced_marker_resets_the_open_panel_and_reads() {
+        let api = Api::new("http://localhost".parse().expect("a url"), None);
+        let mut app = app();
+        app.session = Some(SessionTranscript::new(may_detail()));
+        let session = app.session.as_ref().expect("a session").id;
+        let (bg_tx, _bg_rx) = mpsc::unbounded_channel::<BgResult>();
+        let mut follow = None;
+
+        open_may_turns(
+            &api,
+            &mut app,
+            &bg_tx,
+            TurnView::History,
+            "",
+            flyco_core::may::MayDelivery::Start,
+        );
+        let open_gen = app
+            .may_timeline_retry_generation
+            .expect("the open's receipt");
+        feed_history_reply(&api, &mut app, &mut follow, &bg_tx, session, open_gen).await;
+        let Some(Overlay::MayTurns(overlay)) = &mut app.overlay else {
+            panic!("the panel opened");
+        };
+        overlay.apply(&MayReply::History {
+            entries: vec![flyco_core::may::MayHistoryEntry::User {
+                id: "3".to_owned(),
+                text: "the prompt".to_owned(),
+                attachments: vec![],
+            }],
+            before: None,
+            archived: false,
+            revision: "r1".to_owned(),
+        });
+        let outcome = crate::tui::may_turns::key(
+            overlay,
+            crossterm::event::KeyEvent::new(
+                crossterm::event::KeyCode::Char('r'),
+                crossterm::event::KeyModifiers::NONE,
+            ),
+        );
+        assert!(matches!(outcome, crate::tui::may_turns::TurnsOutcome::None));
+        assert_eq!(overlay.rewind_armed(), Some("3"));
+
+        let marker = |retained_prompts| {
+            (
+                session,
+                Ok(crate::follow::Item::Live(flyco_core::wire::SessionEvent {
+                    session,
+                    seq: None,
+                    at_unix: 0,
+                    event: ClientEvent::Harness {
+                        event: flyco_core::HarnessEvent::MayHistorySynced { retained_prompts },
+                    },
+                })),
+            )
+        };
+        handle_stream_event(&api, &mut app, &mut follow, &bg_tx, marker(1));
+        let Some(Overlay::MayTurns(overlay)) = &app.overlay else {
+            panic!("the panel is open");
+        };
+        assert_eq!(overlay.rewind_armed(), None, "the marker disarms");
+        assert!(app.may_timeline_loading, "the retained read started");
+        // Nothing to retain: the pending read aborts.
+        handle_stream_event(&api, &mut app, &mut follow, &bg_tx, marker(0));
+        assert!(!app.may_timeline_loading && app.may_timeline_abort.is_none());
     }
 
     /// A refused retained read names a wait — a new marker inside it

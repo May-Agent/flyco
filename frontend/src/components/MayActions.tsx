@@ -34,6 +34,7 @@ import {
   type ContextUsage,
   type ModelOption,
 } from "../api/client";
+import type { MayTimelineMarker } from "../api/wire";
 import { ApiProblem } from "../api/problem";
 import { formatUsd } from "../lib/money";
 import { formatMs } from "../lib/duration";
@@ -75,11 +76,12 @@ export interface MayActionsProps {
    */
   questionsEvent?: { type: "may_questions_changed"; pending: number } | null;
   /**
-   * The newest `may_rewound` wire object — the same identity rules as
-   * `workSection`: each rewind re-ends the panels' paging and arms,
-   * whichever client landed it, even mid-request.
+   * The newest timeline marker — `may_rewound` or
+   * `may_history_synced` — the same identity rules as `workSection`:
+   * each one re-ends the panels' paging and arms, whichever client
+   * landed it, even mid-request.
    */
-  rewindEvent?: { type: "may_rewound"; retained_prompts: number } | null;
+  rewindEvent?: MayTimelineMarker | null;
   /** The machine's link — a rising edge re-reads an open panel. */
   machineUp?: boolean;
   /** The relay's link — a rising edge re-reads an open panel too. */

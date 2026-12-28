@@ -325,6 +325,7 @@ export function liveSignalsFrom(events: readonly TimedEvent[]): LiveSignals {
             agentSpokeLast = true;
             break;
           case "may_rewound":
+          case "may_history_synced":
             // The cut closed the turn that was in flight and decided
             // its tool calls — nothing about it stays in flight or
             // owed to the user.

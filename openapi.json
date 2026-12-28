@@ -14490,6 +14490,28 @@
           },
           {
             "type": "object",
+            "description": "The May event stream reported a replay gap — the daemon's first\nframe after a resubscribe carries no cursor and the frames\nbetween are gone. The driver restored the committed history:\nlike `MayRewound` the conversation before this marker is the\nstore's, but no rewind happened — no draft, approval or\nattachment side effect rides it.",
+            "required": [
+              "retained_prompts",
+              "type"
+            ],
+            "properties": {
+              "retained_prompts": {
+                "type": "integer",
+                "format": "int64",
+                "description": "How many user prompts the committed history holds.",
+                "minimum": 0
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "may_history_synced"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
             "description": "Part of a May session's question surface changed — a request\narrived, one resolved, or the last cleared.\n\nPayload-free by design like `MayWorkChanged`: the shared event\nstream fans this out to every attached client, so it carries\nonly the count — never a question, a section or an answer — and\na client showing the form re-reads through the private action\nchannel. Never rendered as transcript text.",
             "required": [
               "pending",

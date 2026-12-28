@@ -258,6 +258,9 @@ impl crate::harness::Harness for MayHarness {
             work_dirty_at: None,
             restored: restored_tx,
             last_reset: None,
+            gap_snapshot: None,
+            gap_through: None,
+            awaiting_start_after_gap: false,
             swarm_stream: None,
             swarm_pending: None,
             swarm_sig: None,
@@ -968,6 +971,18 @@ struct Driver {
     /// The reset id last applied — the same indexed reset arriving
     /// twice (a replayed stream) does not double-emit `MayRewound`.
     last_reset: Option<String>,
+    /// A resubscribe reported lost frames — `Some` while the gap is
+    /// still restoring: the `(epoch, index)` cursor the latest
+    /// `GET /api/sessions/{id}` carried, advancing only forward in its
+    /// epoch. `None` once committed history has replaced the view.
+    gap_snapshot: Option<(u64, u64)>,
+    /// The `(epoch, index)` watermark the gap snapshot captured —
+    /// re-delivered frames at or below it in its epoch are stale.
+    gap_through: Option<(u64, u64)>,
+    /// Committed history landed but May's `done`/`end` for the
+    /// pre-gap turn can still arrive — orphan turn frames stay
+    /// suppressed until a real `TurnStarted` or a real reset.
+    awaiting_start_after_gap: bool,
     /// The runtime snapshot `GET /api/sessions/{id}` already carried —
     /// applied once at startup so waits pending before the subscribe
     /// are not skipped by `?after=`.
@@ -1110,7 +1125,9 @@ impl Driver {
                 frame = self.stream.next() => {
                     match frame {
                         Some(Ok(event)) => {
-                            self.cursor = Some(event.id.clone());
+                            if !self.accept_cursor(&event) {
+                                continue;
+                            }
                             if let Err(error) = self.frame(event).await {
                                 let _ = emit(&self.outputs, SessionOutput::Fatal {
                                     error: error.to_string(),
@@ -1489,43 +1506,71 @@ impl Driver {
         .await;
     }
 
+    /// One translated harness event — turn tracking first, the emit,
+    /// then the ending's checkpoint and history invalidation.
+    async fn harness_event(&mut self, event: HarnessEvent) -> Result<(), MayError> {
+        // A delta, tool or terminal frame naming a turn that never
+        // opened on this stream is the lost stretch's leftover —
+        // while a gap is pending, and while the resolved gap still
+        // awaits the next real turn (May publishes `idle` before the
+        // pre-gap turn's `done`/`end`). Suppress it, never synthesize
+        // its ending. The turn open when the gap started still settles
+        // by its own frames, and a `TurnStarted` opens a real new turn.
+        if (self.gap_snapshot.is_some() || self.awaiting_start_after_gap)
+            && let Some(turn_id) = continuing_turn_id(&event)
+            && self.active_turn.as_deref() != Some(turn_id)
+        {
+            return Ok(());
+        }
+        let completed = matches!(
+            &event,
+            HarnessEvent::TurnCompleted { .. } | HarnessEvent::TurnFailed { .. }
+        );
+        match &event {
+            HarnessEvent::TurnStarted { turn_id } => {
+                self.running = true;
+                self.active_turn = Some(turn_id.clone());
+                self.turn_stats = events::TurnStats::default();
+                // A real new turn ends the post-gap suppression.
+                self.awaiting_start_after_gap = false;
+            }
+            HarnessEvent::TurnCompleted { .. } | HarnessEvent::TurnFailed { .. } => {
+                self.running = false;
+                self.active_turn = None;
+                self.turn_stats = events::TurnStats::default();
+            }
+            _ => {}
+        }
+        emit(&self.outputs, SessionOutput::Event { event }).await;
+        // The checkpoint follows the turn's real ending, not the
+        // flush — a machine reclaimed mid-idle otherwise carries
+        // nothing. The conversation grew too: done or failed,
+        // history owes a refresh.
+        if completed {
+            self.work_dirty |= events::sections::HISTORY;
+            self.work_dirty_at
+                .get_or_insert_with(|| tokio::time::Instant::now() + WORK_DEBOUNCE);
+            self.checkpoint_dirty = true;
+            self.checkpoint_if_dirty().await?;
+        }
+        Ok(())
+    }
+
     /// One SSE frame's dispatch.
     async fn frame(&mut self, event: client::Event) -> Result<(), MayError> {
         match events::translate(&self.session, &event)? {
             Frame::Event(event) => {
-                let completed = matches!(
-                    &event,
-                    HarnessEvent::TurnCompleted { .. } | HarnessEvent::TurnFailed { .. }
-                );
-                match &event {
-                    HarnessEvent::TurnStarted { turn_id } => {
-                        self.running = true;
-                        self.active_turn = Some(turn_id.clone());
-                        self.turn_stats = events::TurnStats::default();
-                    }
-                    HarnessEvent::TurnCompleted { .. } | HarnessEvent::TurnFailed { .. } => {
-                        self.running = false;
-                        self.active_turn = None;
-                        self.turn_stats = events::TurnStats::default();
-                    }
-                    _ => {}
-                }
-                emit(&self.outputs, SessionOutput::Event { event }).await;
-                // The checkpoint follows the turn's real ending, not the
-                // flush — a machine reclaimed mid-idle otherwise carries
-                // nothing. The conversation grew too: done or failed,
-                // history owes a refresh.
-                if completed {
-                    self.work_dirty |= events::sections::HISTORY;
-                    self.work_dirty_at
-                        .get_or_insert_with(|| tokio::time::Instant::now() + WORK_DEBOUNCE);
-                    self.checkpoint_dirty = true;
-                    self.checkpoint_if_dirty().await?;
-                }
+                self.harness_event(event).await?;
             }
             Frame::Runtime(changed) => {
                 self.running = changed.runtime.state == "running";
-                self.runtime_changed(&changed).await?;
+                if self.gap_snapshot.is_some() && changed.runtime.state == "idle" {
+                    // A buffered idle may predate the latest busy
+                    // snapshot — only a fresh read decides the gap.
+                    self.recover_gap().await?;
+                } else {
+                    self.runtime_changed(&changed).await?;
+                }
             }
             Frame::Notice(message) => {
                 emit(
@@ -1584,12 +1629,26 @@ impl Driver {
                     self.checkpoint_dirty = true;
                     self.checkpoint_if_dirty().await?;
                 }
+                if self.gap_snapshot.is_some() {
+                    // A turn's close is when the session may have
+                    // idled — only a fresh read decides the gap.
+                    self.recover_gap().await?;
+                }
             }
             Frame::Reset { id } => {
                 // `events` only lets an `epoch.index`-indexed reset
                 // reach here — `apply_reset` does the resync, deduped
-                // on its id.
+                // on its id; a real reset supersedes a pending gap.
                 self.apply_reset(Some(&id)).await?;
+            }
+            Frame::ReplayGap => {
+                // May's resubscribe preface — the frames between the
+                // last cursor and now are gone; the stream itself is
+                // sound. No reconnect (its `ownsTurn` would kill the
+                // session's work), no draft or handle loss.
+                self.cursor = None;
+                self.gap_through = None;
+                self.recover_gap().await?;
             }
             // Usage belongs to the turn it names — a report for the
             // turn that is not open (a stale frame, another run's
@@ -1777,12 +1836,22 @@ impl Driver {
                 })?;
             match frame {
                 Some(Ok(event)) => {
-                    self.cursor = Some(event.id.clone());
-                    let translated = events::translate(&self.session, &event)?;
-                    if let Frame::Reset { id } = translated {
-                        return Ok(id);
+                    if !self.accept_cursor(&event) {
+                        continue;
                     }
-                    self.frame(event).await?;
+                    let translated = events::translate(&self.session, &event)?;
+                    match translated {
+                        Frame::Reset { id } => return Ok(id),
+                        // A gap mid-await is no confirmation — the
+                        // caller's reconcile still runs, the error is
+                        // what surfaces.
+                        Frame::ReplayGap => {
+                            return Err(MayError::Protocol(
+                                "the session's event stream reported a replay gap".to_owned(),
+                            ));
+                        }
+                        _ => self.frame(event).await?,
+                    }
                 }
                 Some(Err(error)) => {
                     return Err(MayError::Stream(format!(
@@ -1812,6 +1881,11 @@ impl Driver {
         {
             return Ok(None);
         }
+        // A real indexed reset supersedes a pending gap entirely —
+        // pending, watermark and the post-gap suppression alike.
+        self.gap_snapshot = None;
+        self.gap_through = None;
+        self.awaiting_start_after_gap = false;
         // Everything the old timeline held is gone — an in-flight turn,
         // its stats, the running mark, every approval mapping and the
         // handles minted under it.
@@ -1868,6 +1942,141 @@ impl Driver {
         Ok(Some(state.prompts))
     }
 
+    /// Whether this frame is new enough to process — `false` drops a
+    /// stale re-delivery. Also owns the resume cursor: an id-less or
+    /// malformed `id:` never becomes the resume point, and a `reset`
+    /// frame is never dropped (a foreign one is the wire fault
+    /// `translate` names, a cursorless one re-opens the gap barrier,
+    /// an indexed one is the real rewind).
+    fn accept_cursor(&mut self, event: &client::Event) -> bool {
+        if let Some((epoch, index)) = events::cursor_parts(&event.id, false) {
+            // The gap watermark: same-epoch re-deliveries at or below
+            // it are the missing stretch already captured; anything
+            // beyond — or another epoch's — clears the barrier.
+            if event.kind != "reset"
+                && let Some((through_epoch, through_index)) = self.gap_through
+            {
+                if epoch == through_epoch && index <= through_index {
+                    return false;
+                }
+                self.gap_through = None;
+            }
+            self.cursor = Some(event.id.clone());
+        }
+        true
+    }
+    /// The cursorless reset a resubscribe opens with — May lost the
+    /// frames between our last cursor and now. One `get_session` per
+    /// (re)check restores committed history on this same channel; the
+    /// snapshot's cursor is the watermark restored rows may not pass,
+    /// planted — and the resume cursor floored — on busy reads too, so
+    /// a disconnect before the next live frame never reopens with
+    /// `None`. A busy session keeps the gap pending and waits on this
+    /// stream — real waits and turns still process.
+    async fn recover_gap(&mut self) -> Result<(), MayError> {
+        let session = self
+            .client
+            .get_session(&self.session)
+            .await?
+            .ok_or_else(|| MayError::Protocol("the session is gone from its daemon".to_owned()))?;
+        let Some(runtime) = session.runtime else {
+            return Err(MayError::Protocol(
+                "the session snapshot carried no runtime".to_owned(),
+            ));
+        };
+        let through = events::cursor_parts(
+            session.cursor.as_deref().ok_or_else(|| {
+                MayError::Protocol("the session snapshot carried no cursor".to_owned())
+            })?,
+            true,
+        )
+        .ok_or_else(|| {
+            MayError::Protocol("the session snapshot's cursor was malformed".to_owned())
+        })?;
+        // Inside one epoch the watermark only moves forward — a later
+        // snapshot's higher index subsumes the earlier capture; a new
+        // epoch replaces it outright.
+        let through = match self.gap_snapshot {
+            Some((epoch, index)) if epoch == through.0 => (epoch, index.max(through.1)),
+            _ => through,
+        };
+        self.gap_snapshot = Some(through);
+        self.gap_through = Some(through);
+        // The resume point is the snapshot's watermark — a live frame
+        // already ahead of it in the same epoch is never rewound; a
+        // different epoch's cursor supersedes entirely.
+        let ahead = self
+            .cursor
+            .as_deref()
+            .and_then(|id| events::cursor_parts(id, false))
+            .is_some_and(|(epoch, index)| epoch == through.0 && index > through.1);
+        if !ahead {
+            self.cursor = Some(format!("{}.{}", through.0, through.1));
+        }
+        if runtime.state == "idle" {
+            self.finish_gap(runtime).await
+        } else {
+            // Busy — the committed timeline restores only once it
+            // settles; the snapshot's own waits still surface.
+            self.running = true;
+            let changed = events::RuntimeChanged {
+                session_id: self.session.clone(),
+                runtime,
+            };
+            self.runtime_changed(&changed).await
+        }
+    }
+
+    /// The gap's idle resolution — committed history replaces what the
+    /// transcript showed: in-flight tracking clears (handles and real
+    /// approvals keep), orphan turn frames stay suppressed until the
+    /// next real `TurnStarted` (May publishes `idle` before the
+    /// pre-gap turn's `done`/`end`), and `MayHistorySynced` emits
+    /// BEFORE the authoritative runtime's own questions and waits —
+    /// clients drop the prior conversation first, then the fresh
+    /// counts land.
+    async fn finish_gap(&mut self, runtime: events::RuntimeSnapshot) -> Result<(), MayError> {
+        if self.gap_snapshot.take().is_none() {
+            return Err(MayError::Internal(
+                "a replay gap resolved without its snapshot".to_owned(),
+            ));
+        }
+        // The committed count reads only now that the session idles —
+        // a mid-run count would name a still-moving timeline.
+        let state =
+            checkpoint::history_state(&self.home, &self.session, None, self.agent.as_ref()).await?;
+        self.running = false;
+        self.active_turn = None;
+        self.turn_stats = events::TurnStats::default();
+        self.awaiting_start_after_gap = true;
+        // Every panel's rows came from frames the stream may have
+        // skipped — one All invalidation, coalesced with whatever the
+        // gap period already dirtied.
+        self.work_dirty |= events::sections::ALL;
+        self.work_dirty_at
+            .get_or_insert_with(|| tokio::time::Instant::now() + WORK_DEBOUNCE);
+        self.checkpoint_dirty = true;
+        // An empty signature forces the real question count out even
+        // when it equals the last one — the sync changed what it means.
+        self.questions_sig = Some(String::new());
+        emit(
+            &self.outputs,
+            SessionOutput::Event {
+                event: HarnessEvent::MayHistorySynced {
+                    retained_prompts: state.prompts,
+                },
+            },
+        )
+        .await;
+        let changed = events::RuntimeChanged {
+            session_id: self.session.clone(),
+            runtime,
+        };
+        self.runtime_changed(&changed).await?;
+        self.checkpoint_if_dirty().await?;
+        Ok(())
+    }
+
     /// The stream died or ended — reopen at the last cursor, a bounded
     /// full-jitter climb. A stream that died before it held for
     /// [`STREAM_STABLE`] keeps climbing; only a held one resets the
@@ -1895,16 +2104,12 @@ impl Driver {
                 self.stream = Box::pin(stream);
                 self.stream_opened = Some(tokio::time::Instant::now());
                 // A gap in frames is invisible here — every work panel
-                // is potentially stale, so the whole surface is dirtied.
-                emit(
-                    &self.outputs,
-                    SessionOutput::Event {
-                        event: HarnessEvent::MayWorkChanged {
-                            section: flyco_core::may::MayWorkSection::All,
-                        },
-                    },
-                )
-                .await;
+                // is potentially stale. Through the shared debounce: a
+                // live resubscribe whose first frame is the gap reset
+                // coalesces into the recovery's own All, never twice.
+                self.work_dirty |= events::sections::ALL;
+                self.work_dirty_at
+                    .get_or_insert_with(|| tokio::time::Instant::now() + WORK_DEBOUNCE);
                 return true;
             }
         }
@@ -2333,6 +2538,20 @@ async fn wait_ready(client: &MayClient) -> Result<(), MayError> {
             let cap = 25u64.saturating_mul(1u64 << attempt.min(6)).min(1_000);
             tokio::time::sleep(Duration::from_millis(rand::random_range(0..=cap))).await;
         }
+    }
+}
+
+/// The turn id a delta, tool or terminal frame belongs to — a
+/// `TurnStarted` has one too but opens rather than continues, and is
+/// never orphan-tested.
+fn continuing_turn_id(event: &HarnessEvent) -> Option<&str> {
+    match event {
+        HarnessEvent::AssistantDelta { turn_id, .. }
+        | HarnessEvent::ToolStarted { turn_id, .. }
+        | HarnessEvent::ToolCompleted { turn_id, .. }
+        | HarnessEvent::TurnCompleted { turn_id, .. }
+        | HarnessEvent::TurnFailed { turn_id, .. } => Some(turn_id),
+        _ => None,
     }
 }
 
