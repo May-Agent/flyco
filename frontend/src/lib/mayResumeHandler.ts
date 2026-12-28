@@ -13,6 +13,8 @@ import {
   openHistory,
   type MaySessionSummary,
 } from "./mayResumeDump";
+import { MAY_TRANSCRIPT_BYTES_MAX, readBlob } from "./blobs";
+import { mayImportId, translate, type MayImportSource } from "./mayImport";
 
 export interface MayResumeLoad {
   kind: "load";
@@ -29,7 +31,18 @@ export interface MayResumePayloadRequest {
   sessionId: string;
 }
 
-export type MayResumeRequest = MayResumeLoad | MayResumePayloadRequest;
+/** A foreign transcript to translate — no db is involved. */
+export interface MayResumeImportRequest {
+  kind: "import";
+  generation: number;
+  source: MayImportSource;
+  file: File;
+}
+
+export type MayResumeRequest =
+  | MayResumeLoad
+  | MayResumePayloadRequest
+  | MayResumeImportRequest;
 
 export type MayResumeReply =
   | { kind: "sessions"; generation: number; sessions: MaySessionSummary[] }
@@ -78,6 +91,26 @@ export function createMayResumeHandler(
         kind: "sessions",
         generation: message.generation,
         sessions: listSessions(loaded.db),
+      });
+      return;
+    }
+    if (message.kind === "import") {
+      if (message.file.size > MAY_TRANSCRIPT_BYTES_MAX) {
+        throw new MayFileSelectionError("the transcript is over the handoff ceiling");
+      }
+      let text: string;
+      try {
+        text = new TextDecoder("utf-8", { fatal: true }).decode(
+          await readBlob(message.file),
+        );
+      } catch {
+        throw new MayFileSelectionError("the transcript is not UTF-8");
+      }
+      post({
+        kind: "payload",
+        generation: message.generation,
+        sourceId: mayImportId(message.source),
+        transcript: await translate(message.source, text),
       });
       return;
     }

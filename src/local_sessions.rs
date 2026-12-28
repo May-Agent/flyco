@@ -23,6 +23,10 @@ use crate::cli::SessionSpec;
 use crate::client::Api;
 use crate::{Exit, Failure, Outcome};
 
+pub(crate) mod may_import;
+
+pub use may_import::MayImportSource;
+
 /// One local harness session discovered on this machine.
 #[derive(Debug, Clone)]
 pub struct LocalSession {
@@ -38,6 +42,10 @@ pub struct LocalSession {
     pub modified: SystemTime,
     /// Human-readable title (custom title, summary title, or first user prompt).
     pub title: String,
+    /// A foreign transcript being imported *into* May — `Some` only on
+    /// candidates produced by `may_import`; the source stays a local
+    /// file and the destination `session_id` is the synthetic one.
+    pub may_import: Option<MayImportSource>,
 }
 
 /// Resolved local git worktree context for optional patch upload.
@@ -391,7 +399,12 @@ pub async fn resume_to_cloud(
     }
     request.source = Some(SessionSource::LocalHandoff(LocalHandoff {
         harness: session.harness,
-        session_id: session.session_id.clone(),
+        // A foreign import names the synthetic source — provenance only;
+        // the local session id never crosses the wire as a lookup.
+        session_id: session.may_import.map_or_else(
+            || session.session_id.clone(),
+            |source| source.synthetic_id().to_owned(),
+        ),
         base_commit,
         local_workdir,
     }));
@@ -813,6 +826,7 @@ async fn session_from_path(harness: HarnessKind, path: &Path) -> Outcome<Option<
                 source_path: path.to_path_buf(),
                 cwd: None,
                 modified: mtime(path).await,
+                may_import: None,
             }))
         }
         // Devin and May's lookups live in their `history.db`/`sessions.db`
@@ -925,6 +939,7 @@ async fn claude_session(
         cwd,
         modified: mtime(path).await,
         title,
+        may_import: None,
     }))
 }
 
@@ -1043,6 +1058,7 @@ async fn codex_session(
         cwd: Some(cwd),
         modified: mtime(path).await,
         title,
+        may_import: None,
     }))
 }
 
@@ -1097,6 +1113,7 @@ async fn discover_devin(worktree_filter: Option<&Path>) -> Outcome<Vec<LocalSess
             cwd: Some(cwd),
             modified,
             title: label,
+            may_import: None,
         });
     }
     Ok(found)
@@ -1190,6 +1207,7 @@ pub async fn discover_may(
             cwd,
             modified: UNIX_EPOCH + Duration::from_secs(updated.max(0).cast_unsigned()),
             title: label,
+            may_import: None,
         });
     }
     Ok(found)
@@ -1214,6 +1232,11 @@ fn may_dump_has_prompt(dump: &[u8]) -> bool {
 /// Returns [`Failure`] when the session is not a resumable May
 /// conversation or its read fails — before anything provisions.
 pub async fn may_payload(session: &LocalSession) -> Outcome<Vec<u8>> {
+    if session.may_import.is_some() {
+        // A foreign pick translates into the same portable dump —
+        // locally, before any request.
+        return may_import::import_payload(session).await;
+    }
     if !may_source_name(&session.session_id) {
         return Err(Failure::usage(format!(
             "`{}` is not a resumable May session name",
@@ -1314,6 +1337,7 @@ async fn discover_antigravity(worktree_filter: Option<&Path>) -> Outcome<Vec<Loc
             source_path: path,
             cwd: None,
             modified,
+            may_import: None,
         });
     }
     Ok(found)
@@ -1372,6 +1396,7 @@ async fn discover_antigravity_from_summaries(
             cwd,
             modified: mtime(&db_path).await,
             title: display_title,
+            may_import: None,
         });
     }
     Ok(found)
@@ -1581,6 +1606,7 @@ mod tests {
             cwd: None,
             modified: UNIX_EPOCH,
             title: id.to_owned(),
+            may_import: None,
         }
     }
 
@@ -2125,6 +2151,90 @@ mod tests {
         assert_eq!(hist, 1);
         check.close().await;
 
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn a_may_import_ships_the_translated_dump_only() {
+        // The foreign transcript lives in a scratch file; what lands on
+        // the wire is the translated dump under the synthetic source id —
+        // never the raw transcript, a path, or a foreign id.
+        let dir = std::env::temp_dir().join(format!("flyco-may-import-{}", std::process::id()));
+        let _ = tokio::fs::create_dir_all(&dir).await;
+        let file = dir.join("rollout-abc.jsonl");
+        tokio::fs::write(
+            &file,
+            include_str!("../daemon/src/harness/may/testdata/foreign_codex.jsonl"),
+        )
+        .await
+        .expect("transcript");
+        let (query, picks) = crate::local_sessions::may_import::candidates(
+            may_import::MayImportSource::Codex,
+            file.to_str().expect("path").to_owned(),
+        )
+        .await
+        .expect("the path resolves");
+        assert!(query.is_empty(), "a path pick clears the filter");
+        let pick = picks.into_iter().next().expect("one pick");
+        let (api, requests) = fake_api(false).await;
+        let account = flyco_core::ModelAccountId::generate();
+        let spec = SessionSpec {
+            repo: vec!["owner/repo".to_owned()],
+            branch: Some("dev".to_owned()),
+            budget: Some(flyco_core::Usd::from_dollars(5)),
+            model_account_id: Some(account),
+            ..SessionSpec::default()
+        };
+
+        resume_to_cloud(&api, &pick, None, spec, None, false)
+            .await
+            .expect("the import provisions");
+
+        let captured = requests.lock().expect("requests").clone();
+        let (_, _, create_body) = captured
+            .iter()
+            .find(|(method, path, _)| method == "POST" && path == "/v1/sessions")
+            .expect("the create landed");
+        let create: serde_json::Value = serde_json::from_slice(create_body).expect("create json");
+        let source = &create["source"];
+        assert_eq!(source["kind"], "local_handoff");
+        assert_eq!(source["harness"], "may");
+        assert_eq!(source["session_id"], "import-codex");
+        assert_eq!(source["base_commit"], "");
+        assert_eq!(source["local_workdir"], "");
+        assert_eq!(create["prompt"], "");
+        let body = String::from_utf8_lossy(create_body);
+        assert!(
+            !body.contains("abc-123") && !body.contains("/tmp/"),
+            "no foreign ids or paths in the create"
+        );
+
+        let (_, _, patch_body) = captured
+            .iter()
+            .find(|(method, path, _)| method == "PUT" && path.ends_with("/handoff/patch"))
+            .expect("the patch PUT");
+        assert_eq!(patch_body.len(), 0);
+        let (_, _, transcript_body) = captured
+            .iter()
+            .find(|(method, path, _)| method == "PUT" && path.ends_with("/handoff/transcript"))
+            .expect("the transcript PUT");
+        let dump = String::from_utf8(transcript_body.clone()).expect("utf8 dump");
+        assert!(
+            dump.contains("\"source_session\":\"import-codex\""),
+            "the dump's header names the synthetic source"
+        );
+        for secret in ["abc-123", "private?", "the private answer", "/tmp/project"] {
+            assert!(!dump.contains(secret), "{secret} leaked into the dump");
+        }
+        let (_, _, complete_body) = captured
+            .iter()
+            .find(|(method, path, _)| method == "POST" && path.ends_with("/handoff/complete"))
+            .expect("the manifest POST");
+        let manifest: serde_json::Value = serde_json::from_slice(complete_body).expect("manifest");
+        assert_eq!(
+            manifest["transcript_sha256"].as_str(),
+            Some(hex::encode(Sha256::digest(transcript_body)).as_str())
+        );
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 }

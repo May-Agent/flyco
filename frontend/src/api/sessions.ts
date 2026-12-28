@@ -9,6 +9,7 @@ import {
   type Runtime,
   type SessionDetail,
 } from "./client";
+import { MAY_TRANSCRIPT_BYTES_MAX } from "../lib/blobs";
 import { dollarsToUsdMicros } from "../lib/money";
 
 /**
@@ -35,8 +36,7 @@ export interface MayResumePayload {
   transcript: Blob;
 }
 
-/** The control plane's transcript ceiling — `core/src/handoff.rs`'s own. */
-export const MAY_TRANSCRIPT_BYTES_MAX = 1024 * 1024 * 1024;
+
 
 export interface NewSessionInput {
   /**

@@ -14,6 +14,7 @@
  */
 import type { MayResumePayload } from "../api/sessions";
 import { collectablePath, type MaySessionSummary } from "./mayResumeDump";
+import type { MayImportSource } from "./mayImport";
 import type { MayResumeReply, MayResumeRequest } from "./mayResume.worker";
 
 export type { MaySessionSummary };
@@ -111,74 +112,54 @@ export interface MayResumeStore {
 }
 
 /**
- * Opens `selection` in a fresh module worker and lists its sessions —
- * the one network-free step before any session can be resumed. `signal`
- * aborts the load and every outstanding `prepare`, and terminates the
- * worker — nothing it owns survives cancellation.
+ * One worker's message channel: `ask` sends a request and resolves on
+ * its matching reply kind; `dispose`/`abort` terminate the worker and
+ * reject every outstanding call — nothing posts after disposal.
  */
-export function openMayResume(
-  selection: MayResumeSelection,
-  signal: AbortSignal,
-): Promise<MayResumeStore> {
-  return new Promise((resolve, reject) => {
-    let alive = !signal.aborted;
-    const worker = alive
-      ? new Worker(new URL("./mayResume.worker.ts", import.meta.url), {
-          type: "module",
-        })
-      : null;
-    const waiters = new Map<
-      number,
-      {
-        resolve: (reply: MayResumeReply) => void;
-        reject: (error: Error) => void;
-      }
-    >();
+interface MayResumeChannel {
+  readonly alive: boolean;
+  ask<T extends MayResumeReply["kind"]>(
+    request: MayResumeRequest,
+    kind: T,
+  ): Promise<Extract<MayResumeReply, { kind: T }>>;
+  nextGeneration(): number;
+  dispose(error?: Error): void;
+}
 
-    function failAll(error: Error): void {
-      for (const waiter of waiters.values()) {
-        waiter.reject(error);
-      }
-      waiters.clear();
+function openChannel(signal: AbortSignal): MayResumeChannel {
+  const state = { alive: !signal.aborted };
+  const worker = state.alive
+    ? new Worker(new URL("./mayResume.worker.ts", import.meta.url), {
+        type: "module",
+      })
+    : null;
+  const waiters = new Map<
+    number,
+    {
+      resolve: (reply: MayResumeReply) => void;
+      reject: (error: Error) => void;
     }
+  >();
+  let generation = 0;
 
-    function die(error: Error): void {
-      if (!alive) {
-        return;
-      }
-      alive = false;
-      signal.removeEventListener("abort", onAbort);
-      worker?.terminate();
-      failAll(error);
-      reject(error);
+  function failAll(error: Error): void {
+    for (const waiter of waiters.values()) {
+      waiter.reject(error);
     }
+    waiters.clear();
+  }
 
-    function onAbort(): void {
-      die(new Error("the pick was cancelled"));
-    }
-    signal.addEventListener("abort", onAbort, { once: true });
-
-    if (!alive || worker === null) {
-      reject(new Error("the pick was cancelled"));
-      return;
-    }
-
-    let generation = 0;
-
-    worker.onmessage = (event: MessageEvent<MayResumeReply>) => {
-      const reply = event.data;
-      const waiter = waiters.get(reply.generation);
-      waiters.delete(reply.generation);
-      waiter?.resolve(reply);
-    };
-    worker.onerror = () => die(new Error("the history db could not be read"));
-
-    function ask<T extends MayResumeReply["kind"]>(
-      request: MayResumeRequest,
-      kind: T,
-    ): Promise<Extract<MayResumeReply, { kind: T }>> {
+  const channel: MayResumeChannel = {
+    get alive() {
+      return state.alive;
+    },
+    nextGeneration() {
+      generation += 1;
+      return generation;
+    },
+    ask(request, kind) {
       return new Promise((resolve, reject) => {
-        if (!alive) {
+        if (!state.alive || worker === null) {
           reject(new Error("the pick was cancelled"));
           return;
         }
@@ -187,61 +168,115 @@ export function openMayResume(
             if (reply.kind === "error") {
               reject(new Error(reply.error));
             } else if (reply.kind === kind) {
-              resolve(reply as Extract<MayResumeReply, { kind: T }>);
+              resolve(reply as Parameters<typeof resolve>[0]);
             } else {
               reject(new Error("an unexpected reply arrived"));
             }
           },
           reject,
         });
-        worker!.postMessage(request);
+        worker.postMessage(request);
       });
-    }
+    },
+    dispose(error = new Error("the store was closed")) {
+      if (!state.alive) {
+        return;
+      }
+      state.alive = false;
+      worker?.terminate();
+      failAll(error);
+    },
+  };
 
-    generation += 1;
-    const current = generation;
-    ask<"sessions">(
-      {
-        kind: "load",
-        generation: current,
-        db: selection.db,
-        wal: selection.wal,
-        files: selection.files,
-      },
-      "sessions",
-    )
-      .then((ready) => {
-        resolve({
-          sessions: ready.sessions,
-          prepare(sessionId) {
-            if (!alive) {
-              return Promise.reject(new Error("the pick was cancelled"));
-            }
-            generation += 1;
-            const own = generation;
-            return ask<"payload">(
-              { kind: "payload", generation: own, sessionId },
-              "payload",
-            ).then((reply) => {
-              if (!alive || generation !== own) {
-                return Promise.reject(new Error("the selection changed under the read"));
-              }
-              return { sourceId: reply.sourceId, transcript: reply.transcript };
-            });
-          },
-          dispose() {
-            if (!alive) {
-              return;
-            }
-            alive = false;
-            signal.removeEventListener("abort", onAbort);
-            worker.terminate();
-            failAll(new Error("the store was closed"));
-          },
-        });
-      })
-      .catch((error: unknown) => {
-        die(error instanceof Error ? error : new Error("the history db could not be read"));
-      });
+  if (worker !== null) {
+    worker.onmessage = (event: MessageEvent<MayResumeReply>) => {
+      const reply = event.data;
+      const waiter = waiters.get(reply.generation);
+      waiters.delete(reply.generation);
+      waiter?.resolve(reply);
+    };
+    worker.onerror = () =>
+      channel.dispose(new Error("the history db could not be read"));
+    signal.addEventListener(
+      "abort",
+      () => channel.dispose(new Error("the pick was cancelled")),
+      { once: true },
+    );
+  }
+
+  return channel;
+}
+
+/**
+ * Opens `selection` in a fresh module worker and lists its sessions —
+ * the one network-free step before any session can be resumed. `signal`
+ * aborts the load and every outstanding `prepare`, and terminates the
+ * worker — nothing it owns survives cancellation.
+ */
+export async function openMayResume(
+  selection: MayResumeSelection,
+  signal: AbortSignal,
+): Promise<MayResumeStore> {
+  const channel = openChannel(signal);
+  const generation = channel.nextGeneration();
+  const ready = await channel.ask<"sessions">(
+    {
+      kind: "load",
+      generation,
+      db: selection.db,
+      wal: selection.wal,
+      files: selection.files,
+    },
+    "sessions",
+  ).catch((error: unknown) => {
+    channel.dispose(
+      error instanceof Error ? error : new Error("the history db could not be read"),
+    );
+    throw error;
   });
+  let current = generation;
+  return {
+    sessions: ready.sessions,
+    prepare(sessionId) {
+      if (!channel.alive) {
+        return Promise.reject(new Error("the pick was cancelled"));
+      }
+      const own = channel.nextGeneration();
+      current = own;
+      return channel
+        .ask<"payload">({ kind: "payload", generation: own, sessionId }, "payload")
+        .then((reply) => {
+          if (!channel.alive || current !== own) {
+            return Promise.reject(new Error("the selection changed under the read"));
+          }
+          return { sourceId: reply.sourceId, transcript: reply.transcript };
+        });
+    },
+    dispose() {
+      channel.dispose();
+    },
+  };
+}
+
+/**
+ * Translates a foreign transcript into the portable dump — in a worker,
+ * never on the UI thread — and disposes the worker when the answer
+ * lands. `signal` cancels the read before it produces anything.
+ */
+export async function importMayTranscript(
+  file: File,
+  source: MayImportSource,
+  signal: AbortSignal,
+): Promise<MayResumePayload> {
+  const channel = openChannel(signal);
+  const generation = channel.nextGeneration();
+  try {
+    const reply = await channel.ask<"payload">(
+      { kind: "import", generation, source, file },
+      "payload",
+    );
+    return { sourceId: reply.sourceId, transcript: reply.transcript };
+  } finally {
+    channel.dispose();
+  }
 }

@@ -26,6 +26,10 @@ pub enum SlashCommand {
     ResumeDevin,
     /// Discover and natively resume a local May conversation on cloud May.
     ResumeMay,
+    /// Import a local Codex transcript into a fresh cloud May session.
+    MayResumeCodex,
+    /// Import a local Claude Code transcript into a fresh cloud May session.
+    MayResumeClaude,
     /// Pick target repository and branch for the next session.
     Repo,
     /// Pick cloud machine, region, and spot mode for the next session.
@@ -107,7 +111,7 @@ pub struct CommandSpec {
 
 impl SlashCommand {
     /// Ordered table of all TUI slash commands.
-    pub const ALL: [Self; 42] = [
+    pub const ALL: [Self; 44] = [
         Self::Sessions,
         Self::Resume,
         Self::Model,
@@ -118,6 +122,8 @@ impl SlashCommand {
         Self::ResumeAgy,
         Self::ResumeDevin,
         Self::ResumeMay,
+        Self::MayResumeCodex,
+        Self::MayResumeClaude,
         Self::Repo,
         Self::Machine,
         Self::Budget,
@@ -166,6 +172,16 @@ impl SlashCommand {
             Self::ResumeAgy => ("/resume-agy", "[query]", "Resume local Antigravity session"),
             Self::ResumeDevin => ("/resume-devin", "[query]", "Resume local Devin session"),
             Self::ResumeMay => ("/resume-may", "[query]", "Resume local May session"),
+            Self::MayResumeCodex => (
+                "/may-resume-codex",
+                "[query]",
+                "Import Codex transcript into May",
+            ),
+            Self::MayResumeClaude => (
+                "/may-resume-claude",
+                "[query]",
+                "Import Claude Code transcript into May",
+            ),
             Self::Repo => ("/repo", "[owner/repo]", "Select repository"),
             Self::Machine => ("/machine", "", "Select cloud machine"),
             Self::Budget => ("/budget", "<usd>", "Set budget limit"),
@@ -356,6 +372,17 @@ mod tests {
                 .iter()
                 .any(|spec| spec.command == SlashCommand::ResumeMay)
         );
+        // The foreign import verbs are lobby verbs too.
+        assert_eq!(
+            SlashCommand::filter("/may-resume-codex")[0].command,
+            SlashCommand::MayResumeCodex
+        );
+        assert_eq!(
+            SlashCommand::filter("/may-resume-claude")[0].command,
+            SlashCommand::MayResumeClaude
+        );
+        assert!(!SlashCommand::MayResumeCodex.may_only());
+        assert!(!SlashCommand::MayResumeClaude.may_only());
     }
 
     #[test]

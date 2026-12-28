@@ -10,7 +10,9 @@
 import { Check } from "lucide-solid";
 import { For, Show, createMemo, createSignal, onCleanup } from "solid-js";
 import type { MayResumePayload } from "../api/sessions";
+import type { MayImportSource } from "../lib/mayImport";
 import {
+  importMayTranscript,
   openMayResume,
   selectDirect,
   selectFromFolder,
@@ -28,11 +30,12 @@ export interface MayResumeProps {
 
 export default function MayResume(props: MayResumeProps) {
   const [open, setOpen] = createSignal(false);
-  const [loading, setLoading] = createSignal(false);
+  const [loading, setLoading] = createSignal<string | null>(null);
   const [preparing, setPreparing] = createSignal(false);
   const [error, setError] = createSignal<string | null>(null);
   const [store, setStore] = createSignal<MayResumeStore | null>(null);
   const [prepared, setPrepared] = createSignal<MayResumePayload | null>(null);
+  const [picked, setPicked] = createSignal<string | null>(null);
   const [query, setQuery] = createSignal("");
   // Every load/choose is superseded by the next — a stale worker's
   // answer can never replace a newer pick's outcome.
@@ -40,6 +43,8 @@ export default function MayResume(props: MayResumeProps) {
   let controller: AbortController | null = null;
   let folderInput: HTMLInputElement | undefined;
   let directInput: HTMLInputElement | undefined;
+  let transcriptInput: HTMLInputElement | undefined;
+  let transcriptSource: MayImportSource | undefined;
 
   const filtered = createMemo(() => {
     const needle = query().trim().toLowerCase();
@@ -56,6 +61,7 @@ export default function MayResume(props: MayResumeProps) {
   /** The selection under the pointer is gone — prepared state follows. */
   function clearPrepared(): void {
     setPrepared(null);
+    setPicked(null);
     props.onPrepared(null);
   }
 
@@ -65,18 +71,50 @@ export default function MayResume(props: MayResumeProps) {
     generation += 1;
     store()?.dispose();
     setStore(null);
-    setPrepared(null);
-    setLoading(false);
+    clearPrepared();
+    setLoading(null);
     setPreparing(false);
     setError(null);
     setQuery("");
-    props.onPrepared(null);
   }
 
   function close(): void {
     tearDown();
     setOpen(false);
     props.onActive(false);
+  }
+
+  /** A foreign transcript pick — one file, translated in the worker. */
+  async function importTranscript(file: File, source: MayImportSource): Promise<void> {
+    const own = ++generation;
+    controller?.abort();
+    const abort = new AbortController();
+    controller = abort;
+    clearPrepared();
+    setLoading("Reading the transcript…");
+    setError(null);
+    store()?.dispose();
+    setStore(null);
+    try {
+      const resume = await importMayTranscript(file, source, abort.signal);
+      if (generation !== own) {
+        return;
+      }
+      setPrepared(resume);
+      props.onPrepared(resume);
+      setPicked(file.name);
+    } catch (failure) {
+      if (generation !== own) {
+        return;
+      }
+      setError(
+        failure instanceof Error ? failure.message : "the transcript could not be read",
+      );
+    } finally {
+      if (generation === own) {
+        setLoading(null);
+      }
+    }
   }
 
   async function load(
@@ -90,7 +128,7 @@ export default function MayResume(props: MayResumeProps) {
     // A pending pick from a previous selection is dropped before this
     // one starts — nothing stale survives a second choice.
     clearPrepared();
-    setLoading(true);
+    setLoading("Reading the history db…");
     setError(null);
     try {
       const selection = read(list);
@@ -112,7 +150,7 @@ export default function MayResume(props: MayResumeProps) {
       );
     } finally {
       if (generation === own) {
-        setLoading(false);
+        setLoading(null);
       }
     }
   }
@@ -186,14 +224,29 @@ export default function MayResume(props: MayResumeProps) {
         hidden
         onChange={pickFiles(selectDirect)}
       />
+      <input
+        ref={transcriptInput}
+        type="file"
+        accept=".jsonl,application/jsonl"
+        hidden
+        onChange={(event) => {
+          const file = event.currentTarget.files?.[0];
+          const source = transcriptSource;
+          event.currentTarget.value = "";
+          if (file === undefined || source === undefined) {
+            return;
+          }
+          void importTranscript(file, source);
+        }}
+      />
       <Show
         when={!open()}
         fallback={
           <section class={styles.panel} aria-label="Resume local May session">
-            <Show when={loading()}>
-              <p class={styles.status} role="status">Reading the history db…</p>
+            <Show when={loading() !== null}>
+              <p class={styles.status} role="status">{loading()}</p>
             </Show>
-            <Show when={store() === null && !loading()}>
+            <Show when={store() === null && loading() === null}>
               <div class={styles.sources}>
                 <button
                   type="button"
@@ -209,9 +262,29 @@ export default function MayResume(props: MayResumeProps) {
                 >
                   Database and WAL
                 </button>
+                <button
+                  type="button"
+                  class={styles.source}
+                  onClick={() => {
+                    transcriptSource = "codex";
+                    transcriptInput?.click();
+                  }}
+                >
+                  Codex transcript
+                </button>
+                <button
+                  type="button"
+                  class={styles.source}
+                  onClick={() => {
+                    transcriptSource = "claude";
+                    transcriptInput?.click();
+                  }}
+                >
+                  Claude Code transcript
+                </button>
               </div>
             </Show>
-            <Show when={store() !== null && !loading()}>
+            <Show when={store() !== null && loading() === null}>
               <input
                 class={styles.search}
                 type="search"
@@ -248,6 +321,13 @@ export default function MayResume(props: MayResumeProps) {
                   </For>
                 </div>
               </Show>
+            </Show>
+            <Show when={picked()}>
+              {(name) => (
+                <p class={styles.status}>
+                  <Check size={13} aria-hidden="true" /> {name()}
+                </p>
+              )}
             </Show>
             <Show when={preparing()}>
               <p class={styles.status} role="status">Preparing…</p>

@@ -93,7 +93,7 @@ class FakeWorker {
             : {
                 kind: "payload",
                 generation: message.generation,
-                sourceId: message.sessionId,
+                sourceId: message.kind === "payload" ? message.sessionId : "import-codex",
                 transcript: new Blob(['{"type":"history"}\n']),
               };
       this.onmessage?.({ data: reply } as MessageEvent<MayResumeReply>);
@@ -240,6 +240,31 @@ describe("the composer's local May resume", () => {
     (await ui.findByRole("button", { name: "Cancel" })).click();
     await vi.waitFor(() => expect(workers[0]?.terminated).toBe(true));
     expect(ui.sent.mock.calls).toHaveLength(0);
+  });
+
+  it("imports a Codex transcript pick, shows its name, sends explicitly", async () => {
+    const ui = mount();
+    await chooseMay(ui);
+    (await ui.findByRole("button", { name: "Resume local May session" })).click();
+    (await ui.findByRole("button", { name: "Codex transcript" })).click();
+    const input = ui.container.querySelector<HTMLInputElement>(
+      'input[type="file"][accept]',
+    );
+    expect(input).not.toBeNull();
+    fireEvent.change(input!, {
+      target: { files: [new File(['{"type":"x"}\n'], "rollout-abc.jsonl")] },
+    });
+    // The fake worker answers the import kind with the synthetic id.
+    await vi.waitFor(() =>
+      expect(workers[0]?.posted.some((m) => m.kind === "import")).toBe(true),
+    );
+    await ui.findByText(/rollout-abc\.jsonl/);
+    const send = await ui.findByRole("button", { name: "Resume May session" });
+    send.click();
+    await vi.waitFor(() => expect(ui.sent.mock.calls.length).toBe(1));
+    const input_ = ui.sent.mock.calls[0]![0];
+    expect(input_.mayResume?.sourceId).toBe("import-codex");
+    expect(input_.prompt).toBe("");
   });
 
   it("a failed second selection leaves no stale payload to send", async () => {

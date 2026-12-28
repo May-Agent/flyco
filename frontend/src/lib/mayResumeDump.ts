@@ -12,10 +12,32 @@
  * picker built from the exact paths it was given.
  */
 import type { Database, Sqlite3Static } from "@sqlite.org/sqlite-wasm";
-import { readBlob, sha256Hex } from "./blobs";
+import { base64Encode, MAY_UPLOAD_BYTES_MAX, readBlob, sha256Hex } from "./blobs";
 
-/** The wire ceiling on one stored file — the May command frame's own. */
-export const MAY_UPLOAD_BYTES_MAX = 1024 * 1024;
+/**
+ * `true` when `path` — relative to the picked `.may` folder — names a
+ * file the dump may ever touch. Anything else is never opened.
+ */
+export function collectablePath(path: string): boolean {
+  if (path === "history.db" || path === "history.db-wal") {
+    return true;
+  }
+  const parts = path.split("/");
+  // `sessions/<id>/files/<leaf>` or `profiles/<pid>/sessions/<id>/files/<leaf>`
+  // — exact shapes only, no suffix or prefix guessing.
+  if (parts.length === 4) {
+    return parts[0] === "sessions" && parts[2] === "files" && parts.every((p) => p !== "");
+  }
+  if (parts.length === 6) {
+    return (
+      parts[0] === "profiles" &&
+      parts[2] === "sessions" &&
+      parts[4] === "files" &&
+      parts.every((p) => p !== "")
+    );
+  }
+  return false;
+}
 
 /**
  * A selection-shaped failure — safe to show verbatim; every other dump
@@ -176,41 +198,6 @@ export function storedFilePath(
   return `sessions/${sessionId}/files/${leaf}`;
 }
 
-/**
- * `true` when `path` — relative to the picked `.may` folder — names a
- * file the dump may ever touch. Anything else is never opened.
- */
-export function collectablePath(path: string): boolean {
-  if (path === "history.db" || path === "history.db-wal") {
-    return true;
-  }
-  const parts = path.split("/");
-  // `sessions/<id>/files/<leaf>` or `profiles/<pid>/sessions/<id>/files/<leaf>`
-  // — exact shapes only, no suffix or prefix guessing.
-  if (parts.length === 4) {
-    return parts[0] === "sessions" && parts[2] === "files" && parts.every((p) => p !== "");
-  }
-  if (parts.length === 6) {
-    return (
-      parts[0] === "profiles" &&
-      parts[2] === "sessions" &&
-      parts[4] === "files" &&
-      parts.every((p) => p !== "")
-    );
-  }
-  return false;
-}
-
-// --- base64 + sha256 -------------------------------------------------------
-
-function base64Encode(bytes: Uint8Array): string {
-  let out = "";
-  const chunk = 0x8000;
-  for (let at = 0; at < bytes.length; at += chunk) {
-    out += String.fromCharCode(...bytes.subarray(at, at + chunk));
-  }
-  return btoa(out);
-}
 
 // --- the dump --------------------------------------------------------------
 
