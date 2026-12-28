@@ -18,7 +18,10 @@ pub mod turns;
 pub mod work;
 
 pub use questions::{MayAnswer, MayQuestion, MayQuestionSet, MaySecretRequest, MaySecretScope};
-pub use turns::{MayAttachmentInput, MayDelivery, MayHistoryEntry, MayQueueState, MayQueuedEntry};
+pub use turns::{
+    MayAttachmentInput, MayDelivery, MayHistoryEntry, MayQueueState, MayQueuedEntry,
+    MayRestoredAttachment,
+};
 pub use work::{
     MayBackground, MayBoard, MayClone, MayIssue, MayJob, MayJobStatus, MayJobTarget,
     MayOutputTarget, MayPipeline, MayPipelineStage, MayPr, MayPrChecks, MayPrTransition,
@@ -259,6 +262,15 @@ pub enum MayAction {
         /// The opaque History view revision the read carried.
         revision: String,
     },
+    /// Rewind the session to before one user prompt — the entry, the
+    /// turns that followed it and the queued messages all go. `revision`
+    /// is the History view's identity the user confirmed against.
+    Rewind {
+        /// The history entry's id — the user prompt the rewind takes.
+        entry_id: String,
+        /// The opaque History view revision the read carried.
+        revision: String,
+    },
 }
 
 /// The answer to a [`MayAction`].
@@ -422,6 +434,15 @@ pub enum MayReply {
     /// [`MayAction::AnswerQuestions`]. Carries nothing: the daemon's
     /// own reply is never returned through.
     Answered,
+    /// The rewind landed — the answer to [`MayAction::Rewind`]. Carries
+    /// the attachments the removed prompt held, as opaque handles the
+    /// next `SendTurn` may reuse.
+    Rewound {
+        /// The entry the rewind took.
+        entry_id: String,
+        /// The recovered attachments' handles.
+        attachments: Vec<MayRestoredAttachment>,
+    },
     /// The daemon would not run the action — paused session, unsupported
     /// harness, upstream refusal. `message` is the sanitized sentence a
     /// user can read, never a raw upstream error.

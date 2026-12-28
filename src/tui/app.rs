@@ -1365,6 +1365,18 @@ fn handle_stream_event(
             }
             // A queue or history section moving refreshes the matching
             // open panel once — coalesced, never past a failure.
+            // A rewind's recorded marker — whichever client landed it,
+            // the open turns panel's whole timeline is gone.
+            if matches!(
+                item.event(),
+                Some(ClientEvent::Harness {
+                    event: flyco_core::HarnessEvent::MayRewound { .. },
+                })
+            ) && let Some(Overlay::MayTurns(overlay)) = &mut app.overlay
+                && overlay.session == session_id
+            {
+                overlay.reset_wind();
+            }
             let turns_section = work_changed.filter(|section| {
                 matches!(
                     section,
@@ -2320,7 +2332,7 @@ fn execute_slash(
                 flyco_core::may::MayDelivery::Steer,
             );
         }
-        SlashCommand::History => {
+        SlashCommand::History | SlashCommand::Rewind => {
             open_may_turns(
                 api,
                 app,
@@ -3240,7 +3252,8 @@ fn handle_may_turns_key(
         }
         TurnsOutcome::Send(action)
         | TurnsOutcome::Remove(action)
-        | TurnsOutcome::SetArchived(action) => {
+        | TurnsOutcome::SetArchived(action)
+        | TurnsOutcome::Rewind(action) => {
             if overlay.cooling_down() {
                 return;
             }

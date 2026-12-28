@@ -3,4 +3,6 @@ CREATE TABLE IF NOT EXISTS messages (id INTEGER PRIMARY KEY AUTOINCREMENT, sessi
 CREATE TABLE IF NOT EXISTS session_transcript_entries (session_id TEXT NOT NULL, seq INTEGER NOT NULL, message_blob BLOB NOT NULL, committed_at TEXT NOT NULL, PRIMARY KEY (session_id, seq));
 CREATE TABLE IF NOT EXISTS message_tool_cards (session_id TEXT NOT NULL, call_id TEXT NOT NULL, card TEXT NOT NULL, PRIMARY KEY (session_id, call_id));
 CREATE TABLE IF NOT EXISTS session_prompt_watermarks (session_id TEXT NOT NULL, message_id INTEGER NOT NULL, transcript_seq INTEGER NOT NULL, PRIMARY KEY (session_id, message_id));
+CREATE TABLE IF NOT EXISTS session_pending_message_entries (id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL, delivery_mode TEXT NOT NULL, content TEXT NOT NULL, hidden_context_xml TEXT, created_at TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'pending', claimed_run_id TEXT, claim_error TEXT);
+CREATE TABLE IF NOT EXISTS session_rewind_alerts (session_id TEXT PRIMARY KEY, created_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS session_context_snapshots (session_id TEXT PRIMARY KEY, checkpoint_blob BLOB NOT NULL, applied_seq INTEGER NOT NULL, updated_at TEXT NOT NULL, format_version INTEGER NOT NULL);

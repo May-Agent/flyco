@@ -365,6 +365,28 @@ function SessionView(props: { id: string }) {
   });
 
   /**
+   * The newest `may_rewound` wire object — the same identity rules as
+   * `latestMayWork`: each rewind re-ends the open panels' paging and
+   * confirms, whichever client landed it.
+   */
+  const latestMayRewound = createMemo(():
+    | { type: "may_rewound"; retained_prompts: number }
+    | null => {
+    const events = relay.events();
+    for (let i = events.length - 1; i >= 0; i -= 1) {
+      const entry = events[i];
+      if (
+        entry !== undefined &&
+        entry.event.type === "harness" &&
+        entry.event.event.type === "may_rewound"
+      ) {
+        return entry.event.event;
+      }
+    }
+    return null;
+  });
+
+  /**
    * The newest `may_work_changed` event — the wire object itself, so
    * the memo's identity is stable: two consecutive invalidations of the
    * same section are different objects and each refresh, and an
@@ -1351,6 +1373,7 @@ function SessionView(props: { id: string }) {
                         modes={latestMayModes()}
                         workSection={latestMayWork()}
                         questionsEvent={latestMayQuestions()}
+                        rewindEvent={latestMayRewound()}
                         machineUp={machineUp()}
                         relayLive={relay.state() === "live"}
                       />

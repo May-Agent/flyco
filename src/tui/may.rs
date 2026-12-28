@@ -178,6 +178,7 @@ pub fn reply_lines(reply: &MayReply) -> Vec<String> {
         MayReply::Background { .. }
         | MayReply::Queue { .. }
         | MayReply::History { .. }
+        | MayReply::Rewound { .. }
         | MayReply::Output { .. }
         | MayReply::Stopped
         | MayReply::Questions { .. }

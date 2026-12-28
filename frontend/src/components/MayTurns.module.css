@@ -141,3 +141,12 @@
   min-height: 3rem;
   resize: vertical;
 }
+
+.rowEnd {
+  margin-inline-start: auto;
+  display: flex;
+  gap: var(--space-1);
+  align-items: center;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}

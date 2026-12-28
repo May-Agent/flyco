@@ -13,6 +13,7 @@ use flyco_core::{ContextCost, ContextUsage, ContextWindow, HarnessEvent, UsageRe
 
 use super::MayError;
 use super::client::{ContextReport, Event};
+use serde_json::Value;
 
 /// `data` of a `session_turn` frame: which session it belongs to, which
 /// event `data` carries, and the event's own payload.
@@ -314,9 +315,13 @@ pub enum Frame {
     Runtime(Box<RuntimeChanged>),
     /// A `session_warning`, shown as local output.
     Notice(String),
-    /// The daemon told this subscriber its history restarted — the
-    /// cursor is stale; the stream must be reopened fresh.
-    Reset,
+    /// The daemon told this subscriber its history restarted — a real
+    /// rewind carries the frame's `epoch.index` id; the gap May emits
+    /// on a reconnect carries none, and keeps its old fatal meaning.
+    Reset {
+        /// The frame's `epoch.index` id — empty on a gap reset.
+        id: String,
+    },
     /// A session compaction applied — the checkpoint should be
     /// snapshotted.
     Compacted,
@@ -370,6 +375,9 @@ pub mod sections {
 
     /// The stored-conversation bit.
     pub const HISTORY: u8 = 32;
+
+    /// Every section — a rewind's whole-timeline invalidation.
+    pub const ALL: u8 = BACKGROUND | TASKS | REPOSITORIES | SWARM | QUEUE | HISTORY;
 }
 
 /// One work-surface event: the sections it dirties and, for a row the
@@ -466,7 +474,35 @@ pub fn translate(session: &str, event: &Event) -> Result<Frame, MayError> {
             }
         }
         "session_agent" => translate_agent(session, event),
-        "reset" => Ok(Frame::Reset),
+        "reset" => {
+            // A reset names its session — one naming another is a wire
+            // fault, never a rewind for us. And its cursor is the typed
+            // `epoch.index` the daemon stamps on the cut it committed —
+            // anything else is the gap a reconnect signals: never a
+            // rewind, and the caller keeps its old fatal meaning.
+            let data: Value = parse(&event.data, "reset")?;
+            if data
+                .get("sessionId")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                != session
+            {
+                return Err(MayError::Protocol(
+                    "a `reset` frame named another session".to_owned(),
+                ));
+            }
+            let valid = event.id.split_once('.').is_some_and(|(epoch, index)| {
+                epoch.parse::<u64>().is_ok() && index.parse::<u64>().is_ok_and(|n| n > 0)
+            });
+            if !valid {
+                return Err(MayError::Protocol(
+                    "the session's daemon reset its event stream without a cursor".to_owned(),
+                ));
+            }
+            Ok(Frame::Reset {
+                id: event.id.clone(),
+            })
+        }
         "job.upserted" | "job.removed" | "subagent.upserted" | "subagent.removed"
         | "pipeline.upserted" | "pipeline.removed" => translate_work(session, event),
         "issue.upserted" | "issue.removed" | "prs.changed" => {

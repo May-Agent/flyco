@@ -80,10 +80,59 @@ pub fn history_db(home: &Path) -> PathBuf {
     home.join(".may").join("history.db")
 }
 
+/// An attachment a rewound prompt held, as the native record reads it —
+/// the client only ever names it through the handle a rewind minted;
+/// contents are never copied off the daemon's own record.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub(super) struct RestoredRecord {
+    /// May's attachment id.
+    pub id: String,
+    /// The display name.
+    pub name: String,
+    /// The attachment kind — `text` inline or a stored upload.
+    #[serde(rename = "type")]
+    pub kind: String,
+    /// The daemon-served URL — empty on an inline mention.
+    #[serde(default)]
+    pub url: String,
+    /// An inline mention's content.
+    #[serde(default)]
+    pub text_content: Option<String>,
+}
+
+// The record's `Debug` never shows the record it stands for — a URL
+// is a served path into the session's files, a mention's content is
+// the prompt's own text.
+impl std::fmt::Debug for RestoredRecord {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RestoredRecord")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field("kind", &self.kind)
+            .field("url", &"[redacted]")
+            .field("text_content", &"[redacted]")
+            .finish()
+    }
+}
+
+/// What a matched user row holds — its attachment records and the
+/// prompt count a successful rewind should leave behind.
+#[derive(Debug, Clone, serde::Deserialize)]
+pub(super) struct RestoredTarget {
+    /// How many user rows sit strictly before the target — the count a
+    /// real cut leaves.
+    #[serde(default)]
+    pub prompts: u64,
+    /// The row's own attachment records.
+    #[serde(default)]
+    pub attachments: Vec<RestoredRecord>,
+}
+
 /// The session row pieces the History view's identity rides on — what
 /// `scripts/history_state.py` prints: the flag, the row's freshness
 /// marker and the newest message id.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub(super) struct HistoryState {
     /// Whether the session sits archived.
     pub archived: bool,
@@ -95,6 +144,35 @@ pub(super) struct HistoryState {
     pub pinned: bool,
     /// The folder the session sits in, when any.
     pub folder: Option<String>,
+    /// The uncommitted queue — `(id, state)` rows, never content: a
+    /// confirmation minted on another queue refuses.
+    #[serde(default)]
+    pub queue: Vec<(i64, String)>,
+    /// How many user prompts the session holds.
+    #[serde(default)]
+    pub prompts: u64,
+    /// The attachments a named user row holds — present only when the
+    /// lookup named a real user row. Kept out of the serialized state
+    /// so a revision or hash never fingerprints contents.
+    #[serde(skip_serializing, default)]
+    pub target: Option<RestoredTarget>,
+}
+
+// Same rule as `RestoredRecord` — a log line may carry the view's
+// shape, never what the target row held.
+impl std::fmt::Debug for HistoryState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HistoryState")
+            .field("archived", &self.archived)
+            .field("updated_at", &self.updated_at)
+            .field("head", &self.head)
+            .field("pinned", &self.pinned)
+            .field("folder", &self.folder)
+            .field("queue", &self.queue.len())
+            .field("prompts", &self.prompts)
+            .field("target", &self.target.is_some())
+            .finish()
+    }
 }
 
 impl HistoryState {
@@ -114,19 +192,17 @@ impl HistoryState {
 pub(super) async fn history_state(
     home: &Path,
     session_id: &str,
+    target: Option<i64>,
     agent: Option<&AgentUser>,
 ) -> Result<HistoryState, MayError> {
-    let stdout = run_helper(
-        HISTORY_STATE,
-        &[
-            history_db(home).to_string_lossy().into_owned(),
-            session_id.to_owned(),
-        ],
-        Vec::new(),
-        home,
-        agent,
-    )
-    .await?;
+    let mut args = vec![
+        history_db(home).to_string_lossy().into_owned(),
+        session_id.to_owned(),
+    ];
+    if let Some(row) = target {
+        args.push(row.to_string());
+    }
+    let stdout = run_helper(HISTORY_STATE, &args, Vec::new(), home, agent).await?;
     serde_json::from_slice(&stdout).map_err(|source| MayError::Malformed {
         context: "the history-state helper printed no state",
         source,

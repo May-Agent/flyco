@@ -19,7 +19,7 @@ use super::MayError;
 use super::work::{WorkContext, identity_of};
 
 /// The largest an upload may be — the May command frame's own ceiling.
-const MAX_UPLOAD_BYTES: usize = 1024 * 1024;
+pub(super) const MAX_UPLOAD_BYTES: usize = 1024 * 1024;
 
 /// How many uploads run at once — bounded, order kept.
 const UPLOAD_PARALLEL: usize = 4;
@@ -328,6 +328,66 @@ fn check_name(name: &str) -> Result<(), MayError> {
     }
 }
 
+/// One attachment a rewind recovered — the daemon's own stored record
+/// re-sent through an opaque handle; `Debug` names the file, never the
+/// contents, the URL or the handle.
+#[derive(Clone)]
+pub struct RestoreHandle {
+    /// The opaque handle the client names — a UUID, never the record.
+    pub target: String,
+    /// May's attachment id.
+    pub id: String,
+    /// The display name.
+    pub name: String,
+    /// `text` inline or a stored upload's kind.
+    pub kind: String,
+    /// The daemon-served URL — empty on an inline mention.
+    pub url: String,
+    /// An inline mention's text.
+    pub text_content: Option<String>,
+}
+
+impl std::fmt::Debug for RestoreHandle {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("RestoreHandle")
+            .field("name", &self.name)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The record must serve from this session's own files — a plain leaf
+/// under `/api/sessions/{id}/files/`, never another host, a traversal,
+/// a query or a fragment.
+pub(super) fn check_upload_url(
+    session: &str,
+    url: &str,
+    name: &str,
+    id: &str,
+) -> Result<(), MayError> {
+    let prefix = format!("/api/sessions/{session}/files/");
+    let leaf = url.strip_prefix(&prefix).ok_or_else(|| {
+        MayError::Protocol(
+            "the session's daemon answered an attachment that is not the upload's".to_owned(),
+        )
+    })?;
+    if leaf.is_empty()
+        || leaf.contains('/')
+        || leaf.contains('\\')
+        || leaf.contains('?')
+        || leaf.contains('#')
+        || leaf == "."
+        || leaf == ".."
+        || name.is_empty()
+        || id.is_empty()
+    {
+        return Err(MayError::Protocol(
+            "the session's daemon answered an unsafe attachment URL".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
 /// `MayAction::SendTurn` — mentions resolve first (a workspace
 /// refusal writes nothing), then uploads, then the turn: a failure
 /// anywhere means the turn never posts.
@@ -335,12 +395,17 @@ fn check_name(name: &str) -> Result<(), MayError> {
     clippy::too_many_lines,
     reason = "one send's check-upload-mention-post pipeline stays together"
 )]
+#[expect(
+    clippy::significant_drop_tightening,
+    reason = "the restored branch's write gate spans resolution through the POST by design"
+)]
 pub async fn send_turn(
     context: &WorkContext,
     mode: MayDelivery,
     text: &str,
     attachments: &[MayAttachmentInput],
     workspace: Option<crate::workdir::Workspace>,
+    restored: &tokio::sync::watch::Sender<Vec<RestoreHandle>>,
 ) -> Result<MayReply, MayError> {
     // Everything is validated before one byte moves — a failed check
     // writes nothing server-side. Uploads decode once here; the wire
@@ -352,6 +417,7 @@ pub async fn send_turn(
         ));
     }
     let mut names = std::collections::HashSet::new();
+    let mut restored_targets = std::collections::HashSet::new();
     let mut decoded: Vec<(usize, String, String, Vec<u8>)> = Vec::new();
     let mut encoded_total = text.len() + 256;
     for (at, attachment) in attachments.iter().enumerate() {
@@ -385,6 +451,13 @@ pub async fn send_turn(
                 }
                 decoded.push((at, name.clone(), media_type.clone(), raw));
             }
+            MayAttachmentInput::Restored { target } => {
+                if !restored_targets.insert(target.clone()) {
+                    return Err(MayError::Protocol(
+                        "the same restored attachment is listed twice".to_owned(),
+                    ));
+                }
+            }
             MayAttachmentInput::Mention { path } => {
                 if workspace.is_none() {
                     return Err(MayError::Protocol(
@@ -407,6 +480,49 @@ pub async fn send_turn(
         }
     }
 
+    // Restored handles spend under the write gate from resolution
+    // through the POST — a rewind landing between them can never
+    // respend a target the send already claimed. The records came
+    // from the session's own rewind, validated at mint; they count
+    // toward the wire budget like the mentions.
+    let mut recovered: std::collections::BTreeMap<usize, RestoreHandle> =
+        std::collections::BTreeMap::new();
+    // The restored branch's gate starts at resolution and is moved
+    // into `_gate` at the POST — the handle check and the send must
+    // stay one write.
+    let restored_gate = if restored_targets.is_empty() {
+        None
+    } else {
+        Some(context.write_gate.lock().await)
+    };
+    if !restored_targets.is_empty() {
+        let known = restored.borrow();
+        for (at, attachment) in attachments.iter().enumerate() {
+            let MayAttachmentInput::Restored { target } = attachment else {
+                continue;
+            };
+            let Some(handle) = known.iter().find(|h| h.target == *target) else {
+                return Err(MayError::Protocol(
+                    "a restored attachment is no longer there — rewind again".to_owned(),
+                ));
+            };
+            if !names.insert(handle.name.clone()) {
+                return Err(MayError::Protocol("duplicate attachment name".to_owned()));
+            }
+            encoded_total += handle.name.len()
+                + handle.url.len()
+                + handle.text_content.as_deref().map_or(0, str::len);
+            if encoded_total > MAX_UPLOAD_BYTES {
+                return Err(MayError::Protocol(
+                    "the restored attachments push the message over the 1 MiB wire ceiling"
+                        .to_owned(),
+                ));
+            }
+            recovered.insert(at, handle.clone());
+        }
+        drop(known);
+    }
+
     // Mentions resolve before any upload: a workspace refusal writes
     // nothing server-side. The reads run bounded-parallel and their
     // combined text shares the wire budget — a mention is inline
@@ -416,7 +532,7 @@ pub async fn send_turn(
         .enumerate()
         .filter_map(|(at, attachment)| match attachment {
             MayAttachmentInput::Mention { path } => Some((at, path.clone())),
-            MayAttachmentInput::Upload { .. } => None,
+            MayAttachmentInput::Upload { .. } | MayAttachmentInput::Restored { .. } => None,
         })
         .collect();
     // The reads run bounded-parallel and their combined text shares
@@ -474,28 +590,11 @@ pub async fn send_turn(
                 let record = client
                     .upload_attachment(&session, &name, &mime, Bytes::from(raw))
                     .await?;
-                // The record must serve from this session's own files —
-                // a plain leaf under `/api/sessions/{id}/files/`, never
-                // another host, a traversal, a query or a fragment.
-                let prefix = format!("/api/sessions/{session}/files/");
-                let leaf = record.url.strip_prefix(&prefix).ok_or_else(|| {
-                    MayError::Protocol(
+                check_upload_url(&session, &record.url, &record.name, &record.id)?;
+                if record.name != name {
+                    return Err(MayError::Protocol(
                         "the session's daemon answered an attachment that is not the upload's"
                             .to_owned(),
-                    )
-                })?;
-                if leaf.is_empty()
-                    || leaf.contains('/')
-                    || leaf.contains('\\')
-                    || leaf.contains('?')
-                    || leaf.contains('#')
-                    || leaf == "."
-                    || leaf == ".."
-                    || record.name != name
-                    || record.id.is_empty()
-                {
-                    return Err(MayError::Protocol(
-                        "the session's daemon answered an unsafe attachment URL".to_owned(),
                     ));
                 }
                 Ok::<_, MayError>((at, record))
@@ -525,6 +624,14 @@ pub async fn send_turn(
                 url: "",
                 text_content: Some(file_text.as_str()),
             });
+        } else if let Some(handle) = recovered.get(&at) {
+            sent.push(WireTurnAttachment {
+                id: handle.id.as_str(),
+                name: handle.name.as_str(),
+                kind: handle.kind.as_str(),
+                url: handle.url.as_str(),
+                text_content: handle.text_content.as_deref(),
+            });
         }
     }
 
@@ -533,9 +640,12 @@ pub async fn send_turn(
         MayDelivery::Steer => "steer",
         MayDelivery::Queue => "queue",
     };
-    // One write per session — the resolved attachments are ready
-    // before the gate, the gate only serializes the POST.
-    let _gate = context.write_gate.lock().await;
+    // One write per session — the restored branch already holds it;
+    // otherwise the gate only serializes the POST.
+    let _gate = match restored_gate {
+        Some(gate) => gate,
+        None => context.write_gate.lock().await,
+    };
     let queues = context
         .client
         .send_turn(
@@ -547,6 +657,14 @@ pub async fn send_turn(
             },
         )
         .await?;
+    // The send landed — the spent handles die now, never before: a
+    // failed POST keeps them usable, and newer handles minted after
+    // this send started are untouched.
+    if !restored_targets.is_empty() {
+        restored.send_modify(|handles| {
+            handles.retain(|h| !restored_targets.contains(&h.target));
+        });
+    }
     Ok(queues_view(context, &queues))
 }
 

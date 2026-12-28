@@ -89,6 +89,7 @@ def main() -> int:
             return 4
         header_seen = False
         source_session = None
+        rewind_alert = None
         last_seq = None
         visible = 0
         preview = None
@@ -115,6 +116,9 @@ def main() -> int:
                         not isinstance(source_session, str) or not source_session
                     ):
                         raise ValueError("invalid source session")
+                    rewind_alert = line.get("rewind_alert")
+                    if rewind_alert is not None and not isinstance(rewind_alert, str):
+                        raise ValueError("invalid rewind alert")
                     if kind == "history":
                         if line.get("applied_seq") != -1 or not isinstance(
                             line.get("updated_at"), str
@@ -218,6 +222,12 @@ def main() -> int:
             )
             if cursor.rowcount != 1:
                 raise ValueError("the destination session does not exist")
+            if rewind_alert is not None:
+                connection.execute(
+                    "INSERT INTO session_rewind_alerts(session_id, created_at)"
+                    " VALUES (?, ?)",
+                    (session_id, rewind_alert),
+                )
             connection.execute("COMMIT")
         except Exception:
             connection.execute("ROLLBACK")

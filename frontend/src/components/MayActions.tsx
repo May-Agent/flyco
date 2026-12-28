@@ -74,6 +74,12 @@ export interface MayActionsProps {
    * same identity rules as `workSection`. Its `pending` is the badge.
    */
   questionsEvent?: { type: "may_questions_changed"; pending: number } | null;
+  /**
+   * The newest `may_rewound` wire object — the same identity rules as
+   * `workSection`: each rewind re-ends the panels' paging and arms,
+   * whichever client landed it, even mid-request.
+   */
+  rewindEvent?: { type: "may_rewound"; retained_prompts: number } | null;
   /** The machine's link — a rising edge re-reads an open panel. */
   machineUp?: boolean;
   /** The relay's link — a rising edge re-reads an open panel too. */
@@ -435,6 +441,22 @@ export default function MayActions(props: MayActionsProps) {
   // `set_archived` signs the write with it, an older page must echo it.
   const [archived, setArchived] = createSignal<boolean | undefined>();
   const [historyRevision, setHistoryRevision] = createSignal<string>();
+  // The rewind confirm's armed target — the row's own id, the view's
+  // revision at arm and the text the reply recovers; a single object
+  // so the three can never disagree.
+  const [rewindArmed, setRewindArmed] = createSignal<{
+    id: string;
+    revision: string;
+    text: string;
+  }>();
+  // The text the in-flight rewind recovers — stable across the reply.
+  let submittedRewind: { id: string; text: string } | undefined;
+  // The recovered draft MayTurns' composer consumes once — bumped
+  // per success so two rewinds each land.
+  const [restoredDraft, setRestoredDraft] = createSignal<{
+    text: string;
+    attachments: import("../api/client").MayRestoredAttachment[];
+  }>();
   // The request a submit is in flight for — its `answered` drops the set.
   let answeringRequest: string | undefined;
   const [questionsNotice, setQuestionsNotice] = createSignal<string>();
@@ -505,6 +527,10 @@ export default function MayActions(props: MayActionsProps) {
   // its pending mark, which a newer request owns instead.
   let generation = 0;
   let propsEpoch = 0;
+  // A reset lands before the answer it produced: a history or queue
+  // READ in flight when it arrived is stale — its reply must not fill
+  // panels the reset already emptied. Mutations keep their pending.
+  let resetEpoch = 0;
 
   createEffect(
     on(
@@ -534,6 +560,9 @@ export default function MayActions(props: MayActionsProps) {
         setHistoryBefore(undefined);
         setArchived(undefined);
         setHistoryRevision(undefined);
+        setRewindArmed(undefined);
+        setRestoredDraft(undefined);
+        submittedRewind = undefined;
         historyPagedBack = false;
         setTasksState(undefined);
         setDraft("");
@@ -570,6 +599,7 @@ export default function MayActions(props: MayActionsProps) {
     }
     const gen = ++generation;
     const epoch = propsEpoch;
+    const atReset = resetEpoch;
     setPending(label);
     setError(undefined);
     setReply(undefined);
@@ -587,6 +617,20 @@ export default function MayActions(props: MayActionsProps) {
         if (r.kind !== "refused") {
           autosBlocked = false;
         }
+        // A read that was already in flight when a reset landed is
+        // stale — the coalesced All refresh re-reads it; a refusal
+        // still falls through to its own arm below. A send's own queue
+        // reply is a mutation's acknowledgement — it still lands.
+        if (
+          (r.kind === "history" || r.kind === "queue") &&
+          atReset !== resetEpoch
+        ) {
+          if (action.action === "send_turn") {
+            then?.(r);
+          }
+          setPending(undefined);
+          return;
+        }
         if (r.kind === "refused") {
           // A refusal is a failure — a queued refresh does not fire,
           // the stream stops driving until the user asks, and a save
@@ -594,6 +638,9 @@ export default function MayActions(props: MayActionsProps) {
           // revision the draft names is never silently rebased.
           autosBlocked = true;
           refreshQueued = false;
+          if (action.action === "rewind") {
+            submittedRewind = undefined;
+          }
           if (action.action === "save_tasks") {
             setSaveNotice(`${r.message} — Refresh reads the newer list`);
           } else if (action.action === "questions" || action.action === "answer_questions") {
@@ -677,6 +724,38 @@ export default function MayActions(props: MayActionsProps) {
               current?.filter((set) => set.request !== done),
             );
           }
+        } else if (r.kind === "rewound") {
+          // Only the rewind this client submitted becomes the
+          // recovered draft — the reply's id must be the submitted
+          // action's own, and the text is the armed pair's, never a
+          // guess.
+          if (
+            action.action === "rewind" &&
+            submittedRewind?.id === action.entry_id &&
+            r.entry_id === action.entry_id
+          ) {
+            const text = submittedRewind.text;
+            submittedRewind = undefined;
+            setRewindArmed(undefined);
+            setRestoredDraft({ text, attachments: r.attachments });
+            // The old timeline's rows are gone — the view moves to
+            // the queue the recovered draft edits.
+            setHistoryData(undefined);
+            setHistoryBefore(undefined);
+            setHistoryRevision(undefined);
+            setArchived(undefined);
+            historyPagedBack = false;
+            setQueueData(undefined);
+            setView("queue");
+          } else {
+            // Another client's rewind — the stale rows go away.
+            submittedRewind = undefined;
+            setHistoryData(undefined);
+            setHistoryBefore(undefined);
+            setHistoryRevision(undefined);
+            setArchived(undefined);
+            historyPagedBack = false;
+          }
         } else if (r.kind === "queue") {
           // A send's or removal's reply IS the fresh queue.
           setQueueData(r.entries);
@@ -707,10 +786,11 @@ export default function MayActions(props: MayActionsProps) {
             setArchived(r.archived);
             setHistoryRevision(r.revision);
           }
-          // Any History answer ends an armed archive — the view it
-          // quoted is gone either way.
-          if (confirming() === "archive") {
+          // Any History answer ends an armed archive or rewind — the
+          // view they quoted is gone either way.
+          if (confirming() === "archive" || confirming() === "rewind") {
             setConfirming(undefined);
+            setRewindArmed(undefined);
           }
         } else {
           setReply(r);
@@ -725,8 +805,12 @@ export default function MayActions(props: MayActionsProps) {
         // queued one — the next read is the user's, never a timer's.
         autosBlocked = true;
         refreshQueued = false;
-        if (confirming() === "archive") {
+        if (confirming() === "archive" || confirming() === "rewind") {
           setConfirming(undefined);
+          setRewindArmed(undefined);
+        }
+        if (action.action === "rewind") {
+          submittedRewind = undefined;
         }
         if (cause instanceof ApiProblem && cause.retryAfterMs != null) {
           retryCooldownUntil = Date.now() + cause.retryAfterMs;
@@ -808,6 +892,7 @@ export default function MayActions(props: MayActionsProps) {
       setHistoryBefore(undefined);
       setArchived(undefined);
       setHistoryRevision(undefined);
+      setRewindArmed(undefined);
       historyPagedBack = false;
     }
     setView(which);
@@ -851,6 +936,40 @@ export default function MayActions(props: MayActionsProps) {
     setConfirming(undefined);
   }
 
+  /** The two-step rewind — the arm binds the row's own id, the view's
+   * revision and the row's text as ONE target; firing submits the
+   * armed values, never whatever the view now shows. */
+  function rewindSession(entryId: string, text: string) {
+    const armed = rewindArmed();
+    if (confirming() !== "rewind" || armed?.id !== entryId) {
+      const revision = historyRevision();
+      if (revision === undefined) {
+        return;
+      }
+      // Whatever the arm now holds — a different row's or nothing —
+      // this click retargets it to THIS row, whole.
+      setRewindArmed({ id: entryId, revision, text });
+      setConfirming("rewind");
+      return;
+    }
+    setConfirming(undefined);
+    setRewindArmed(undefined);
+    // The submitted pair survives the reset that precedes the reply —
+    // a second click during the request is a no-op, never a repost.
+    submittedRewind = { id: armed.id, text: armed.text };
+    void run("Rewinding", {
+      action: "rewind",
+      entry_id: armed.id,
+      revision: armed.revision,
+    });
+  }
+
+  /** Drops the armed rewind — the same state a cancel confirms. */
+  function cancelRewind() {
+    setConfirming(undefined);
+    setRewindArmed(undefined);
+  }
+
   /** The native archive/reopen — confirmed against the view's own
    * revision; a view that never read one cannot fire it. */
   function archiveSession() {
@@ -859,6 +978,9 @@ export default function MayActions(props: MayActionsProps) {
       return;
     }
     if (confirming() !== "archive") {
+      // An armed rewind answers the same view — its arm goes first;
+      // the archive confirm is a different question.
+      setRewindArmed(undefined);
       setConfirming("archive");
       return;
     }
@@ -1075,6 +1197,32 @@ export default function MayActions(props: MayActionsProps) {
         }
         void refreshView(which);
       },
+    ),
+  );
+
+  /** A `may_rewound` — whichever client landed it, the old timeline
+   *  is gone: arms, paging and stale rows clear even mid-request; the
+   *  draft the user is typing stays. */
+  createEffect(
+    on(
+      () => props.rewindEvent,
+      (latest) => {
+        if (latest == null) {
+          return;
+        }
+        setConfirming(undefined);
+        setRewindArmed(undefined);
+        historyPagedBack = false;
+        setHistoryData(undefined);
+        setHistoryBefore(undefined);
+        setHistoryRevision(undefined);
+        setArchived(undefined);
+        setQueueData(undefined);
+        // Reads already answered by a newer moment are dropped in
+        // `run`; Retry-After and pending mutations are untouched.
+        resetEpoch += 1;
+      },
+      { defer: true },
     ),
   );
 
@@ -1767,6 +1915,12 @@ export default function MayActions(props: MayActionsProps) {
               onOlder={olderHistory}
               onArchive={archiveSession}
               onCancelArchive={cancelArchive}
+              rewindArmed={rewindArmed()?.id}
+              rewindConfirming={confirming() === "rewind"}
+              restoredDraft={restoredDraft()}
+              onConsumeRestored={() => setRestoredDraft(undefined)}
+              onRewind={rewindSession}
+              onCancelRewind={cancelRewind}
               onSend={sendTurn}
               onRemove={removeQueued}
             />

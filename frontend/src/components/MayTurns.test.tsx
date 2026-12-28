@@ -48,6 +48,12 @@ function base(over: Partial<Parameters<typeof MayTurns>[0]> = {}) {
     onRemove: vi.fn(),
     onArchive: () => {},
     onCancelArchive: () => {},
+    rewindArmed: undefined,
+    rewindConfirming: false,
+    restoredDraft: undefined,
+    onConsumeRestored: () => {},
+    onRewind: () => {},
+    onCancelRewind: () => {},
     ...over,
   };
 }

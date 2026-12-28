@@ -5080,6 +5080,14 @@ export interface components {
             type: "may_work_changed";
         } | {
             /**
+             * Format: int64
+             * @description How many user prompts survived the rewind.
+             */
+            retained_prompts: number;
+            /** @enum {string} */
+            type: "may_rewound";
+        } | {
+            /**
              * Format: int32
              * @description Requests outstanding — `0` when the last resolved.
              */
@@ -5962,6 +5970,13 @@ export interface components {
             archived: boolean;
             /** @description The opaque History view revision the read carried. */
             revision: string;
+        } | {
+            /** @enum {string} */
+            action: "rewind";
+            /** @description The history entry's id — the user prompt the rewind takes. */
+            entry_id: string;
+            /** @description The opaque History view revision the read carried. */
+            revision: string;
         };
         /**
          * @description One answer, by kind — `answers` in
@@ -6006,6 +6021,11 @@ export interface components {
             kind: "mention";
             /** @description The workspace-relative path. */
             path: string;
+        } | {
+            /** @enum {string} */
+            kind: "restored";
+            /** @description The rewind's opaque handle for the attachment. */
+            target: string;
         };
         /** @description A session's live background work — jobs, subagent runs and pipelines. */
         MayBackground: {
@@ -6696,10 +6716,30 @@ export interface components {
             /** @enum {string} */
             kind: "answered";
         } | {
+            /** @description The recovered attachments' handles. */
+            attachments: components["schemas"]["MayRestoredAttachment"][];
+            /** @description The entry the rewind took. */
+            entry_id: string;
+            /** @enum {string} */
+            kind: "rewound";
+        } | {
             /** @enum {string} */
             kind: "refused";
             /** @description Why it was refused. */
             message: string;
+        };
+        /**
+         * @description One attachment a rewind recovered, as the reply names it — the
+         *     display name and the opaque handle `SendTurn` re-uses it through.
+         */
+        MayRestoredAttachment: {
+            /** @description The display name. */
+            name: string;
+            /**
+             * @description The opaque handle — the daemon keeps the attachment's own
+             *     record server-side.
+             */
+            target: string;
         };
         /**
          * @description Provider usage attributed to one role inside a Fusion session —
@@ -13822,6 +13862,13 @@ export interface operations {
                     archived: boolean;
                     /** @description The opaque History view revision the read carried. */
                     revision: string;
+                } | {
+                    /** @enum {string} */
+                    action: "rewind";
+                    /** @description The history entry's id — the user prompt the rewind takes. */
+                    entry_id: string;
+                    /** @description The opaque History view revision the read carried. */
+                    revision: string;
                 };
             };
         };
@@ -13997,6 +14044,13 @@ export interface operations {
                     } | {
                         /** @enum {string} */
                         kind: "answered";
+                    } | {
+                        /** @description The recovered attachments' handles. */
+                        attachments: components["schemas"]["MayRestoredAttachment"][];
+                        /** @description The entry the rewind took. */
+                        entry_id: string;
+                        /** @enum {string} */
+                        kind: "rewound";
                     } | {
                         /** @enum {string} */
                         kind: "refused";

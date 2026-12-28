@@ -523,6 +523,7 @@ export type MayAction = Schemas["MayAction"];
 export type MayReply = Schemas["MayReply"];
 export type MayDelivery = Schemas["MayDelivery"];
 export type MayAttachmentInput = Schemas["MayAttachmentInput"];
+export type MayRestoredAttachment = Schemas["MayRestoredAttachment"];
 export type MayQueuedEntry = Schemas["MayQueuedEntry"];
 export type MayQueueState = Schemas["MayQueueState"];
 export type MayHistoryEntry = Schemas["MayHistoryEntry"];

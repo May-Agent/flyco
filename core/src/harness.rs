@@ -1060,6 +1060,13 @@ pub enum HarnessEvent {
         /// stale).
         section: crate::may::MayWorkSection,
     },
+    /// The session rewound — a recorded marker only: no chat text,
+    /// tool content, private data, entry ids or drafts ride it, so the
+    /// event may be logged without leaking the prompt it took.
+    MayRewound {
+        /// How many user prompts survived the rewind.
+        retained_prompts: u64,
+    },
     /// Part of a May session's question surface changed — a request
     /// arrived, one resolved, or the last cleared.
     ///

@@ -2085,6 +2085,14 @@ fn may_reply_matches(command: &ControlToDaemon, reply: &MayReply) -> bool {
             },
             MayReply::History { archived: got, .. },
         ) => wanted == got,
+        // The rewind's echo names the exact row it took — another
+        // row's rewind is not this action's answer.
+        (
+            MayAction::Rewind {
+                entry_id: wanted, ..
+            },
+            MayReply::Rewound { entry_id: got, .. },
+        ) => wanted == got,
         _ => false,
     }
 }
@@ -4686,6 +4694,26 @@ mod tests {
             &MayReply::Refused {
                 message: "paused".to_owned(),
             },
+        ));
+
+        // The rewind accepts only the echo of the exact row it named.
+        let rewound = |entry_id: &str| MayReply::Rewound {
+            entry_id: entry_id.to_owned(),
+            attachments: vec![],
+        };
+        assert!(may_reply_matches(
+            &may_command(MayAction::Rewind {
+                entry_id: "3".to_owned(),
+                revision: "r1".to_owned(),
+            }),
+            &rewound("3"),
+        ));
+        assert!(!may_reply_matches(
+            &may_command(MayAction::Rewind {
+                entry_id: "3".to_owned(),
+                revision: "r1".to_owned(),
+            }),
+            &rewound("5"),
         ));
     }
 

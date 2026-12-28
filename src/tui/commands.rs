@@ -78,6 +78,8 @@ pub enum SlashCommand {
     Steer,
     /// The May session's stored conversation (`/history`).
     History,
+    /// Rewind the May session at a prompt — opens `/history` (`/rewind`).
+    Rewind,
     /// Print detailed session, machine, budget, and swarm status.
     Status,
     /// Detach from the current session back to the lobby.
@@ -103,7 +105,7 @@ pub struct CommandSpec {
 
 impl SlashCommand {
     /// Ordered table of all TUI slash commands.
-    pub const ALL: [Self; 40] = [
+    pub const ALL: [Self; 41] = [
         Self::Sessions,
         Self::Resume,
         Self::Model,
@@ -140,6 +142,7 @@ impl SlashCommand {
         Self::Queue,
         Self::Steer,
         Self::History,
+        Self::Rewind,
         Self::Status,
         Self::Detach,
         Self::Help,
@@ -186,6 +189,7 @@ impl SlashCommand {
             Self::Queue => ("/queue", "[text]", "Queued messages & sends"),
             Self::Steer => ("/steer", "<text>", "Interrupt the turn with a message"),
             Self::History => ("/history", "", "The stored conversation"),
+            Self::Rewind => ("/rewind", "", "Rewind at a prompt"),
             Self::Status => ("/status", "", "Session & swarm status"),
             Self::Detach => ("/detach", "", "Detach to lobby"),
             Self::Help => ("/help", "", "Commands & keybindings"),
@@ -236,6 +240,7 @@ impl SlashCommand {
                 | Self::Queue
                 | Self::Steer
                 | Self::History
+                | Self::Rewind
                 | Self::Questions
         )
     }
@@ -387,6 +392,7 @@ mod tests {
             ("/queue", SlashCommand::Queue),
             ("/steer", SlashCommand::Steer),
             ("/history", SlashCommand::History),
+            ("/rewind", SlashCommand::Rewind),
         ] {
             assert_eq!(parse_slash(name), Some((command, "")), "{name} parses");
             assert!(command.may_only(), "{name} is May-only");

@@ -3,7 +3,7 @@
  * paged on demand. A draft lives entirely inside this component: a
  * queue update flows through props and never rewrites the text, a
  * refusal keeps it, a view close or session switch drops it. */
-import { For, Show, createEffect, createSignal, on, onCleanup } from "solid-js";
+import { For, Show, createEffect, createSignal, on, onCleanup, onMount } from "solid-js";
 import {
   listSessionFiles,
   type MayAttachmentInput,
@@ -18,7 +18,8 @@ import styles from "./MayTurns.module.css";
 /** The largest RAW upload — the wire pays base64: 4/3 of the file. */
 const MAX_UPLOAD_BYTES = 720 * 1024;
 
-/** A picked file or a workspace path — the draft's attachment. */
+/** A picked file, a workspace path or a rewind's recovered handle —
+ * the draft's attachment. */
 interface DraftAttachment {
   /** The display name — chip text. */
   name: string;
@@ -54,6 +55,18 @@ function QueuePanel(props: {
   pending: string | undefined;
   notice: string | undefined;
   sessionId: string;
+  /**
+   * The draft a landed rewind recovered — consumed once: the prompt's
+   * text and its attachment handles, never auto-sent. The component
+   * mounts AFTER the draft is set, so the signals initialize from it
+   * directly — a deferred effect would miss it, and consuming clears
+   * the parent's copy so a remount never resurrects it.
+   */
+  restoredDraft:
+    | { text: string; attachments: { name: string; target: string }[] }
+    | undefined;
+  /** Consumed — the parent's copy clears so a remount starts empty. */
+  onConsumeRestored: () => void;
   onSend: (
     mode: MayDelivery,
     content: string,
@@ -63,8 +76,13 @@ function QueuePanel(props: {
   onRemove: (target: string) => void;
   onRefresh: () => void;
 }) {
-  const [text, setText] = createSignal("");
-  const [attachments, setAttachments] = createSignal<DraftAttachment[]>([]);
+  const [text, setText] = createSignal(props.restoredDraft?.text ?? "");
+  const [attachments, setAttachments] = createSignal<DraftAttachment[]>(
+    (props.restoredDraft?.attachments ?? []).map((a) => ({
+      name: a.name,
+      input: { kind: "restored" as const, target: a.target },
+    })),
+  );
   const [removing, setRemoving] = createSignal<string>();
   const [folder, setFolder] = createSignal<FolderState>();
   const [folderLoading, setFolderLoading] = createSignal(false);
@@ -80,6 +98,15 @@ function QueuePanel(props: {
   onCleanup(() => {
     // An unmount drops every async answer still in flight.
     asyncGen += 1;
+  });
+
+  // The recovered draft initializes the signals at construction and
+  // is consumed exactly once — the parent's copy clears here so the
+  // same draft can never land twice, remount or not.
+  onMount(() => {
+    if (props.restoredDraft !== undefined) {
+      props.onConsumeRestored();
+    }
   });
 
   // A session switch clears everything — the draft, the armed remove,
@@ -419,11 +446,15 @@ function HistoryPanel(props: {
   before: string | undefined;
   archived: boolean | undefined;
   archiveArmed: boolean;
+  rewindArmed: string | undefined;
+  rewindConfirming: boolean;
   pending: string | undefined;
   onOlder: () => void;
   onRefresh: () => void;
   onArchive: () => void;
   onCancelArchive: () => void;
+  onRewind: (id: string, text: string) => void;
+  onCancelRewind: () => void;
 }) {
   return (
     <div class={styles.history}>
@@ -439,6 +470,46 @@ function HistoryPanel(props: {
                     {" "}
                     ({entry.kind === "user" ? entry.attachments.join(", ") : ""})
                   </span>
+                </Show>
+              </span>
+              <span class={styles.rowEnd}>
+                <Show
+                  when={props.rewindArmed === entry.id && props.rewindConfirming}
+                  fallback={
+                    <button
+                      type="button"
+                      class={actions.action}
+                      disabled={props.pending !== undefined}
+                      onClick={() => {
+                        if (entry.kind === "user") {
+                          props.onRewind(entry.id, entry.text);
+                        }
+                      }}
+                    >
+                      Rewind
+                    </button>
+                  }
+                >
+                  <button
+                    type="button"
+                    class={actions.action}
+                    disabled={props.pending !== undefined}
+                    onClick={() => {
+                      if (entry.kind === "user") {
+                        props.onRewind(entry.id, entry.text);
+                      }
+                    }}
+                  >
+                    Remove this prompt, later turns and queue?
+                  </button>
+                  <button
+                    type="button"
+                    class={actions.action}
+                    disabled={props.pending !== undefined}
+                    onClick={props.onCancelRewind}
+                  >
+                    Cancel
+                  </button>
                 </Show>
               </span>
             </Show>
@@ -532,6 +603,12 @@ export default function MayTurns(props: {
   historyBefore: string | undefined;
   archived: boolean | undefined;
   archiveArmed: boolean;
+  rewindArmed: string | undefined;
+  rewindConfirming: boolean;
+  restoredDraft:
+    | { text: string; attachments: { name: string; target: string }[] }
+    | undefined;
+  onConsumeRestored: () => void;
   pending: string | undefined;
   notice: string | undefined;
   onBack: () => void;
@@ -546,6 +623,8 @@ export default function MayTurns(props: {
   onRemove: (target: string) => void;
   onArchive: () => void;
   onCancelArchive: () => void;
+  onRewind: (id: string, text: string) => void;
+  onCancelRewind: () => void;
 }) {
   return (
     <div class={styles.root}>
@@ -573,6 +652,10 @@ export default function MayTurns(props: {
             onRefresh={props.onRefresh}
             onArchive={props.onArchive}
             onCancelArchive={props.onCancelArchive}
+            rewindArmed={props.rewindArmed}
+            rewindConfirming={props.rewindConfirming}
+            onRewind={props.onRewind}
+            onCancelRewind={props.onCancelRewind}
           />
         }
       >
@@ -581,6 +664,8 @@ export default function MayTurns(props: {
           pending={props.pending}
           notice={props.notice}
           sessionId={props.sessionId}
+          restoredDraft={props.restoredDraft}
+          onConsumeRestored={props.onConsumeRestored}
           onSend={props.onSend}
           onRemove={props.onRemove}
           onRefresh={props.onRefresh}

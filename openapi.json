@@ -8830,6 +8830,31 @@
                         "description": "The opaque History view revision the read carried."
                       }
                     }
+                  },
+                  {
+                    "type": "object",
+                    "description": "Rewind the session to before one user prompt — the entry, the\nturns that followed it and the queued messages all go. `revision`\nis the History view's identity the user confirmed against.",
+                    "required": [
+                      "entry_id",
+                      "revision",
+                      "action"
+                    ],
+                    "properties": {
+                      "action": {
+                        "type": "string",
+                        "enum": [
+                          "rewind"
+                        ]
+                      },
+                      "entry_id": {
+                        "type": "string",
+                        "description": "The history entry's id — the user prompt the rewind takes."
+                      },
+                      "revision": {
+                        "type": "string",
+                        "description": "The opaque History view revision the read carried."
+                      }
+                    }
                   }
                 ],
                 "description": "One action a user runs on a May session, outside the conversation."
@@ -9360,6 +9385,34 @@
                           "type": "string",
                           "enum": [
                             "answered"
+                          ]
+                        }
+                      }
+                    },
+                    {
+                      "type": "object",
+                      "description": "The rewind landed — the answer to [`MayAction::Rewind`]. Carries\nthe attachments the removed prompt held, as opaque handles the\nnext `SendTurn` may reuse.",
+                      "required": [
+                        "entry_id",
+                        "attachments",
+                        "kind"
+                      ],
+                      "properties": {
+                        "attachments": {
+                          "type": "array",
+                          "items": {
+                            "$ref": "#/components/schemas/MayRestoredAttachment"
+                          },
+                          "description": "The recovered attachments' handles."
+                        },
+                        "entry_id": {
+                          "type": "string",
+                          "description": "The entry the rewind took."
+                        },
+                        "kind": {
+                          "type": "string",
+                          "enum": [
+                            "rewound"
                           ]
                         }
                       }
@@ -14415,6 +14468,28 @@
           },
           {
             "type": "object",
+            "description": "The session rewound — a recorded marker only: no chat text,\ntool content, private data, entry ids or drafts ride it, so the\nevent may be logged without leaking the prompt it took.",
+            "required": [
+              "retained_prompts",
+              "type"
+            ],
+            "properties": {
+              "retained_prompts": {
+                "type": "integer",
+                "format": "int64",
+                "description": "How many user prompts survived the rewind.",
+                "minimum": 0
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "may_rewound"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
             "description": "Part of a May session's question surface changed — a request\narrived, one resolved, or the last cleared.\n\nPayload-free by design like `MayWorkChanged`: the shared event\nstream fans this out to every attached client, so it carries\nonly the count — never a question, a section or an answer — and\na client showing the form re-reads through the private action\nchannel. Never rendered as transcript text.",
             "required": [
               "pending",
@@ -16118,6 +16193,31 @@
                 "description": "The opaque History view revision the read carried."
               }
             }
+          },
+          {
+            "type": "object",
+            "description": "Rewind the session to before one user prompt — the entry, the\nturns that followed it and the queued messages all go. `revision`\nis the History view's identity the user confirmed against.",
+            "required": [
+              "entry_id",
+              "revision",
+              "action"
+            ],
+            "properties": {
+              "action": {
+                "type": "string",
+                "enum": [
+                  "rewind"
+                ]
+              },
+              "entry_id": {
+                "type": "string",
+                "description": "The history entry's id — the user prompt the rewind takes."
+              },
+              "revision": {
+                "type": "string",
+                "description": "The opaque History view revision the read carried."
+              }
+            }
           }
         ],
         "description": "One action a user runs on a May session, outside the conversation."
@@ -16234,6 +16334,26 @@
               "path": {
                 "type": "string",
                 "description": "The workspace-relative path."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "An attachment a [`MayAction::Rewind`] recovered — named only by\nthe opaque handle the rewind minted; the daemon reuses its own\nstored record, never a client-sent URL or body.",
+            "required": [
+              "target",
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "restored"
+                ]
+              },
+              "target": {
+                "type": "string",
+                "description": "The rewind's opaque handle for the attachment."
               }
             }
           }
@@ -17877,6 +17997,34 @@
           },
           {
             "type": "object",
+            "description": "The rewind landed — the answer to [`MayAction::Rewind`]. Carries\nthe attachments the removed prompt held, as opaque handles the\nnext `SendTurn` may reuse.",
+            "required": [
+              "entry_id",
+              "attachments",
+              "kind"
+            ],
+            "properties": {
+              "attachments": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/MayRestoredAttachment"
+                },
+                "description": "The recovered attachments' handles."
+              },
+              "entry_id": {
+                "type": "string",
+                "description": "The entry the rewind took."
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "rewound"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
             "description": "The daemon would not run the action — paused session, unsupported\nharness, upstream refusal. `message` is the sanitized sentence a\nuser can read, never a raw upstream error.",
             "required": [
               "message",
@@ -17897,6 +18045,25 @@
           }
         ],
         "description": "The answer to a [`MayAction`].\n\nOne flat enum like [`crate::workdir::WorkdirReply`]: a refusal is a\n`kind` of its own rather than a transport error, so the control plane\ncan carry it to the waiting request without inventing a status."
+      },
+      "MayRestoredAttachment": {
+        "type": "object",
+        "description": "One attachment a rewind recovered, as the reply names it — the\ndisplay name and the opaque handle `SendTurn` re-uses it through.",
+        "required": [
+          "name",
+          "target"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "The display name."
+          },
+          "target": {
+            "type": "string",
+            "description": "The opaque handle — the daemon keeps the attachment's own\nrecord server-side."
+          }
+        },
+        "additionalProperties": false
       },
       "MayRoleUsage": {
         "type": "object",

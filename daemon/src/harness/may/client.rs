@@ -379,6 +379,27 @@ impl MayClient {
             .await
     }
 
+    /// The native rewind — `POST /api/sessions/{id}/actions/rewind`;
+    /// answers the id of the first row the cut removed, which may sit
+    /// above the requested prompt when hidden context precedes it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MayError`] on any non-2xx — a `409` is May's own busy
+    /// or unknown-entry refusal and stays authoritative.
+    pub async fn rewind(&self, id: &str, entry_id: &str) -> Result<i64, MayError> {
+        let body = serde_json::to_vec(&serde_json::json!({ "entryId": entry_id }))
+            .map_err(|error| MayError::Internal(error.to_string()))?;
+        self.call(
+            "POST",
+            &format!("/api/sessions/{id}/actions/rewind"),
+            Some(body.into()),
+            REQUEST_BUDGET,
+            "rewind",
+        )
+        .await
+    }
+
     /// `GET /api/sessions/{id}/queue` — the session's pending user
     /// messages, immediate first then queued.
     ///

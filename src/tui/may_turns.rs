@@ -57,6 +57,14 @@ pub enum DraftAttachment {
         /// The workspace-relative path.
         path: String,
     },
+    /// An attachment a rewind recovered — named by the opaque handle
+    /// the reply minted; contents never left the daemon.
+    Restored {
+        /// The display name.
+        name: String,
+        /// The rewind's opaque handle.
+        target: String,
+    },
 }
 
 /// `Debug` names sizes only — an upload's bytes are the user's file.
@@ -71,6 +79,10 @@ impl std::fmt::Debug for DraftAttachment {
                 .debug_struct("Mention")
                 .field("path", path)
                 .finish(),
+            Self::Restored { name, .. } => formatter
+                .debug_struct("Restored")
+                .field("name", name)
+                .finish_non_exhaustive(),
         }
     }
 }
@@ -94,6 +106,8 @@ pub enum TurnsOutcome {
     Remove(MayAction),
     /// The confirmed archive or reopen — one `set_archived` call.
     SetArchived(MayAction),
+    /// The confirmed rewind — one `rewind` call.
+    Rewind(MayAction),
     /// A file picked — the app reads it off the main loop and answers
     /// with `push_upload`.
     PickUpload {
@@ -167,6 +181,22 @@ pub struct MayTurnsOverlay {
     history_revision: Option<String>,
     /// The armed archive/reopen — cleared by any History answer.
     confirming_archive: bool,
+    /// The armed rewind — the user row's own id, plus its text held for
+    /// the recovered draft; a History answer clears both.
+    confirming_rewind: Option<String>,
+    /// The armed row's prompt text — kept for the prefill a landed
+    /// rewind leaves in the composer.
+    rewind_prefill: Option<String>,
+    /// The rewind already in flight — `(id, text)`. The `MayRewound`
+    /// event lands BEFORE the action's own reply; this is what the
+    /// reply matches against, so it survives `reset_wind` until the
+    /// reply — and only the reply — clears it.
+    submitted_rewind: Option<(String, String)>,
+    /// A history or queue READ was in flight when a reset landed —
+    /// its reply is stale: the next page drops unapplied and the
+    /// coalesced All refresh re-reads. A refusal, a Rewound or a
+    /// send's queue reply still lands.
+    discard_stale_read: bool,
     /// The focused row — a queue entry or a history row.
     selection: usize,
     /// The draft's composer — `Some` while a send is being written; a
@@ -249,6 +279,10 @@ impl MayTurnsOverlay {
             archived: false,
             history_revision: None,
             confirming_archive: false,
+            confirming_rewind: None,
+            rewind_prefill: None,
+            submitted_rewind: None,
+            discard_stale_read: false,
             selection: 0,
             draft: None,
             editing: None,
@@ -334,6 +368,14 @@ impl MayTurnsOverlay {
     /// A reply for this generation's read.
     pub fn apply(&mut self, reply: &MayReply) {
         self.loading = false;
+        // A read answered past the reset is stale — drop the page;
+        // the coalesced All refresh re-reads. A refusal, a Rewound or
+        // a send's own queue still lands.
+        if std::mem::take(&mut self.discard_stale_read)
+            && matches!(reply, MayReply::History { .. } | MayReply::Queue { .. })
+        {
+            return;
+        }
         match reply {
             MayReply::Queue { entries } => {
                 if self.sending {
@@ -376,9 +418,11 @@ impl MayTurnsOverlay {
                 }
                 self.failure = None;
                 self.cooldown_until = None;
-                // Any History answer disarms the confirm — the view it
-                // quoted is gone.
+                // Any History answer disarms the confirms — the view
+                // they quoted is gone.
                 self.confirming_archive = false;
+                self.confirming_rewind = None;
+                self.rewind_prefill = None;
                 if self.older_pending {
                     self.older_pending = false;
                     // An older page belongs to the view it was read
@@ -415,11 +459,81 @@ impl MayTurnsOverlay {
                 self.history_before.clone_from(before);
                 self.clamp();
             }
+            MayReply::Rewound {
+                entry_id,
+                attachments,
+            } => {
+                self.apply_rewound(entry_id, attachments);
+            }
             MayReply::Refused { message } => {
                 self.fail(message, None);
             }
             _ => {}
         }
+    }
+
+    /// A `Rewound` reply: only the rewind this client submitted
+    /// becomes the recovered draft — the submitted pair survived the
+    /// event's `reset_wind` until this reply could land; another
+    /// client's landing clears nothing a `reset_wind` did not.
+    fn apply_rewound(
+        &mut self,
+        entry_id: &str,
+        attachments: &[flyco_core::may::MayRestoredAttachment],
+    ) {
+        self.discard_stale_read = false;
+        if matches!(self.refresh, Refresh::Blocked) {
+            self.refresh = Refresh::Open;
+        }
+        self.failure = None;
+        self.cooldown_until = None;
+        let submitted = self.submitted_rewind.take();
+        if submitted.as_ref().map(|(id, _)| id.as_str()) != Some(entry_id) {
+            return;
+        }
+        let text = submitted.map_or_default(|(_, text)| text);
+        self.confirming_rewind = None;
+        self.rewind_prefill = None;
+        self.view = TurnView::Queue;
+        self.draft = Some(Draft {
+            composer: Composer::default(),
+            mode: MayDelivery::Start,
+            attachments: attachments
+                .iter()
+                .map(|attachment| DraftAttachment::Restored {
+                    name: attachment.name.clone(),
+                    target: attachment.target.clone(),
+                })
+                .collect(),
+        });
+        if let Some(draft) = &mut self.draft {
+            draft.composer.set_text(text);
+        }
+        self.editing = Some(Editing::Text);
+        self.clamp();
+    }
+
+    /// A rewind landed somewhere — the old timeline's rows are gone:
+    /// every arm, page state and queued row clears; the draft is the
+    /// user's and stays, the submitted rewind pair survives until its
+    /// reply, and a latched cooldown keeps refusing until it ends.
+    pub fn reset_wind(&mut self) {
+        self.confirming_rewind = None;
+        self.rewind_prefill = None;
+        self.confirming_archive = false;
+        self.confirming_remove = None;
+        self.older_pending = false;
+        // A read in flight before the reset answers with rows the cut
+        // already removed — unless it was the rewind itself or a send.
+        self.discard_stale_read = self.loading && self.submitted_rewind.is_none() && !self.sending;
+        self.paged_back = false;
+        self.entries.clear();
+        self.history.clear();
+        self.history_before = None;
+        self.history_revision = None;
+        self.archived = false;
+        self.refresh = Refresh::Open;
+        self.clamp();
     }
 
     /// The cursor the next older page asks for — the last reply's
@@ -439,6 +553,10 @@ impl MayTurnsOverlay {
         self.confirming_remove = None;
         self.confirming_send = false;
         self.confirming_archive = false;
+        self.confirming_rewind = None;
+        self.rewind_prefill = None;
+        self.submitted_rewind = None;
+        self.discard_stale_read = false;
         self.cooldown_until =
             retry_after.map(|wait| std::time::Instant::now() + wait.max(MIN_COOLDOWN));
         self.failure = Some(message.to_owned());
@@ -488,6 +606,9 @@ impl MayTurnsOverlay {
                 DraftAttachment::Mention { path } => {
                     total += path.len();
                 }
+                DraftAttachment::Restored { name, target } => {
+                    total += name.len() + target.len();
+                }
             }
         }
         total > WIRE_BUDGET
@@ -521,6 +642,9 @@ impl MayTurnsOverlay {
                     DraftAttachment::Mention { path } => {
                         MayAttachmentInput::Mention { path: path.clone() }
                     }
+                    DraftAttachment::Restored { target, .. } => MayAttachmentInput::Restored {
+                        target: target.clone(),
+                    },
                 })
                 .collect(),
         })
@@ -686,6 +810,36 @@ pub fn key(overlay: &mut MayTurnsOverlay, key: KeyEvent) -> TurnsOutcome {
         }
         return TurnsOutcome::None;
     }
+    if let Some(armed) = overlay.confirming_rewind.clone() {
+        match key.code {
+            KeyCode::Enter | KeyCode::Char('y') => {
+                overlay.confirming_rewind = None;
+                if overlay.loading || overlay.cooling_down() {
+                    return TurnsOutcome::None;
+                }
+                // The entry the arm named, signed by the view's own
+                // revision — never whatever row is focused now. The
+                // submitted pair outlives the arm until the reply.
+                if let Some(revision) = overlay.history_revision.clone() {
+                    overlay.loading = true;
+                    overlay.submitted_rewind = Some((
+                        armed.clone(),
+                        overlay.rewind_prefill.take().unwrap_or_default(),
+                    ));
+                    return TurnsOutcome::Rewind(MayAction::Rewind {
+                        entry_id: armed,
+                        revision,
+                    });
+                }
+            }
+            KeyCode::Esc | KeyCode::Char('n') => {
+                overlay.confirming_rewind = None;
+                overlay.rewind_prefill = None;
+            }
+            _ => {}
+        }
+        return TurnsOutcome::None;
+    }
 
     match key.code {
         KeyCode::Esc => return TurnsOutcome::Close,
@@ -722,6 +876,17 @@ pub fn key(overlay: &mut MayTurnsOverlay, key: KeyEvent) -> TurnsOutcome {
                 TurnView::History => overlay.history.len(),
             };
             overlay.selection = (overlay.selection + 1).min(len.saturating_sub(1));
+        }
+        // `r` arms the rewind at a USER row — the arm keeps the row's
+        // own id and text; a refresh or a moved view clears both.
+        KeyCode::Char('r') if overlay.view == TurnView::History => {
+            if overlay.history_revision.is_some()
+                && let Some(MayHistoryEntry::User { id, text, .. }) =
+                    overlay.history.get(overlay.selection)
+            {
+                overlay.confirming_rewind = Some(id.clone());
+                overlay.rewind_prefill = Some(text.clone());
+            }
         }
         // `d` arms the removal of the focused PENDING entry — the
         // arm keeps its opaque target.
@@ -895,7 +1060,8 @@ pub fn draw(frame: &mut Frame<'_>, area: Rect, overlay: &MayTurnsOverlay) {
                 )));
                 for attachment in &draft.attachments {
                     let shown = match attachment {
-                        DraftAttachment::Upload { name, .. } => format!("    + {name}"),
+                        DraftAttachment::Upload { name, .. }
+                        | DraftAttachment::Restored { name, .. } => format!("    + {name}"),
                         DraftAttachment::Mention { path } => format!("    + @{path}"),
                     };
                     lines.push(Line::from(Span::styled(
@@ -1022,6 +1188,8 @@ pub fn draw(frame: &mut Frame<'_>, area: Rect, overlay: &MayTurnsOverlay) {
         "Remove this queued message? Enter confirm   n / Esc hold".to_owned()
     } else if overlay.confirming_send {
         "Send? Enter confirm   n / Esc hold".to_owned()
+    } else if overlay.confirming_rewind.is_some() {
+        "Remove this prompt, later turns and queue? Enter confirm   n / Esc hold".to_owned()
     } else if overlay.confirming_archive {
         if overlay.archived {
             "Reopen May session? Enter confirm   n / Esc hold".to_owned()
@@ -1037,10 +1205,10 @@ pub fn draw(frame: &mut Frame<'_>, area: Rect, overlay: &MayTurnsOverlay) {
             }
             TurnView::History => {
                 if overlay.archived {
-                    "archived   ↑↓ move   o older   a reopen   Ctrl-R refresh   Esc close"
+                    "archived   ↑↓ move   o older   r rewind   a reopen   Ctrl-R refresh   Esc close"
                         .to_owned()
                 } else {
-                    "↑↓ move   o older   a archive   Ctrl-R refresh   Esc close".to_owned()
+                    "↑↓ move   o older   r rewind   a archive   Ctrl-R refresh   Esc close".to_owned()
                 }
             }
         }
@@ -1594,5 +1762,221 @@ mod tests {
             .draw(|frame| draw(frame, frame.area(), &overlay))
             .unwrap();
         assert_eq!(overlay.scroll.get(), 0);
+    }
+}
+
+#[cfg(test)]
+mod rewind_tests {
+    use super::*;
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    fn press(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::empty())
+    }
+
+    fn history() -> MayReply {
+        MayReply::History {
+            entries: vec![
+                MayHistoryEntry::User {
+                    id: "1".to_owned(),
+                    text: "first".to_owned(),
+                    attachments: vec![],
+                },
+                MayHistoryEntry::Assistant {
+                    id: "2".to_owned(),
+                    text: "one reply".to_owned(),
+                    thinking: None,
+                },
+                MayHistoryEntry::User {
+                    id: "3".to_owned(),
+                    text: "second".to_owned(),
+                    attachments: vec!["notes.txt".to_owned()],
+                },
+                MayHistoryEntry::Assistant {
+                    id: "4".to_owned(),
+                    text: "two reply".to_owned(),
+                    thinking: None,
+                },
+            ],
+            before: None,
+            archived: false,
+            revision: "r1".to_owned(),
+        }
+    }
+
+    /// `r` arms the row's own id — Enter fires `Rewind` signed with the
+    /// view's revision; the reply prefills the queue's composer and the
+    /// chips are removable `Restored` handles.
+    #[test]
+    fn rewind_confirms_and_the_reply_prefills() {
+        let mut overlay = MayTurnsOverlay::new(SessionId::generate(), 1, TurnView::History);
+        overlay.apply(&history());
+        key(&mut overlay, press(KeyCode::Down));
+        key(&mut overlay, press(KeyCode::Down));
+        key(&mut overlay, press(KeyCode::Down));
+        assert!(overlay.confirming_rewind.is_none());
+
+        // An assistant row cannot arm.
+        key(&mut overlay, press(KeyCode::Char('r')));
+        assert!(overlay.confirming_rewind.is_none());
+
+        key(&mut overlay, press(KeyCode::Up));
+        key(&mut overlay, press(KeyCode::Char('r')));
+        assert_eq!(overlay.confirming_rewind.as_deref(), Some("3"));
+
+        let outcome = key(&mut overlay, press(KeyCode::Enter));
+        let TurnsOutcome::Rewind(MayAction::Rewind { entry_id, revision }) = outcome else {
+            panic!("armed Enter fires Rewind: {outcome:?}");
+        };
+        assert_eq!(entry_id, "3");
+        assert_eq!(revision, "r1");
+        assert!(overlay.loading);
+        assert_eq!(
+            overlay.submitted_rewind.as_ref().map(|(id, _)| id.as_str()),
+            Some("3")
+        );
+
+        // The event's reset arrives before the reply — the submitted
+        // pair survives it; the arm itself is gone.
+        overlay.reset_wind();
+        assert!(overlay.confirming_rewind.is_none());
+        assert!(overlay.submitted_rewind.is_some());
+
+        overlay.apply(&MayReply::Rewound {
+            entry_id: "3".to_owned(),
+            attachments: vec![
+                flyco_core::may::MayRestoredAttachment {
+                    name: "notes.txt".to_owned(),
+                    target: "handle-9".to_owned(),
+                },
+                flyco_core::may::MayRestoredAttachment {
+                    name: "clue.md".to_owned(),
+                    target: "handle-8".to_owned(),
+                },
+            ],
+        });
+        assert!(matches!(overlay.view, TurnView::Queue));
+        let draft = overlay.draft.as_ref().expect("the draft prefills");
+        assert_eq!(draft.composer.text(), "second");
+        assert!(matches!(draft.mode, MayDelivery::Start));
+        assert_eq!(draft.attachments.len(), 2);
+        // The chips are handles — `x` drops one; the send names the
+        // opaque target, never the record.
+        key(&mut overlay, press(KeyCode::Esc));
+        key(&mut overlay, press(KeyCode::Char('x')));
+        assert_eq!(overlay.draft.as_ref().map(|d| d.attachments.len()), Some(1));
+        let action = overlay.send_action().expect("a send action");
+        let MayAction::SendTurn { attachments, .. } = &action else {
+            panic!("a SendTurn: {action:?}");
+        };
+        assert_eq!(
+            attachments.as_slice(),
+            &[MayAttachmentInput::Restored {
+                target: "handle-9".to_owned(),
+            }]
+        );
+    }
+
+    /// `n`/Esc disarm; a refresh while armed clears it — the confirm
+    /// keys then do nothing.
+    #[test]
+    fn rewind_cancel_and_a_moved_view_disarm() {
+        let mut overlay = MayTurnsOverlay::new(SessionId::generate(), 1, TurnView::History);
+        overlay.apply(&history());
+        key(&mut overlay, press(KeyCode::Char('r')));
+        assert!(overlay.confirming_rewind.is_some());
+        key(&mut overlay, press(KeyCode::Char('n')));
+        assert!(overlay.confirming_rewind.is_none());
+
+        key(&mut overlay, press(KeyCode::Char('r')));
+        assert!(overlay.confirming_rewind.is_some());
+        overlay.apply(&MayReply::History {
+            entries: vec![],
+            before: None,
+            archived: false,
+            revision: "r2".to_owned(),
+        });
+        assert!(overlay.confirming_rewind.is_none(), "a fresh view disarms");
+        assert!(matches!(
+            key(&mut overlay, press(KeyCode::Enter)),
+            TurnsOutcome::None
+        ));
+    }
+
+    /// A history read in flight when the reset landed answers stale —
+    /// the page drops unapplied; a refusal still lands.
+    #[test]
+    fn a_reset_discards_the_in_flight_page() {
+        let mut overlay = MayTurnsOverlay::new(SessionId::generate(), 1, TurnView::History);
+        overlay.apply(&history());
+        overlay.loading = true; // a page was in flight
+        overlay.reset_wind();
+        assert!(overlay.discard_stale_read);
+        overlay.apply(&MayReply::History {
+            entries: vec![MayHistoryEntry::User {
+                id: "1".to_owned(),
+                text: "stale".to_owned(),
+                attachments: vec![],
+            }],
+            before: None,
+            archived: false,
+            revision: "r2".to_owned(),
+        });
+        assert!(overlay.history.is_empty(), "the stale page never lands");
+        assert!(!overlay.discard_stale_read);
+        // A refusal is not a stale read — it still reports.
+        overlay.apply(&MayReply::Refused {
+            message: "gone".to_owned(),
+        });
+        assert_eq!(overlay.failure.as_deref(), Some("gone"));
+    }
+
+    /// A paged-back view whose revision is gone — a stale page's own
+    /// state — cannot arm a rewind; a valid older page, still signed,
+    /// keeps it.
+    #[test]
+    fn a_paged_back_view_without_a_revision_never_arms_a_rewind() {
+        let mut overlay = MayTurnsOverlay::new(SessionId::generate(), 1, TurnView::History);
+        overlay.apply(&history());
+        // A stale older page's state — paged back, no revision.
+        overlay.paged_back = true;
+        overlay.history_revision = None;
+        key(&mut overlay, press(KeyCode::Char('r')));
+        assert!(overlay.confirming_rewind.is_none());
+        // A valid older page still signs — the arm returns.
+        overlay.history_revision = Some("r1".to_owned());
+        key(&mut overlay, press(KeyCode::Char('r')));
+        assert_eq!(overlay.confirming_rewind.as_deref(), Some("1"));
+    }
+
+    /// The reset drops stale rows and the arm but keeps the user's
+    /// draft and the submitted pair; a new arm after it targets the
+    /// cleared view.
+    #[test]
+    fn reset_wind_keeps_the_draft_and_submission() {
+        let mut overlay = MayTurnsOverlay::new(SessionId::generate(), 1, TurnView::Queue);
+        overlay.prefill(MayDelivery::Start, "typing");
+        overlay.reset_wind();
+        assert_eq!(
+            overlay.draft.as_ref().map(|d| d.composer.text()),
+            Some("typing"),
+            "the draft is the user's"
+        );
+
+        let mut overlay = MayTurnsOverlay::new(SessionId::generate(), 1, TurnView::History);
+        overlay.apply(&history());
+        key(&mut overlay, press(KeyCode::Char('r')));
+        let outcome = key(&mut overlay, press(KeyCode::Char('y')));
+        assert!(matches!(outcome, TurnsOutcome::Rewind(_)));
+        overlay.reset_wind();
+        assert!(overlay.submitted_rewind.is_some());
+        // Another client's Rewound — no submitted match — leaves the
+        // queue view and writes no draft text.
+        overlay.apply(&MayReply::Rewound {
+            entry_id: "9".to_owned(),
+            attachments: vec![],
+        });
+        assert!(matches!(overlay.view, TurnView::History));
+        assert!(overlay.draft.is_none());
     }
 }

@@ -507,6 +507,16 @@ impl SessionTranscript {
                 // newest snapshot wins and stays out of the transcript.
                 self.may_modes = Some(state.clone());
             }
+            HarnessEvent::MayRewound { .. } => {
+                // The timeline it names is gone — every count and
+                // in-flight marker resets; the composer's draft is the
+                // user's and stays out of it.
+                self.questions_pending = 0;
+                self.latest_context = None;
+                self.latest_usage = None;
+                self.streaming_text.clear();
+                self.turn_active = false;
+            }
             HarnessEvent::MayWorkChanged { .. } => {
                 // The open work panel refreshes itself — the transcript
                 // holds no state for it and writes no text.

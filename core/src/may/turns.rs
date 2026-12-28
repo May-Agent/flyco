@@ -46,6 +46,13 @@ pub enum MayAttachmentInput {
         /// The workspace-relative path.
         path: String,
     },
+    /// An attachment a [`MayAction::Rewind`] recovered — named only by
+    /// the opaque handle the rewind minted; the daemon reuses its own
+    /// stored record, never a client-sent URL or body.
+    Restored {
+        /// The rewind's opaque handle for the attachment.
+        target: String,
+    },
 }
 
 impl std::fmt::Debug for MayAttachmentInput {
@@ -63,6 +70,7 @@ impl std::fmt::Debug for MayAttachmentInput {
                 .debug_struct("Mention")
                 .field("path", path)
                 .finish(),
+            Self::Restored { .. } => formatter.debug_struct("Restored").finish_non_exhaustive(),
         }
     }
 }
@@ -163,5 +171,28 @@ impl MayHistoryEntry {
             | Self::Tool { id, .. }
             | Self::Recap { id, .. } => id,
         }
+    }
+}
+
+/// One attachment a rewind recovered, as the reply names it — the
+/// display name and the opaque handle `SendTurn` re-uses it through.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct MayRestoredAttachment {
+    /// The display name.
+    pub name: String,
+    /// The opaque handle — the daemon keeps the attachment's own
+    /// record server-side.
+    pub target: String,
+}
+
+// The handle is opaque but session-scoped — a log line naming it
+// invites replay.
+impl std::fmt::Debug for MayRestoredAttachment {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MayRestoredAttachment")
+            .field("name", &self.name)
+            .field("target", &"[redacted]")
+            .finish()
     }
 }

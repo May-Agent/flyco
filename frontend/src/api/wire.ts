@@ -132,7 +132,13 @@ export type HarnessEvent =
    * re-reads the surface through the private action channel, and it
    * never renders as transcript text.
    */
-  | { type: "may_questions_changed"; pending: number };
+  | { type: "may_questions_changed"; pending: number }
+  /**
+   * The session rewound — the prompt, the turns after it and the
+   * queue are gone. A recorded marker only: no chat text, tool
+   * content, private data, entry ids or drafts ride it.
+   */
+  | { type: "may_rewound"; retained_prompts: number };
 
 /**
  * One slash command the running harness offers, mirroring

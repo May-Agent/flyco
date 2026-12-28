@@ -60,6 +60,13 @@ def main() -> int:
         # The restore rewrites attachment urls off this prefix — it is
         # data for that rewrite, never a lookup key anywhere else.
         header["source_session"] = session_id
+        # May's one-shot rewind reminder — a timestamp, restored as-is.
+        alert = connection.execute(
+            "SELECT created_at FROM session_rewind_alerts WHERE session_id = ?",
+            (session_id,),
+        ).fetchone()
+        if alert is not None:
+            header["rewind_alert"] = alert[0]
         print(json.dumps(header))
 
         # Every transcript entry — the seqs the snapshot already folded

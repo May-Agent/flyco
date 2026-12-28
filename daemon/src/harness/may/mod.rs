@@ -23,12 +23,12 @@ use std::time::Duration;
 
 use flyco_core::harness::ModelOption;
 use flyco_core::id::ApprovalId;
-use flyco_core::may::{MayAction, MayReply};
+use flyco_core::may::{MayAction, MayReply, MayRestoredAttachment};
 use flyco_core::may::{MayExecution, MayModes};
 use flyco_core::{HarnessEvent, ModelChoice, PermissionMode};
 use futures_util::StreamExt as _;
 use serde::Serialize;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::config::{MayConfig, MayGateway};
 use crate::control::rest::{ControlApi as _, ControlApiError, HttpControlApi};
@@ -223,6 +223,8 @@ impl crate::harness::Harness for MayHarness {
         let (commands, inbox) = mpsc::channel(CHANNEL_DEPTH);
         let command_tx = commands.clone();
         let (outputs, output_rx) = mpsc::channel(CHANNEL_DEPTH);
+        let (restored_tx, _restored_rx) = watch::channel::<Vec<turns::RestoreHandle>>(Vec::new());
+        let actions_restored = restored_tx.clone();
         let actions_home = home.clone();
         let driver = Driver {
             client: client.clone(),
@@ -254,6 +256,8 @@ impl crate::harness::Harness for MayHarness {
             work_marks: HashMap::new(),
             work_dirty: 0,
             work_dirty_at: None,
+            restored: restored_tx,
+            last_reset: None,
             swarm_stream: None,
             swarm_pending: None,
             swarm_sig: None,
@@ -275,6 +279,7 @@ impl crate::harness::Harness for MayHarness {
                     command_tx,
                     home: actions_home,
                     agent: self.agent.clone(),
+                    restored: actions_restored,
                 },
             },
             outputs: output_rx,
@@ -326,6 +331,9 @@ pub struct MayActions {
     home: PathBuf,
     /// The session's agent user — the helper runs as it.
     agent: Option<AgentUser>,
+    /// The rewind's recovered attachment handles — `send_turn` reads
+    /// and spends them; the driver replaces on a landed rewind.
+    restored: watch::Sender<Vec<turns::RestoreHandle>>,
 }
 
 impl MayActions {
@@ -523,7 +531,17 @@ impl MayActions {
                 mode,
                 content,
                 attachments,
-            } => turns::send_turn(&self.work(), *mode, content, attachments, workspace).await?,
+            } => {
+                turns::send_turn(
+                    &self.work(),
+                    *mode,
+                    content,
+                    attachments,
+                    workspace,
+                    &self.restored,
+                )
+                .await?
+            }
             MayAction::RemoveQueued { target } => {
                 turns::remove_queued(&self.work(), target).await?
             }
@@ -531,6 +549,7 @@ impl MayActions {
             MayAction::SetArchived { archived, revision } => {
                 self.set_archived(*archived, revision).await?
             }
+            MayAction::Rewind { entry_id, revision } => self.rewind(entry_id, revision).await?,
         })
     }
 
@@ -539,10 +558,12 @@ impl MayActions {
     /// revision is the state the page was actually read under.
     async fn history(&self, before: Option<&str>) -> Result<MayReply, MayError> {
         let work = self.work();
-        let (state, page) = tokio::try_join!(
-            checkpoint::history_state(&self.home, &work.session, self.agent.as_ref()),
-            turns::transcript_page(&work, before),
-        )?;
+        // The state read comes FIRST — the page's head must be judged
+        // against it, so the revision can never be minted from a state
+        // newer than the page it signs.
+        let state =
+            checkpoint::history_state(&self.home, &work.session, None, self.agent.as_ref()).await?;
+        let page = turns::transcript_page(&work, before).await?;
         // A latest page whose newest row already sits past the state's
         // head means the two reads raced — refuse rather than mint a
         // revision out of two different moments.
@@ -570,7 +591,7 @@ impl MayActions {
     async fn set_archived(&self, archived: bool, revision: &str) -> Result<MayReply, MayError> {
         let _gate = self.write_gate.lock().await;
         let state =
-            checkpoint::history_state(&self.home, &self.session, self.agent.as_ref()).await?;
+            checkpoint::history_state(&self.home, &self.session, None, self.agent.as_ref()).await?;
         if state.revision(&self.instance, &self.session) != revision {
             return Ok(MayReply::refused(
                 "the history view changed — refresh it before archiving".to_owned(),
@@ -587,7 +608,8 @@ impl MayActions {
             // The flag must read back as asked — a PATCH that answered
             // 200 without settling it is a protocol failure.
             let after =
-                checkpoint::history_state(&self.home, &self.session, self.agent.as_ref()).await?;
+                checkpoint::history_state(&self.home, &self.session, None, self.agent.as_ref())
+                    .await?;
             if after.archived != archived {
                 return Err(MayError::Protocol(
                     "the archive flag did not read back as asked".to_owned(),
@@ -608,6 +630,26 @@ impl MayActions {
                 })?;
         }
         self.history(None).await
+    }
+
+    /// `MayAction::Rewind` — the whole move runs on the driver's own
+    /// task (the stream's reset confirms a committed POST), under the
+    /// write gate a send takes so a rewind never interleaves with
+    /// another write. The ack holds across send AND wait; a dropped
+    /// driver answers `Err`, never a hang.
+    async fn rewind(&self, entry_id: &str, revision: &str) -> Result<MayReply, MayError> {
+        let _guard = self.write_gate.lock().await;
+        let (ack, waiting) = tokio::sync::oneshot::channel();
+        self.command_tx
+            .send(Command::Rewind {
+                entry_id: entry_id.to_owned(),
+                revision: revision.to_owned(),
+                instance: self.instance.clone(),
+                ack,
+            })
+            .await
+            .map_err(|_| MayError::Stopped)?;
+        waiting.await.map_err(|_| MayError::Stopped)?
     }
 
     /// `PATCH`es the session, then answers the modes the patched
@@ -845,6 +887,19 @@ enum Command {
         /// Where the flush's outcome is sent back.
         ack: oneshot::Sender<Result<(), MayError>>,
     },
+    /// `MayAction::Rewind` — the whole move runs on the driver: the
+    /// stream's reset confirms a committed POST, and the caller's write
+    /// gate serializes it against every other write.
+    Rewind {
+        /// The user row's decimal id the rewind takes.
+        entry_id: String,
+        /// The view's signed revision.
+        revision: String,
+        /// The open's instance — the revision is bound to it.
+        instance: String,
+        /// The one-shot the requester waits on.
+        ack: oneshot::Sender<Result<MayReply, MayError>>,
+    },
 }
 
 /// A `runtime.changed` wait turned into a flyco approval — which
@@ -906,6 +961,13 @@ struct Driver {
     /// A checkpoint is owed once the loop quiets — set on `done` and on
     /// `session_compaction`, flushed on `flush`/`shutdown`.
     checkpoint_dirty: bool,
+    /// The last rewind's recovered attachment handles — minted for the
+    /// client, consumed by `SendTurn`; `MayActions` holds the sender
+    /// clone for reads and the spend.
+    restored: watch::Sender<Vec<turns::RestoreHandle>>,
+    /// The reset id last applied — the same indexed reset arriving
+    /// twice (a replayed stream) does not double-emit `MayRewound`.
+    last_reset: Option<String>,
     /// The runtime snapshot `GET /api/sessions/{id}` already carried —
     /// applied once at startup so waits pending before the subscribe
     /// are not skipped by `?after=`.
@@ -1151,6 +1213,16 @@ impl Driver {
             }
             Command::ArchiveChanged { ack } => {
                 let _ = ack.send(self.archive_changed().await);
+            }
+            Command::Rewind {
+                entry_id,
+                revision,
+                instance,
+                ack,
+            } => {
+                if !ack.is_closed() {
+                    let _ = ack.send(self.rewind(&entry_id, &revision, &instance).await);
+                }
             }
         }
         true
@@ -1513,13 +1585,11 @@ impl Driver {
                     self.checkpoint_if_dirty().await?;
                 }
             }
-            Frame::Reset => {
-                // The daemon restarted its epoch — frames before the
-                // reset are gone, and continuing on a partial history is
-                // worse than stopping honestly.
-                return Err(MayError::Protocol(
-                    "the session's daemon reset its event stream".to_owned(),
-                ));
+            Frame::Reset { id } => {
+                // `events` only lets an `epoch.index`-indexed reset
+                // reach here — `apply_reset` does the resync, deduped
+                // on its id.
+                self.apply_reset(Some(&id)).await?;
             }
             // Usage belongs to the turn it names — a report for the
             // turn that is not open (a stale frame, another run's
@@ -1539,6 +1609,263 @@ impl Driver {
             Frame::Ignored => {}
         }
         Ok(())
+    }
+
+    /// `MayAction::Rewind` — validation runs entirely on this task:
+    /// the revision is re-read fresh, the target row must be a real
+    /// user prompt, the handles are minted and budget-checked BEFORE
+    /// anything mutates, then the native POST, then the reset that
+    /// confirms it on this same stream.
+    async fn rewind(
+        &mut self,
+        entry_id: &str,
+        revision: &str,
+        instance: &str,
+    ) -> Result<MayReply, MayError> {
+        // Only an idle session rewinds — a running turn never loses its
+        // ground under it, and a latched cooldown already has requests
+        // refused.
+        if self.running
+            || self
+                .control_wait
+                .is_some_and(|at| tokio::time::Instant::now() < at)
+        {
+            return Ok(MayReply::refused(
+                "the session is busy — wait for it to settle",
+            ));
+        }
+        // A canonical positive decimal — no sign, padding or spaces.
+        let requested = entry_id
+            .parse::<i64>()
+            .ok()
+            .filter(|row| *row > 0 && row.to_string() == entry_id)
+            .ok_or_else(|| {
+                MayError::Protocol("the rewind target is not a history entry".to_owned())
+            })?;
+        let state = checkpoint::history_state(
+            &self.home,
+            &self.session,
+            Some(requested),
+            self.agent.as_ref(),
+        )
+        .await?;
+        if state.revision(instance, &self.session) != revision {
+            return Ok(MayReply::refused(
+                "the history changed — refresh before rewinding",
+            ));
+        }
+        let Some(target) = state.target else {
+            return Ok(MayReply::refused(
+                "that prompt is not in the history anymore",
+            ));
+        };
+        let expected = target.prompts;
+        let records = target.attachments;
+        // The private handles are minted and checked BEFORE the POST —
+        // a record the daemon cannot reuse refuses the whole action
+        // without one row removed.
+        let handles = self.mint_handles(&records)?;
+        let reply = MayReply::Rewound {
+            entry_id: entry_id.to_owned(),
+            attachments: handles
+                .iter()
+                .map(|handle| MayRestoredAttachment {
+                    name: handle.name.clone(),
+                    target: handle.target.clone(),
+                })
+                .collect(),
+        };
+        // The reply travels the typed channel — it must fit.
+        let encoded =
+            serde_json::to_vec(&reply).map_err(|source| MayError::Internal(source.to_string()))?;
+        if encoded.len() > flyco_core::may::MAY_REPLY_BYTES_MAX {
+            return Err(MayError::Protocol(
+                "the rewind's answer passes the reply ceiling".to_owned(),
+            ));
+        }
+        let cut = self.client.rewind(&self.session, entry_id).await?;
+        // The first removed row may sit above the asked prompt when
+        // hidden context precedes it — never below.
+        if !(0 < cut && cut <= requested) {
+            return Err(MayError::Protocol(format!(
+                "the rewind answered a cut beyond its target ({cut})"
+            )));
+        }
+        // Committed — May publishes the reset on this same stream before
+        // the 200 returns anywhere else; an intervening frame takes the
+        // ordinary path, no second socket ever opens. Whether the
+        // signal arrives or the wait fails, the reconcile runs against
+        // the session's real state first — the marker, the fresh
+        // counts, the checkpoint — then the original error surfaces.
+        let arrived = self.await_reset().await;
+        let applied = self
+            .apply_reset(arrived.as_ref().ok().map(String::as_str))
+            .await?;
+        arrived?;
+        let Some(retained) = applied else {
+            // Already applied by a racing reset of the same id.
+            return Err(MayError::Protocol(
+                "the rewind's reset was already applied".to_owned(),
+            ));
+        };
+        if retained != expected {
+            // The count the native helper predicted for this cut is the
+            // only honest outcome — anything else is a foreign state.
+            return Err(MayError::Protocol(
+                "the rewind left a different timeline than asked".to_owned(),
+            ));
+        }
+        // `send_replace` stores even with no receiver — the handles
+        // survive until the next send spends them.
+        let _ = self.restored.send_replace(handles);
+        Ok(reply)
+    }
+
+    /// The attachment records a rewound prompt held → private handles —
+    /// minted and checked BEFORE anything mutates; a record the daemon
+    /// cannot reuse refuses the whole action without one row removed.
+    fn mint_handles(
+        &self,
+        records: &[checkpoint::RestoredRecord],
+    ) -> Result<Vec<turns::RestoreHandle>, MayError> {
+        let mut handles = Vec::with_capacity(records.len());
+        let mut meta_total = 0usize;
+        for record in records {
+            if record.url.is_empty() {
+                // An inline mention is `text`, url-less and carrying its
+                // content — anything else is a stored upload.
+                if record.kind != "text" || record.text_content.is_none() {
+                    return Err(MayError::Protocol(
+                        "a restored attachment is not a stored upload".to_owned(),
+                    ));
+                }
+            } else {
+                turns::check_upload_url(&self.session, &record.url, &record.name, &record.id)?;
+            }
+            meta_total += record.name.len()
+                + record.url.len()
+                + record.text_content.as_deref().map_or(0, str::len);
+            if meta_total > turns::MAX_UPLOAD_BYTES {
+                return Err(MayError::Protocol(
+                    "the rewind's attachments pass the message ceiling".to_owned(),
+                ));
+            }
+            handles.push(turns::RestoreHandle {
+                target: uuid::Uuid::new_v4().to_string(),
+                id: record.id.clone(),
+                name: record.name.clone(),
+                kind: record.kind.clone(),
+                url: record.url.clone(),
+                text_content: record.text_content.clone(),
+            });
+        }
+        Ok(handles)
+    }
+
+    /// The reset a committed rewind publishes — read off this same
+    /// stream within [`client::REQUEST_BUDGET`]; intervening frames
+    /// take the ordinary path, no second socket ever opens. A timeout,
+    /// a dead stream or a stream error is an error — the caller
+    /// reconciles against the session's real state before surfacing it.
+    async fn await_reset(&mut self) -> Result<String, MayError> {
+        let deadline = tokio::time::Instant::now() + client::REQUEST_BUDGET;
+        loop {
+            let frame = tokio::time::timeout_at(deadline, self.stream.next())
+                .await
+                .map_err(|_| MayError::TimedOut {
+                    context: "the rewind's reset",
+                })?;
+            match frame {
+                Some(Ok(event)) => {
+                    self.cursor = Some(event.id.clone());
+                    let translated = events::translate(&self.session, &event)?;
+                    if let Frame::Reset { id } = translated {
+                        return Ok(id);
+                    }
+                    self.frame(event).await?;
+                }
+                Some(Err(error)) => {
+                    return Err(MayError::Stream(format!(
+                        "the event stream broke before the reset: {error}"
+                    )));
+                }
+                None => {
+                    return Err(MayError::Stream(
+                        "the event stream ended before the reset".to_owned(),
+                    ));
+                }
+            }
+        }
+    }
+
+    /// An indexed reset — May's own rewind, or the one this driver just
+    /// posted — landed: everything the old timeline held is cleared,
+    /// the authoritative runtime is re-read and `MayRewound` emits once
+    /// per reset id with the prompts the post state retains.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MayError`] when the post-state read fails.
+    async fn apply_reset(&mut self, reset_id: Option<&str>) -> Result<Option<u64>, MayError> {
+        if let Some(id) = reset_id
+            && self.last_reset.as_deref() == Some(id)
+        {
+            return Ok(None);
+        }
+        // Everything the old timeline held is gone — an in-flight turn,
+        // its stats, the running mark, every approval mapping and the
+        // handles minted under it.
+        self.active_turn = None;
+        self.turn_stats = events::TurnStats::default();
+        self.running = false;
+        self.approvals.clear();
+        self.seen_interactions.clear();
+        self.restored.send_replace(Vec::new());
+        // Every panel's rows came from the old timeline — one All
+        // invalidation, the checkpoint flush even when the dump is
+        // empty — marked before any fallible read so an early error
+        // still leaves the session dirty.
+        self.work_dirty |= events::sections::ALL;
+        self.work_dirty_at
+            .get_or_insert_with(|| tokio::time::Instant::now() + WORK_DEBOUNCE);
+        self.checkpoint_dirty = true;
+        // An empty signature forces `runtime_changed` to publish the
+        // fresh question count even when it equals the old — the reset
+        // already changed what that count means.
+        self.questions_sig = Some(String::new());
+        // The two post-state reads are independent — the runtime the
+        // session runs under and the count the marker carries.
+        let (runtime, state) = tokio::try_join!(
+            self.client.runtime(&self.session),
+            checkpoint::history_state(&self.home, &self.session, None, self.agent.as_ref()),
+        )?;
+        // The marker lands BEFORE the runtime's own events — a client
+        // drops its pending view first, then the fresh counts land.
+        emit(
+            &self.outputs,
+            SessionOutput::Event {
+                event: HarnessEvent::MayRewound {
+                    retained_prompts: state.prompts,
+                },
+            },
+        )
+        .await;
+        // The post runtime may already be busy — a turn the cut left
+        // running keeps the busy refusal; idle from `apply_reset`'s
+        // clear becomes whatever the runtime really reports.
+        self.running = runtime.state == "running";
+        let changed = events::RuntimeChanged {
+            session_id: self.session.clone(),
+            runtime,
+        };
+        self.runtime_changed(&changed).await?;
+        self.checkpoint_if_dirty().await?;
+        // The applied id lands only after the state it produced — a
+        // failed read never marks a reset seen.
+        if let Some(id) = reset_id {
+            self.last_reset = Some(id.to_owned());
+        }
+        Ok(Some(state.prompts))
     }
 
     /// The stream died or ended — reopen at the last cursor, a bounded
@@ -2117,7 +2444,7 @@ async fn open_session(
                     ..client::SessionPatch::default()
                 };
                 let session = client.patch_session(&fresh, &patch).await?;
-                let state = checkpoint::history_state(home, &fresh, agent).await?;
+                let state = checkpoint::history_state(home, &fresh, None, agent).await?;
                 if !state.archived {
                     return Err(MayError::Protocol(
                         "the restored session's archive flag did not read back".to_owned(),
