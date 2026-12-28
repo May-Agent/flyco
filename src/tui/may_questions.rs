@@ -1095,6 +1095,65 @@ mod tests {
         assert!(overlay.set < overlay.forms.len());
     }
 
+    /// The repo-trust fixture shared with the browser: same request,
+    /// same section and the same chosen option.
+    #[test]
+    fn repo_trust_fixture_selects_the_pinned_option() {
+        let reply: MayReply = serde_json::from_str(include_str!(
+            "../../daemon/src/harness/may/testdata/repo_trust.json"
+        ))
+        .expect("the fixture is a MayReply");
+        let mut overlay = MayQuestionsOverlay::new(SessionId::generate(), 1);
+        overlay.apply(&reply);
+
+        // Second option — `prs-only`.
+        key(&mut overlay, press(KeyCode::Right));
+        key(&mut overlay, press(KeyCode::Char(' ')));
+        key(&mut overlay, press(KeyCode::Char('s')));
+        let outcome = key(&mut overlay, press(KeyCode::Enter));
+        let QuestionsOutcome::Submit(MayAction::AnswerQuestions { request, answers }) = outcome
+        else {
+            panic!("must produce a submit");
+        };
+        assert_eq!(
+            request,
+            "7f1e2d3c4b5a69788f9e0d1c2b3a49587f6e5d4c3b2a19087f6e5d4c3b2a1908"
+        );
+        assert_eq!(
+            answers,
+            vec![MayAnswer::Selected {
+                values: vec![
+                    "prs-only — GitHub pull requests only; issues stay internal, published text is screened"
+                        .to_owned(),
+                ],
+            }]
+        );
+    }
+
+    /// A set withdrawn mid-edit kills the editor with it and no stale
+    /// answer is ever dispatched.
+    #[test]
+    fn repo_trust_withdrawn_set_kills_the_editor_and_sends_nothing() {
+        let reply: MayReply = serde_json::from_str(include_str!(
+            "../../daemon/src/harness/may/testdata/repo_trust.json"
+        ))
+        .expect("the fixture is a MayReply");
+        let mut overlay = MayQuestionsOverlay::new(SessionId::generate(), 1);
+        overlay.apply(&reply);
+        key(&mut overlay, press(KeyCode::Enter)); // opens the editor
+        overlay.paste("half typed");
+        // The request is withdrawn — the form dies with its text.
+        overlay.apply(&MayReply::Questions { requests: vec![] });
+        key(&mut overlay, press(KeyCode::Enter));
+        assert!(overlay.submit().is_none(), "there is no set to answer");
+        // And no key arms a submit over a missing form.
+        key(&mut overlay, press(KeyCode::Char('s')));
+        assert!(!matches!(
+            key(&mut overlay, press(KeyCode::Enter)),
+            QuestionsOutcome::Submit(_)
+        ));
+    }
+
     /// The masked draw never shows the typed secret — even after a
     /// paste — and the wire answer keeps the whole text.
     #[test]

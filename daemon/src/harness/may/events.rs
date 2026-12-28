@@ -222,10 +222,12 @@ impl RuntimeSnapshot {
 }
 
 /// A permission request `POST /api/interactions/{id}` answers.
-#[derive(Debug, Clone, serde::Deserialize)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PermissionWait {
-    /// The interaction id.
+    /// The interaction id — the client's answer names it; a client's
+    /// view never does.
+    #[serde(skip_serializing)]
     pub id: String,
     /// The script or command the permission covers.
     #[serde(default)]
@@ -233,6 +235,15 @@ pub struct PermissionWait {
     /// The mode being asked for.
     #[serde(default)]
     pub mode: String,
+    /// Why May says it needs the permission, when it says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// The agent asking, when May names it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
+    /// The interpreter running the script, when May names it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interpreter: Option<String>,
 }
 
 /// A workspace request `POST /api/interactions/{id}` answers.

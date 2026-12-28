@@ -606,6 +606,23 @@ fn draw_approval_dock(frame: &mut Frame<'_>, area: Rect, app: &AppState) {
         .title(" Approval Required ")
         .borders(Borders::ALL)
         .border_style(Style::default().fg(Color::Yellow));
+    let block = if app
+        .session
+        .as_ref()
+        .is_some_and(|s| s.harness == HarnessKind::May)
+    {
+        // The detail lives under F2 on May — said in the frame, not
+        // squeezed into the dock line.
+        block.title_bottom(
+            Line::from(Span::styled(
+                "[F2] Details",
+                Style::default().fg(Color::DarkGray),
+            ))
+            .right_aligned(),
+        )
+    } else {
+        block
+    };
     let lines = vec![
         Line::from(vec![
             Span::styled(
@@ -784,7 +801,7 @@ fn draw_overlay(frame: &mut Frame<'_>, root: Rect, overlay: &Overlay, may: bool,
                 area,
             );
         }
-        Overlay::May(overlay) => {
+        Overlay::May(overlay) | Overlay::MayApproval(_, overlay) => {
             crate::tui::may::draw(frame, root, overlay, SPINNER[tick % SPINNER.len()]);
         }
         Overlay::MayWork(overlay) => {

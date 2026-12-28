@@ -1,4 +1,5 @@
 import { fireEvent, render, waitFor } from "@solidjs/testing-library";
+import { readFileSync } from "node:fs";
 import { createSignal } from "solid-js";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import MayActions from "./MayActions";
@@ -296,6 +297,85 @@ describe("MayQuestions — refresh semantics", () => {
     });
     expect(screen.getByText("todos?")).toBeTruthy();
     expect((screen.getAllByRole("checkbox")[0] as HTMLInputElement).checked).toBe(true);
+  });
+});
+
+describe("MayQuestions — repo trust fixture", () => {
+  // The fixture shared with the TUI: same request, same "repo-trust"
+  // section and the same chosen option on both clients.
+  const fixture = JSON.parse(
+    readFileSync("../daemon/src/harness/may/testdata/repo_trust.json", "utf-8"),
+  ) as { requests: { request: string; questions: { options: string[] }[] }[] };
+
+  it("selects the same pinned option the TUI picks", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockImplementation((_input: Request | string, init?: RequestInit) => {
+        const body = JSON.parse(String(init?.body ?? "{}")) as { action?: string };
+        if (body.action === "questions") {
+          return Promise.resolve(ok(fixture));
+        }
+        return Promise.resolve(ok({ kind: "answered" }));
+      }),
+    );
+    const screen = await openForm();
+
+    const trustQuestion = fixture.requests[0]!.questions[0]!;
+    expect(
+      await screen.findByText(
+        "May can open pull requests on github.com/lexoliu/flyco. How should it work with this repository?",
+      ),
+    ).toBeTruthy();
+    expect(screen.getByText("repo-trust")).toBeTruthy();
+
+    // The second option — `prs-only` — same as the TUI.
+    fireEvent.click(screen.getAllByRole("radio")[1]!);
+
+    const submit = await screen.findByRole("button", { name: "Submit answers" });
+    await waitFor(() => {
+      expect(submit).toHaveProperty("disabled", false);
+    });
+    fireEvent.click(submit);
+
+    await waitFor(() => {
+      const answers = mayCalls().filter((call) => call.body.action === "answer_questions");
+      expect(answers.length).toBe(1);
+      expect(answers[0]!.body.request).toBe(fixture.requests[0]!.request);
+      expect(answers[0]!.body.answers).toEqual([
+        { kind: "selected", values: [trustQuestion.options[1]] },
+      ]);
+    });
+  });
+
+  it("a withdrawn set drops the drafted pick — refresh sends nothing stale", async () => {
+    let withdrawn = false;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockImplementation((_input: Request | string, init?: RequestInit) => {
+        const body = JSON.parse(String(init?.body ?? "{}")) as { action?: string };
+        if (body.action === "questions") {
+          return Promise.resolve(
+            ok(withdrawn ? { kind: "questions", requests: [] } : fixture),
+          );
+        }
+        return Promise.resolve(ok({ kind: "answered" }));
+      }),
+    );
+    const screen = await openForm();
+
+    // Pick an option but do not submit yet.
+    await screen.findByText("repo-trust");
+    fireEvent.click(screen.getAllByRole("radio")[1]!);
+
+    // The wait is withdrawn — the refresh lists nothing.
+    withdrawn = true;
+    fireEvent.click(await screen.findByRole("button", { name: "Refresh" }));
+    await waitFor(() => {
+      expect(screen.queryByText("repo-trust")).not.toBeInTheDocument();
+    });
+
+    const sends = mayCalls().filter((call) => call.body.action === "answer_questions");
+    expect(sends.length).toBe(0);
   });
 });
 

@@ -1382,10 +1382,9 @@ impl Driver {
                 &wait.id,
                 "permission",
                 format!("permission:{}", wait.mode),
-                serde_json::json!({
-                    "mode": wait.mode,
-                    "script": wait.script,
-                }),
+                serde_json::to_value(wait).map_err(|_| {
+                    MayError::Protocol("May permission details could not be encoded".to_owned())
+                })?,
             )
             .await;
         }

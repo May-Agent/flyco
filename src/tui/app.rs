@@ -42,7 +42,9 @@ use crate::tui::may_turns::{MayTurnsOverlay, TurnView, TurnsOutcome};
 use crate::tui::may_work::{MayWorkOverlay, WorkKeyOutcome, WorkView};
 use crate::tui::picker::{Picker, PickerEntry};
 use crate::tui::render;
-use crate::tui::transcript::{Entry, PendingApproval, SessionTranscript, format_model_choice};
+use crate::tui::transcript::{
+    Entry, PendingApproval, SessionTranscript, format_approval, format_model_choice,
+};
 use crate::{Exit, Failure, Outcome};
 
 /// Optional picker to open immediately upon entering the TUI.
@@ -133,6 +135,9 @@ pub enum Overlay {
     MayQuestions(Box<MayQuestionsOverlay>),
     /// The turns surface — May's queue and history.
     MayTurns(Box<MayTurnsOverlay>),
+    /// A pending May approval's detail view — bound to its approval id
+    /// so a replacement front never receives its decision keys.
+    MayApproval(ApprovalId, Box<MayOverlay>),
 }
 
 /// The pick a [`Overlay::MayPicker`] entry stands for — translated to its
@@ -209,6 +214,11 @@ pub struct AppState {
     pub lobby_log: Vec<Entry>,
     /// Non-empty while a background REST or upload operation is in flight.
     pub busy_label: Option<String>,
+    /// The approval the composer's fresh input may decide — bound on
+    /// the first character typed into an empty line while it is front.
+    /// Only `(session, approval)` matching live state may actually
+    /// decide; anything else discards, never spawns.
+    approval_draft: Option<(SessionId, ApprovalId)>,
     /// Which May overlay open this is — bumps on every open so a late
     /// reply can be told stale.
     pub may_generation: u64,
@@ -274,6 +284,7 @@ impl AppState {
             scroll_from_bottom: 0,
             lobby_log: Vec::new(),
             busy_label: None,
+            approval_draft: None,
             may_generation: 0,
             may_timeline_generation: 0,
             may_timeline_loading: false,
@@ -291,6 +302,31 @@ impl AppState {
         self.session
             .as_ref()
             .and_then(SessionTranscript::front_approval)
+    }
+
+    /// Binds fresh composer input to the approval it may decide. Only
+    /// the first input into an empty line binds — an approval arriving
+    /// mid-draft can never claim the draft, and a draft cleared and
+    /// retyped binds to whatever front stands then (or clears a stale
+    /// binding when nothing is pending).
+    fn bind_approval_draft(&mut self) {
+        if !self.composer.is_empty() {
+            return;
+        }
+        self.approval_draft = self
+            .session
+            .as_ref()
+            .filter(|session| session.harness == HarnessKind::May)
+            .map(|session| session.id)
+            .zip(self.pending_approval().map(|p| p.id));
+    }
+
+    /// Whether the `MayApproval` detail view still names the live front
+    /// on the attached session — a decided approval, a switch or a
+    /// rewind makes it stale.
+    fn approval_view_stale(&self, bound: ApprovalId, session: SessionId) -> bool {
+        self.session.as_ref().is_none_or(|live| live.id != session)
+            || self.pending_approval().is_none_or(|p| p.id != bound)
     }
 
     /// Matching slash commands for the current composer input (empty unless
@@ -1448,6 +1484,13 @@ fn handle_stream_event(
             {
                 session.apply_item(&item, false);
             }
+            // The approval it shows decided or rewound under it — the
+            // view closes rather than answering the new front.
+            if let Some(Overlay::MayApproval(bound, overlay)) = &app.overlay
+                && app.approval_view_stale(*bound, overlay.session)
+            {
+                app.overlay = None;
+            }
             // A timeline marker for the attached session — a rewind
             // or a replay-gap sync, live or replayed in a gap-fill —
             // owes the retained splice; the newest marker's read wins,
@@ -1631,7 +1674,10 @@ fn handle_terminal_event(
             Some(Overlay::MayQuestions(overlay)) => overlay.paste(&text),
             Some(Overlay::MayTurns(overlay)) => overlay.paste(&text),
             Some(_) => {}
-            None => app.composer.insert_str(&text),
+            None => {
+                app.bind_approval_draft();
+                app.composer.insert_str(&text);
+            }
         },
         Event::Mouse(mouse) if app.overlay.is_none() && app.session.is_some() => match mouse.kind {
             MouseEventKind::ScrollUp => {
@@ -1690,6 +1736,14 @@ fn handle_overlay_key(
     // the armed send/remove live in `may_turns::key`.
     if matches!(app.overlay, Some(Overlay::MayTurns(_))) {
         handle_may_turns_key(api, app, bg_tx, key);
+        return;
+    }
+
+    // The approval detail view answers only its own bound approval —
+    // every key is guarded against a switched session or a decided
+    // front first.
+    if matches!(app.overlay, Some(Overlay::MayApproval(_, _))) {
+        handle_may_approval_key(api, app, bg_tx, key);
         return;
     }
 
@@ -1814,6 +1868,104 @@ fn handle_may_overlay_key(
     }
 }
 
+/// The approval detail's key table: scrolls, `Esc` closes, `a`/`d`
+/// decide the bound approval — only while that approval is still the
+/// live front on the same session. `Enter` never decides.
+fn handle_may_approval_key(
+    api: &Api,
+    app: &mut AppState,
+    bg_tx: &mpsc::UnboundedSender<BgResult>,
+    key: KeyEvent,
+) {
+    let (bound, overlay_session) = {
+        let Some(Overlay::MayApproval(bound, overlay)) = &app.overlay else {
+            return;
+        };
+        (*bound, overlay.session)
+    };
+    // A decided approval, a session switch or a rewind made the view
+    // stale — close it and swallow the key: nothing of the stale view
+    // may reach the new state.
+    if app.approval_view_stale(bound, overlay_session) {
+        app.overlay = None;
+        return;
+    }
+    let Some(Overlay::MayApproval(_, overlay)) = &mut app.overlay else {
+        return;
+    };
+    match key.code {
+        KeyCode::Esc => {
+            app.overlay = None;
+        }
+        KeyCode::Up => overlay.scroll_up(1),
+        KeyCode::Down => overlay.scroll_down(1),
+        KeyCode::PageUp => overlay.scroll_up(10),
+        KeyCode::PageDown => overlay.scroll_down(10),
+        KeyCode::Char('a' | 'd') if key.modifiers.is_empty() => {
+            let decision = if matches!(key.code, KeyCode::Char('a')) {
+                ApprovalDecision::Approved
+            } else {
+                ApprovalDecision::Denied
+            };
+            app.overlay = None;
+            spawn_approval(api.clone(), bound, decision, bg_tx.clone());
+        }
+        _ => {}
+    }
+}
+
+/// The full detail lines the approval view shows — the tool's name and
+/// every input field verbatim (multiline scripts kept), or
+/// `format_approval`'s headline + detail for the sentence payloads.
+fn approval_detail_lines(payload: &flyco_core::wire::ApprovalPayload) -> Vec<String> {
+    match payload {
+        flyco_core::wire::ApprovalPayload::ToolUse { tool, input } => {
+            let mut lines = vec![format!("Tool: {tool}")];
+            if let Some(fields) = input.as_object() {
+                for (key, value) in fields {
+                    let text = match value {
+                        serde_json::Value::String(s) => s.clone(),
+                        other => serde_json::to_string_pretty(other).unwrap_or_default(),
+                    };
+                    let mut parts = text.split('\n');
+                    if let Some(first) = parts.next() {
+                        lines.push(format!("{key}: {first}"));
+                    }
+                    lines.extend(parts.map(str::to_owned));
+                }
+            } else {
+                lines.push(serde_json::to_string_pretty(input).unwrap_or_default());
+            }
+            lines
+        }
+        other => {
+            let (headline, detail) = format_approval(other);
+            let mut lines = vec![headline];
+            lines.extend(detail.split('\n').map(str::to_owned));
+            lines
+        }
+    }
+}
+
+/// `F2` — the pending May approval's detail view. Only while a May
+/// session is attached with an approval front; the view binds the
+/// approval's id so a replacement front never receives its keys.
+fn open_approval_detail(app: &mut AppState) {
+    let (Some(session), Some(pending)) = (&app.session, app.pending_approval()) else {
+        return;
+    };
+    if session.harness != HarnessKind::May {
+        return;
+    }
+    let id = pending.id;
+    let lines = approval_detail_lines(&pending.payload);
+    let mut overlay = MayOverlay::new("Approval", session.id, 0, false);
+    overlay.lines = lines;
+    overlay.state = MayOverlayState::Done;
+    overlay.hint = Some(" a Allow   d Deny   ↑/↓ scroll   Esc close ");
+    app.overlay = Some(Overlay::MayApproval(id, Box::new(overlay)));
+}
+
 fn with_overlay_picker_mut(app: &mut AppState, f: impl FnOnce(&mut dyn PickerControl)) {
     match &mut app.overlay {
         Some(Overlay::Sessions(p) | Overlay::Resume(p)) => f(p),
@@ -1830,6 +1982,7 @@ fn with_overlay_picker_mut(app: &mut AppState, f: impl FnOnce(&mut dyn PickerCon
             | Overlay::MayWork(_)
             | Overlay::MayQuestions(_)
             | Overlay::MayTurns(_)
+            | Overlay::MayApproval(_, _)
             | Overlay::Help,
         )
         | None => {}
@@ -1892,6 +2045,9 @@ fn confirm_overlay_selection(
         }
         Overlay::MayTurns(overlay) => {
             app.overlay = Some(Overlay::MayTurns(overlay));
+        }
+        Overlay::MayApproval(id, overlay) => {
+            app.overlay = Some(Overlay::MayApproval(id, overlay));
         }
         Overlay::Sessions(mut picker) => {
             if let Some(summary) = picker.take_selected() {
@@ -2026,6 +2182,7 @@ fn handle_main_key(
                 if !app.composer.is_empty() {
                     app.composer.clear();
                     app.palette_selected = 0;
+                    app.approval_draft = None;
                 } else if let Some(session) = &app.session
                     && (session.turn_active
                         || session.active_shell.is_some()
@@ -2090,6 +2247,7 @@ fn handle_main_key(
                 };
             } else {
                 app.composer.history_prev();
+                app.approval_draft = None;
             }
         }
         KeyCode::Down => {
@@ -2097,6 +2255,7 @@ fn handle_main_key(
                 app.palette_selected = (app.palette_selected + 1) % palette.len();
             } else {
                 app.composer.history_next();
+                app.approval_draft = None;
             }
         }
         KeyCode::Tab => {
@@ -2109,6 +2268,7 @@ fn handle_main_key(
                 }
                 app.composer.set_text(text);
                 app.palette_selected = 0;
+                app.approval_draft = None;
             }
         }
         KeyCode::PageUp => {
@@ -2145,6 +2305,7 @@ fn handle_main_key(
             if !app.composer.is_empty() {
                 app.composer.clear();
                 app.palette_selected = 0;
+                app.approval_draft = None;
             }
         }
         KeyCode::Enter => {
@@ -2153,34 +2314,97 @@ fn handle_main_key(
                 let chosen = palette[idx].command;
                 app.composer.clear();
                 app.palette_selected = 0;
+                app.approval_draft = None;
                 execute_slash(api, app, active_follow, bg_tx, chosen, "");
                 return;
             }
             // `/btw` collects a private question; the resume verbs name
-            // a local conversation — neither enters the prompt history.
-            let raw = if matches!(
-                parse_slash(app.composer.text()),
-                Some((
-                    SlashCommand::Btw
-                        | SlashCommand::ResumeMay
-                        | SlashCommand::MayResumeCodex
-                        | SlashCommand::MayResumeClaude,
-                    _,
-                ))
-            ) {
+            // a local conversation; a decision synonym typed under a
+            // pending approval — none of them enters the prompt history.
+            let bound = app.approval_draft.take();
+            let decision = approval_decision(app.composer.text()).is_some()
+                && (bound.is_some() || app.pending_approval().is_some());
+            let raw = if decision
+                || matches!(
+                    parse_slash(app.composer.text()),
+                    Some((
+                        SlashCommand::Btw
+                            | SlashCommand::ResumeMay
+                            | SlashCommand::MayResumeCodex
+                            | SlashCommand::MayResumeClaude,
+                        _,
+                    ))
+                ) {
                 app.composer.take_private()
             } else {
                 app.composer.take()
             };
             app.palette_selected = 0;
-            submit_line(api, app, active_follow, bg_tx, raw);
+            submit_line(api, app, active_follow, bg_tx, raw, bound);
         }
+        KeyCode::F(2) => open_approval_detail(app),
         KeyCode::Char(ch) => {
+            app.bind_approval_draft();
             app.composer.insert_char(ch);
             app.palette_selected = 0;
         }
         _ => {}
     }
+}
+
+/// One parser for the decision synonyms — anything else is chat text.
+fn approval_decision(text: &str) -> Option<ApprovalDecision> {
+    match text.trim().to_ascii_lowercase().as_str() {
+        "a" | "allow" | "y" | "yes" => Some(ApprovalDecision::Approved),
+        "d" | "deny" | "n" | "no" => Some(ApprovalDecision::Denied),
+        _ => None,
+    }
+}
+
+/// An inline approval decision is bound to the approval the draft
+/// began under — it decides only if that approval is still the live
+/// front on the same session. A stale binding (decided, replaced or a
+/// session switch) discards the keystroke with a notice: nothing spawns
+/// and nothing reaches the chat. With no binding and nothing pending it
+/// is plain text, not a decision.
+fn try_approval_decision(
+    api: &Api,
+    app: &mut AppState,
+    bg_tx: &mpsc::UnboundedSender<BgResult>,
+    trimmed: &str,
+    bound: Option<(SessionId, ApprovalId)>,
+) -> bool {
+    let Some(decision) = approval_decision(trimmed) else {
+        return false;
+    };
+    if let Some((session_id, approval_id)) = bound {
+        let still = app
+            .session
+            .as_ref()
+            .is_some_and(|live| live.id == session_id)
+            && app.pending_approval().is_some_and(|p| p.id == approval_id);
+        if still {
+            spawn_approval(api.clone(), approval_id, decision, bg_tx.clone());
+        } else {
+            app.push_notice("that approval was already decided — nothing was sent");
+        }
+        return true;
+    }
+    let Some(pending_id) = app.pending_approval().map(|p| p.id) else {
+        return false;
+    };
+    // May demands a bound draft; the other harnesses keep the direct
+    // `a`/`d` against the current front.
+    if app
+        .session
+        .as_ref()
+        .is_some_and(|s| s.harness == HarnessKind::May)
+    {
+        app.push_warning("approval pending — enter `a` to allow, `d` to deny, or a /command");
+    } else {
+        spawn_approval(api.clone(), pending_id, decision, bg_tx.clone());
+    }
+    true
 }
 
 fn submit_line(
@@ -2189,6 +2413,7 @@ fn submit_line(
     active_follow: &mut Option<(SessionId, Follow<'_>)>,
     bg_tx: &mpsc::UnboundedSender<BgResult>,
     raw: String,
+    bound: Option<(SessionId, ApprovalId)>,
 ) {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -2214,18 +2439,14 @@ fn submit_line(
         return;
     }
 
-    // Inline approval response when an approval card is active.
-    if let Some(pending) = app.pending_approval().cloned() {
-        let decision = match trimmed.to_ascii_lowercase().as_str() {
-            "a" | "allow" | "y" | "yes" => Some(ApprovalDecision::Approved),
-            "d" | "deny" | "n" | "no" => Some(ApprovalDecision::Denied),
-            _ => None,
-        };
-        if let Some(decision) = decision {
-            spawn_approval(api.clone(), pending.id, decision, bg_tx.clone());
-        } else {
-            app.push_warning("approval pending — enter `a` to allow, `d` to deny, or a /command");
-        }
+    if try_approval_decision(api, app, bg_tx, trimmed, bound) {
+        return;
+    }
+
+    // Any other line while an approval is front is a warning, not a
+    // chat message.
+    if app.pending_approval().is_some() {
+        app.push_warning("approval pending — enter `a` to allow, `d` to deny, or a /command");
         return;
     }
 
@@ -6379,6 +6600,501 @@ mod tests {
                 ("may-tool-14".to_owned(), Some(true)),
             ]
         );
+    }
+
+    /// A stub control plane on an ephemeral loopback port — answers
+    /// `200 {}` and logs every full request so a test can assert the
+    /// exact path and body that went out.
+    async fn stub_api() -> (Api, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind a stub server");
+        let port = listener.local_addr().expect("a bound port").port();
+        let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let shared = std::sync::Arc::clone(&log);
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let log = std::sync::Arc::clone(&shared);
+                tokio::spawn(async move {
+                    let mut request = Vec::new();
+                    let mut chunk = [0_u8; 8192];
+                    let mut expected: Option<usize> = None;
+                    loop {
+                        match socket.read(&mut chunk).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(read) => request.extend_from_slice(&chunk[..read]),
+                        }
+                        let text = String::from_utf8_lossy(&request);
+                        if expected.is_none() {
+                            let Some((head, _)) = text.split_once("\r\n\r\n") else {
+                                continue;
+                            };
+                            let len: usize = head
+                                .lines()
+                                .find_map(|l| l.strip_prefix("content-length: "))
+                                .and_then(|v| v.trim().parse().ok())
+                                .unwrap_or(0);
+                            expected = Some(head.len() + 4 + len);
+                        }
+                        if request.len() >= expected.unwrap_or(usize::MAX) {
+                            break;
+                        }
+                    }
+                    log.lock()
+                        .expect("request log")
+                        .push(String::from_utf8_lossy(&request).to_string());
+                    let _ = socket
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\
+                              content-length: 2\r\nconnection: close\r\n\r\n{}",
+                        )
+                        .await;
+                });
+            }
+        });
+        (
+            Api::new(
+                format!("http://127.0.0.1:{port}").parse().expect("a url"),
+                None,
+            ),
+            log,
+        )
+    }
+
+    /// Attaches a May session when there is none and raises one pending
+    /// approval on it — the current session is always reused.
+    fn app_with_may_and_approval(app: &mut AppState, input: serde_json::Value) -> ApprovalId {
+        if app.session.is_none() {
+            app.session = Some(SessionTranscript::new(may_detail()));
+        }
+        let session = app.session.as_ref().expect("a session").id;
+        let id = ApprovalId::generate();
+        app.session.as_mut().expect("a session").apply_item(
+            &crate::follow::Item::Live(flyco_core::wire::SessionEvent {
+                session,
+                seq: None,
+                at_unix: 0,
+                event: ClientEvent::ApprovalPending {
+                    id,
+                    payload: flyco_core::wire::ApprovalPayload::ToolUse {
+                        tool: "permission:write".to_owned(),
+                        input,
+                    },
+                },
+            }),
+            false,
+        );
+        id
+    }
+
+    /// Decides an approval by event — the way another viewer's answer
+    /// lands on this client.
+    fn decide_approval(app: &mut AppState, id: ApprovalId) {
+        let session = app.session.as_ref().expect("a session").id;
+        app.session.as_mut().expect("a session").apply_item(
+            &crate::follow::Item::Live(flyco_core::wire::SessionEvent {
+                session,
+                seq: None,
+                at_unix: 0,
+                event: ClientEvent::ApprovalDecided {
+                    id,
+                    decision: ApprovalDecision::Denied,
+                },
+            }),
+            false,
+        );
+    }
+
+    /// `a` decides the approval the draft was typed under — over the
+    /// real wire, naming that approval — and the key never lands in the
+    /// prompt history.
+    #[tokio::test]
+    async fn a_may_approval_decides_only_the_bound_front() {
+        let (api, log) = stub_api().await;
+        let mut app = app();
+        let mut follow = None;
+        let (bg_tx, mut bg_rx) = mpsc::unbounded_channel();
+        let id = app_with_may_and_approval(&mut app, serde_json::json!({"script": "ls"}));
+
+        handle_main_key(
+            &api,
+            &mut app,
+            &mut follow,
+            &bg_tx,
+            KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE),
+        );
+        assert_eq!(app.approval_draft.map(|(_, a)| a), Some(id));
+        handle_main_key(
+            &api,
+            &mut app,
+            &mut follow,
+            &bg_tx,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        );
+
+        let result = tokio::time::timeout(std::time::Duration::from_secs(2), bg_rx.recv())
+            .await
+            .expect("the decision goes out")
+            .expect("a result");
+        assert!(matches!(
+            result,
+            BgResult::OutboundDone {
+                action: "approval",
+                result: Ok(()),
+                ..
+            }
+        ));
+        let sent = log.lock().expect("request log");
+        assert_eq!(sent.len(), 1);
+        assert!(
+            sent[0].starts_with(&format!("POST /v1/approvals/{id}/decision")),
+            "the bound approval is named: {}",
+            sent[0]
+        );
+        assert!(
+            sent[0].contains(r#""decision":"approved""#),
+            "approves: {}",
+            sent[0]
+        );
+        drop(sent);
+        app.composer.history_prev();
+        assert_eq!(app.composer.text(), "", "the `a` must not be recallable");
+    }
+
+    /// The front moved while typing (answered elsewhere and replaced):
+    /// the stale `a` is discarded — no request, no chat, one notice.
+    #[tokio::test]
+    async fn a_stale_approval_draft_decides_nothing_on_the_new_front() {
+        let (api, log) = stub_api().await;
+        let mut app = app();
+        let mut follow = None;
+        let (bg_tx, _bg_rx) = mpsc::unbounded_channel();
+        let id = app_with_may_and_approval(&mut app, serde_json::json!({"script": "ls"}));
+
+        handle_main_key(
+            &api,
+            &mut app,
+            &mut follow,
+            &bg_tx,
+            KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE),
+        );
+        decide_approval(&mut app, id);
+        app_with_may_and_approval(&mut app, serde_json::json!({"script": "pwd"}));
+        handle_main_key(
+            &api,
+            &mut app,
+            &mut follow,
+            &bg_tx,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        );
+
+        // Nothing spawned: the sender count never moved on the current
+        // thread — no decision and no chat left the app.
+        assert_eq!(bg_tx.strong_count(), 1, "nothing was spawned");
+        assert!(log.lock().expect("request log").is_empty());
+        let session = app.session.as_ref().expect("a session");
+        assert!(
+            session
+                .entries
+                .iter()
+                .any(|e| matches!(e, Entry::Notice { text } if text.contains("already decided"))),
+            "the discard notice is shown"
+        );
+        app.composer.history_prev();
+        assert_eq!(app.composer.text(), "");
+    }
+
+    /// Same discard when the approval simply goes away with no
+    /// replacement — the stale key dies with a notice.
+    #[tokio::test]
+    async fn a_stale_approval_draft_decides_nothing_when_removed() {
+        let (api, log) = stub_api().await;
+        let mut app = app();
+        let mut follow = None;
+        let (bg_tx, _bg_rx) = mpsc::unbounded_channel();
+        let id = app_with_may_and_approval(&mut app, serde_json::json!({"script": "ls"}));
+
+        handle_main_key(
+            &api,
+            &mut app,
+            &mut follow,
+            &bg_tx,
+            KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE),
+        );
+        decide_approval(&mut app, id);
+        assert!(app.pending_approval().is_none());
+        handle_main_key(
+            &api,
+            &mut app,
+            &mut follow,
+            &bg_tx,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        );
+
+        assert_eq!(bg_tx.strong_count(), 1, "nothing was spawned");
+        assert!(log.lock().expect("request log").is_empty());
+    }
+
+    /// A draft older than the approval is never converted: the lone
+    /// `a` stays a warning, not a decision and not a message.
+    #[tokio::test]
+    async fn an_approval_arriving_mid_draft_cannot_take_the_draft() {
+        let (api, log) = stub_api().await;
+        let mut app = app();
+        let mut follow = None;
+        let (bg_tx, _bg_rx) = mpsc::unbounded_channel();
+        app.session = Some(SessionTranscript::new(may_detail()));
+
+        handle_main_key(
+            &api,
+            &mut app,
+            &mut follow,
+            &bg_tx,
+            KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE),
+        );
+        assert_eq!(app.approval_draft, None);
+        app_with_may_and_approval(&mut app, serde_json::json!({"script": "ls"}));
+        handle_main_key(
+            &api,
+            &mut app,
+            &mut follow,
+            &bg_tx,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        );
+
+        assert_eq!(bg_tx.strong_count(), 1, "nothing was spawned");
+        assert!(log.lock().expect("request log").is_empty());
+    }
+
+    /// Plain `yes`/`no` with nothing pending is chat — regression for
+    /// the synonyms being swallowed outside approvals.
+    #[tokio::test]
+    async fn no_approval_pending_means_yes_and_no_are_chat() {
+        let (api, log) = stub_api().await;
+        let mut app = app();
+        let mut follow = None;
+        let (bg_tx, mut bg_rx) = mpsc::unbounded_channel();
+        app.session = Some(SessionTranscript::new(may_detail()));
+        let session = app.session.as_ref().expect("a session").id;
+
+        for text in ["yes", "no"] {
+            app.composer.set_text(text);
+            handle_main_key(
+                &api,
+                &mut app,
+                &mut follow,
+                &bg_tx,
+                KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            );
+        }
+        tokio::time::timeout(std::time::Duration::from_secs(2), bg_rx.recv())
+            .await
+            .expect("the first message goes out");
+        tokio::time::timeout(std::time::Duration::from_secs(2), bg_rx.recv())
+            .await
+            .expect("the second message goes out");
+        let sent = log.lock().expect("request log");
+        let messages = sent
+            .iter()
+            .filter(|r| r.starts_with(&format!("POST /v1/sessions/{session}/messages")))
+            .count();
+        assert_eq!(messages, 2, "both lines were chat: {sent:?}");
+        drop(sent);
+    }
+
+    /// F2 opens the detail bound to the current front; Enter decides
+    /// nothing, a plain `d` decides the bound id, and a modified `a`
+    /// (Ctrl/Alt) never does.
+    #[tokio::test]
+    async fn f2_approval_view_is_bound_and_only_plain_keys_decide() {
+        let (api, log) = stub_api().await;
+        let mut app = app();
+        let mut follow = None;
+        let (bg_tx, mut bg_rx) = mpsc::unbounded_channel();
+        let id = app_with_may_and_approval(
+            &mut app,
+            serde_json::json!({"script": "rm -rf /tmp/x", "mode": "write"}),
+        );
+
+        let press = |code| Event::Key(KeyEvent::new(code, KeyModifiers::NONE));
+        handle_terminal_event(&api, &mut app, &mut follow, &bg_tx, press(KeyCode::F(2)));
+        assert!(matches!(
+            &app.overlay,
+            Some(Overlay::MayApproval(bound, _)) if *bound == id
+        ));
+
+        handle_terminal_event(&api, &mut app, &mut follow, &bg_tx, press(KeyCode::Enter));
+        assert!(app.overlay.is_some(), "Enter neither closes nor decides");
+        assert_eq!(bg_tx.strong_count(), 1, "Enter spawned nothing");
+
+        // Modified `a` is not an allow.
+        handle_terminal_event(
+            &api,
+            &mut app,
+            &mut follow,
+            &bg_tx,
+            Event::Key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL)),
+        );
+        handle_terminal_event(
+            &api,
+            &mut app,
+            &mut follow,
+            &bg_tx,
+            Event::Key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::ALT)),
+        );
+        assert_eq!(bg_tx.strong_count(), 1, "modified keys spawned nothing");
+        assert!(app.overlay.is_some(), "the view stays open");
+
+        handle_terminal_event(
+            &api,
+            &mut app,
+            &mut follow,
+            &bg_tx,
+            press(KeyCode::Char('d')),
+        );
+        let result = tokio::time::timeout(std::time::Duration::from_secs(2), bg_rx.recv())
+            .await
+            .expect("the decision goes out")
+            .expect("a result");
+        assert!(matches!(
+            result,
+            BgResult::OutboundDone {
+                action: "approval",
+                result: Ok(()),
+                ..
+            }
+        ));
+        assert!(app.overlay.is_none());
+        let sent = log.lock().expect("request log");
+        assert!(
+            sent.iter().any(
+                |r| r.starts_with(&format!("POST /v1/approvals/{id}/decision"))
+                    && r.contains(r#""decision":"denied""#)
+            ),
+            "the bound id was denied: {sent:?}"
+        );
+        drop(sent);
+    }
+
+    /// A view left over a decided approval closes and its decision keys
+    /// never reach the replacement front.
+    #[tokio::test]
+    async fn a_stale_approval_view_closes_and_swallows_keys() {
+        let (api, log) = stub_api().await;
+        let mut app = app();
+        let mut follow = None;
+        let (bg_tx, _bg_rx) = mpsc::unbounded_channel();
+        let id = app_with_may_and_approval(&mut app, serde_json::json!({"script": "ls"}));
+
+        open_approval_detail(&mut app);
+        assert!(app.overlay.is_some());
+
+        decide_approval(&mut app, id);
+        app_with_may_and_approval(&mut app, serde_json::json!({"script": "pwd"}));
+        handle_terminal_event(
+            &api,
+            &mut app,
+            &mut follow,
+            &bg_tx,
+            Event::Key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE)),
+        );
+        assert!(app.overlay.is_none());
+        assert_eq!(bg_tx.strong_count(), 1, "the stale view spawned nothing");
+        assert!(log.lock().expect("request log").is_empty());
+    }
+
+    /// F2 and Esc leave the composer untouched.
+    #[tokio::test]
+    async fn f2_approval_view_and_esc_leave_the_composer_alone() {
+        let (api, _log) = stub_api().await;
+        let mut app = app();
+        let mut follow = None;
+        let (bg_tx, _bg_rx) = mpsc::unbounded_channel();
+        app_with_may_and_approval(&mut app, serde_json::json!({"script": "ls"}));
+        app.composer.set_text("draft");
+
+        let press = |code| Event::Key(KeyEvent::new(code, KeyModifiers::NONE));
+        handle_terminal_event(&api, &mut app, &mut follow, &bg_tx, press(KeyCode::F(2)));
+        assert_eq!(app.composer.text(), "draft");
+        handle_terminal_event(&api, &mut app, &mut follow, &bg_tx, press(KeyCode::Esc));
+        assert_eq!(app.composer.text(), "draft");
+        assert!(app.overlay.is_none());
+    }
+
+    /// The dock offers `[F2] Details` to a May session — even on a
+    /// narrow 60-column terminal — and nothing to other harnesses.
+    #[test]
+    fn the_approval_dock_offers_f2_details_on_may() {
+        use ratatui::{Terminal, backend::TestBackend};
+        let mut app = app();
+        app_with_may_and_approval(&mut app, serde_json::json!({"script": "ls"}));
+
+        let mut terminal = Terminal::new(TestBackend::new(60, 24)).expect("terminal");
+        terminal
+            .draw(|frame| render::draw(frame, &app))
+            .expect("draw");
+        let text = (0..24)
+            .map(|y| {
+                (0..60)
+                    .map(|x| terminal.backend().buffer()[(x, y)].symbol().to_owned())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("[F2] Details"), "the F2 hint is drawn");
+    }
+
+    /// The detail paints the whole payload: with a 35-line script the
+    /// last line is NOT on the first draw and `PageDown` reaches it.
+    #[tokio::test]
+    async fn the_approval_detail_pages_to_the_last_line() {
+        use ratatui::{Terminal, backend::TestBackend};
+        let (api, _log) = stub_api().await;
+        let mut app = app();
+        let mut follow = None;
+        let (bg_tx, _bg_rx) = mpsc::unbounded_channel();
+        let script = (1..=35)
+            .map(|i| format!("line {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        app_with_may_and_approval(
+            &mut app,
+            serde_json::json!({"reason": "needs cleaning", "script": script}),
+        );
+        open_approval_detail(&mut app);
+
+        let mut terminal = Terminal::new(TestBackend::new(90, 30)).expect("terminal");
+        let frame_text = |app: &AppState, terminal: &mut Terminal<TestBackend>| {
+            terminal
+                .draw(|frame| render::draw(frame, app))
+                .expect("draw");
+            (0..30)
+                .map(|y| {
+                    (0..90)
+                        .map(|x| terminal.backend().buffer()[(x, y)].symbol().to_owned())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+        let top = frame_text(&app, &mut terminal);
+        assert!(top.contains("line 1"), "the start shows");
+        assert!(top.contains("needs cleaning"), "the reason shows");
+        assert!(!top.contains("line 35"), "the end is below the fold");
+
+        for _ in 0..4 {
+            handle_terminal_event(
+                &api,
+                &mut app,
+                &mut follow,
+                &bg_tx,
+                Event::Key(KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE)),
+            );
+        }
+        let bottom = frame_text(&app, &mut terminal);
+        assert!(bottom.contains("line 35"), "the last line is reachable");
     }
 
     /// A splice with no boundary owes nothing — it never appends a

@@ -666,6 +666,15 @@ const fn stage_label(stage: ProvisioningStage) -> &'static str {
 pub fn format_approval(payload: &ApprovalPayload) -> (String, String) {
     match payload {
         ApprovalPayload::ToolUse { tool, input } => {
+            // A May permission ask reads its script, not a JSON dump.
+            if tool.starts_with("permission:")
+                && let Some(script) = input.get("script").and_then(|v| v.as_str())
+            {
+                return (
+                    format!("Tool approval: {tool}"),
+                    truncate_chars(script, MAX_TOOL_SUMMARY_CHARS),
+                );
+            }
             let (summary, _) = summarize_tool_input(tool, input);
             (format!("Tool approval: {tool}"), summary)
         }
@@ -717,6 +726,7 @@ fn summarize_tool_input(name: &str, input: &serde_json::Value) -> (String, Vec<S
     if let Some(cmd) = input.get("command").and_then(|v| v.as_str()) {
         return (truncate_chars(cmd, MAX_TOOL_SUMMARY_CHARS), details);
     }
+
     if let Some(path) = input
         .get("file_path")
         .or_else(|| input.get("path"))

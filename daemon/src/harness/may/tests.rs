@@ -1392,6 +1392,10 @@ async fn may_permission_wait_becomes_an_approval() {
                     "id": "perm-1",
                     "script": "rm -rf /tmp/x",
                     "mode": "allow",
+                    "description": "clears the scratch build",
+                    "agentId": "agent-9",
+                    "interpreter": "bash",
+                    "hiddenMetric": {"internal": true},
                     "sessionId": SESSION
                 }
             }
@@ -1406,7 +1410,19 @@ async fn may_permission_wait_becomes_an_approval() {
     })
     .await;
     assert!(approval.1.starts_with("permission:"));
-    assert_eq!(approval.2["script"], "rm -rf /tmp/x");
+    // The wait's known fields arrive verbatim — the explanation and
+    // the asking agent/interpreter a browser approval reads out —
+    // while the interaction id, the foreign session id and unknown
+    // fields never leave the daemon.
+    let input = approval.2;
+    assert_eq!(input["script"], "rm -rf /tmp/x");
+    assert_eq!(input["mode"], "allow");
+    assert_eq!(input["description"], "clears the scratch build");
+    assert_eq!(input["agentId"], "agent-9");
+    assert_eq!(input["interpreter"], "bash");
+    assert!(input.get("id").is_none());
+    assert!(input.get("sessionId").is_none());
+    assert!(input.get("hiddenMetric").is_none());
 
     session
         .decide_approval(ToolApproval::Allow {
@@ -3515,6 +3531,116 @@ async fn may_questions_requests_bind_to_the_open() {
         .expect("the listed request answers");
     let posted = mock.requests_to("POST", "/api/interactions/");
     assert_eq!(posted[0].path, "/api/interactions/open-1");
+
+    session.shutdown().await.expect("shutdown");
+}
+
+/// Two handles — the TUI's and the browser's — read one request; a
+/// withdrawal fails both their answers without a POST, and only a
+/// fresh listing's answer to the replacement posts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn may_questions_outlive_only_a_fresh_request() {
+    async fn questions(h: &MayActions) -> Vec<flyco_core::may::MayQuestionSet> {
+        let MayReply::Questions { requests } = h
+            .perform(&MayAction::Questions)
+            .await
+            .expect("the questions list answers")
+        else {
+            panic!("questions answers Questions");
+        };
+        requests
+    }
+    async fn answer(h: &MayActions, request: String, value: String) -> Result<MayReply, MayError> {
+        h.perform(&MayAction::AnswerQuestions {
+            request,
+            answers: vec![MayAnswer::Selected {
+                values: vec![value],
+            }],
+        })
+        .await
+    }
+
+    let dir = ScratchDir::new();
+    let (mock, started, _listener) = started(&dir).await;
+    let session = started.session;
+    let mut outputs = started.outputs;
+    await_started(&mut outputs).await;
+
+    // The pinned repo-trust question is the wait's content.
+    let fixture: serde_json::Value =
+        serde_json::from_str(include_str!("testdata/repo_trust.json")).expect("the fixture");
+    let question = &fixture["requests"][0]["questions"][0];
+    let option = |i: usize| {
+        question["options"][i]
+            .as_str()
+            .expect("an option")
+            .to_owned()
+    };
+    let set_wait = |id: Option<&str>| {
+        *mock.runtime.lock().expect("runtime lock") = serde_json::json!({
+            "state": "running",
+            "executionMode": {"mode": "standard"},
+            "waitingAskUser": id.map(|id| serde_json::json!({
+                "id": id,
+                "questions": [{
+                    "section": question["section"],
+                    "question": question["question"],
+                    "option": question["options"],
+                    "multiSelect": question["multi_select"],
+                }]
+            })),
+        });
+    };
+
+    // Two handles — one per viewer — read the same request identity.
+    set_wait(Some("ask-1"));
+    let tui = session.may_actions().expect("a May session offers actions");
+    let browser = session.may_actions().expect("a May session offers actions");
+    let stale_request = questions(&tui).await[0].request.clone();
+    assert_eq!(stale_request, questions(&browser).await[0].request);
+
+    // May withdraws the wait — every request minted before is dead.
+    set_wait(None);
+    for handle in [&tui, &browser] {
+        answer(handle, stale_request.clone(), option(0))
+            .await
+            .expect_err("a withdrawn request never answers");
+    }
+    assert!(
+        mock.requests_to("POST", "/api/interactions/").is_empty(),
+        "no stale answer reached the wire"
+    );
+
+    // The same question returns under a fresh interaction — both
+    // handles mint the same new identity for it.
+    set_wait(Some("ask-2"));
+    let fresh_tui = questions(&tui).await[0].request.clone();
+    let fresh_browser = questions(&browser).await[0].request.clone();
+    assert_eq!(fresh_tui, fresh_browser);
+    assert_ne!(fresh_tui, stale_request, "a new wait mints a new request");
+
+    assert!(matches!(
+        answer(&browser, fresh_browser, option(1)).await,
+        Ok(MayReply::Answered)
+    ));
+    let posted = mock.requests_to("POST", "/api/interactions/");
+    assert_eq!(posted.len(), 1);
+    assert_eq!(posted[0].path, "/api/interactions/ask-2");
+    let body: serde_json::Value = serde_json::from_slice(&posted[0].body).expect("answer body");
+    assert_eq!(
+        body["answers"],
+        serde_json::json!([{
+            "section": "repo-trust",
+            "answer": {"kind": "selected", "values": [question["options"][1]]},
+        }])
+    );
+
+    // The set resolves — the other handle's fresh request is stale too.
+    set_wait(None);
+    answer(&tui, fresh_tui, option(2))
+        .await
+        .expect_err("a resolved request never answers");
+    assert_eq!(mock.requests_to("POST", "/api/interactions/").len(), 1);
 
     session.shutdown().await.expect("shutdown");
 }
