@@ -520,14 +520,19 @@ async fn stage_image_bin(architecture: Architecture, stage_dir: &Path, bytes: &[
     Ok(())
 }
 
-/// Copies `Containerfile` and `flyco-session` into `stage_dir`.
+/// Stage the image entry point and the sources built into the pinned May binary.
 async fn stage_image_sources(workspace_root: &Path, stage_dir: &Path) -> Result<()> {
     let image_dir = IMAGE_DIR
         .iter()
         .fold(workspace_root.to_path_buf(), |path, segment| {
             path.join(segment)
         });
-    for source in [CONTAINERFILE, ENTRYPOINT] {
+    for source in [
+        CONTAINERFILE,
+        ENTRYPOINT,
+        "may-access.patch",
+        "flyco_access.rs",
+    ] {
         let from = image_dir.join(source);
         let bytes = fs::read(&from)
             .await
@@ -839,13 +844,15 @@ mod tests {
     }
 
     /// A fake repository root with the exact files the build context
-    /// copies: the two image sources and the three installer assets.
+    /// copies: the image sources and the three installer assets.
     fn fake_workspace_root() -> (Scratch, PathBuf, PathBuf) {
         let scratch = Scratch::new();
         let root = scratch.0.join("repo");
         let target = scratch.0.join("target");
         for (relative, bytes) in [
             ("xtask/image/Containerfile", b"FROM scratch\n".as_slice()),
+            ("xtask/image/may-access.patch", b"patch\n".as_slice()),
+            ("xtask/image/flyco_access.rs", b"source\n".as_slice()),
             (
                 "xtask/image/flyco-session",
                 b"#!/bin/sh\nentry\n".as_slice(),
@@ -924,6 +931,8 @@ mod tests {
         // read exactly the repository bytes.
         for relative in [
             "xtask/image/Containerfile",
+            "xtask/image/may-access.patch",
+            "xtask/image/flyco_access.rs",
             "xtask/image/flyco-session",
             "xtask/install/flycod.service",
             "xtask/install/flycod-host.service",

@@ -15961,6 +15961,89 @@
           }
         }
       },
+      "MayAccess": {
+        "type": "object",
+        "description": "The active profile's decision for one workspace target.",
+        "required": [
+          "checkouts",
+          "level",
+          "saved",
+          "inherited",
+          "writable",
+          "choices",
+          "revision"
+        ],
+        "properties": {
+          "checkouts": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Checkouts available alongside the launch directory."
+          },
+          "choices": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/MayAccessLevel"
+            },
+            "description": "Choices for this target, in May's order."
+          },
+          "forge": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Sanitized forge coordinate, never a clone URL."
+          },
+          "inherited": {
+            "type": "boolean",
+            "description": "Whether a parent workdir grants direct writes regardless of this decision."
+          },
+          "level": {
+            "$ref": "#/components/schemas/MayAccessLevel",
+            "description": "The current trust level or write decision."
+          },
+          "profile": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Session's profile, absent for a profile-less session."
+          },
+          "repo": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The checkout's registered name, or the launch directory when absent."
+          },
+          "revision": {
+            "type": "string",
+            "description": "Bound to the open, profile, checkout identity, remote and workspace file."
+          },
+          "saved": {
+            "type": "boolean",
+            "description": "A persisted decision rather than the default."
+          },
+          "writable": {
+            "type": "boolean",
+            "description": "Whether May currently permits direct writes to this directory."
+          }
+        },
+        "additionalProperties": false
+      },
+      "MayAccessLevel": {
+        "type": "string",
+        "description": "The choices offered by May's trust and write-grant sheets.",
+        "enum": [
+          "read-only",
+          "read-write",
+          "local-branch",
+          "local",
+          "prs-only",
+          "full"
+        ]
+      },
       "MayAcpAgent": {
         "type": "object",
         "description": "An ACP connection already configured in the May home.",
@@ -20150,6 +20233,60 @@
         "oneOf": [
           {
             "type": "object",
+            "description": "Read this session's project access decision.",
+            "required": [
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "access"
+                ]
+              },
+              "repo": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "Registered checkout name or the launch directory."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Confirm a project access choice on the exact target just read.",
+            "required": [
+              "revision",
+              "level",
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "save_access"
+                ]
+              },
+              "level": {
+                "$ref": "#/components/schemas/MayAccessLevel",
+                "description": "One of the choices May offered."
+              },
+              "repo": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "Registered checkout name or the launch directory."
+              },
+              "revision": {
+                "type": "string",
+                "description": "The selected target's revision."
+              }
+            }
+          },
+          {
+            "type": "object",
             "description": "Health and recent activity for the attached session only.",
             "required": [
               "kind"
@@ -20473,6 +20610,26 @@
       },
       "MayWorkspaceView": {
         "oneOf": [
+          {
+            "type": "object",
+            "description": "The decision in force for the selected target.",
+            "required": [
+              "access",
+              "kind"
+            ],
+            "properties": {
+              "access": {
+                "$ref": "#/components/schemas/MayAccess",
+                "description": "Current profile and project binding."
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "access"
+                ]
+              }
+            }
+          },
           {
             "type": "object",
             "description": "Private diagnostic snapshot. Only its summary is exportable.",

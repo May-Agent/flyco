@@ -7,9 +7,10 @@
 //! A `may` child runs as the session's agent user under a dedicated
 //! `HOME` (`/var/lib/flyco/may-home`) — its `config.toml`, `history.db`
 //! and skills all live beneath it — and every file inside that home is
-//! written by that uid through a `python3 -I` helper, never by a root
+//! written by that uid through May or an isolated helper, never by a root
 //! that followed a link the agent could have swapped.
 
+mod access;
 mod checkpoint;
 mod client;
 mod connections;
@@ -614,7 +615,9 @@ impl MayActions {
             MayAction::Profiles { profile } => {
                 profiles::view(&self.work(), profile.as_deref()).await?
             }
-            MayAction::Workspace { request } => workspace::perform(self, request).await?,
+            MayAction::Workspace { request } => {
+                workspace::perform(self, request, workspace.as_ref()).await?
+            }
             MayAction::EditProfiles {
                 profile,
                 revision,

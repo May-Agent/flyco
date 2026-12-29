@@ -14,6 +14,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use super::access::{MayAccess, MayAccessLevel};
 use super::diagnostics::MayDiagnostics;
 use super::library::{LibraryEntry, LibraryPage, LibraryRead};
 use super::{MayAcpAgent, MayAcpDraft, MayDetectedAgent, MayMcpServer, MaySettings};
@@ -23,6 +24,20 @@ use super::{MayAcpAgent, MayAcpDraft, MayDetectedAgent, MayMcpServer, MaySetting
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum MayWorkspaceRequest {
+    /// Read this session's project access decision.
+    Access {
+        /// Registered checkout name or the launch directory.
+        repo: Option<String>,
+    },
+    /// Confirm a project access choice on the exact target just read.
+    SaveAccess {
+        /// Registered checkout name or the launch directory.
+        repo: Option<String>,
+        /// The selected target's revision.
+        revision: String,
+        /// One of the choices May offered.
+        level: MayAccessLevel,
+    },
     /// Health and recent activity for the attached session only.
     Diagnostics,
     /// Browse one directory of this session's library.
@@ -127,6 +142,11 @@ impl std::fmt::Debug for MaySkill {
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum MayWorkspaceView {
+    /// The decision in force for the selected target.
+    Access {
+        /// Current profile and project binding.
+        access: Box<MayAccess>,
+    },
     /// Private diagnostic snapshot. Only its summary is exportable.
     Diagnostics {
         /// Independently available sources, read on demand.
@@ -198,6 +218,10 @@ impl MayWorkspaceRequest {
     #[must_use]
     pub fn accepts(&self, view: &MayWorkspaceView) -> bool {
         match (self, view) {
+            (Self::Access { repo }, MayWorkspaceView::Access { access }) => repo == &access.repo,
+            (Self::SaveAccess { repo, level, .. }, MayWorkspaceView::Access { access }) => {
+                repo == &access.repo && access.saved && *level == access.level
+            }
             (
                 Self::Library { directory },
                 MayWorkspaceView::Library {

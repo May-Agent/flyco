@@ -69,6 +69,12 @@ pub struct Workspace {
 }
 
 impl Workspace {
+    /// The launch directory and the names of the checkouts currently registered
+    /// under it, including repositories added after session startup.
+    pub(crate) fn access_targets(&self) -> (&Path, Vec<String>) {
+        (&self.root, self.repos.keys().cloned().collect())
+    }
+
     /// Reads `root`, diffing a root checkout against `base` when the
     /// session has one — the developer-machine shape.
     #[must_use]

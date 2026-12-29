@@ -1150,6 +1150,7 @@ fn cursor_scroll(overlay: &MayProfilesOverlay, height: u16) -> usize {
 mod tests {
     use super::*;
     use base64::Engine as _;
+    use flyco_core::may::access::{MayAccess, MayAccessLevel as Level};
     use flyco_core::may::library::{LibraryEntry, LibraryPage, LibraryRoot};
     use flyco_core::may::{
         MayAcpAgent, MayAcpChoice, MayAcpChoiceKind, MayFolder, MayMcpServer, MayMcpStatus,
@@ -1330,6 +1331,55 @@ mod tests {
         assert!(
             matches!(body.config, flyco_core::McpServerConfig::Stdio { command,args,.. } if command=="launch" && args==["two words"])
         );
+    }
+
+    #[test]
+    fn project_access_reviews_the_loaded_checkout_and_disarms_on_refresh() {
+        let mut overlay = MayProfilesOverlay::new(id(), 1);
+        overlay.open_tool(MayWorkspaceRequest::Access { repo: None }, "");
+        let reply = |repo: Option<&str>, revision: &str| MayReply::Workspace {
+            view: MayWorkspaceView::Access {
+                access: Box::new(MayAccess {
+                    repo: repo.map(str::to_owned),
+                    checkouts: vec!["private-project".into()],
+                    profile: Some("active".into()),
+                    forge: None,
+                    revision: revision.into(),
+                    choices: vec![Level::LocalBranch, Level::Local],
+                    level: Level::LocalBranch,
+                    saved: true,
+                    writable: false,
+                    inherited: false,
+                }),
+            },
+        };
+        overlay.apply(&reply(None, "root"));
+        assert!(
+            matches!(press(&mut overlay, KeyCode::Right), ProfilesOutcome::Workspace(
+            MayWorkspaceRequest::Access {repo:Some(name)}) if name=="private-project")
+        );
+        overlay.apply(&reply(Some("private-project"), "first"));
+        press(&mut overlay, KeyCode::Down);
+        press(&mut overlay, KeyCode::Enter);
+        assert!(overlay.wants_refresh());
+        overlay.apply(&reply(Some("private-project"), "second"));
+        assert!(matches!(
+            press(&mut overlay, KeyCode::Char('y')),
+            ProfilesOutcome::None
+        ));
+        press(&mut overlay, KeyCode::Down);
+        press(&mut overlay, KeyCode::Enter);
+        press(&mut overlay, KeyCode::Esc);
+        assert!(matches!(
+            press(&mut overlay, KeyCode::Char('y')),
+            ProfilesOutcome::None
+        ));
+        press(&mut overlay, KeyCode::Enter);
+        assert!(
+            matches!(press(&mut overlay, KeyCode::Char('y')),ProfilesOutcome::Workspace(
+            MayWorkspaceRequest::SaveAccess {repo:Some(name),level:Level::Local,revision}) if name=="private-project" && revision=="second")
+        );
+        assert!(!format!("{overlay:?}").contains("private-project"));
     }
 
     #[tokio::test]

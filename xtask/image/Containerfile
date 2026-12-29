@@ -38,7 +38,12 @@ RUN git init . \
     && git fetch --depth=1 origin "$MAY_COMMIT" \
     && git checkout --detach FETCH_HEAD \
     && test "$(git rev-parse HEAD)" = "$MAY_COMMIT"
-RUN cargo build --locked --release --bin may --features ui \
+# The native sheet uses the same trust and workspace APIs as May's TUI.
+COPY may-access.patch /tmp/may-access.patch
+COPY flyco_access.rs client/src/flyco_access.rs
+RUN git apply /tmp/may-access.patch \
+    && cargo test --locked --release -p may-client --lib trust::flyco_access::tests \
+    && cargo build --locked --release --bin may --features ui \
     && strip target/release/may \
     && xz -T0 -c target/release/may > "/may-linux-$(uname -m).xz"
 

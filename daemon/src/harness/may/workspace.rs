@@ -13,7 +13,7 @@ use super::connections;
 use super::profiles::{ApiOk, notify_changed, profile_rows};
 use super::settings;
 use super::work::{WorkContext, identity_of};
-use super::{MayActions, MayError, diagnostics, library};
+use super::{MayActions, MayError, access, diagnostics, library};
 
 #[derive(Deserialize)]
 struct Memory {
@@ -51,11 +51,31 @@ impl From<SkillListing> for View {
     }
 }
 
-pub(super) async fn perform(actions: &MayActions, request: &Request) -> Result<MayReply, MayError> {
+pub(super) async fn perform(
+    actions: &MayActions,
+    request: &Request,
+    workspace: Option<&crate::workdir::Workspace>,
+) -> Result<MayReply, MayError> {
     let ctx = &actions.work();
     let mounted = &actions.mounted;
     let provider = actions.provider;
     let view = match request {
+        Request::Access { repo } => {
+            return access::sheet(actions, workspace, repo.as_deref(), None).await;
+        }
+        Request::SaveAccess {
+            repo,
+            revision,
+            level,
+        } => {
+            return access::sheet(
+                actions,
+                workspace,
+                repo.as_deref(),
+                Some((revision, *level)),
+            )
+            .await;
+        }
         Request::Diagnostics => diagnostics::read(actions).await?,
         Request::Library { directory } => return library::load(actions, directory, None).await,
         Request::ReadFile { target } => {

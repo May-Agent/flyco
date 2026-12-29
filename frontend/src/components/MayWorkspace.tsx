@@ -6,7 +6,7 @@ import actions from "./MayActions.module.css";
 import styles from "./MayProfiles.module.css";
 
 interface Props {
-  tool: Exclude<MayWorkspaceView, { kind: "library" | "file" | "diagnostics" }>;
+  tool: Exclude<MayWorkspaceView, { kind: "library" | "file" | "diagnostics" | "access" }>;
   choice: MayAcpChoice | undefined;
   clearChoice: () => void;
   pending: boolean;

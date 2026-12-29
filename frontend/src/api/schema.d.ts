@@ -5912,6 +5912,34 @@ export interface components {
             /** @description The GitHub repository, `owner/name`. */
             repo: string;
         };
+        /** @description The active profile's decision for one workspace target. */
+        MayAccess: {
+            /** @description Checkouts available alongside the launch directory. */
+            checkouts: string[];
+            /** @description Choices for this target, in May's order. */
+            choices: components["schemas"]["MayAccessLevel"][];
+            /** @description Sanitized forge coordinate, never a clone URL. */
+            forge?: string | null;
+            /** @description Whether a parent workdir grants direct writes regardless of this decision. */
+            inherited: boolean;
+            /** @description The current trust level or write decision. */
+            level: components["schemas"]["MayAccessLevel"];
+            /** @description Session's profile, absent for a profile-less session. */
+            profile?: string | null;
+            /** @description The checkout's registered name, or the launch directory when absent. */
+            repo?: string | null;
+            /** @description Bound to the open, profile, checkout identity, remote and workspace file. */
+            revision: string;
+            /** @description A persisted decision rather than the default. */
+            saved: boolean;
+            /** @description Whether May currently permits direct writes to this directory. */
+            writable: boolean;
+        };
+        /**
+         * @description The choices offered by May's trust and write-grant sheets.
+         * @enum {string}
+         */
+        MayAccessLevel: "read-only" | "read-write" | "local-branch" | "local" | "prs-only" | "full";
         /** @description An ACP connection already configured in the May home. */
         MayAcpAgent: {
             /** @description Mode id selected for this agent. */
@@ -7518,6 +7546,20 @@ export interface components {
          */
         MayWorkspaceRequest: {
             /** @enum {string} */
+            kind: "access";
+            /** @description Registered checkout name or the launch directory. */
+            repo?: string | null;
+        } | {
+            /** @enum {string} */
+            kind: "save_access";
+            /** @description One of the choices May offered. */
+            level: components["schemas"]["MayAccessLevel"];
+            /** @description Registered checkout name or the launch directory. */
+            repo?: string | null;
+            /** @description The selected target's revision. */
+            revision: string;
+        } | {
+            /** @enum {string} */
             kind: "diagnostics";
         } | {
             /** @description Directory and page to load. */
@@ -7602,6 +7644,11 @@ export interface components {
         };
         /** @description One requested workspace view, never included in ordinary profile reads. */
         MayWorkspaceView: {
+            /** @description Current profile and project binding. */
+            access: components["schemas"]["MayAccess"];
+            /** @enum {string} */
+            kind: "access";
+        } | {
             /** @enum {string} */
             kind: "diagnostics";
             /** @description Independently available sources, read on demand. */

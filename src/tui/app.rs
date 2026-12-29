@@ -2527,6 +2527,7 @@ fn handle_main_key(
                         SlashCommand::Btw
                             | SlashCommand::Files
                             | SlashCommand::Bug
+                            | SlashCommand::Permission
                             | SlashCommand::Login
                             | SlashCommand::Link
                             | SlashCommand::Config
@@ -2890,6 +2891,7 @@ fn execute_slash(
         SlashCommand::Profiles
         | SlashCommand::Files
         | SlashCommand::Bug
+        | SlashCommand::Permission
         | SlashCommand::Mcp
         | SlashCommand::Connect
         | SlashCommand::Config => {
@@ -3949,6 +3951,9 @@ fn open_may_profiles(
     match cmd {
         SlashCommand::Files => overlay.open_tool(super::may_library::first_page(), ""),
         SlashCommand::Bug => overlay.open_tool(MayWorkspaceRequest::Diagnostics, ""),
+        SlashCommand::Permission => {
+            overlay.open_tool(MayWorkspaceRequest::Access { repo: None }, "");
+        }
         SlashCommand::Config => overlay.open_tool(MayWorkspaceRequest::Settings, ""),
         SlashCommand::Connect => overlay.open_tool(MayWorkspaceRequest::Acp, args),
         SlashCommand::Mcp => overlay.open_tool(MayWorkspaceRequest::Mcp, ""),

@@ -8923,6 +8923,58 @@ async fn workspace_request(
 }
 
 #[tokio::test]
+async fn may_workspace_access_only_accepts_registered_targets_on_a_local_profile() {
+    let dir = ScratchDir::new();
+    let (mock, mut started, _listener) = started(&dir).await;
+    await_started(&mut started.outputs).await;
+    let actions = started.session.may_actions().expect("May handle");
+    seed_profiles(&mock);
+    let action = |repo: Option<&str>| MayAction::Workspace {
+        request: WorkspaceRequest::Access {
+            repo: repo.map(str::to_owned),
+        },
+    };
+    let workspace = crate::workdir::Workspace::new(dir.path().to_path_buf(), None);
+    assert!(action(None).is_private());
+    assert!(matches!(
+        actions
+            .perform(&action(None))
+            .await
+            .expect("missing workspace"),
+        MayReply::Refused { .. }
+    ));
+    for repo in ["/etc", "../outside", "not-registered"] {
+        let reply = actions
+            .perform_with_workspace(&action(Some(repo)), workspace.clone())
+            .await
+            .expect("reject");
+        assert!(
+            matches!(reply,MayReply::Refused { ref message } if message.contains("not in the workspace"))
+        );
+        assert!(
+            !serde_json::to_string(&reply)
+                .expect("response")
+                .contains(repo)
+        );
+    }
+    mock.session_profiles
+        .lock()
+        .expect("profiles")
+        .insert(SESSION.to_owned(), "prof-3".to_owned());
+    let reply = actions
+        .perform_with_workspace(&action(None), workspace)
+        .await
+        .expect("container");
+    assert!(matches!(reply,MayReply::Refused { message } if message.contains("host workspace")));
+    assert!(
+        serde_json::from_value::<WorkspaceRequest>(serde_json::json!({
+            "kind":"save_access","profile":"prof-1","root":"/etc","level":"local","revision":"stale"
+        }))
+        .is_err()
+    );
+}
+
+#[tokio::test]
 async fn may_workspace_diagnostics_scope_rows_before_aggregation_and_drop_private_payloads() {
     let dir = ScratchDir::new();
     let (mock, mut started, _listener) = started(&dir).await;

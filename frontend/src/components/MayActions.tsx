@@ -27,6 +27,7 @@ import {
   type MayQuestionSet,
   type MayDelivery,
   type MayDiagnostics,
+  type MayAccess,
   type MayAttachmentInput,
   type MayQueuedEntry,
   type MayHistoryEntry,
@@ -60,6 +61,7 @@ import {
 import MayProfiles from "./MayProfiles";
 import MayLibrary, { libraryRoot } from "./MayLibrary";
 import MayDiagnosticsPanel from "./MayDiagnosticsPanel";
+import MayProjectAccess from "./MayProjectAccess";
 import MayWorkspace from "./MayWorkspace";
 import MayQuestions from "./MayQuestions";
 import MayTurns from "./MayTurns";
@@ -445,6 +447,7 @@ export default function MayActions(props: MayActionsProps) {
     | "profiles"
     | "library"
     | "diagnostics"
+    | "access"
     | "queue"
     | "history"
   >("main");
@@ -463,13 +466,15 @@ export default function MayActions(props: MayActionsProps) {
   // another profile re-reads it under that id.
   const [profilesData, setProfilesData] = createSignal<MayProfileView>();
   const [profilesNotice, setProfilesNotice] = createSignal<string>();
-  const [workspace, setWorkspace] = createSignal<Exclude<MayWorkspaceView, { kind: "library" | "file" | "diagnostics" }>>();
+  const [workspace, setWorkspace] = createSignal<Exclude<MayWorkspaceView, { kind: "library" | "file" | "diagnostics" | "access" }>>();
+  const [access, setAccess] = createSignal<MayAccess>();
   const [diagnostics, setDiagnostics] = createSignal<MayDiagnostics>();
   const [listing, setListing] = createSignal<Extract<MayWorkspaceView, { kind: "library" }>>();
   const [workspaceDirty, setWorkspaceDirty] = createSignal(false);
   const [acpChoice, setAcpChoice] = createSignal<MayAcpChoice>();
 
   function clearWorkspace() {
+    setAccess(undefined);
     setDiagnostics(undefined);
     setListing(undefined);
     setAcpChoice(undefined);
@@ -782,6 +787,7 @@ export default function MayActions(props: MayActionsProps) {
             setAcpChoice(undefined);
             setWorkspaceDirty(false);
             if (r.view.kind === "library") setListing(r.view);
+            else if (r.view.kind === "access") setAccess(r.view.access);
             else if (r.view.kind === "diagnostics") setDiagnostics(r.view.snapshot);
             else setWorkspace(r.view);
           }
@@ -955,6 +961,7 @@ export default function MayActions(props: MayActionsProps) {
     which: "jobs" | "tasks" | "repos" | "swarm" | "queue" | "history" | "profiles",
   ) {
     if (which === "profiles") {
+      if (view() === "access") return runTool({ kind: "access", repo: access()?.repo ?? null });
       if (view() === "diagnostics") return runTool({ kind: "diagnostics" });
       if (view() === "library") {
         if (!workspaceDirty()) runTool({ kind: "library", directory: listing()?.directory ?? libraryRoot });
@@ -1283,7 +1290,7 @@ export default function MayActions(props: MayActionsProps) {
   ): "jobs" | "tasks" | "repos" | "swarm" | "queue" | "history" | "profiles" | undefined {
     if (section === "all") {
       const v = view();
-      if (v === "library" || v === "diagnostics") return "profiles";
+      if (v === "library" || v === "diagnostics" || v === "access") return "profiles";
       return v === "output"
         ? "jobs"
         : v === "jobs" ||
@@ -1297,7 +1304,7 @@ export default function MayActions(props: MayActionsProps) {
           : undefined;
     }
     if (section === "profiles") {
-      return view() === "profiles" ? "profiles" : undefined;
+      return view() === "profiles" || view() === "access" ? "profiles" : undefined;
     }
     const which =
       section === "background"
@@ -1654,6 +1661,16 @@ export default function MayActions(props: MayActionsProps) {
               onClick={openProfiles}
             >
               Profiles
+            </button>
+            <button type="button" class={styles.action} disabled={pending() !== undefined}
+              onClick={() => {
+                clearWorkspace();
+                setView("access");
+                setWorkOpen(true);
+                autosBlocked = false;
+                runTool({ kind: "access", repo: null });
+              }}>
+              Project access
             </button>
             <button type="button" class={styles.action} disabled={pending() !== undefined}
               onClick={() => {
@@ -2110,6 +2127,16 @@ export default function MayActions(props: MayActionsProps) {
               onSend={sendTurn}
               onRemove={removeQueued}
             />
+          </Show>
+          <Show when={view() === "access"}>
+            <MayProjectAccess access={access()} pending={pending() !== undefined}
+              notice={profilesNotice()} onRequest={runTool}
+              onBack={() => {
+                clearWorkspace();
+                setProfilesNotice(undefined);
+                setView("main");
+                setWorkOpen(false);
+              }} />
           </Show>
           <Show when={view() === "diagnostics"}>
             <MayDiagnosticsPanel snapshot={diagnostics()} pending={pending() !== undefined}
