@@ -2,7 +2,6 @@
 //! upstream error strings: they can all contain credentials.
 
 use std::collections::{BTreeMap, HashSet};
-use std::path::Path;
 use std::sync::Arc;
 
 use flyco_core::may::{
@@ -13,11 +12,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use super::MayError;
-use super::client::{MAX_RESPONSE_BYTES, REQUEST_BUDGET};
+use super::client::REQUEST_BUDGET;
 use super::profiles::{ApiOk, notify_changed};
 use super::work::{WorkContext, identity_of};
 use crate::mount::{ClaudeMcpServer, Mount};
-use crate::privilege::AgentUser;
 
 /// Only fields written by the ACP trial. In particular, a modified home
 /// cannot add filesystem grants, environment or providers at provisioning.
@@ -35,22 +33,6 @@ struct SavedAgent {
     model: Option<String>,
     mode: Option<String>,
     description: String,
-}
-
-pub(super) async fn saved(
-    home: &Path,
-    agent: Option<&AgentUser>,
-) -> Result<SavedConnections, MayError> {
-    let bytes = super::checkpoint::run_helper(
-        include_str!("scripts/read_config.py"),
-        &[MAX_RESPONSE_BYTES.to_string()],
-        Vec::new(),
-        home,
-        agent,
-    )
-    .await?;
-    toml::from_slice(&bytes)
-        .map_err(|_| MayError::Config("May's saved connections could not be read"))
 }
 
 #[derive(Deserialize, Serialize)]

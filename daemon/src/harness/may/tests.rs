@@ -129,6 +129,7 @@ struct MockMay {
     skills: Mutex<Vec<serde_json::Value>>,
     servers: Mutex<Vec<serde_json::Value>>,
     agents: Mutex<Vec<serde_json::Value>>,
+    settings: Mutex<serde_json::Value>,
     /// `GET /api/profiles/{id}/sessions` — the listings, per profile
     /// id: `{pinned, regular, archived}` — rows the folder routes and
     /// the session PATCH move.
@@ -197,6 +198,19 @@ impl MockMay {
             skills: Mutex::default(),
             servers: Mutex::default(),
             agents: Mutex::default(),
+            settings: Mutex::new(serde_json::json!({
+                "providers":[{"id":"flyco","api":"responses","hasApiKey":true,"baseUrl":"http://127.0.0.1:9/v1"}],
+                "models":{"advanced":["flyco::mock-model"],"fast":["flyco::mock-model"]},
+                "remoteAccess":{"enabled":false,"allowedLogins":["private-login"]},
+                "browser":{"enabled":false}, "stream":{"codec":"auto"},
+                "maxIterations":0,
+                "preferences":{"warnOnModelChange":true,"showTokenUsage":true,"showDecodeSpeed":false,
+                    "toolDescriptionMode":"pattern_only","networkPolicyMode":"restricted","networkPolicyHosts":[]},
+                "sandbox":{"commandPriority":"normal","jobPoolSize":null},
+                "appearance":{"font":"Mono","theme":"system"},
+                "suggestions":{"enabled":true}, "recap":{"auto":true,"idleMinutes":30},
+                "sessions":{"recentHours":48}
+            })),
             listings: Mutex::new(serde_json::json!({})),
             session_profiles: Mutex::new(std::collections::HashMap::new()),
             hold_writes: Mutex::new(false),
@@ -651,8 +665,14 @@ async fn route(
         }
         ("GET", "/api/config", _, _) => json(serde_json::json!({
             "acpAgents": *mock.agents.lock().expect("agents"),
-            "fullConfig": {"provider":"private-provider"}
+            "fullConfig": *mock.settings.lock().expect("settings")
         })),
+        ("POST", "/api/config/full", _, _) => {
+            if !*mock.hold_writes.lock().expect("hold writes lock") {
+                *mock.settings.lock().expect("settings") = json_body(&body);
+            }
+            json(serde_json::json!({"ok":true}))
+        }
         ("GET", "/api/acp-agents", _, _) => json(serde_json::json!({
             "connected": *mock.agents.lock().expect("agents"),
             "detected":[{"command":"agent","args":["acp"],"name":"Agent","version":"1","connectedAs":null}]
@@ -8720,7 +8740,7 @@ async fn may_workspace_acp_config_refuses_symlinks_on_restart() {
     std::fs::write(&other, "").expect("valid empty TOML");
     std::fs::create_dir_all(home.join(".may")).expect("home");
     std::os::unix::fs::symlink(&other, home.join(".may/config.toml")).expect("link");
-    assert!(connections::saved(home, None).await.is_err());
+    assert!(settings::saved(home, None).await.is_err());
 }
 
 #[tokio::test]
@@ -8731,6 +8751,11 @@ async fn may_workspace_acp_restart_preserves_connections_but_not_grants_or_provi
     std::fs::create_dir_all(home.join(".may")).expect("home");
     let previous = serde_json::json!({
         "provider":{"unmanaged":{"api_key":"old-key"}},
+        "max_iterations":22, "sandbox":{"command_priority":"low","job_pool_size":3},
+        "preferences":{"network_policy":{"mode":"allow_list","hosts":["*.work.test"]}},
+        "recap":{"auto":false,"idle_minutes":16}, "sessions":{"recent_hours":72},
+        "suggestions":{"enabled":false}, "remote_access":{"enabled":true},
+        "experimental":{"swarm_mention_wake_limit":42},
         "acp_agents":{"reviewer":{"command":"agent","args":["a b"],"model":"small","mode":"review",
             "description":"Review patches", "env":{"TOKEN":"private"}, "grants":["/secret"]}},
     });
@@ -8745,6 +8770,127 @@ async fn may_workspace_acp_restart_preserves_connections_but_not_grants_or_provi
     assert!(saved.get("grants").is_none() && saved.get("env").is_none());
     assert!(config["provider"].get("unmanaged").is_none());
     assert!(config["provider"].get("flyco").is_some());
+    assert_eq!(config["sandbox"]["job_pool_size"].as_integer(), Some(3));
+    assert_eq!(
+        config["preferences"]["network_policy"]["hosts"][0].as_str(),
+        Some("*.work.test")
+    );
+    assert_eq!(config["max_iterations"].as_integer(), Some(22));
+    assert_eq!(config["recap"]["idle_minutes"].as_integer(), Some(16));
+    assert_eq!(config["sessions"]["recent_hours"].as_integer(), Some(72));
+    assert_eq!(config["suggestions"]["enabled"].as_bool(), Some(false));
+    assert!(config.get("remote_access").is_none());
+    assert_eq!(
+        config["experimental"]["swarm_mention_wake_limit"].as_integer(),
+        Some(0)
+    );
+}
+
+#[tokio::test]
+async fn may_workspace_settings_round_trip_without_relaying_the_managed_document() {
+    let dir = ScratchDir::new();
+    let (mock, mut started, _listener) = started(&dir).await;
+    await_started(&mut started.outputs).await;
+    let actions = started.session.may_actions().expect("May handle");
+    let before = mock.settings.lock().expect("settings").clone();
+    let reply = workspace_request(&actions, WorkspaceRequest::Settings)
+        .await
+        .expect("settings");
+    let encoded = serde_json::to_string(&reply).expect("encode");
+    for hidden in ["private-login", "127.0.0.1", "mock-model", "hasApiKey"] {
+        assert!(!encoded.contains(hidden));
+    }
+    let MayReply::Workspace {
+        view:
+            MayWorkspaceView::Settings {
+                revision,
+                provider,
+                mut settings,
+            },
+    } = reply
+    else {
+        panic!("settings")
+    };
+    assert_eq!(provider, flyco_core::ModelProvider::OpenAi);
+    let mut injected = serde_json::to_value(&settings).expect("encode");
+    injected["providers"] = serde_json::json!([]);
+    assert!(serde_json::from_value::<flyco_core::may::MaySettings>(injected).is_err());
+    settings.max_iterations = 25;
+    settings.preferences.network_policy_mode = flyco_core::may::settings::NetworkMode::AllowList;
+    settings.preferences.network_policy_hosts = vec![" *.PRIVATE.test ".to_owned()];
+    settings.sandbox.job_pool_size = std::num::NonZeroUsize::new(3);
+    let save = WorkspaceRequest::SaveSettings { revision, settings };
+    assert!(!format!("{save:?}").contains("PRIVATE.test"));
+    let reply = workspace_request(&actions, save.clone())
+        .await
+        .expect("saved");
+    let MayReply::Workspace {
+        view: MayWorkspaceView::Settings {
+            settings, revision, ..
+        },
+    } = reply
+    else {
+        panic!("readback")
+    };
+    assert_eq!(
+        settings.preferences.network_policy_hosts,
+        ["*.private.test"]
+    );
+    assert_eq!(settings.max_iterations, 25);
+    assert!(matches!(
+        workspace_request(&actions, save).await.expect("stale"),
+        MayReply::Refused { .. }
+    ));
+    let posts = mock.requests_to("POST", "/api/config/full");
+    assert_eq!(posts.len(), 1);
+    let posted = json_body(&posts[0].body);
+    for field in ["providers", "models", "remoteAccess", "browser", "stream"] {
+        assert_eq!(posted[field], before[field]);
+    }
+    assert_eq!(posted["sandbox"]["jobPoolSize"], 3);
+    let mut changed = settings;
+    changed.max_iterations = 18;
+    *mock.hold_writes.lock().expect("hold") = true;
+    let request = WorkspaceRequest::SaveSettings {
+        revision,
+        settings: changed,
+    };
+    assert!(matches!(
+        workspace_request(&actions, request).await.expect("no-op"),
+        MayReply::Refused { .. }
+    ));
+    assert_eq!(mock.requests_to("POST", "/api/config/full").len(), 2);
+}
+
+#[tokio::test]
+async fn may_workspace_settings_refuse_a_hidden_config_change_before_writing() {
+    let dir = ScratchDir::new();
+    let (mock, mut started, _listener) = started(&dir).await;
+    await_started(&mut started.outputs).await;
+    let actions = started.session.may_actions().expect("May handle");
+    let MayReply::Workspace {
+        view:
+            MayWorkspaceView::Settings {
+                revision,
+                mut settings,
+                ..
+            },
+    } = workspace_request(&actions, WorkspaceRequest::Settings)
+        .await
+        .expect("read")
+    else {
+        panic!("settings")
+    };
+    mock.settings.lock().expect("settings")["browser"]["enabled"] = true.into();
+    settings.recap.auto = false;
+    let reply = workspace_request(
+        &actions,
+        WorkspaceRequest::SaveSettings { revision, settings },
+    )
+    .await
+    .expect("stale");
+    assert!(matches!(reply, MayReply::Refused { .. }));
+    assert!(mock.requests_to("POST", "/api/config/full").is_empty());
 }
 
 async fn workspace_request(

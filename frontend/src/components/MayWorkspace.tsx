@@ -1,6 +1,7 @@
 import { For, Show, createSignal } from "solid-js";
 import type { MayAcpChoice, MayWorkspaceRequest, MayWorkspaceView } from "../api/client";
 import { AcpAgents, McpServers } from "./MayConnections";
+import MaySettingsEditor from "./MaySettingsEditor";
 import actions from "./MayActions.module.css";
 import styles from "./MayProfiles.module.css";
 
@@ -43,7 +44,10 @@ export default function MayWorkspace(props: Props) {
       <Show when={props.notice}>
         <div role="alert" class={styles.notice}>{props.notice}</div>
       </Show>
-      {tool.kind === "mcp" ? (
+      {tool.kind === "settings" ? (
+        <MaySettingsEditor view={tool} pending={props.pending}
+          onDirty={props.onDirty} onRequest={props.onRequest} />
+      ) : tool.kind === "mcp" ? (
         <McpServers view={tool} pending={props.pending} onRequest={props.onRequest} />
       ) : tool.kind === "acp" ? (
         <AcpAgents view={tool} pending={props.pending} onRequest={props.onRequest}

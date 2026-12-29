@@ -22,6 +22,7 @@ use unicode_width::UnicodeWidthStr as _;
 use crate::local_sessions::harness_label;
 use crate::tui::app::{AppState, Overlay};
 use crate::tui::commands::SlashCommand;
+use crate::tui::link::{LinkCapture, SignIn};
 use crate::tui::picker::Picker;
 use crate::tui::transcript::{Entry, format_approval, format_model_choice, state_label};
 
@@ -84,6 +85,60 @@ pub fn draw(frame: &mut Frame<'_>, app: &AppState) {
             .is_some_and(|s| s.harness == HarnessKind::May);
         draw_overlay(frame, root, overlay, may, app.spinner_tick);
     }
+    if let Some(prompt) = &app.sign_in {
+        draw_sign_in(frame, root, prompt, app.spinner_tick);
+    }
+}
+
+fn draw_sign_in(frame: &mut Frame<'_>, root: Rect, prompt: &SignIn, tick: usize) {
+    let area = centered_rect(86, 68, root);
+    let block = Block::bordered()
+        .title(" Account sign-in ")
+        .border_style(Style::default().fg(Color::Cyan));
+    let inner = block.inner(area);
+    frame.render_widget(Clear, area);
+    frame.render_widget(block, area);
+    let [top, body, footer] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Min(1),
+        Constraint::Length(1),
+    ])
+    .areas(inner);
+    let (label, url, hint) = match prompt {
+        SignIn::Device {
+            target, code, url, ..
+        } => (
+            format!("{code}  {}", target.label()),
+            url.as_str(),
+            "Esc cancel",
+        ),
+        SignIn::Manual {
+            capture,
+            url,
+            input,
+        } => {
+            let name = match capture {
+                LinkCapture::AntigravityKey => "Gemini API key",
+                LinkCapture::ClaudeCode { .. } | LinkCapture::DevinCode { .. } => {
+                    "Authorization code"
+                }
+            };
+            let masked = "*".repeat(input.text().len().min(usize::from(top.width)));
+            (
+                format!("{name}: {masked}"),
+                url.as_str(),
+                "Enter submit  Esc cancel",
+            )
+        }
+        SignIn::Starting | SignIn::Redeeming => {
+            let spinner = SPINNER[tick % SPINNER.len()];
+            (format!("{spinner} Signing in"), "", "")
+        }
+        SignIn::Finished(message) => (String::new(), message.as_str(), "Enter close"),
+    };
+    frame.render_widget(Paragraph::new(label), top);
+    frame.render_widget(Paragraph::new(url).wrap(Wrap { trim: false }), body);
+    frame.render_widget(Paragraph::new(hint), footer);
 }
 
 struct HeaderFields {
@@ -756,7 +811,7 @@ fn draw_composer(frame: &mut Frame<'_>, area: Rect, app: &AppState) {
     };
     frame.render_widget(Paragraph::new(line), inner);
 
-    if app.overlay.is_none() && inner.width > 2 && inner.height >= 1 {
+    if app.overlay.is_none() && app.sign_in.is_none() && inner.width > 2 && inner.height >= 1 {
         let cx = inner.x + u16::try_from(prefix_w + cursor_col).unwrap_or(0);
         let max_x = inner.x + inner.width.saturating_sub(1);
         frame.set_cursor_position((cx.min(max_x), inner.y));

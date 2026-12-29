@@ -1,7 +1,7 @@
 import { fireEvent, render } from "@solidjs/testing-library";
 import { createSignal } from "solid-js";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { MayWorkspaceRequest } from "../api/client";
+import type { MaySettings, MayWorkspaceRequest } from "../api/client";
 import MayActions from "./MayActions";
 
 const SESSION = "0190e8c6-0000-7000-8000-000000000001";
@@ -102,6 +102,65 @@ afterEach(() => {
 });
 
 describe("MayProfiles", () => {
+  it("saves only edited home settings and preserves a refused draft through reconnect", async () => {
+    const [live, setLive] = createSignal(true);
+    const original: MaySettings = {
+      maxIterations: 0,
+      preferences: {
+        warnOnModelChange: true, showDecodeSpeed: false, showTokenUsage: true,
+        toolDescriptionMode: "pattern_only", networkPolicyMode: "restricted", networkPolicyHosts: [],
+      },
+      sandbox: { commandPriority: "normal", jobPoolSize: null },
+      suggestions: { enabled: true }, sessions: { recentHours: 48 },
+      recap: { auto: true, idleMinutes: 30 }, appearance: { font: "Mono", theme: "system" },
+    };
+    const saved = pendingReply<Record<string, unknown>>();
+    const view = { kind: "settings", provider: "xai", revision: "first", settings: original };
+    mockMay((body) => {
+      if (body.action === "profiles") return { kind: "profiles", view: profilesView() };
+      const request = body.request as MayWorkspaceRequest;
+      return request.kind === "settings" ? { kind: "workspace", view } : saved.promise;
+    });
+    const mount = render(() => <MayActions sessionId={SESSION} machineUp relayLive={live()} />);
+    const click = (name: string) => fireEvent.click(mount.getByRole("button", { name }));
+    click("May");
+    click("Profiles");
+    await vi.waitFor(() => expect(mount.getByText("Settings")).toBeEnabled());
+    click("Settings");
+    await vi.waitFor(() => expect(mount.getByLabelText("Parallel jobs")).toBeEnabled());
+    expect(mount.getByText("Grok")).toBeInTheDocument();
+    expect(mount.getByRole("link", { name: "Provider sign-in" })).toHaveAttribute("href", "/settings/models");
+    const jobs = mount.getByLabelText("Parallel jobs");
+    const hosts = mount.getByLabelText(/Host patterns/);
+    expect(mount.getByText("Save settings")).toBeDisabled();
+    fireEvent.input(jobs, { target: { value: "0" } });
+    expect(mount.getByText("Save settings")).toBeDisabled();
+    fireEvent.input(jobs, { target: { value: "4" } });
+    fireEvent.change(mount.getByLabelText("Access"), { target: { value: "allow_list" } });
+    fireEvent.input(hosts, { target: { value: "private.test\n*.work.test" } });
+    fireEvent.click(mount.getByLabelText("Automatic recaps"));
+    fireEvent.blur(hosts);
+    setLive(false);
+    setLive(true);
+    expect(mayCalls()).toHaveLength(2);
+    expect(hosts).toHaveValue("private.test\n*.work.test");
+    click("Save settings");
+    expect(hosts).toBeDisabled();
+    expect(mayCalls().at(-1)).toEqual({
+      action: "workspace", request: { kind: "save_settings", revision: "first", settings: {
+        ...original, sandbox: { ...original.sandbox, jobPoolSize: 4 }, recap: { ...original.recap, auto: false },
+        preferences: { ...original.preferences, networkPolicyMode: "allow_list", networkPolicyHosts: ["private.test", "*.work.test"] },
+      } },
+    });
+    saved.resolve({ kind: "refused", message: "Settings changed" });
+    await mount.findByText("Settings changed");
+    expect(hosts).toHaveValue("private.test\n*.work.test");
+    await vi.waitFor(() => expect(mount.getByText("Discard & reload")).toBeEnabled());
+    click("Discard & reload");
+    await vi.waitFor(() => expect(mount.getByLabelText(/Host patterns/)).toHaveValue(""));
+    expect(mayCalls().at(-1)).toEqual({ action: "workspace", request: { kind: "settings" } });
+  });
+
   it("reconnects only an available mounted server and shows the authoritative tool count", async () => {
     mockMay((body) => {
       if (body.action === "profiles") return { kind: "profiles", view: profilesView() };

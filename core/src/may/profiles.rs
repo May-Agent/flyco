@@ -14,13 +14,22 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::{MayAcpAgent, MayAcpDraft, MayDetectedAgent, MayMcpServer};
+use super::{MayAcpAgent, MayAcpDraft, MayDetectedAgent, MayMcpServer, MaySettings};
 
 /// Private tools opened from the profile picker. Home memory deliberately
 /// has no profile parameter: it is shared across the May home.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum MayWorkspaceRequest {
+    /// Read editable settings for the session's May home.
+    Settings,
+    /// Explicitly save a draft from this open, never a provider or gateway.
+    SaveSettings {
+        /// Loaded configuration revision.
+        revision: String,
+        /// Complete editable subset.
+        settings: Box<MaySettings>,
+    },
     /// Live state of this session's mounted servers.
     Mcp,
     /// Reconnect a registered server with its original source.
@@ -104,6 +113,15 @@ impl std::fmt::Debug for MaySkill {
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum MayWorkspaceView {
+    /// Home preferences without credentials or managed configuration.
+    Settings {
+        /// Bound to this open and May's full configuration.
+        revision: String,
+        /// The bound account's provider, not a client-selectable override.
+        provider: crate::ModelProvider,
+        /// Editable fields read from May.
+        settings: Box<MaySettings>,
+    },
     /// The provisioned MCP servers in this session.
     Mcp {
         /// Bound to the current open and server sources.
@@ -145,7 +163,8 @@ impl MayWorkspaceRequest {
     #[must_use]
     pub fn accepts(&self, view: &MayWorkspaceView) -> bool {
         match (self, view) {
-            (Self::Mcp | Self::ReconnectMcp { .. }, MayWorkspaceView::Mcp { .. })
+            (Self::Settings | Self::SaveSettings { .. }, MayWorkspaceView::Settings { .. })
+            | (Self::Mcp | Self::ReconnectMcp { .. }, MayWorkspaceView::Mcp { .. })
             | (
                 Self::Acp | Self::ConnectAcp { .. } | Self::DisconnectAcp { .. },
                 MayWorkspaceView::Acp { .. },

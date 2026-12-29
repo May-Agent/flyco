@@ -80,6 +80,10 @@ pub enum SlashCommand {
     Questions,
     /// The May session's profiles and organization (`/profile`).
     Profiles,
+    /// Edit the session's May home preferences.
+    Config,
+    /// Sign in to a gateway model provider.
+    Login,
     /// May's mounted MCP servers.
     Mcp,
     /// Installed ACP agents and private connection trials.
@@ -117,7 +121,7 @@ pub struct CommandSpec {
 
 impl SlashCommand {
     /// Ordered table of all TUI slash commands.
-    pub const ALL: [Self; 47] = [
+    pub const ALL: [Self; 49] = [
         Self::Sessions,
         Self::Resume,
         Self::Model,
@@ -155,6 +159,8 @@ impl SlashCommand {
         Self::Swarm,
         Self::Questions,
         Self::Profiles,
+        Self::Config,
+        Self::Login,
         Self::Mcp,
         Self::Connect,
         Self::Queue,
@@ -216,6 +222,8 @@ impl SlashCommand {
             Self::Swarm => ("/swarm", "", "Swarm board"),
             Self::Questions => ("/questions", "", "Answer May's questions"),
             Self::Profiles => ("/profile", "", "Profiles, folders, memory & skills"),
+            Self::Config => ("/config", "", "May settings & network access"),
+            Self::Login => ("/login", "[provider]", "Sign in to a model provider"),
             Self::Mcp => ("/mcp", "", "Mounted MCP servers & reconnect"),
             Self::Connect => ("/connect", "[command args...]", "Connect ACP agents"),
             Self::Queue => ("/queue", "[text]", "Queued messages & sends"),
@@ -275,6 +283,8 @@ impl SlashCommand {
                 | Self::Rewind
                 | Self::Questions
                 | Self::Profiles
+                | Self::Config
+                | Self::Login
                 | Self::Mcp
                 | Self::Connect
         )
@@ -447,6 +457,8 @@ mod tests {
             ("/swarm", SlashCommand::Swarm),
             ("/questions", SlashCommand::Questions),
             ("/profile", SlashCommand::Profiles),
+            ("/config", SlashCommand::Config),
+            ("/login", SlashCommand::Login),
             ("/mcp", SlashCommand::Mcp),
             ("/connect", SlashCommand::Connect),
             ("/queue", SlashCommand::Queue),

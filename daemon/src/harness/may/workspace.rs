@@ -12,6 +12,7 @@ use super::MayError;
 use super::client::REQUEST_BUDGET;
 use super::connections::{self, Mounted};
 use super::profiles::{ApiOk, notify_changed, profile_rows};
+use super::settings;
 use super::work::{WorkContext, identity_of};
 
 #[derive(Deserialize)]
@@ -53,9 +54,17 @@ impl From<SkillListing> for View {
 pub(super) async fn perform(
     ctx: &WorkContext,
     mounted: &Mounted,
+    provider: flyco_core::ModelProvider,
     request: &Request,
 ) -> Result<MayReply, MayError> {
     let view = match request {
+        Request::Settings => settings::read(ctx, provider).await?,
+        Request::SaveSettings {
+            revision,
+            settings: draft,
+        } => {
+            return settings::save(ctx, provider, revision, draft).await;
+        }
         Request::Mcp => mounted.read(ctx).await?,
         Request::ReconnectMcp { name, revision } => mounted.reconnect(ctx, name, revision).await?,
         Request::Acp => connections::agents(ctx).await?,

@@ -16,6 +16,7 @@ use unicode_width::UnicodeWidthStr as _;
 use super::input::Composer;
 use super::may_connections::{Connections, Launch};
 use super::may_profiles::ProfilesOutcome as Outcome;
+use super::may_settings::SettingsEditor;
 
 enum SkillMode {
     Browse,
@@ -29,6 +30,7 @@ pub(super) struct Workspace {
     cursor: usize,
     mode: SkillMode,
     connections: Connections,
+    settings: SettingsEditor,
 }
 
 impl fmt::Debug for Workspace {
@@ -50,11 +52,13 @@ impl Workspace {
             cursor: 0,
             mode: SkillMode::Browse,
             connections: Connections::default(),
+            settings: SettingsEditor::default(),
         }
     }
 
     pub(super) fn read(&self) -> Request {
         match &self.view {
+            View::Settings { .. } => Request::Settings,
             View::Mcp { .. } => Request::Mcp,
             View::Acp { .. } => Request::Acp,
             View::HomeMemory { .. } => Request::HomeMemory,
@@ -66,6 +70,7 @@ impl Workspace {
 
     pub(super) fn dirty(&self) -> bool {
         match &self.view {
+            View::Settings { settings, .. } => self.settings.dirty(settings),
             View::Mcp { .. } | View::Acp { .. } => self.connections.editing(),
             View::HomeMemory { content, .. } => self.editor.text() != content,
             View::Skills { .. } => {
@@ -76,6 +81,7 @@ impl Workspace {
 
     pub(super) fn paste(&mut self, text: &str) {
         match self.view {
+            View::Settings { .. } => self.settings.paste(text),
             View::Mcp { .. } | View::Acp { .. } => self.connections.paste(text),
             View::HomeMemory { .. } => self.editor.insert_raw_str(text),
             View::Skills { .. } if matches!(self.mode, SkillMode::Install) => {
@@ -104,7 +110,9 @@ impl Workspace {
             self.disarm();
             return Outcome::Workspace(self.read());
         }
-        if key.code == KeyCode::Esc && !matches!(self.view, View::Mcp { .. } | View::Acp { .. }) {
+        if key.code == KeyCode::Esc
+            && matches!(self.view, View::HomeMemory { .. } | View::Skills { .. })
+        {
             if matches!(self.mode, SkillMode::Browse) {
                 return Outcome::Close;
             }
@@ -113,6 +121,9 @@ impl Workspace {
             return Outcome::None;
         }
         match &self.view {
+            View::Settings {
+                settings, revision, ..
+            } => return self.settings.key(key, settings, revision),
             View::Mcp { .. } | View::Acp { .. } => return self.connections.key(&self.view, key),
             View::HomeMemory { revision, .. } => {
                 if key.modifiers == KeyModifiers::CONTROL
@@ -183,6 +194,9 @@ impl Workspace {
         spinner: Option<&str>,
     ) {
         let title = match &self.view {
+            View::Settings { provider, .. } => {
+                format!("May home settings / {} /login", provider.product_name())
+            }
             View::Mcp { .. } => "MCP servers (managed)".to_owned(),
             View::Acp { .. } => "ACP agents".to_owned(),
             View::HomeMemory { .. } => "Home memory (all profiles)".to_owned(),
@@ -203,6 +217,7 @@ impl Workspace {
             frame.render_widget(Paragraph::new(text).yellow(), status);
         }
         let hint = match &self.view {
+            View::Settings { settings, .. } => self.settings.draw(frame, body, settings),
             View::Mcp { .. } | View::Acp { .. } => self.connections.draw(frame, body, &self.view),
             View::HomeMemory { .. } => {
                 draw_document(frame, body, &self.editor);

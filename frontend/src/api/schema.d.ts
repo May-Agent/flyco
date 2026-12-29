@@ -3458,6 +3458,13 @@ export interface components {
              */
             last_used_unix?: number | null;
         };
+        /** @description Native May UI settings, independent of Flyco's own theme. */
+        Appearance: {
+            /** @description Font family. */
+            font: string;
+            /** @description Theme identifier. */
+            theme: string;
+        };
         /**
          * @description The user's decision on an approval.
          * @enum {string}
@@ -3905,6 +3912,11 @@ export interface components {
              */
             epoch: number;
         };
+        /**
+         * @description Local and container command priority.
+         * @enum {string}
+         */
+        CommandPriority: "normal" | "low" | "lowest";
         /** @description Request body of `POST /v1/harness-accounts/claude/oauth/complete`. */
         CompleteClaudeOauth: {
             /** @description The attempt this code belongs to, from [`ClaudeOauthStart`]. */
@@ -7082,6 +7094,26 @@ export interface components {
          * @enum {string}
          */
         MaySecretScope: "session" | "global";
+        /** @description Settings shared by all profiles in one May home. */
+        MaySettings: {
+            /** @description May's native web appearance. */
+            appearance: components["schemas"]["Appearance"];
+            /**
+             * Format: int64
+             * @description Iteration cap per query. Zero means unlimited.
+             */
+            maxIterations: number;
+            /** @description Display and sandbox network preferences. */
+            preferences: components["schemas"]["Preferences"];
+            /** @description Automatic idle-session recaps. */
+            recap: components["schemas"]["Recap"];
+            /** @description Scheduling of local and container commands. */
+            sandbox: components["schemas"]["Sandbox"];
+            /** @description Retention in May's recent list. */
+            sessions: components["schemas"]["Sessions"];
+            /** @description Suggested prompts after a completed turn. */
+            suggestions: components["schemas"]["Suggestions"];
+        };
         /** @description Skill metadata as listed by May. Never includes the skill body. */
         MaySkill: {
             /** @description What the skill does. */
@@ -7253,6 +7285,16 @@ export interface components {
          */
         MayWorkspaceRequest: {
             /** @enum {string} */
+            kind: "settings";
+        } | {
+            /** @enum {string} */
+            kind: "save_settings";
+            /** @description Loaded configuration revision. */
+            revision: string;
+            /** @description Complete editable subset. */
+            settings: components["schemas"]["MaySettings"];
+        } | {
+            /** @enum {string} */
             kind: "mcp";
         } | {
             /** @enum {string} */
@@ -7314,6 +7356,15 @@ export interface components {
         };
         /** @description One requested workspace view, never included in ordinary profile reads. */
         MayWorkspaceView: {
+            /** @enum {string} */
+            kind: "settings";
+            /** @description The bound account's provider, not a client-selectable override. */
+            provider: components["schemas"]["ModelProvider"];
+            /** @description Bound to this open and May's full configuration. */
+            revision: string;
+            /** @description Editable fields read from May. */
+            settings: components["schemas"]["MaySettings"];
+        } | {
             /** @enum {string} */
             kind: "mcp";
             /** @description Bound to the current open and server sources. */
@@ -7646,6 +7697,11 @@ export interface components {
          */
         ModelProvider: "openai" | "xai";
         /**
+         * @description Network restrictions for May sandbox commands.
+         * @enum {string}
+         */
+        NetworkMode: "disabled" | "restricted" | "allow_list" | "deny_list";
+        /**
          * @description Operating system family of a machine type.
          * @enum {string}
          */
@@ -7728,6 +7784,21 @@ export interface components {
         Poll: {
             /** @description The `poll_token` `POST /v1/cli-sessions` issued. */
             s?: string | null;
+        };
+        /** @description Native May preferences. Host patterns are private. */
+        Preferences: {
+            /** @description Host patterns for the two list modes. */
+            networkPolicyHosts: string[];
+            /** @description May sandbox network policy. */
+            networkPolicyMode: components["schemas"]["NetworkMode"];
+            /** @description Show streaming speed. */
+            showDecodeSpeed: boolean;
+            /** @description Show context usage. */
+            showTokenUsage: boolean;
+            /** @description How May titles commands. */
+            toolDescriptionMode: components["schemas"]["ToolDescription"];
+            /** @description Ask before changing a model. */
+            warnOnModelChange: boolean;
         };
         /**
          * @description An RFC 9457 problem detail document.
@@ -8101,6 +8172,16 @@ export interface components {
              */
             resets_at_unix?: number | null;
         };
+        /** @description Idle-session catch-up cards. */
+        Recap: {
+            /** @description Automatically generate recaps. */
+            auto: boolean;
+            /**
+             * Format: int64
+             * @description Inactivity before generating a recap.
+             */
+            idleMinutes: number;
+        };
         /**
          * @description Where on Earth a catalog region sits.
          *
@@ -8344,6 +8425,13 @@ export interface components {
          * @enum {string}
          */
         Runtime: "vm" | "container";
+        /** @description How May schedules commands. */
+        Sandbox: {
+            /** @description Default process priority. */
+            commandPriority: components["schemas"]["CommandPriority"];
+            /** @description Shared job tokens. Null uses host parallelism. */
+            jobPoolSize: number | null;
+        };
         /** @description Request body of `POST /v1/sessions/{id}/messages`. */
         SendMessage: {
             /**
@@ -8551,6 +8639,14 @@ export interface components {
              */
             title: string;
         };
+        /** @description May's session list. */
+        Sessions: {
+            /**
+             * Format: int64
+             * @description Idle hours before an unpinned conversation is archived.
+             */
+            recentHours: number;
+        };
         /**
          * @description How a `!` shell command ended.
          *
@@ -8750,6 +8846,11 @@ export interface components {
              */
             seq: number;
         };
+        /** @description Next-prompt generation. */
+        Suggestions: {
+            /** @description Generate suggestions. */
+            enabled: boolean;
+        };
         /** @description One message appended to the swarm's shared `board.jsonl`. */
         SwarmBoardMessage: {
             /** @description Roster name of the agent that posted the message. */
@@ -8848,6 +8949,11 @@ export interface components {
              */
             rows: number;
         };
+        /**
+         * @description Command title generation for sandboxed calls.
+         * @enum {string}
+         */
+        ToolDescription: "pattern_only" | "model_and_pattern" | "pattern_with_fast_fallback";
         /** @description Where in a session's turn history to read from. */
         TurnCursor: {
             /**

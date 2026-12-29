@@ -3,7 +3,7 @@
 //! One flow per vendor: `ChatGPT` and Grok sign in with a device code the
 //! user approves on the vendor's page while a background task polls;
 //! Claude and Devin show an authorize URL and take the pasted code back
-//! through the composer; Antigravity is a pasted Gemini API key. There is
+//! through a private field; Antigravity is a pasted Gemini API key. There is
 //! no Codex target — `ChatGPT` *is* Codex's sign-in, one link for the
 //! native driver and the gateways alike. The halves that redeem a grant
 //! never leave the control plane — the CLI carries attempt ids and pasted
@@ -14,10 +14,11 @@ use flyco_core::{
     HarnessAccountView, HarnessCredentialInput, HarnessKind, LinkHarnessAccount, ModelAccountView,
     ModelOauthPending, ModelOauthStart, ModelProvider,
 };
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
 use crate::client::Api;
 use crate::tui::app::BgResult;
+use crate::tui::input::Composer;
 
 /// Something `/link` can connect.
 ///
@@ -99,7 +100,7 @@ impl LinkTarget {
     }
 }
 
-/// A link flow waiting on the user's paste in the composer.
+/// A link flow waiting on a private paste.
 #[derive(Debug, Clone)]
 pub enum LinkCapture {
     /// Claude's authorize page showed a code; the next composer line redeems it.
@@ -116,11 +117,36 @@ pub enum LinkCapture {
     AntigravityKey,
 }
 
+/// The prompt owns the device poll's lifetime or the isolated paste field.
+pub(super) enum SignIn {
+    Starting,
+    Device {
+        attempt: flyco_core::ModelOauthAttemptId,
+        target: LinkTarget,
+        code: String,
+        url: String,
+        _cancel: oneshot::Sender<()>,
+    },
+    Manual {
+        capture: LinkCapture,
+        url: String,
+        input: Composer,
+    },
+    Redeeming,
+    Finished(String),
+}
+
+impl std::fmt::Debug for SignIn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SignIn(private)")
+    }
+}
+
 /// Starts the sign-in for `target`, reporting back through `tx`.
 ///
 /// Device-code targets answer with [`BgResult::LinkDeviceStarted`] and then
 /// poll themselves to completion; paste targets answer
-/// [`BgResult::LinkManualStarted`] and wait for the composer.
+/// [`BgResult::LinkManualStarted`] and wait for the private field.
 pub(crate) fn start(api: &Api, target: LinkTarget, tx: mpsc::UnboundedSender<BgResult>) {
     let api = api.clone();
     tokio::spawn(async move {
@@ -197,6 +223,7 @@ pub(crate) fn complete(
                     .await
                     .map(|view| view.label);
                 let _ = tx.send(BgResult::LinkFinished {
+                    attempt: None,
                     target: LinkTarget::Claude,
                     result,
                 });
@@ -213,6 +240,7 @@ pub(crate) fn complete(
                     .await
                     .map(|view| view.label);
                 let _ = tx.send(BgResult::LinkFinished {
+                    attempt: None,
                     target: LinkTarget::Devin,
                     result,
                 });
@@ -229,6 +257,7 @@ pub(crate) fn complete(
                     .await
                     .map(|view| view.label);
                 let _ = tx.send(BgResult::LinkFinished {
+                    attempt: None,
                     target: LinkTarget::Antigravity,
                     result,
                 });
@@ -257,15 +286,22 @@ async fn start_model(
                 .verification_url_complete
                 .clone()
                 .unwrap_or_else(|| started.verification_url.clone());
+            let (cancel, cancelled) = oneshot::channel();
             let _ = tx.send(BgResult::LinkDeviceStarted {
+                attempt: started.attempt_id,
                 target,
                 user_code: started.user_code.clone(),
                 verification_url,
+                cancel,
             });
-            poll_model(api, started, target, tx).await;
+            tokio::select! {
+                () = poll_model(api, started, target, tx) => {}
+                _ = cancelled => {}
+            }
         }
         Err(error) => {
             let _ = tx.send(BgResult::LinkFinished {
+                attempt: None,
                 target,
                 result: Err(error),
             });
@@ -326,7 +362,11 @@ async fn poll_model(
             ),
         ))
     });
-    let _ = tx.send(BgResult::LinkFinished { target, result });
+    let _ = tx.send(BgResult::LinkFinished {
+        attempt: Some(started.attempt_id),
+        target,
+        result,
+    });
 }
 
 /// Whether `view` is the account behind `target`.
