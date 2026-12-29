@@ -15,6 +15,7 @@ use ratatui::widgets::{Block, Paragraph, Wrap};
 use unicode_width::UnicodeWidthStr as _;
 
 use super::input::Composer;
+use super::may_access::Access;
 use super::may_connections::{Connections, Launch};
 use super::may_diagnostics::Diagnostics;
 use super::may_library::Library;
@@ -36,6 +37,7 @@ pub(super) struct Workspace {
     settings: SettingsEditor,
     library: Library,
     diagnostics: Diagnostics,
+    access: Access,
 }
 
 impl fmt::Debug for Workspace {
@@ -59,6 +61,7 @@ impl Workspace {
             connections: Connections::default(),
             settings: SettingsEditor::default(),
             library: Library::default(),
+            access: Access::new(view),
             diagnostics: previous
                 .filter(|_| matches!(view, View::Diagnostics { .. }))
                 .map_or_else(Diagnostics::default, |old| old.diagnostics.refreshed()),
@@ -67,6 +70,9 @@ impl Workspace {
 
     pub(super) fn read(&self) -> Request {
         match &self.view {
+            View::Access { access } => Request::Access {
+                repo: access.repo.clone(),
+            },
             View::Diagnostics { .. } => Request::Diagnostics,
             View::Library { directory, .. } => Request::Library {
                 directory: directory.clone(),
@@ -86,7 +92,10 @@ impl Workspace {
 
     pub(super) fn dirty(&self) -> bool {
         match &self.view {
-            View::Diagnostics { .. } | View::Library { .. } | View::File { .. } => false,
+            View::Access { .. }
+            | View::Diagnostics { .. }
+            | View::Library { .. }
+            | View::File { .. } => false,
             View::Settings { settings, .. } => self.settings.dirty(settings),
             View::Mcp { .. } | View::Acp { .. } => self.connections.editing(),
             View::HomeMemory { content, .. } => self.editor.text() != content,
@@ -106,7 +115,7 @@ impl Workspace {
             View::Skills { .. } if matches!(self.mode, SkillMode::Install) => {
                 self.editor.insert_str(text);
             }
-            View::Skills { .. } => {}
+            View::Access { .. } | View::Skills { .. } => {}
         }
     }
 
@@ -133,6 +142,7 @@ impl Workspace {
     }
 
     pub(super) fn disarm(&mut self) {
+        self.access.disarm();
         self.connections.disarm();
     }
 
@@ -155,6 +165,7 @@ impl Workspace {
             return Outcome::None;
         }
         match &self.view {
+            View::Access { access } => return self.access.key(key, access),
             View::Diagnostics { snapshot } => return self.diagnostics.key(key, snapshot),
             View::Library { .. } | View::File { .. } => return self.library.key(&self.view, key),
             View::Settings {
@@ -230,6 +241,7 @@ impl Workspace {
         spinner: Option<&str>,
     ) {
         let title = match &self.view {
+            View::Access { .. } => "Project access".to_owned(),
             View::Diagnostics { .. } => "May diagnostics".to_owned(),
             View::Library { .. } | View::File { .. } => "Session library".to_owned(),
             View::Settings { provider, .. } => {
@@ -255,6 +267,7 @@ impl Workspace {
             frame.render_widget(Paragraph::new(text).yellow(), status);
         }
         let hint = match &self.view {
+            View::Access { access } => self.access.draw(frame, body, access),
             View::Diagnostics { snapshot } => self.diagnostics.draw(frame, body, snapshot),
             View::Library { .. } | View::File { .. } => self.library.draw(frame, body, &self.view),
             View::Settings { settings, .. } => self.settings.draw(frame, body, settings),

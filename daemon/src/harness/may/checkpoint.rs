@@ -260,6 +260,17 @@ pub(super) async fn run_helper(
     let mut command = tokio::process::Command::new("python3");
     command.arg("-I").arg("-c").arg(script);
     command.args(args);
+    run_private(command, stdin, home, agent).await
+}
+
+/// One bounded helper under the same uid and home as May. Private input
+/// travels only on stdin; the caller decodes an allowlisted response.
+pub(super) async fn run_private(
+    mut command: tokio::process::Command,
+    stdin: Vec<u8>,
+    home: &Path,
+    agent: Option<&AgentUser>,
+) -> Result<Vec<u8>, MayError> {
     // No stderr capture — the helper's error text would carry whatever
     // it ran against, and nothing here needs it.
     command
@@ -280,7 +291,7 @@ pub(super) async fn run_helper(
         }
     }
     let mut child = command.spawn().map_err(|source| MayError::Daemon {
-        context: "python3 could not run the May home helper",
+        context: "could not run the May home helper",
         source,
     })?;
     let mut feed = child.stdin.take().expect("stdin piped");

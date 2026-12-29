@@ -13,6 +13,7 @@
 
 use serde::{Deserialize, Serialize};
 
+pub mod access;
 pub mod connections;
 pub mod diagnostics;
 pub mod library;

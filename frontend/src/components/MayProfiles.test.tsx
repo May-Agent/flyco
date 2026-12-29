@@ -1,7 +1,7 @@
 import { cleanup, fireEvent, render } from "@solidjs/testing-library";
 import { createSignal } from "solid-js";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { MayDiagnostics, MaySettings, MayWorkspaceRequest } from "../api/client";
+import type { MayAccess, MayDiagnostics, MaySettings, MayWorkspaceRequest } from "../api/client";
 import { base64Encode, readBlob } from "../lib/blobs";
 import MayActions from "./MayActions";
 
@@ -100,6 +100,79 @@ function openPanel() {
 
 afterEach(() => {
   vi.restoreAllMocks();
+});
+
+describe("May project access", () => {
+  const launch: MayAccess = {
+    profile: "Daily", repo: null, checkouts: ["app"], choices: ["read-only", "read-write"],
+    saved: false, inherited: false, writable: false, level: "read-only", revision: "root",
+  };
+  const project: MayAccess = {
+    ...launch, repo: "app", forge: "github.com/example/app", saved: true,
+    level: "local-branch", choices: ["full", "prs-only", "local-branch", "local"], revision: "first",
+  };
+  const reply = (access: MayAccess) => ({ kind: "workspace", view: { kind: "access", access } });
+
+  it("uses the registered checkout, cancels confirmation on reconnect and saves only its fresh revision", async () => {
+    const [live, setLive] = createSignal(true);
+    let reads = 0;
+    mockMay((body) => {
+      const request = body.request as MayWorkspaceRequest;
+      if (request.kind === "access") {
+        if (!request.repo) return reply(launch);
+        return reply({ ...project, revision: ++reads === 1 ? "first" : "next" });
+      }
+      if (request.kind !== "save_access") throw Error("unexpected request");
+      return reply({ ...project, level: request.level, revision: "saved", writable: true });
+    });
+    const mount = render(() => <MayActions sessionId={SESSION} machineUp relayLive={live()} />);
+    const click = (name: string) => fireEvent.click(mount.getByRole("button", { name }));
+    click("May");
+    click("Project access");
+    const select = await mount.findByRole("combobox", { name: "Project" });
+    await vi.waitFor(() => expect(select).toBeEnabled());
+    expect(mayCalls()).toEqual([{ action: "workspace", request: { kind: "access", repo: null } }]);
+    expect(mount.queryByText("Direct checkout writes")).toBeNull();
+    fireEvent.change(select, { target: { value: "app" } });
+    await mount.findByText("github.com/example/app");
+    await vi.waitFor(() => expect(mount.getByText("Direct checkout writes")).toBeEnabled());
+    click("Direct checkout writes");
+    click("Cancel");
+    expect(mayCalls()).toHaveLength(2);
+    click("Direct checkout writes");
+    setLive(false);
+    setLive(true);
+    await vi.waitFor(() => expect(mount.getByText("Refresh")).toBeEnabled());
+    expect(mount.queryByText(/^Save:/)).toBeNull();
+    expect(mount.getByRole("combobox")).toHaveValue("app");
+    expect(mayCalls().at(-1)).toEqual({ action: "workspace", request: { kind: "access", repo: "app" } });
+    click("Direct checkout writes");
+    click("Save: Direct checkout writes");
+    await mount.findByText("Direct writes allowed");
+    expect(mayCalls().at(-1)).toEqual({ action: "workspace", request: {
+      kind: "save_access", repo: "app", revision: "next", level: "local",
+    } });
+  });
+
+  it("keeps the loaded grant after a refused switch and never rebases a confirmation", async () => {
+    mockMay((body) => {
+      const request = body.request as MayWorkspaceRequest;
+      if (request.kind === "access" && request.repo == null) return reply(launch);
+      return { kind: "refused", message: "Checkout changed" };
+    });
+    const mount = render(() => <MayActions sessionId={SESSION} />);
+    const click = (name: string) => fireEvent.click(mount.getByRole("button", { name }));
+    click("May");
+    click("Project access");
+    const select = await mount.findByRole("combobox");
+    await vi.waitFor(() => expect(select).toBeEnabled());
+    click("Read and write");
+    fireEvent.change(select, { target: { value: "app" } });
+    await mount.findByText("Checkout changed");
+    expect(select).toHaveValue("");
+    expect(mount.queryByText(/^Save:/)).toBeNull();
+    expect(mayCalls()).toHaveLength(2);
+  });
 });
 
 describe("May diagnostics", () => {
