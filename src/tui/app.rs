@@ -29,7 +29,7 @@ use flyco_core::{
 use futures_util::StreamExt as _;
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
 use crate::cli::SessionSpec;
 use crate::client::Api;
@@ -37,7 +37,7 @@ use crate::follow::{Follow, Item};
 use crate::local_sessions::{self, LocalSession, harness_label};
 use crate::tui::commands::{CommandSpec, SlashCommand, parse_slash};
 use crate::tui::input::Composer;
-use crate::tui::link::{self, LinkCapture, LinkTarget};
+use crate::tui::link::{self, LinkCapture, LinkTarget, SignIn};
 use crate::tui::may::{MayOverlay, MayOverlayState};
 use crate::tui::may_profiles::{MayProfilesOverlay, ProfilesOutcome};
 use crate::tui::may_questions::{MayQuestionsOverlay, QuestionsOutcome};
@@ -202,8 +202,8 @@ pub struct AppState {
     pub harness_accounts: Vec<HarnessAccountView>,
     /// Cached linked model accounts from `GET /v1/model-accounts`.
     pub model_accounts: Vec<ModelAccountView>,
-    /// A `/link` flow waiting on the user's paste in the composer.
-    pub link_capture: Option<LinkCapture>,
+    /// Account sign-in is never part of the conversation.
+    pub(super) sign_in: Option<SignIn>,
     /// Current user R2 storage usage and effective quota.
     pub storage_usage: Option<flyco_core::StorageUsageView>,
     /// Composer text editor.
@@ -281,7 +281,7 @@ impl AppState {
             lobby,
             harness_accounts: Vec::new(),
             model_accounts: Vec::new(),
-            link_capture: None,
+            sign_in: None,
             storage_usage: None,
             composer: Composer::default(),
             palette_selected: 0,
@@ -430,15 +430,18 @@ pub(crate) enum BgResult {
         result: Outcome<Vec<LocalSession>>,
     },
     LinkDeviceStarted {
+        attempt: flyco_core::ModelOauthAttemptId,
         target: LinkTarget,
         user_code: String,
         verification_url: String,
+        cancel: oneshot::Sender<()>,
     },
     LinkManualStarted {
         target: LinkTarget,
         result: Outcome<(String, LinkCapture)>,
     },
     LinkFinished {
+        attempt: Option<flyco_core::ModelOauthAttemptId>,
         target: LinkTarget,
         result: Outcome<String>,
     },
@@ -831,54 +834,67 @@ async fn handle_bg_result<'a>(
             }
         }
         BgResult::LinkDeviceStarted {
+            attempt,
             target,
             user_code,
             verification_url,
+            cancel,
         } => {
             app.busy_label = None;
-            app.push_notice(format!(
-                "linking {} — open {verification_url} and approve the code {user_code}",
-                target.label()
-            ));
+            app.sign_in = Some(SignIn::Device {
+                attempt,
+                target,
+                code: user_code,
+                url: verification_url,
+                _cancel: cancel,
+            });
         }
         BgResult::LinkManualStarted { target, result } => {
             app.busy_label = None;
             match result {
                 Ok((url, capture)) => {
-                    match &capture {
-                        LinkCapture::AntigravityKey => {
-                            app.push_notice(
-                                "paste your Gemini API key and press Enter — any /command cancels"
-                                    .to_owned(),
-                            );
-                        }
-                        LinkCapture::ClaudeCode { .. } | LinkCapture::DevinCode { .. } => {
-                            if open::that(&url).is_err() {
-                                app.push_notice(format!("open {url}"));
-                            } else {
-                                app.push_notice(format!("signing in in the browser — {url}"));
-                            }
-                            app.push_notice(
-                                "paste the code the page shows and press Enter — any /command cancels"
-                                    .to_owned(),
-                            );
-                        }
+                    if !url.is_empty() {
+                        let _ = open::that(&url);
                     }
-                    app.link_capture = Some(capture);
+                    app.sign_in = Some(SignIn::Manual {
+                        capture,
+                        url,
+                        input: Composer::default(),
+                    });
                 }
-                Err(error) => app.push_error(format!("could not start linking: {}", error.text)),
+                Err(error) => {
+                    app.sign_in = Some(SignIn::Finished(format!(
+                        "could not start {} sign-in: {}",
+                        target.label(),
+                        error.text
+                    )));
+                }
             }
-            let _ = target;
         }
-        BgResult::LinkFinished { target, result } => match result {
-            Ok(label) => {
-                app.push_notice(format!("{} linked as {label}", target.label()));
-                refresh_accounts(api, bg_tx);
+        BgResult::LinkFinished {
+            attempt,
+            target,
+            result,
+        } => {
+            if let Some(completed) = attempt
+                && !matches!(app.sign_in, Some(SignIn::Device { attempt, .. }) if attempt == completed)
+            {
+                if result.is_ok() {
+                    refresh_accounts(api, bg_tx);
+                }
+                return;
             }
-            Err(error) => {
-                app.push_error(format!("linking {} failed: {}", target.label(), error.text));
-            }
-        },
+            app.busy_label = None;
+            app.sign_in = Some(SignIn::Finished(match result {
+                Ok(label) => {
+                    refresh_accounts(api, bg_tx);
+                    format!("{} linked as {label}", target.label())
+                }
+                Err(error) => {
+                    format!("linking {} failed: {}", target.label(), error.text)
+                }
+            }));
+        }
         BgResult::AccountsRefreshed {
             harness_accounts,
             model_accounts,
@@ -1776,10 +1792,17 @@ fn handle_terminal_event(
                 app.should_quit = true;
                 return;
             }
-            if app.overlay.is_some() {
+            if app.sign_in.is_some() {
+                handle_sign_in_key(api, app, bg_tx, key);
+            } else if app.overlay.is_some() {
                 handle_overlay_key(api, app, active_follow, bg_tx, key);
             } else {
                 handle_main_key(api, app, active_follow, bg_tx, key);
+            }
+        }
+        Event::Paste(text) if app.sign_in.is_some() => {
+            if let Some(SignIn::Manual { input, .. }) = &mut app.sign_in {
+                input.insert_str(&text);
             }
         }
         Event::Paste(text) => match &mut app.overlay {
@@ -1812,6 +1835,35 @@ fn handle_terminal_event(
             _ => {}
         },
         _ => {}
+    }
+}
+
+fn handle_sign_in_key(
+    api: &Api,
+    app: &mut AppState,
+    tx: &mpsc::UnboundedSender<BgResult>,
+    key: KeyEvent,
+) {
+    if matches!(app.sign_in, Some(SignIn::Finished(_)))
+        && matches!(key.code, KeyCode::Esc | KeyCode::Enter)
+        || key.code == KeyCode::Esc
+            && matches!(
+                app.sign_in,
+                Some(SignIn::Device { .. } | SignIn::Manual { .. })
+            )
+    {
+        app.sign_in = None;
+    } else if let Some(SignIn::Manual { capture, input, .. }) = &mut app.sign_in {
+        if key.code == KeyCode::Enter {
+            let value = input.text().trim();
+            if !value.is_empty() {
+                link::complete(api, capture.clone(), value.to_owned(), tx.clone());
+                app.sign_in = Some(SignIn::Redeeming);
+                app.busy_label = Some("redeeming sign-in".to_owned());
+            }
+        } else {
+            input.edit_document(key);
+        }
     }
 }
 
@@ -2239,8 +2291,7 @@ fn confirm_overlay_selection(
         }
         Overlay::LinkAccounts(mut picker) => {
             if let Some(target) = picker.take_selected() {
-                app.busy_label = Some(format!("starting {} sign-in…", target.label()));
-                link::start(api, target, bg_tx.clone());
+                start_link(api, app, target, bg_tx);
             }
         }
         Overlay::LocalSessions(mut picker) => {
@@ -2457,6 +2508,9 @@ fn handle_main_key(
                     parse_slash(app.composer.text()),
                     Some((
                         SlashCommand::Btw
+                            | SlashCommand::Login
+                            | SlashCommand::Link
+                            | SlashCommand::Config
                             | SlashCommand::Connect
                             | SlashCommand::ResumeMay
                             | SlashCommand::MayResumeCodex
@@ -2550,21 +2604,11 @@ fn submit_line(
     }
 
     if let Some((cmd, args)) = parse_slash(trimmed) {
-        if app.link_capture.take().is_some() {
-            app.push_notice("sign-in paste cancelled");
-        }
         execute_slash(api, app, active_follow, bg_tx, cmd, args);
         return;
     }
     if trimmed.starts_with('/') {
         app.push_warning(format!("unknown command `{trimmed}` — type /help"));
-        return;
-    }
-
-    // A `/link` flow waiting on a paste takes the line before anything else.
-    if let Some(capture) = app.link_capture.take() {
-        app.push_notice("redeeming…");
-        link::complete(api, capture, trimmed.to_owned(), bg_tx.clone());
         return;
     }
 
@@ -2664,7 +2708,7 @@ fn execute_slash(
         SlashCommand::Resume => trigger_resume_picker(api, app, bg_tx),
         SlashCommand::Model => trigger_model_picker(api, app, args, bg_tx),
         SlashCommand::Provider => trigger_provider_switch(app, active_follow, args),
-        SlashCommand::Link => trigger_link(api, app, args, bg_tx),
+        SlashCommand::Link | SlashCommand::Login => trigger_link(api, app, cmd, args, bg_tx),
         SlashCommand::ResumeCodex => {
             trigger_local_resume(api, app, HarnessKind::Codex, args, bg_tx);
         }
@@ -2824,7 +2868,10 @@ fn execute_slash(
         }
         SlashCommand::Jobs => open_may_work(api, app, bg_tx, WorkView::Jobs),
         SlashCommand::Questions => open_may_questions(api, app, bg_tx),
-        SlashCommand::Profiles | SlashCommand::Mcp | SlashCommand::Connect => {
+        SlashCommand::Profiles
+        | SlashCommand::Mcp
+        | SlashCommand::Connect
+        | SlashCommand::Config => {
             open_may_profiles(api, app, bg_tx, cmd, args);
         }
         SlashCommand::Queue => {
@@ -2872,38 +2919,50 @@ fn execute_slash(
     }
 }
 
-/// `/link` — starts a sign-in directly, or opens the target picker.
+fn start_link(
+    api: &Api,
+    app: &mut AppState,
+    target: LinkTarget,
+    tx: &mpsc::UnboundedSender<BgResult>,
+) {
+    app.sign_in = Some(SignIn::Starting);
+    app.busy_label = Some(format!("starting {} sign-in…", target.label()));
+    link::start(api, target, tx.clone());
+}
+
+/// `/link` and May's model-only `/login` share the account flow.
 fn trigger_link(
     api: &Api,
     app: &mut AppState,
+    cmd: SlashCommand,
     args: &str,
     bg_tx: &mpsc::UnboundedSender<BgResult>,
 ) {
-    if app.link_capture.is_some() {
-        app.push_warning(
-            "a sign-in is already waiting for a paste — finish it or cancel with any /command",
-        );
+    if app.sign_in.is_some() {
+        app.push_warning("sign-in already in progress");
         return;
     }
+    let targets = LinkTarget::ALL
+        .into_iter()
+        .filter(|target| cmd != SlashCommand::Login || target.model_provider().is_some());
     if !args.trim().is_empty() {
-        match LinkTarget::parse(args) {
+        match LinkTarget::parse(args)
+            .filter(|target| targets.clone().any(|allowed| allowed == *target))
+        {
             Some(target) => {
-                app.busy_label = Some(format!("starting {} sign-in…", target.label()));
-                link::start(api, target, bg_tx.clone());
+                start_link(api, app, target, bg_tx);
             }
             None => app.push_warning(format!(
-                "unknown account `{args}` — one of: {}",
-                LinkTarget::ALL
-                    .iter()
-                    .map(|t| t.slug())
+                "choose an account: {}",
+                targets
+                    .map(super::link::LinkTarget::slug)
                     .collect::<Vec<_>>()
                     .join(", ")
             )),
         }
         return;
     }
-    let entries = LinkTarget::ALL
-        .into_iter()
+    let entries = targets
         .map(|target| {
             let linked = link::is_linked(target, &app.harness_accounts, &app.model_accounts);
             PickerEntry {
@@ -2922,7 +2981,11 @@ fn trigger_link(
         })
         .collect();
     app.overlay = Some(Overlay::LinkAccounts(Picker::new(
-        "Link an account",
+        if cmd == SlashCommand::Login {
+            "Model provider sign-in"
+        } else {
+            "Link an account"
+        },
         entries,
         args,
         "nothing to link",
@@ -3863,6 +3926,7 @@ fn open_may_profiles(
     let generation = app.may_generation;
     let mut overlay = MayProfilesOverlay::new(session, generation);
     match cmd {
+        SlashCommand::Config => overlay.open_tool(MayWorkspaceRequest::Settings, ""),
         SlashCommand::Connect => overlay.open_tool(MayWorkspaceRequest::Acp, args),
         SlashCommand::Mcp => overlay.open_tool(MayWorkspaceRequest::Mcp, ""),
         _ => {}
@@ -4933,6 +4997,140 @@ mod tests {
             models,
             harnesses: GatewayHarness::ALL.to_vec(),
         }
+    }
+
+    #[test]
+    fn may_login_offers_only_gateway_accounts_without_changing_the_session() {
+        let api = Api::new("http://localhost".parse().expect("url"), None);
+        let mut app = app();
+        let mut detail = may_detail();
+        let bound = flyco_core::ModelAccountId::generate();
+        detail.summary.model_account_id = Some(bound);
+        app.session = Some(SessionTranscript::new(detail));
+        let (tx, _rx) = mpsc::unbounded_channel();
+        execute_slash(&api, &mut app, &mut None, &tx, SlashCommand::Login, "");
+        let Some(Overlay::LinkAccounts(picker)) = &app.overlay else {
+            panic!("login picker")
+        };
+        assert_eq!(
+            picker.visible().map(|row| row.value).collect::<Vec<_>>(),
+            [LinkTarget::ChatGpt, LinkTarget::Grok]
+        );
+        assert_eq!(
+            app.session.as_ref().expect("session").model_account,
+            Some(bound)
+        );
+        app.overlay = None;
+        app.composer.set_text("/login private-invalid-provider");
+        handle_main_key(
+            &api,
+            &mut app,
+            &mut None,
+            &tx,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        );
+        app.composer.history_prev();
+        assert!(app.composer.is_empty());
+        assert!(app.overlay.is_none());
+    }
+
+    #[tokio::test]
+    async fn may_login_device_prompt_is_private_and_a_cancelled_result_cannot_dismiss_its_successor()
+     {
+        let api = Api::new("http://localhost".parse().expect("url"), None);
+        let mut app = app();
+        app.session = Some(SessionTranscript::new(may_detail()));
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let attempt = flyco_core::ModelOauthAttemptId::generate();
+        let (cancel, mut cancelled) = oneshot::channel();
+        handle_bg_result(
+            &api,
+            &mut app,
+            &mut None,
+            &tx,
+            BgResult::LinkDeviceStarted {
+                attempt,
+                cancel,
+                target: LinkTarget::ChatGpt,
+                verification_url: "https://example.org/private-device-link".to_owned(),
+                user_code: "private-device-code".to_owned(),
+            },
+        )
+        .await;
+        assert!(!format!("{app:?}").contains("private-device"));
+        let mut term = Terminal::new(ratatui::backend::TestBackend::new(64, 18)).expect("terminal");
+        term.draw(|frame| render::draw(frame, &app))
+            .expect("render");
+        let contents = term
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(ratatui::buffer::Cell::symbol)
+            .collect::<String>();
+        assert!(contents.contains("private-device-code"));
+        handle_terminal_event(
+            &api,
+            &mut app,
+            &mut None,
+            &tx,
+            Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
+        );
+        assert!(matches!(
+            cancelled.try_recv(),
+            Err(oneshot::error::TryRecvError::Closed)
+        ));
+        app.sign_in = Some(SignIn::Starting);
+        handle_bg_result(
+            &api,
+            &mut app,
+            &mut None,
+            &tx,
+            BgResult::LinkFinished {
+                attempt: Some(attempt),
+                target: LinkTarget::ChatGpt,
+                result: Err(Failure::usage("expired")),
+            },
+        )
+        .await;
+        assert!(matches!(app.sign_in, Some(SignIn::Starting)));
+    }
+
+    #[tokio::test]
+    async fn sign_in_paste_is_redeemed_without_entering_prompt_history() {
+        let (api, requests) = stub_api().await;
+        let mut app = app();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        app.sign_in = Some(SignIn::Manual {
+            capture: LinkCapture::AntigravityKey,
+            url: String::new(),
+            input: Composer::default(),
+        });
+        handle_terminal_event(
+            &api,
+            &mut app,
+            &mut None,
+            &tx,
+            Event::Paste("private-sign-in-value".to_owned()),
+        );
+        assert!(!format!("{app:?}").contains("private-sign-in-value"));
+        handle_terminal_event(
+            &api,
+            &mut app,
+            &mut None,
+            &tx,
+            Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+        );
+        app.composer.history_prev();
+        assert!(app.composer.is_empty());
+        let _reply = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+            .await
+            .expect("redeem deadline")
+            .expect("reply");
+        let log = requests.lock().expect("requests").clone();
+        assert_eq!(log.len(), 1);
+        assert!(log[0].starts_with("POST /v1/harness-accounts "));
+        assert!(log[0].contains("private-sign-in-value"));
     }
 
     #[test]

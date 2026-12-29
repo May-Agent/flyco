@@ -668,6 +668,7 @@ fn action_key(
     }
     match key.code {
         KeyCode::Char('h') => ProfilesOutcome::Workspace(MayWorkspaceRequest::HomeMemory),
+        KeyCode::Char('g') => ProfilesOutcome::Workspace(MayWorkspaceRequest::Settings),
         KeyCode::Char('c') => ProfilesOutcome::Workspace(MayWorkspaceRequest::Acp),
         KeyCode::Char('t') => ProfilesOutcome::Workspace(MayWorkspaceRequest::Mcp),
         KeyCode::Char('s') => ProfilesOutcome::Workspace(MayWorkspaceRequest::Skills {
@@ -1098,7 +1099,7 @@ fn footer_hint(overlay: &MayProfilesOverlay) -> Vec<&'static str> {
                 vec!["Enter view  n new profile  R refresh"]
             }
             _ => vec![
-                "h home memory  s skills  t MCP  c ACP",
+                "g settings  h memory  s skills  t MCP  c ACP",
                 "n new  f folder  r name  i icon  l location",
                 "[/] order  d delete  R refresh  Esc close",
             ],
@@ -1301,6 +1302,74 @@ mod tests {
         assert!(
             matches!(body.config, flyco_core::McpServerConfig::Stdio { command,args,.. } if command=="launch" && args==["two words"])
         );
+    }
+
+    #[test]
+    fn settings_keep_private_network_edits_and_require_a_positive_job_count() {
+        let mut overlay = overlay_with(view());
+        assert!(matches!(
+            press(&mut overlay, KeyCode::Char('g')),
+            ProfilesOutcome::Workspace(MayWorkspaceRequest::Settings)
+        ));
+        let reply = MayReply::Workspace {view: MayWorkspaceView::Settings {
+            provider: flyco_core::ModelProvider::Xai, revision:"original".to_owned(),
+            settings: serde_json::from_value(serde_json::json!({
+                "maxIterations":0, "sandbox":{"commandPriority":"normal","jobPoolSize":null},
+                "preferences":{"warnOnModelChange":true,"showTokenUsage":true,"showDecodeSpeed":false,
+                    "networkPolicyMode":"restricted","networkPolicyHosts":[],"toolDescriptionMode":"pattern_only"},
+                "suggestions":{"enabled":true},"sessions":{"recentHours":48},
+                "recap":{"auto":true,"idleMinutes":30},"appearance":{"font":"Mono","theme":"system"}
+            })).expect("settings"),
+        }};
+        overlay.apply(&reply);
+        let save = KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL);
+        assert!(matches!(key(&mut overlay, save), ProfilesOutcome::None));
+        press(&mut overlay, KeyCode::Down);
+        press(&mut overlay, KeyCode::Enter);
+        press(&mut overlay, KeyCode::Down);
+        press(&mut overlay, KeyCode::Enter);
+        overlay.paste("0");
+        assert!(matches!(key(&mut overlay, save), ProfilesOutcome::None));
+        press(&mut overlay, KeyCode::Backspace);
+        overlay.paste("4");
+        press(&mut overlay, KeyCode::Enter);
+        press(&mut overlay, KeyCode::Down);
+        press(&mut overlay, KeyCode::Enter);
+        press(&mut overlay, KeyCode::Down);
+        press(&mut overlay, KeyCode::Enter);
+        overlay.paste("private.test\n*.work.test");
+        assert!(!overlay.wants_refresh());
+        assert!(!format!("{overlay:?}").contains("private.test"));
+        let mut term = Terminal::new(TestBackend::new(22, 9)).expect("terminal");
+        term.draw(|frame| draw(frame, frame.area(), &overlay, ""))
+            .expect("draw");
+        let ProfilesOutcome::Workspace(request) = key(&mut overlay, save) else {
+            panic!("save")
+        };
+        let MayWorkspaceRequest::SaveSettings { revision, settings } = &request else {
+            panic!("draft")
+        };
+        assert_eq!(revision, "original");
+        assert_eq!(
+            settings.preferences.network_policy_hosts,
+            ["private.test", "*.work.test"]
+        );
+        assert_eq!(
+            settings.preferences.network_policy_mode,
+            flyco_core::may::settings::NetworkMode::AllowList
+        );
+        assert_eq!(
+            settings.sandbox.job_pool_size,
+            std::num::NonZeroUsize::new(4)
+        );
+        assert_eq!(
+            settings.sandbox.command_priority,
+            flyco_core::may::settings::CommandPriority::Low
+        );
+        overlay.apply(&MayReply::refused("stale"));
+        assert!(matches!(key(&mut overlay,save),ProfilesOutcome::Workspace(next) if next==request));
+        overlay.apply(&reply);
+        assert!(matches!(key(&mut overlay, save), ProfilesOutcome::None));
     }
 
     #[test]

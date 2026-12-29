@@ -604,6 +604,7 @@ export type MayProfileView = Schemas["MayProfileView"];
 export type MayProfileChange = Schemas["MayProfileChange"];
 export type MayWorkspaceRequest = Schemas["MayWorkspaceRequest"];
 export type MayWorkspaceView = Schemas["MayWorkspaceView"];
+export type MaySettings = Schemas["MaySettings"];
 export type MayAcpDraft = Schemas["MayAcpDraft"];
 export type MayAcpChoice = Schemas["MayAcpChoice"];
 export type MayQuestion = Schemas["MayQuestion"];

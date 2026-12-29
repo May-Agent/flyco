@@ -15,6 +15,7 @@ mod client;
 mod connections;
 mod events;
 mod profiles;
+mod settings;
 mod turns;
 mod work;
 mod workspace;
@@ -349,6 +350,7 @@ impl crate::harness::Harness for MayHarness {
                 actions: MayActions {
                     client,
                     mounted: connections::Mounted::new(&self.mount),
+                    provider: gateway.provider,
                     session: session_id,
                     models: gateway.provider.models(),
                     instance: uuid::Uuid::new_v4().to_string(),
@@ -385,6 +387,8 @@ pub struct MaySession {
 /// plane is holding open, not work the session must serialize with.
 #[derive(Debug, Clone)]
 pub struct MayActions {
+    /// The account bound at launch, independent of May's local provider ID.
+    provider: flyco_core::ModelProvider,
     /// Source identities only, not the mounted server credentials.
     mounted: connections::Mounted,
     /// The session-local daemon client.
@@ -609,7 +613,7 @@ impl MayActions {
                 profiles::view(&self.work(), profile.as_deref()).await?
             }
             MayAction::Workspace { request } => {
-                workspace::perform(&self.work(), &self.mounted, request).await?
+                workspace::perform(&self.work(), &self.mounted, self.provider, request).await?
             }
             MayAction::EditProfiles {
                 profile,
@@ -2528,7 +2532,7 @@ async fn provision_home(
         })?;
     }
 
-    let saved = connections::saved(home, agent).await?;
+    let saved = settings::saved(home, agent).await?;
     let config = may_config_toml(&gateway.origin, &gateway.key, model, &saved)?;
     write_agent_file(
         &home.join(".may/config.toml"),
@@ -2561,7 +2565,7 @@ fn may_config_toml(
     origin: &str,
     key: &str,
     model: &str,
-    saved: &connections::SavedConnections,
+    saved: &settings::SavedHome,
 ) -> Result<String, MayError> {
     #[derive(Serialize)]
     struct Daemon {
@@ -2589,7 +2593,7 @@ fn may_config_toml(
     #[derive(Serialize)]
     struct Config<'a> {
         #[serde(flatten)]
-        saved: &'a connections::SavedConnections,
+        saved: &'a settings::SavedHome,
         daemon: Daemon,
         provider: BTreeMap<&'a str, Provider<'a>>,
         models: Models<'a>,

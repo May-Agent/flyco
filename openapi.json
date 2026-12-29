@@ -11412,6 +11412,25 @@
           }
         }
       },
+      "Appearance": {
+        "type": "object",
+        "description": "Native May UI settings, independent of Flyco's own theme.",
+        "required": [
+          "font",
+          "theme"
+        ],
+        "properties": {
+          "font": {
+            "type": "string",
+            "description": "Font family."
+          },
+          "theme": {
+            "type": "string",
+            "description": "Theme identifier."
+          }
+        },
+        "additionalProperties": false
+      },
       "ApprovalDecision": {
         "type": "string",
         "description": "The user's decision on an approval.",
@@ -12281,6 +12300,15 @@
             "minimum": 0
           }
         }
+      },
+      "CommandPriority": {
+        "type": "string",
+        "description": "Local and container command priority.",
+        "enum": [
+          "normal",
+          "low",
+          "lowest"
+        ]
       },
       "CompleteClaudeOauth": {
         "type": "object",
@@ -19148,6 +19176,52 @@
           "global"
         ]
       },
+      "MaySettings": {
+        "type": "object",
+        "description": "Settings shared by all profiles in one May home.",
+        "required": [
+          "maxIterations",
+          "preferences",
+          "sandbox",
+          "suggestions",
+          "recap",
+          "sessions",
+          "appearance"
+        ],
+        "properties": {
+          "appearance": {
+            "$ref": "#/components/schemas/Appearance",
+            "description": "May's native web appearance."
+          },
+          "maxIterations": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Iteration cap per query. Zero means unlimited.",
+            "minimum": 0
+          },
+          "preferences": {
+            "$ref": "#/components/schemas/Preferences",
+            "description": "Display and sandbox network preferences."
+          },
+          "recap": {
+            "$ref": "#/components/schemas/Recap",
+            "description": "Automatic idle-session recaps."
+          },
+          "sandbox": {
+            "$ref": "#/components/schemas/Sandbox",
+            "description": "Scheduling of local and container commands."
+          },
+          "sessions": {
+            "$ref": "#/components/schemas/Sessions",
+            "description": "Retention in May's recent list."
+          },
+          "suggestions": {
+            "$ref": "#/components/schemas/Suggestions",
+            "description": "Suggested prompts after a completed turn."
+          }
+        },
+        "additionalProperties": false
+      },
       "MaySkill": {
         "type": "object",
         "description": "Skill metadata as listed by May. Never includes the skill body.",
@@ -19502,6 +19576,46 @@
         "oneOf": [
           {
             "type": "object",
+            "description": "Read editable settings for the session's May home.",
+            "required": [
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "settings"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Explicitly save a draft from this open, never a provider or gateway.",
+            "required": [
+              "revision",
+              "settings",
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "save_settings"
+                ]
+              },
+              "revision": {
+                "type": "string",
+                "description": "Loaded configuration revision."
+              },
+              "settings": {
+                "$ref": "#/components/schemas/MaySettings",
+                "description": "Complete editable subset."
+              }
+            }
+          },
+          {
+            "type": "object",
             "description": "Live state of this session's mounted servers.",
             "required": [
               "kind"
@@ -19730,6 +19844,36 @@
       },
       "MayWorkspaceView": {
         "oneOf": [
+          {
+            "type": "object",
+            "description": "Home preferences without credentials or managed configuration.",
+            "required": [
+              "revision",
+              "provider",
+              "settings",
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "settings"
+                ]
+              },
+              "provider": {
+                "$ref": "#/components/schemas/ModelProvider",
+                "description": "The bound account's provider, not a client-selectable override."
+              },
+              "revision": {
+                "type": "string",
+                "description": "Bound to this open and May's full configuration."
+              },
+              "settings": {
+                "$ref": "#/components/schemas/MaySettings",
+                "description": "Editable fields read from May."
+              }
+            }
+          },
           {
             "type": "object",
             "description": "The provisioned MCP servers in this session.",
@@ -20334,6 +20478,16 @@
           "xai"
         ]
       },
+      "NetworkMode": {
+        "type": "string",
+        "description": "Network restrictions for May sandbox commands.",
+        "enum": [
+          "disabled",
+          "restricted",
+          "allow_list",
+          "deny_list"
+        ]
+      },
       "OsFamily": {
         "type": "string",
         "description": "Operating system family of a machine type.",
@@ -20451,6 +20605,48 @@
             "description": "The `poll_token` `POST /v1/cli-sessions` issued."
           }
         }
+      },
+      "Preferences": {
+        "type": "object",
+        "description": "Native May preferences. Host patterns are private.",
+        "required": [
+          "warnOnModelChange",
+          "showTokenUsage",
+          "showDecodeSpeed",
+          "toolDescriptionMode",
+          "networkPolicyMode",
+          "networkPolicyHosts"
+        ],
+        "properties": {
+          "networkPolicyHosts": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Host patterns for the two list modes."
+          },
+          "networkPolicyMode": {
+            "$ref": "#/components/schemas/NetworkMode",
+            "description": "May sandbox network policy."
+          },
+          "showDecodeSpeed": {
+            "type": "boolean",
+            "description": "Show streaming speed."
+          },
+          "showTokenUsage": {
+            "type": "boolean",
+            "description": "Show context usage."
+          },
+          "toolDescriptionMode": {
+            "$ref": "#/components/schemas/ToolDescription",
+            "description": "How May titles commands."
+          },
+          "warnOnModelChange": {
+            "type": "boolean",
+            "description": "Ask before changing a model."
+          }
+        },
+        "additionalProperties": false
       },
       "Problem": {
         "allOf": [
@@ -21049,6 +21245,27 @@
           }
         }
       },
+      "Recap": {
+        "type": "object",
+        "description": "Idle-session catch-up cards.",
+        "required": [
+          "auto",
+          "idleMinutes"
+        ],
+        "properties": {
+          "auto": {
+            "type": "boolean",
+            "description": "Automatically generate recaps."
+          },
+          "idleMinutes": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Inactivity before generating a recap.",
+            "minimum": 0
+          }
+        },
+        "additionalProperties": false
+      },
       "RegionLocation": {
         "type": "object",
         "description": "Where on Earth a catalog region sits.\n\nThe provider stamps it: it knows the geography its region names stand\nfor, and nothing downstream has to keep a parallel gazetteer. The pair\nis the region's nominal datacenter position, not a measurement — two\ndecimal places is more precision than the answer is used with.",
@@ -21300,6 +21517,29 @@
           "vm",
           "container"
         ]
+      },
+      "Sandbox": {
+        "type": "object",
+        "description": "How May schedules commands.",
+        "required": [
+          "commandPriority",
+          "jobPoolSize"
+        ],
+        "properties": {
+          "commandPriority": {
+            "$ref": "#/components/schemas/CommandPriority",
+            "description": "Default process priority."
+          },
+          "jobPoolSize": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "Shared job tokens. Null uses host parallelism.",
+            "minimum": 1
+          }
+        },
+        "additionalProperties": false
       },
       "SendMessage": {
         "type": "object",
@@ -21603,6 +21843,22 @@
             "description": "What the session is called in a list.\n\nOpens as the excerpt of the first prompt and is editable through\n`PATCH /v1/sessions/{id}`. Never empty: a row with no name would\nleave every list entry identified by a UUID."
           }
         }
+      },
+      "Sessions": {
+        "type": "object",
+        "description": "May's session list.",
+        "required": [
+          "recentHours"
+        ],
+        "properties": {
+          "recentHours": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Idle hours before an unpinned conversation is archived.",
+            "minimum": 0
+          }
+        },
+        "additionalProperties": false
       },
       "ShellOutcome": {
         "oneOf": [
@@ -22001,6 +22257,20 @@
           }
         }
       },
+      "Suggestions": {
+        "type": "object",
+        "description": "Next-prompt generation.",
+        "required": [
+          "enabled"
+        ],
+        "properties": {
+          "enabled": {
+            "type": "boolean",
+            "description": "Generate suggestions."
+          }
+        },
+        "additionalProperties": false
+      },
       "SwarmBoardMessage": {
         "type": "object",
         "description": "One message appended to the swarm's shared `board.jsonl`.",
@@ -22246,6 +22516,15 @@
             "minimum": 0
           }
         }
+      },
+      "ToolDescription": {
+        "type": "string",
+        "description": "Command title generation for sandboxed calls.",
+        "enum": [
+          "pattern_only",
+          "model_and_pattern",
+          "pattern_with_fast_fallback"
+        ]
       },
       "TurnCursor": {
         "type": "object",
