@@ -2526,6 +2526,7 @@ fn handle_main_key(
                     Some((
                         SlashCommand::Btw
                             | SlashCommand::Files
+                            | SlashCommand::Bug
                             | SlashCommand::Login
                             | SlashCommand::Link
                             | SlashCommand::Config
@@ -2888,6 +2889,7 @@ fn execute_slash(
         SlashCommand::Questions => open_may_questions(api, app, bg_tx),
         SlashCommand::Profiles
         | SlashCommand::Files
+        | SlashCommand::Bug
         | SlashCommand::Mcp
         | SlashCommand::Connect
         | SlashCommand::Config => {
@@ -3946,6 +3948,7 @@ fn open_may_profiles(
     let mut overlay = MayProfilesOverlay::new(session, generation);
     match cmd {
         SlashCommand::Files => overlay.open_tool(super::may_library::first_page(), ""),
+        SlashCommand::Bug => overlay.open_tool(MayWorkspaceRequest::Diagnostics, ""),
         SlashCommand::Config => overlay.open_tool(MayWorkspaceRequest::Settings, ""),
         SlashCommand::Connect => overlay.open_tool(MayWorkspaceRequest::Acp, args),
         SlashCommand::Mcp => overlay.open_tool(MayWorkspaceRequest::Mcp, ""),

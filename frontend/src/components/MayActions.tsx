@@ -26,6 +26,7 @@ import {
   type MayProfileView,
   type MayQuestionSet,
   type MayDelivery,
+  type MayDiagnostics,
   type MayAttachmentInput,
   type MayQueuedEntry,
   type MayHistoryEntry,
@@ -58,6 +59,7 @@ import {
 } from "./MayWork";
 import MayProfiles from "./MayProfiles";
 import MayLibrary, { libraryRoot } from "./MayLibrary";
+import MayDiagnosticsPanel from "./MayDiagnosticsPanel";
 import MayWorkspace from "./MayWorkspace";
 import MayQuestions from "./MayQuestions";
 import MayTurns from "./MayTurns";
@@ -442,6 +444,7 @@ export default function MayActions(props: MayActionsProps) {
     | "questions"
     | "profiles"
     | "library"
+    | "diagnostics"
     | "queue"
     | "history"
   >("main");
@@ -460,12 +463,14 @@ export default function MayActions(props: MayActionsProps) {
   // another profile re-reads it under that id.
   const [profilesData, setProfilesData] = createSignal<MayProfileView>();
   const [profilesNotice, setProfilesNotice] = createSignal<string>();
-  const [workspace, setWorkspace] = createSignal<Exclude<MayWorkspaceView, { kind: "library" | "file" }>>();
+  const [workspace, setWorkspace] = createSignal<Exclude<MayWorkspaceView, { kind: "library" | "file" | "diagnostics" }>>();
+  const [diagnostics, setDiagnostics] = createSignal<MayDiagnostics>();
   const [listing, setListing] = createSignal<Extract<MayWorkspaceView, { kind: "library" }>>();
   const [workspaceDirty, setWorkspaceDirty] = createSignal(false);
   const [acpChoice, setAcpChoice] = createSignal<MayAcpChoice>();
 
   function clearWorkspace() {
+    setDiagnostics(undefined);
     setListing(undefined);
     setAcpChoice(undefined);
     setWorkspace(undefined);
@@ -777,6 +782,7 @@ export default function MayActions(props: MayActionsProps) {
             setAcpChoice(undefined);
             setWorkspaceDirty(false);
             if (r.view.kind === "library") setListing(r.view);
+            else if (r.view.kind === "diagnostics") setDiagnostics(r.view.snapshot);
             else setWorkspace(r.view);
           }
         } else if (r.kind === "profiles") {
@@ -949,6 +955,7 @@ export default function MayActions(props: MayActionsProps) {
     which: "jobs" | "tasks" | "repos" | "swarm" | "queue" | "history" | "profiles",
   ) {
     if (which === "profiles") {
+      if (view() === "diagnostics") return runTool({ kind: "diagnostics" });
       if (view() === "library") {
         if (!workspaceDirty()) runTool({ kind: "library", directory: listing()?.directory ?? libraryRoot });
         return;
@@ -1276,7 +1283,7 @@ export default function MayActions(props: MayActionsProps) {
   ): "jobs" | "tasks" | "repos" | "swarm" | "queue" | "history" | "profiles" | undefined {
     if (section === "all") {
       const v = view();
-      if (v === "library") return "profiles";
+      if (v === "library" || v === "diagnostics") return "profiles";
       return v === "output"
         ? "jobs"
         : v === "jobs" ||
@@ -1657,6 +1664,16 @@ export default function MayActions(props: MayActionsProps) {
                 runTool({ kind: "library", directory: libraryRoot });
               }}>
               Library
+            </button>
+            <button type="button" class={styles.action} disabled={pending() !== undefined}
+              onClick={() => {
+                clearWorkspace();
+                setView("diagnostics");
+                setWorkOpen(true);
+                autosBlocked = false;
+                runTool({ kind: "diagnostics" });
+              }}>
+              Diagnostics
             </button>
             <button
               type="button"
@@ -2057,7 +2074,7 @@ export default function MayActions(props: MayActionsProps) {
             </div>
             <SwarmView pending={pending()} boards={boards()} />
           </Show>
-          <Show when={pending() !== undefined && view() !== "library"}>
+          <Show when={pending() !== undefined && view() !== "library" && view() !== "diagnostics"}>
             <p class={styles.meta} aria-live="polite">
               {pending()}…
             </p>
@@ -2093,6 +2110,16 @@ export default function MayActions(props: MayActionsProps) {
               onSend={sendTurn}
               onRemove={removeQueued}
             />
+          </Show>
+          <Show when={view() === "diagnostics"}>
+            <MayDiagnosticsPanel snapshot={diagnostics()} pending={pending() !== undefined}
+              notice={profilesNotice()} onRefresh={() => runTool({ kind: "diagnostics" })}
+              onBack={() => {
+                clearWorkspace();
+                setProfilesNotice(undefined);
+                setView("main");
+                setWorkOpen(false);
+              }} />
           </Show>
           <Show when={view() === "library"}>
             <MayLibrary

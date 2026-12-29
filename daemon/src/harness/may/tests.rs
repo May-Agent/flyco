@@ -55,6 +55,7 @@ struct Scripted {
 /// frame queue per session the test feeds.
 struct MockMay {
     requests: Mutex<Vec<Recorded>>,
+    diagnostics: Mutex<serde_json::Value>,
     /// Frames queued for the subscriber, in order.
     frames: Mutex<VecDeque<Scripted>>,
     /// The channel the open `/events` stream drains; replaced when the
@@ -155,6 +156,7 @@ impl MockMay {
     fn new() -> Arc<Self> {
         Arc::new(Self {
             requests: Mutex::new(Vec::new()),
+            diagnostics: Mutex::default(),
             frames: Mutex::new(VecDeque::new()),
             live: Mutex::new(Vec::new()),
             next_id: Mutex::new(1),
@@ -657,6 +659,22 @@ async fn route(
     let rest = segments.get(3).copied().unwrap_or("");
 
     let response = match (method.as_str(), path.as_str(), session_id, rest) {
+        (
+            "GET",
+            "/api/health"
+            | "/api/logs/requests"
+            | "/api/notifications/network-access"
+            | "/api/notifications/mailbox",
+            _,
+            _,
+        ) => {
+            let value = mock.diagnostics.lock().expect("diagnostics")[path.as_str()].clone();
+            if value.is_null() {
+                not_found()
+            } else {
+                json(value)
+            }
+        }
         ("GET", "/api/mcp", _, _) => {
             json(serde_json::json!(*mock.servers.lock().expect("servers")))
         }
@@ -8902,6 +8920,144 @@ async fn workspace_request(
     let action = MayAction::Workspace { request };
     assert!(action.is_private());
     actions.perform(&action).await
+}
+
+#[tokio::test]
+async fn may_workspace_diagnostics_scope_rows_before_aggregation_and_drop_private_payloads() {
+    let dir = ScratchDir::new();
+    let (mock, mut started, _listener) = started(&dir).await;
+    await_started(&mut started.outputs).await;
+    let actions = started.session.may_actions().expect("May handle");
+    seed_profiles(&mock);
+    let model = &actions.models[0].id;
+    let at = "2026-11-01T10:01:12.123456789Z";
+    *mock.diagnostics.lock().expect("log fixtures") = serde_json::json!({
+        "/api/health":{"ok":true, "build":"1:2:3:4", "pid":1234, "localListener":"private-address",
+            "searchIndex":{"pending":7,"lastError":"private-index"}},
+        "/api/logs/requests":{"logs":[
+            {"sessionId":"foreign","promptTokens":2345,"error":"private-foreign"},
+            {"sessionId":SESSION,"timestamp":at,"model":format!("flyco::{model}"),"providerId":"private-provider",
+             "elapsedMs":100,"ok":true,"keepWarm":true,"promptTokens":12,"cacheReadTokens":8},
+            {"sessionId":SESSION,"timestamp":at,"model":"private-model","elapsedMs":240,
+             "ok":false,"keepWarm":false,"error":"private-error"}
+        ],"cacheSummary":{"promptTokensTotal":98123}},
+        "/api/notifications/network-access":{"items":[
+            {"sessionId":null,"domain":"private-unscoped"},
+            {"sessionId":"other","domain":"private-other"},
+            {"sessionId":SESSION,"profileId":"prof-2","domain":"private-profile"},
+            {"sessionId":SESSION,"profileId":"prof-1","domain":"build.example.org","port":443,
+             "source":"chat","timestamp":at,"allowed":false,"reason":"private-reason"},
+            {"sessionId":SESSION,"domain":"https://private-value@example.org/?token=abc",
+             "port":8080,"source":"task_remote","timestamp":at,"allowed":true}
+        ]},
+        "/api/notifications/mailbox":{"items":[
+            {"sessionId":null,"body":"private-unscoped"},
+            {"sessionId":"different","body":"private-other"},
+            {"sessionId":SESSION,"createdAt":at,"status":"failed","sentCount":1,"title":"private-title",
+             "body":"Approve running: private-command","lastError":"private-token"},
+            {"sessionId":SESSION,"createdAt":at,"status":"delivered","sentCount":2,
+             "body":"private-question","deliveredAt":at}
+        ]}
+    });
+    let reply = workspace_request(&actions, WorkspaceRequest::Diagnostics)
+        .await
+        .expect("snapshot");
+    let wire = serde_json::to_string(&reply).expect("serialize");
+    for hidden in [
+        "private-",
+        SESSION,
+        "foreign",
+        "98123",
+        "prof-1",
+        "prof-2",
+        "token=abc",
+    ] {
+        assert!(!wire.contains(hidden));
+    }
+    assert!(!format!("{reply:?}").contains("build.example.org"));
+    let MayReply::Workspace { view } = reply else {
+        panic!("workspace")
+    };
+    assert!(WorkspaceRequest::Diagnostics.accepts(&view));
+    assert!(!WorkspaceRequest::Settings.accepts(&view));
+    let MayWorkspaceView::Diagnostics { snapshot } = view else {
+        panic!("diagnostics")
+    };
+    let export = serde_json::to_string(&snapshot.report).expect("export");
+    assert!(!export.contains("build.example.org") && !export.contains(model));
+    let health = snapshot.report.health.expect("health");
+    assert!(health.index_failed);
+    assert_eq!(health.pending, 7);
+    let requests = snapshot.requests.expect("requests");
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0].model.as_ref(), Some(model));
+    assert!(requests[1].model.is_none() && requests[1].prompt_tokens.is_none());
+    let stats = snapshot.report.requests.expect("stats");
+    assert_eq!(
+        (stats.count, stats.failed, stats.average_ms),
+        (2, 1, Some(170))
+    );
+    assert_eq!(stats.prompt_tokens, Some(12));
+    assert_eq!(stats.cache_read_tokens, Some(8));
+    assert_eq!(stats.cache_write_tokens, None);
+    let network = snapshot.network.expect("network");
+    assert_eq!(network.len(), 2);
+    assert_eq!(network[0].domain.as_deref(), Some("build.example.org"));
+    assert!(network[1].domain.is_none());
+    assert_eq!(snapshot.report.network.expect("network stats").denied, 1);
+    let notices = snapshot.notifications.expect("notices");
+    assert_eq!(notices.len(), 2);
+    assert_eq!(
+        notices[0].category,
+        flyco_core::may::diagnostics::MayNoticeKind::Command
+    );
+    assert_eq!(
+        snapshot
+            .report
+            .notifications
+            .expect("delivery stats")
+            .delivered,
+        1
+    );
+}
+
+#[tokio::test]
+async fn may_workspace_diagnostics_distinguish_empty_unavailable_and_malformed_sources() {
+    let dir = ScratchDir::new();
+    let (mock, mut started, _listener) = started(&dir).await;
+    await_started(&mut started.outputs).await;
+    let actions = started.session.may_actions().expect("May handle");
+    *mock.diagnostics.lock().expect("log fixtures") = serde_json::json!({
+        "/api/health":{"ok":true,"build":"/private/path","searchIndex":{"pending":0}},
+        "/api/logs/requests":{"logs":[]},
+        "/api/notifications/mailbox":{"items":[{"sessionId":SESSION,"status":"private-invalid"}]}
+    });
+    let MayReply::Workspace {
+        view: MayWorkspaceView::Diagnostics { snapshot },
+    } = workspace_request(&actions, WorkspaceRequest::Diagnostics)
+        .await
+        .expect("partial")
+    else {
+        panic!("snapshot")
+    };
+    assert!(snapshot.report.health.is_none());
+    assert!(snapshot.network.is_none() && snapshot.notifications.is_none());
+    assert_eq!(
+        snapshot.requests.expect("empty"),
+        [] as [flyco_core::may::diagnostics::MayRequestLog; 0]
+    );
+    assert_eq!(snapshot.report.requests.expect("stats").average_ms, None);
+    assert_eq!(
+        mock.requests_to("GET", "/api/notifications/network-access")
+            .len(),
+        1
+    );
+    mock.known.lock().expect("known").clear();
+    assert!(
+        workspace_request(&actions, WorkspaceRequest::Diagnostics)
+            .await
+            .is_err()
+    );
 }
 
 async fn library_page(actions: &MayActions, directory: &LibraryPage) -> (Vec<LibraryEntry>, bool) {

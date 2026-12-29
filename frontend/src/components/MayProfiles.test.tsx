@@ -1,7 +1,7 @@
 import { cleanup, fireEvent, render } from "@solidjs/testing-library";
 import { createSignal } from "solid-js";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { MaySettings, MayWorkspaceRequest } from "../api/client";
+import type { MayDiagnostics, MaySettings, MayWorkspaceRequest } from "../api/client";
 import { base64Encode, readBlob } from "../lib/blobs";
 import MayActions from "./MayActions";
 
@@ -100,6 +100,99 @@ function openPanel() {
 
 afterEach(() => {
   vi.restoreAllMocks();
+});
+
+describe("May diagnostics", () => {
+  const snapshot: MayDiagnostics = {
+    report: {
+      capturedAt: 123, wireVersion: 30,
+      health: { ok: true, build: "1:2:3:4", indexFailed: true, pending: 5 },
+      network: { allowed: 1, denied: 1 },
+      requests: { count: 1, failed: 1, averageMs: 128, promptTokens: 0 },
+      notifications: { pending: 0, delivered: 0, failed: 0 },
+    },
+    requests: [{ model: "test-model", timestamp: "2026-01-01T00:00:00Z", elapsedMs: 128, keepWarm: true, ok: false }],
+    notifications: [],
+    network: [
+      { domain: "private.test", source: "chat", port: 443, allowed: false, timestamp: "2026-01-01T00:00:00Z" },
+      { domain: "public.test", source: "chat", port: 80, allowed: true, timestamp: "2026-01-01T00:00:00Z" },
+    ],
+  };
+  const reply = { kind: "workspace", view: { kind: "diagnostics", snapshot } };
+
+  it("filters locally, keeps the active view across a reconnect and downloads only the report", async () => {
+    const [live, setLive] = createSignal(true);
+    const held = pendingReply<Record<string, unknown>>();
+    let reads = 0;
+    mockMay(() => ++reads === 1 ? reply : held.promise);
+    const mount = render(() => <MayActions sessionId={SESSION} machineUp relayLive={live()} />);
+    const click = (name: string) => fireEvent.click(mount.getByRole("button", { name }));
+    click("May");
+    click("Diagnostics");
+    await mount.findByText("Healthy");
+    await vi.waitFor(() => expect(mount.getByText("Refresh")).toBeEnabled());
+    click("Requests");
+    expect(mount.getByText("Cache refresh")).toBeInTheDocument();
+    click("Successful");
+    expect(mount.getByText("No matching activity")).toBeInTheDocument();
+    click("Network");
+    click("Denied");
+    expect(mount.getByText(/private\.test:443/)).toBeInTheDocument();
+    expect(mount.queryByText(/public\.test/)).toBeNull();
+    expect(mayCalls()).toEqual([{ action: "workspace", request: { kind: "diagnostics" } }]);
+    setLive(false);
+    setLive(true);
+    expect(mount.getByText("Refresh")).toBeDisabled();
+    held.resolve({ kind: "workspace", view: { kind: "diagnostics", snapshot: {
+      ...snapshot, network: snapshot.network!.map((row) => ({ ...row, domain: `new.${row.domain}` })),
+    } } });
+    await mount.findByText(/new\.private\.test/);
+    expect(mount.queryByText(/public\.test/)).toBeNull();
+    await vi.waitFor(() => expect(mount.getByText("Save summary")).toBeEnabled());
+    const create = vi.fn((_value: Blob) => "blob:report");
+    const revoke = vi.fn();
+    const descriptors = Object.getOwnPropertyDescriptors(URL);
+    Object.assign(URL, { createObjectURL: create, revokeObjectURL: revoke });
+    const save = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
+    try {
+      click("Save summary");
+      expect(save).toHaveBeenCalledOnce();
+      expect(revoke).toHaveBeenCalledWith("blob:report");
+      const bytes = await readBlob(create.mock.calls[0]![0]);
+      expect(JSON.parse(new TextDecoder().decode(bytes))).toEqual(snapshot.report);
+    } finally {
+      Reflect.deleteProperty(URL, "createObjectURL");
+      Reflect.deleteProperty(URL, "revokeObjectURL");
+      Object.defineProperties(URL, descriptors);
+    }
+    expect(mayCalls()).toHaveLength(2);
+  });
+
+  it("distinguishes empty and unavailable feeds and refuses a late reply after dismissal", async () => {
+    const held = pendingReply<Record<string, unknown>>();
+    let reads = 0;
+    mockMay(() => ++reads === 1 ? { kind: "workspace", view: { kind: "diagnostics",
+      snapshot: { ...snapshot, network: null, report: { ...snapshot.report, network: null } },
+    } } : held.promise);
+    const mount = render(() => <MayActions sessionId={SESSION} />);
+    const click = (name: string) => fireEvent.click(mount.getByRole("button", { name }));
+    click("May");
+    click("Diagnostics");
+    await mount.findByText("Healthy");
+    click("Network");
+    expect(mount.getByText("Unavailable")).toBeInTheDocument();
+    click("Notifications");
+    expect(mount.getByText("No matching activity")).toBeInTheDocument();
+    await vi.waitFor(() => expect(mount.getByText("Refresh")).toBeEnabled());
+    click("Refresh");
+    click("May");
+    held.resolve(reply);
+    await held.promise;
+    click("May");
+    expect(mount.queryByText("Healthy")).toBeNull();
+    expect(mount.queryByText(/private\.test/)).toBeNull();
+    expect(mayCalls()).toHaveLength(2);
+  });
 });
 
 describe("MayProfiles", () => {

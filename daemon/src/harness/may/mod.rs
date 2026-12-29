@@ -13,6 +13,7 @@
 mod checkpoint;
 mod client;
 mod connections;
+mod diagnostics;
 mod events;
 mod library;
 mod profiles;

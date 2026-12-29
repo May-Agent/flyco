@@ -14,6 +14,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use super::diagnostics::MayDiagnostics;
 use super::library::{LibraryEntry, LibraryPage, LibraryRead};
 use super::{MayAcpAgent, MayAcpDraft, MayDetectedAgent, MayMcpServer, MaySettings};
 
@@ -22,6 +23,8 @@ use super::{MayAcpAgent, MayAcpDraft, MayDetectedAgent, MayMcpServer, MaySetting
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum MayWorkspaceRequest {
+    /// Health and recent activity for the attached session only.
+    Diagnostics,
     /// Browse one directory of this session's library.
     Library {
         /// Directory and page to load.
@@ -124,6 +127,11 @@ impl std::fmt::Debug for MaySkill {
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum MayWorkspaceView {
+    /// Private diagnostic snapshot. Only its summary is exportable.
+    Diagnostics {
+        /// Independently available sources, read on demand.
+        snapshot: Box<MayDiagnostics>,
+    },
     /// A page of this session's library.
     Library {
         /// The page requested.
@@ -199,7 +207,8 @@ impl MayWorkspaceRequest {
             (Self::ReadFile { target }, MayWorkspaceView::File { target: actual, .. }) => {
                 target == actual
             }
-            (Self::Settings | Self::SaveSettings { .. }, MayWorkspaceView::Settings { .. })
+            (Self::Diagnostics, MayWorkspaceView::Diagnostics { .. })
+            | (Self::Settings | Self::SaveSettings { .. }, MayWorkspaceView::Settings { .. })
             | (Self::Mcp | Self::ReconnectMcp { .. }, MayWorkspaceView::Mcp { .. })
             | (
                 Self::Acp | Self::ConnectAcp { .. } | Self::DisconnectAcp { .. },

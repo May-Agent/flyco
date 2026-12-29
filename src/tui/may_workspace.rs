@@ -16,6 +16,7 @@ use unicode_width::UnicodeWidthStr as _;
 
 use super::input::Composer;
 use super::may_connections::{Connections, Launch};
+use super::may_diagnostics::Diagnostics;
 use super::may_library::Library;
 use super::may_profiles::ProfilesOutcome as Outcome;
 use super::may_settings::SettingsEditor;
@@ -34,6 +35,7 @@ pub(super) struct Workspace {
     connections: Connections,
     settings: SettingsEditor,
     library: Library,
+    diagnostics: Diagnostics,
 }
 
 impl fmt::Debug for Workspace {
@@ -43,7 +45,7 @@ impl fmt::Debug for Workspace {
 }
 
 impl Workspace {
-    pub(super) fn new(view: &View) -> Self {
+    pub(super) fn refreshed(view: &View, previous: Option<Self>) -> Self {
         let mut editor = Composer::default();
         if let View::HomeMemory { content, .. } = view {
             editor.set_text(content);
@@ -57,11 +59,15 @@ impl Workspace {
             connections: Connections::default(),
             settings: SettingsEditor::default(),
             library: Library::default(),
+            diagnostics: previous
+                .filter(|_| matches!(view, View::Diagnostics { .. }))
+                .map_or_else(Diagnostics::default, |old| old.diagnostics.refreshed()),
         }
     }
 
     pub(super) fn read(&self) -> Request {
         match &self.view {
+            View::Diagnostics { .. } => Request::Diagnostics,
             View::Library { directory, .. } => Request::Library {
                 directory: directory.clone(),
             },
@@ -80,7 +86,7 @@ impl Workspace {
 
     pub(super) fn dirty(&self) -> bool {
         match &self.view {
-            View::Library { .. } | View::File { .. } => false,
+            View::Diagnostics { .. } | View::Library { .. } | View::File { .. } => false,
             View::Settings { settings, .. } => self.settings.dirty(settings),
             View::Mcp { .. } | View::Acp { .. } => self.connections.editing(),
             View::HomeMemory { content, .. } => self.editor.text() != content,
@@ -92,6 +98,7 @@ impl Workspace {
 
     pub(super) fn paste(&mut self, text: &str) {
         match self.view {
+            View::Diagnostics { .. } => self.diagnostics.paste(text),
             View::Library { .. } | View::File { .. } => self.library.paste(text),
             View::Settings { .. } => self.settings.paste(text),
             View::Mcp { .. } | View::Acp { .. } => self.connections.paste(text),
@@ -104,7 +111,7 @@ impl Workspace {
     }
 
     pub(super) const fn previewing(&self) -> bool {
-        self.library.previewing()
+        self.library.previewing() || self.diagnostics.editing()
     }
 
     pub(super) fn receive(
@@ -130,7 +137,10 @@ impl Workspace {
     }
 
     pub(super) fn key(&mut self, key: KeyEvent) -> Outcome {
-        if key.modifiers == KeyModifiers::CONTROL && key.code == KeyCode::Char('r') {
+        if !self.diagnostics.editing()
+            && key.modifiers == KeyModifiers::CONTROL
+            && key.code == KeyCode::Char('r')
+        {
             self.disarm();
             return Outcome::Workspace(self.read());
         }
@@ -145,6 +155,7 @@ impl Workspace {
             return Outcome::None;
         }
         match &self.view {
+            View::Diagnostics { snapshot } => return self.diagnostics.key(key, snapshot),
             View::Library { .. } | View::File { .. } => return self.library.key(&self.view, key),
             View::Settings {
                 settings, revision, ..
@@ -219,6 +230,7 @@ impl Workspace {
         spinner: Option<&str>,
     ) {
         let title = match &self.view {
+            View::Diagnostics { .. } => "May diagnostics".to_owned(),
             View::Library { .. } | View::File { .. } => "Session library".to_owned(),
             View::Settings { provider, .. } => {
                 format!("May home settings / {} /login", provider.product_name())
@@ -243,6 +255,7 @@ impl Workspace {
             frame.render_widget(Paragraph::new(text).yellow(), status);
         }
         let hint = match &self.view {
+            View::Diagnostics { snapshot } => self.diagnostics.draw(frame, body, snapshot),
             View::Library { .. } | View::File { .. } => self.library.draw(frame, body, &self.view),
             View::Settings { settings, .. } => self.settings.draw(frame, body, settings),
             View::Mcp { .. } | View::Acp { .. } => self.connections.draw(frame, body, &self.view),
