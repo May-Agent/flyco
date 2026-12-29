@@ -80,6 +80,8 @@ pub enum SlashCommand {
     Questions,
     /// The May session's profiles and organization (`/profile`).
     Profiles,
+    /// Browse the active May session's library.
+    Files,
     /// Edit the session's May home preferences.
     Config,
     /// Sign in to a gateway model provider.
@@ -121,7 +123,7 @@ pub struct CommandSpec {
 
 impl SlashCommand {
     /// Ordered table of all TUI slash commands.
-    pub const ALL: [Self; 49] = [
+    pub const ALL: [Self; 50] = [
         Self::Sessions,
         Self::Resume,
         Self::Model,
@@ -159,6 +161,7 @@ impl SlashCommand {
         Self::Swarm,
         Self::Questions,
         Self::Profiles,
+        Self::Files,
         Self::Config,
         Self::Login,
         Self::Mcp,
@@ -222,6 +225,7 @@ impl SlashCommand {
             Self::Swarm => ("/swarm", "", "Swarm board"),
             Self::Questions => ("/questions", "", "Answer May's questions"),
             Self::Profiles => ("/profile", "", "Profiles, folders, memory & skills"),
+            Self::Files => ("/files", "", "Session files, outputs & artifacts"),
             Self::Config => ("/config", "", "May settings & network access"),
             Self::Login => ("/login", "[provider]", "Sign in to a model provider"),
             Self::Mcp => ("/mcp", "", "Mounted MCP servers & reconnect"),
@@ -283,6 +287,7 @@ impl SlashCommand {
                 | Self::Rewind
                 | Self::Questions
                 | Self::Profiles
+                | Self::Files
                 | Self::Config
                 | Self::Login
                 | Self::Mcp
@@ -457,6 +462,7 @@ mod tests {
             ("/swarm", SlashCommand::Swarm),
             ("/questions", SlashCommand::Questions),
             ("/profile", SlashCommand::Profiles),
+            ("/files", SlashCommand::Files),
             ("/config", SlashCommand::Config),
             ("/login", SlashCommand::Login),
             ("/mcp", SlashCommand::Mcp),

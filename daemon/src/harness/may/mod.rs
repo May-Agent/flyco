@@ -14,6 +14,7 @@ mod checkpoint;
 mod client;
 mod connections;
 mod events;
+mod library;
 mod profiles;
 mod settings;
 mod turns;
@@ -612,9 +613,7 @@ impl MayActions {
             MayAction::Profiles { profile } => {
                 profiles::view(&self.work(), profile.as_deref()).await?
             }
-            MayAction::Workspace { request } => {
-                workspace::perform(&self.work(), &self.mounted, self.provider, request).await?
-            }
+            MayAction::Workspace { request } => workspace::perform(self, request).await?,
             MayAction::EditProfiles {
                 profile,
                 revision,

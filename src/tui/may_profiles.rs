@@ -24,6 +24,7 @@ use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 
 use crate::tui::input::Composer;
 use crate::tui::may_connections::Launch;
+use crate::tui::may_library::{self, SaveFile};
 use crate::tui::may_workspace::Workspace;
 use crate::tui::mcp_registry::{Registry, RegistryAction, RegistryReply};
 use crate::tui::render::centered_rect;
@@ -113,6 +114,8 @@ pub(super) enum ProfilesOutcome {
     Edit(Box<MayProfileChange>),
     /// An explicit workspace read or edit.
     Workspace(MayWorkspaceRequest),
+    /// Explicit local download, never a May write.
+    SaveFile(SaveFile),
     /// The user's account registry is never sent over the May wire.
     Registry(Box<RegistryAction>),
 }
@@ -215,7 +218,7 @@ impl MayProfilesOverlay {
     /// An event-driven refresh — coalesced while a request is in
     /// flight, blocked after a failure until the user asks.
     pub fn wants_refresh(&mut self) -> bool {
-        if self.registry.is_some() {
+        if self.registry.is_some() || self.workspace.as_ref().is_some_and(Workspace::previewing) {
             return false;
         }
         if matches!(self.refresh, Refresh::Blocked) {
@@ -290,6 +293,16 @@ impl MayProfilesOverlay {
                 self.refresh = Refresh::Blocked;
                 self.notice = None;
             }
+            MayReply::Workspace {
+                view: flyco_core::may::MayWorkspaceView::File { target, bytes },
+            } => {
+                self.refresh = Refresh::Now;
+                self.notice = self
+                    .workspace
+                    .as_mut()
+                    .and_then(|tool| tool.receive(target, bytes).err())
+                    .map(str::to_owned);
+            }
             MayReply::Workspace { view } => {
                 let mut tool = Workspace::new(view);
                 if let Some(launch) = self.launch.take() {
@@ -351,6 +364,18 @@ impl MayProfilesOverlay {
             }
             _ => {}
         }
+    }
+
+    pub(super) fn saved(&mut self, result: std::io::Result<()>) {
+        self.loading = false;
+        self.refresh = Refresh::Now;
+        self.notice = Some(match result {
+            Ok(()) => "Saved locally".to_owned(),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                "File exists. Choose another name.".to_owned()
+            }
+            Err(_) => "Could not save the file locally.".to_owned(),
+        });
     }
 
     pub(super) fn apply_registry(&mut self, result: crate::Outcome<RegistryReply>) {
@@ -669,6 +694,7 @@ fn action_key(
     match key.code {
         KeyCode::Char('h') => ProfilesOutcome::Workspace(MayWorkspaceRequest::HomeMemory),
         KeyCode::Char('g') => ProfilesOutcome::Workspace(MayWorkspaceRequest::Settings),
+        KeyCode::Char('b') => ProfilesOutcome::Workspace(may_library::first_page()),
         KeyCode::Char('c') => ProfilesOutcome::Workspace(MayWorkspaceRequest::Acp),
         KeyCode::Char('t') => ProfilesOutcome::Workspace(MayWorkspaceRequest::Mcp),
         KeyCode::Char('s') => ProfilesOutcome::Workspace(MayWorkspaceRequest::Skills {
@@ -1099,7 +1125,7 @@ fn footer_hint(overlay: &MayProfilesOverlay) -> Vec<&'static str> {
                 vec!["Enter view  n new profile  R refresh"]
             }
             _ => vec![
-                "g settings  h memory  s skills  t MCP  c ACP",
+                "b library  g settings  h memory  s skills  t MCP  c ACP",
                 "n new  f folder  r name  i icon  l location",
                 "[/] order  d delete  R refresh  Esc close",
             ],
@@ -1123,6 +1149,8 @@ fn cursor_scroll(overlay: &MayProfilesOverlay, height: u16) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use base64::Engine as _;
+    use flyco_core::may::library::{LibraryEntry, LibraryPage, LibraryRoot};
     use flyco_core::may::{
         MayAcpAgent, MayAcpChoice, MayAcpChoiceKind, MayFolder, MayMcpServer, MayMcpStatus,
         MayProfileSession, MaySkill, MayWorkspaceView,
@@ -1302,6 +1330,108 @@ mod tests {
         assert!(
             matches!(body.config, flyco_core::McpServerConfig::Stdio { command,args,.. } if command=="launch" && args==["two words"])
         );
+    }
+
+    #[tokio::test]
+    async fn library_preview_rejects_mixed_ranges_and_saves_only_complete_files() {
+        let mut overlay = overlay_with(view());
+        assert!(matches!(
+            press(&mut overlay, KeyCode::Char('l')),
+            ProfilesOutcome::Edit(_)
+        ));
+        assert!(matches!(
+            press(&mut overlay, KeyCode::Char('b')),
+            ProfilesOutcome::Workspace(MayWorkspaceRequest::Library { .. })
+        ));
+        let directory = LibraryPage::first(LibraryRoot::Files);
+        overlay.apply(&MayReply::Workspace {
+            view: MayWorkspaceView::Library {
+                directory,
+                entries: vec![LibraryEntry::File {
+                    name: "private.txt".to_owned(),
+                    size: 5,
+                    revision: "first".to_owned(),
+                }],
+                more: true,
+            },
+        });
+        assert!(
+            matches!(press(&mut overlay,KeyCode::Char(']')),ProfilesOutcome::Workspace(MayWorkspaceRequest::Library{directory}) if directory.page == 1)
+        );
+        assert!(
+            matches!(press(&mut overlay,KeyCode::Char('2')),ProfilesOutcome::Workspace(MayWorkspaceRequest::Library{directory}) if directory.root == LibraryRoot::Outputs)
+        );
+        let ProfilesOutcome::Workspace(MayWorkspaceRequest::ReadFile { target }) =
+            press(&mut overlay, KeyCode::Enter)
+        else {
+            panic!("open")
+        };
+        let data = b"caf\xc3\xa9";
+        let first = MayReply::Workspace {
+            view: MayWorkspaceView::File {
+                target: target.clone(),
+                bytes: base64::engine::general_purpose::STANDARD.encode(&data[..4]),
+            },
+        };
+        overlay.apply(&first);
+        assert!(!overlay.wants_refresh());
+        assert!(!format!("{overlay:?}").contains("private.txt"));
+        press(&mut overlay, KeyCode::Char('s'));
+        overlay.paste("not a download");
+        assert!(matches!(
+            press(&mut overlay, KeyCode::Enter),
+            ProfilesOutcome::None
+        ));
+        overlay.apply(&first);
+        assert!(overlay.notice.is_some());
+        let ProfilesOutcome::Workspace(MayWorkspaceRequest::ReadFile { target: next }) =
+            press(&mut overlay, KeyCode::Char('n'))
+        else {
+            panic!("continue")
+        };
+        assert_eq!(next.offset, 4);
+        assert_eq!(next.revision, target.revision);
+        overlay.apply(&MayReply::Workspace {
+            view: MayWorkspaceView::File {
+                target: next,
+                bytes: base64::engine::general_purpose::STANDARD.encode(&data[4..]),
+            },
+        });
+        let mut term = Terminal::new(TestBackend::new(48, 15)).expect("terminal");
+        term.draw(|frame| draw(frame, frame.area(), &overlay, ""))
+            .expect("draw");
+        let screen = term
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(ratatui::buffer::Cell::symbol)
+            .collect::<String>();
+        assert!(screen.contains("caf\u{e9}"));
+        let path = std::env::temp_dir().join(format!("flyco-library-{}", rand::random::<u64>()));
+        for existing in [false, true] {
+            press(&mut overlay, KeyCode::Char('s'));
+            overlay.paste(path.to_str().expect("test path"));
+            let ProfilesOutcome::SaveFile(save) = press(&mut overlay, KeyCode::Enter) else {
+                panic!("save")
+            };
+            let result = save.write().await;
+            if existing {
+                assert_eq!(
+                    result.expect_err("no overwrite").kind(),
+                    std::io::ErrorKind::AlreadyExists
+                );
+            } else {
+                result.expect("saved");
+            }
+        }
+        assert_eq!(tokio::fs::read(&path).await.expect("read"), data);
+        tokio::fs::remove_file(path).await.expect("cleanup");
+        assert!(matches!(
+            press(&mut overlay, KeyCode::Esc),
+            ProfilesOutcome::None
+        ));
+        assert!(overlay.wants_refresh());
     }
 
     #[test]

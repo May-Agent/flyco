@@ -3,6 +3,7 @@
 use std::fmt;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use flyco_core::may::library::LibraryRead;
 use flyco_core::may::{
     MayAcpChoice, MaySkill, MayWorkspaceRequest as Request, MayWorkspaceView as View,
 };
@@ -15,6 +16,7 @@ use unicode_width::UnicodeWidthStr as _;
 
 use super::input::Composer;
 use super::may_connections::{Connections, Launch};
+use super::may_library::Library;
 use super::may_profiles::ProfilesOutcome as Outcome;
 use super::may_settings::SettingsEditor;
 
@@ -31,6 +33,7 @@ pub(super) struct Workspace {
     mode: SkillMode,
     connections: Connections,
     settings: SettingsEditor,
+    library: Library,
 }
 
 impl fmt::Debug for Workspace {
@@ -53,11 +56,18 @@ impl Workspace {
             mode: SkillMode::Browse,
             connections: Connections::default(),
             settings: SettingsEditor::default(),
+            library: Library::default(),
         }
     }
 
     pub(super) fn read(&self) -> Request {
         match &self.view {
+            View::Library { directory, .. } => Request::Library {
+                directory: directory.clone(),
+            },
+            View::File { target, .. } => Request::Library {
+                directory: target.directory.clone(),
+            },
             View::Settings { .. } => Request::Settings,
             View::Mcp { .. } => Request::Mcp,
             View::Acp { .. } => Request::Acp,
@@ -70,6 +80,7 @@ impl Workspace {
 
     pub(super) fn dirty(&self) -> bool {
         match &self.view {
+            View::Library { .. } | View::File { .. } => false,
             View::Settings { settings, .. } => self.settings.dirty(settings),
             View::Mcp { .. } | View::Acp { .. } => self.connections.editing(),
             View::HomeMemory { content, .. } => self.editor.text() != content,
@@ -81,6 +92,7 @@ impl Workspace {
 
     pub(super) fn paste(&mut self, text: &str) {
         match self.view {
+            View::Library { .. } | View::File { .. } => self.library.paste(text),
             View::Settings { .. } => self.settings.paste(text),
             View::Mcp { .. } | View::Acp { .. } => self.connections.paste(text),
             View::HomeMemory { .. } => self.editor.insert_raw_str(text),
@@ -89,6 +101,18 @@ impl Workspace {
             }
             View::Skills { .. } => {}
         }
+    }
+
+    pub(super) const fn previewing(&self) -> bool {
+        self.library.previewing()
+    }
+
+    pub(super) fn receive(
+        &mut self,
+        target: &LibraryRead,
+        bytes: &str,
+    ) -> Result<(), &'static str> {
+        self.library.receive(&self.view, target, bytes)
     }
 
     pub(super) fn prefill(&mut self, launch: Launch) {
@@ -121,6 +145,7 @@ impl Workspace {
             return Outcome::None;
         }
         match &self.view {
+            View::Library { .. } | View::File { .. } => return self.library.key(&self.view, key),
             View::Settings {
                 settings, revision, ..
             } => return self.settings.key(key, settings, revision),
@@ -194,6 +219,7 @@ impl Workspace {
         spinner: Option<&str>,
     ) {
         let title = match &self.view {
+            View::Library { .. } | View::File { .. } => "Session library".to_owned(),
             View::Settings { provider, .. } => {
                 format!("May home settings / {} /login", provider.product_name())
             }
@@ -217,6 +243,7 @@ impl Workspace {
             frame.render_widget(Paragraph::new(text).yellow(), status);
         }
         let hint = match &self.view {
+            View::Library { .. } | View::File { .. } => self.library.draw(frame, body, &self.view),
             View::Settings { settings, .. } => self.settings.draw(frame, body, settings),
             View::Mcp { .. } | View::Acp { .. } => self.connections.draw(frame, body, &self.view),
             View::HomeMemory { .. } => {

@@ -7,6 +7,8 @@ use std::convert::Infallible;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+use base64::Engine as _;
+use flyco_core::may::library::{CHUNK_BYTES, LibraryEntry, LibraryPage, LibraryRead, LibraryRoot};
 use flyco_core::may::{
     MayAcpChoiceKind, MayAcpDraft, MayAction, MayAnswer, MayAttachmentInput, MayDelivery,
     MayMcpStatus, MayProfileChange, MayReply, MaySecretScope, MayWorkSection,
@@ -8900,6 +8902,198 @@ async fn workspace_request(
     let action = MayAction::Workspace { request };
     assert!(action.is_private());
     actions.perform(&action).await
+}
+
+async fn library_page(actions: &MayActions, directory: &LibraryPage) -> (Vec<LibraryEntry>, bool) {
+    let request = WorkspaceRequest::Library {
+        directory: directory.clone(),
+    };
+    let MayReply::Workspace {
+        view:
+            MayWorkspaceView::Library {
+                directory: actual,
+                entries,
+                more,
+            },
+    } = workspace_request(actions, request).await.expect("browse")
+    else {
+        panic!("directory")
+    };
+    assert_eq!(&actual, directory);
+    (entries, more)
+}
+
+#[tokio::test]
+async fn may_workspace_library_binds_every_chunk_to_the_session_profile_and_file_version() {
+    let dir = ScratchDir::new();
+    let (mock, mut started, _listener) = started(&dir).await;
+    await_started(&mut started.outputs).await;
+    let actions = started.session.may_actions().expect("May handle");
+    let bind = |id: &str| {
+        mock.session_profiles
+            .lock()
+            .expect("profiles")
+            .insert(SESSION.to_owned(), id.to_owned());
+    };
+    bind("work");
+    let folder = dir
+        .path()
+        .join(".may/profiles/work/sessions")
+        .join(SESSION)
+        .join("artifacts/slides");
+    std::fs::create_dir_all(&folder).expect("slides");
+    let path = folder.join("private #1.html");
+    let data = vec![b'x'; CHUNK_BYTES + 13];
+    std::fs::write(&path, &data).expect("write");
+    let mut directory = LibraryPage::first(LibraryRoot::Artifacts);
+    assert_eq!(
+        library_page(&actions, &directory).await,
+        (
+            vec![LibraryEntry::Directory {
+                name: "slides".to_owned()
+            }],
+            false
+        )
+    );
+    directory.path = "slides".to_owned();
+    let (entries, more) = library_page(&actions, &directory).await;
+    assert!(!more);
+    let [
+        LibraryEntry::File {
+            name,
+            size,
+            revision,
+        },
+    ] = entries.as_slice()
+    else {
+        panic!("listed file")
+    };
+    assert_eq!(name, "private #1.html");
+    let mut target = LibraryRead {
+        directory,
+        name: name.clone(),
+        size: *size,
+        revision: revision.clone(),
+        offset: 0,
+    };
+    let read = |target: &LibraryRead| WorkspaceRequest::ReadFile {
+        target: target.clone(),
+    };
+    let mut received = Vec::new();
+    for _ in 0..2 {
+        let request = read(&target);
+        let reply = workspace_request(&actions, request.clone())
+            .await
+            .expect("read");
+        assert!(!format!("{request:?} {reply:?}").contains("private #1"));
+        assert!(
+            serde_json::to_vec(&reply).expect("wire").len() <= flyco_core::may::MAY_REPLY_BYTES_MAX
+        );
+        let MayReply::Workspace { view } = reply else {
+            panic!("file")
+        };
+        assert!(request.accepts(&view));
+        target.offset += CHUNK_BYTES as u64;
+        assert!(!read(&target).accepts(&view));
+        let MayWorkspaceView::File { bytes, .. } = view else {
+            panic!("chunk")
+        };
+        received.extend(
+            base64::engine::general_purpose::STANDARD
+                .decode(bytes)
+                .expect("bytes"),
+        );
+    }
+    assert_eq!(received, data);
+    target.offset = 0;
+    bind("other");
+    assert!(matches!(
+        workspace_request(&actions, read(&target))
+            .await
+            .expect("other profile"),
+        MayReply::Refused { .. }
+    ));
+    bind("work");
+    std::fs::rename(&path, folder.join("original")).expect("move");
+    std::fs::write(&path, &data).expect("replacement");
+    assert!(matches!(
+        workspace_request(&actions, read(&target))
+            .await
+            .expect("changed"),
+        MayReply::Refused { .. }
+    ));
+}
+
+#[tokio::test]
+async fn may_workspace_library_lists_only_safe_children_and_refuses_replaced_links() {
+    let dir = ScratchDir::new();
+    let (_mock, mut started, _listener) = started(&dir).await;
+    await_started(&mut started.outputs).await;
+    let actions = started.session.may_actions().expect("May handle");
+    let folder = dir
+        .path()
+        .join(".may/sessions")
+        .join(SESSION)
+        .join("outputs");
+    std::fs::create_dir_all(&folder).expect("outputs");
+    let private = dir.path().join("secret");
+    std::fs::write(&private, "not a session output").expect("secret");
+    std::os::unix::fs::symlink(dir.path(), folder.join("linked")).expect("link");
+    std::fs::hard_link(&private, folder.join("hard")).expect("hard link");
+    for i in 0..101 {
+        std::fs::write(folder.join(format!("job-{i:03}")), "").expect("job");
+    }
+    let mut directory = LibraryPage::first(LibraryRoot::Outputs);
+    let (entries, more) = library_page(&actions, &directory).await;
+    assert!(more);
+    assert_eq!(entries.len(), 100);
+    directory.page = 1;
+    let (entries, more) = library_page(&actions, &directory).await;
+    assert!(!more);
+    let [
+        LibraryEntry::File {
+            name,
+            revision,
+            size: 0,
+        },
+    ] = entries.as_slice()
+    else {
+        panic!("last file")
+    };
+    assert_eq!(name, "job-100");
+    let read = WorkspaceRequest::ReadFile {
+        target: LibraryRead {
+            directory: directory.clone(),
+            name: name.clone(),
+            size: 0,
+            revision: revision.clone(),
+            offset: 0,
+        },
+    };
+    assert!(
+        matches!(workspace_request(&actions,read.clone()).await.expect("empty"),
+        MayReply::Workspace { view: MayWorkspaceView::File {bytes,..} } if bytes.is_empty())
+    );
+    std::fs::rename(folder.join(name), folder.join("old")).expect("move");
+    std::os::unix::fs::symlink(private, folder.join(name)).expect("link");
+    assert!(matches!(
+        workspace_request(&actions, read).await.expect("link"),
+        MayReply::Refused { .. }
+    ));
+    for path in ["../files", "/etc", "linked", "a//b", "."] {
+        directory.path = path.to_owned();
+        let request = WorkspaceRequest::Library {
+            directory: directory.clone(),
+        };
+        assert!(matches!(
+            workspace_request(&actions, request).await.expect("unsafe"),
+            MayReply::Refused { .. }
+        ));
+    }
+    assert_eq!(
+        library_page(&actions, &LibraryPage::first(LibraryRoot::Files)).await,
+        (vec![], false)
+    );
 }
 
 #[tokio::test]

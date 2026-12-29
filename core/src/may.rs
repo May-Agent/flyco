@@ -14,6 +14,7 @@
 use serde::{Deserialize, Serialize};
 
 pub mod connections;
+pub mod library;
 pub mod profiles;
 pub mod questions;
 pub mod settings;

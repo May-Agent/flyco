@@ -1,7 +1,8 @@
-import { fireEvent, render } from "@solidjs/testing-library";
+import { cleanup, fireEvent, render } from "@solidjs/testing-library";
 import { createSignal } from "solid-js";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { MaySettings, MayWorkspaceRequest } from "../api/client";
+import { base64Encode, readBlob } from "../lib/blobs";
 import MayActions from "./MayActions";
 
 const SESSION = "0190e8c6-0000-7000-8000-000000000001";
@@ -102,6 +103,136 @@ afterEach(() => {
 });
 
 describe("MayProfiles", () => {
+  it("renders HTML artifacts in an inert frame without navigation or active content", async () => {
+    const source = `<meta http-equiv="refresh" content="0;url=https://example.org">
+      <h1>Report</h1><script>alert(1)</script><a href="https://example.org">Exit</a>
+      <iframe src="https://example.org"></iframe><p onclick="alert(1)">Text</p>`;
+    const descriptor = Object.getOwnPropertyDescriptors(URL);
+    const revoke = vi.fn();
+    Object.assign(URL, { createObjectURL: () => "blob:private", revokeObjectURL: revoke });
+    try {
+      mockMay((body) => {
+        const request = body.request as MayWorkspaceRequest;
+        if (request.kind === "library") return { kind: "workspace", view: {
+          kind: "library", directory: request.directory, more: false,
+          entries: [{ kind: "file", name: "report.html", size: source.length, revision: "r1" }],
+        } };
+        if (request.kind !== "read_file") throw Error("unexpected request");
+        return { kind: "workspace", view: { kind: "file", target: request.target, bytes: btoa(source) } };
+      });
+      const mount = render(() => <MayActions sessionId={SESSION} />);
+      fireEvent.click(mount.getByText("May"));
+      fireEvent.click(mount.getByText("Library"));
+      await vi.waitFor(() => expect(mount.getByText("report.html").closest("button")).toBeEnabled());
+      fireEvent.click(mount.getByText("report.html"));
+      const preview = await mount.findByTitle("Artifact preview");
+      expect(preview).toHaveAttribute("sandbox", "");
+      const html = preview.getAttribute("srcdoc");
+      expect(html).toContain("default-src 'none'");
+      expect(html).toContain("<h1>Report</h1>");
+      expect(html).not.toMatch(/<script|<iframe|onclick|refresh|example\.org/i);
+      expect(mount.queryByRole("heading", { name: "Report" })).toBeNull();
+      fireEvent.click(mount.getByText("May"));
+      expect(revoke).toHaveBeenCalledWith("blob:private");
+    } finally {
+      cleanup();
+      Reflect.deleteProperty(URL, "createObjectURL");
+      Reflect.deleteProperty(URL, "revokeObjectURL");
+      Object.defineProperties(URL, descriptor);
+    }
+  });
+
+  it("browses nested session artifacts, assembles only requested bytes and revokes the download on Back", async () => {
+    const [live, setLive] = createSignal(true);
+    const data = new TextEncoder().encode("café");
+    const create = vi.fn((_content: Blob) => "blob:private");
+    const revoke = vi.fn();
+    const descriptor = Object.getOwnPropertyDescriptors(URL);
+    Object.assign(URL, { createObjectURL: create, revokeObjectURL: revoke });
+    try {
+      mockMay((body) => {
+        const request = body.request as MayWorkspaceRequest;
+        if (request.kind === "library") {
+          const { directory } = request;
+          const entries = directory.root === "files" ? [] : directory.path === ""
+            ? [{ kind: "directory", name: "report" }]
+            : [{ kind: "file", name: "private.txt", size: data.length, revision: "first" }];
+          return { kind: "workspace", view: { kind: "library", directory, entries, more: false } };
+        }
+        if (request.kind !== "read_file") throw Error("unexpected request");
+        return { kind: "workspace", view: { kind: "file", target: request.target,
+          bytes: base64Encode(request.target.offset === 0 ? data.slice(0, 4) : data.slice(4)) } };
+      });
+      const mount = render(() => <MayActions sessionId={SESSION} machineUp relayLive={live()} />);
+      const click = async (name: string | RegExp) => {
+        const button = await mount.findByRole("button", { name });
+        await vi.waitFor(() => expect(button).toBeEnabled());
+        fireEvent.click(button);
+      };
+      await click("May");
+      await click("Library");
+      await mount.findByText("No items in this directory");
+      await click("Artifacts");
+      await click("report");
+      await click(/private\.txt/);
+      await mount.findByText("caf");
+      expect(create).not.toHaveBeenCalled();
+      setLive(false);
+      setLive(true);
+      expect(mayCalls()).toHaveLength(4);
+      await click("Load more");
+      await mount.findByText("café");
+      expect(mayCalls().at(-1)).toEqual({ action: "workspace", request: { kind: "read_file", target: {
+        directory: { root: "artifacts", path: "report", page: 0 }, revision: "first", size: 5, offset: 4, name: "private.txt",
+      } } });
+      expect(mount.getByRole("link", { name: "Download" })).toHaveAttribute("download", "private.txt");
+      expect(Array.from(new Uint8Array(await readBlob(create.mock.calls[0]![0])))).toEqual(Array.from(data));
+      await click("Back");
+      expect(revoke).toHaveBeenCalledWith("blob:private");
+      expect(mayCalls()).toHaveLength(5);
+      await click("Back");
+      await mount.findByText("report");
+      expect(mayCalls().at(-1)).toEqual({ action: "workspace", request: { kind: "library",
+        directory: { root: "artifacts", path: "", page: 0 } } });
+    } finally {
+      cleanup();
+      Reflect.deleteProperty(URL, "createObjectURL");
+      Reflect.deleteProperty(URL, "revokeObjectURL");
+      Object.defineProperties(URL, descriptor);
+    }
+  });
+
+  it("keeps a file refusal on its page and never attaches a different revision to the preview", async () => {
+    let reads = 0;
+    mockMay((body) => {
+      const request = body.request as MayWorkspaceRequest;
+      if (request.kind === "library") return { kind: "workspace", view: {
+        kind: "library", directory: request.directory, more: request.directory.page === 0,
+        entries: [{ kind: "file", name: "log.txt", size: 5, revision: "old" }],
+      } };
+      if (request.kind !== "read_file") throw Error("unexpected request");
+      if (++reads === 1) return { kind: "refused", message: "File changed" };
+      return { kind: "workspace", view: { kind: "file", target: { ...request.target, revision: "new" }, bytes: btoa("other") } };
+    });
+    const mount = render(() => <MayActions sessionId={SESSION} />);
+    const click = async (name: string) => {
+      await vi.waitFor(() => expect(mount.getByText(name).closest("button")).toBeEnabled());
+      fireEvent.click(mount.getByText(name));
+    };
+    await click("May");
+    await click("Library");
+    await click("Outputs");
+    await click("Next");
+    await mount.findByText("Page 2");
+    await click("log.txt");
+    await mount.findByText("File changed");
+    await click("log.txt");
+    await mount.findByText(/File changed or incomplete/);
+    expect(mount.queryByText("other")).toBeNull();
+    expect(mount.queryByRole("link", { name: "Download" })).toBeNull();
+    expect(mayCalls().at(-1)).toMatchObject({ request: { target: { directory: { root: "outputs", page: 1 } } } });
+  });
+
   it("saves only edited home settings and preserves a refused draft through reconnect", async () => {
     const [live, setLive] = createSignal(true);
     const original: MaySettings = {
