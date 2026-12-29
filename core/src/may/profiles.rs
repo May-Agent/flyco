@@ -14,6 +14,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use super::library::{LibraryEntry, LibraryPage, LibraryRead};
 use super::{MayAcpAgent, MayAcpDraft, MayDetectedAgent, MayMcpServer, MaySettings};
 
 /// Private tools opened from the profile picker. Home memory deliberately
@@ -21,6 +22,16 @@ use super::{MayAcpAgent, MayAcpDraft, MayDetectedAgent, MayMcpServer, MaySetting
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum MayWorkspaceRequest {
+    /// Browse one directory of this session's library.
+    Library {
+        /// Directory and page to load.
+        directory: LibraryPage,
+    },
+    /// Read one chunk of a listed file.
+    ReadFile {
+        /// Version and byte offset to read.
+        target: LibraryRead,
+    },
     /// Read editable settings for the session's May home.
     Settings,
     /// Explicitly save a draft from this open, never a provider or gateway.
@@ -113,6 +124,22 @@ impl std::fmt::Debug for MaySkill {
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum MayWorkspaceView {
+    /// A page of this session's library.
+    Library {
+        /// The page requested.
+        directory: LibraryPage,
+        /// Visible child directories and regular files.
+        entries: Vec<LibraryEntry>,
+        /// Whether a following page exists.
+        more: bool,
+    },
+    /// A private file chunk, never a chat attachment.
+    File {
+        /// Exact requested version and byte offset.
+        target: LibraryRead,
+        /// Standard base64, including padding.
+        bytes: String,
+    },
     /// Home preferences without credentials or managed configuration.
     Settings {
         /// Bound to this open and May's full configuration.
@@ -163,6 +190,15 @@ impl MayWorkspaceRequest {
     #[must_use]
     pub fn accepts(&self, view: &MayWorkspaceView) -> bool {
         match (self, view) {
+            (
+                Self::Library { directory },
+                MayWorkspaceView::Library {
+                    directory: actual, ..
+                },
+            ) => directory == actual,
+            (Self::ReadFile { target }, MayWorkspaceView::File { target: actual, .. }) => {
+                target == actual
+            }
             (Self::Settings | Self::SaveSettings { .. }, MayWorkspaceView::Settings { .. })
             | (Self::Mcp | Self::ReconnectMcp { .. }, MayWorkspaceView::Mcp { .. })
             | (

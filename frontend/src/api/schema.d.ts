@@ -5463,6 +5463,61 @@ export interface components {
              */
             minutes?: number | null;
         };
+        /** @description A leaf within a directory listing. Links and special files never appear. */
+        LibraryEntry: {
+            /** @enum {string} */
+            kind: "directory";
+            /** @description One path component. */
+            name: string;
+        } | {
+            /** @enum {string} */
+            kind: "file";
+            /** @description One path component. */
+            name: string;
+            /** @description Opaque identity scoped to this session open, directory and file. */
+            revision: string;
+            /**
+             * Format: int64
+             * @description Total length in bytes.
+             */
+            size: number;
+        };
+        /** @description A single directory page. Empty path denotes the root. */
+        LibraryPage: {
+            /**
+             * Format: int32
+             * @description Zero-based page number.
+             */
+            page: number;
+            /** @description Directory below that root. */
+            path: string;
+            /** @description Session directory. */
+            root: components["schemas"]["LibraryRoot"];
+        };
+        /** @description One explicit read. The offset is in decoded bytes. */
+        LibraryRead: {
+            /** @description Page to return to after preview. */
+            directory: components["schemas"]["LibraryPage"];
+            /** @description Leaf as listed. */
+            name: string;
+            /**
+             * Format: int64
+             * @description Start of this chunk.
+             */
+            offset: number;
+            /** @description Identity from the listing. */
+            revision: string;
+            /**
+             * Format: int64
+             * @description Expected length.
+             */
+            size: number;
+        };
+        /**
+         * @description The three roots in May's session layout.
+         * @enum {string}
+         */
+        LibraryRoot: "files" | "outputs" | "artifacts";
         /** @description Request to link a Claude Code, Codex, Devin, or Antigravity account. */
         LinkHarnessAccount: {
             /** @description Authentication material, tagged with the mode that consumes it. */
@@ -7284,6 +7339,16 @@ export interface components {
          *     has no profile parameter: it is shared across the May home.
          */
         MayWorkspaceRequest: {
+            /** @description Directory and page to load. */
+            directory: components["schemas"]["LibraryPage"];
+            /** @enum {string} */
+            kind: "library";
+        } | {
+            /** @enum {string} */
+            kind: "read_file";
+            /** @description Version and byte offset to read. */
+            target: components["schemas"]["LibraryRead"];
+        } | {
             /** @enum {string} */
             kind: "settings";
         } | {
@@ -7356,6 +7421,22 @@ export interface components {
         };
         /** @description One requested workspace view, never included in ordinary profile reads. */
         MayWorkspaceView: {
+            /** @description The page requested. */
+            directory: components["schemas"]["LibraryPage"];
+            /** @description Visible child directories and regular files. */
+            entries: components["schemas"]["LibraryEntry"][];
+            /** @enum {string} */
+            kind: "library";
+            /** @description Whether a following page exists. */
+            more: boolean;
+        } | {
+            /** @description Standard base64, including padding. */
+            bytes: string;
+            /** @enum {string} */
+            kind: "file";
+            /** @description Exact requested version and byte offset. */
+            target: components["schemas"]["LibraryRead"];
+        } | {
             /** @enum {string} */
             kind: "settings";
             /** @description The bound account's provider, not a client-selectable override. */

@@ -13,6 +13,7 @@ pub mod input;
 pub mod link;
 pub mod may;
 mod may_connections;
+mod may_library;
 pub mod may_profiles;
 pub mod may_questions;
 mod may_settings;

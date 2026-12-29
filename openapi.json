@@ -15213,6 +15213,136 @@
           }
         }
       },
+      "LibraryEntry": {
+        "oneOf": [
+          {
+            "type": "object",
+            "description": "A direct child directory.",
+            "required": [
+              "name",
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "directory"
+                ]
+              },
+              "name": {
+                "type": "string",
+                "description": "One path component."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "A version of one regular file.",
+            "required": [
+              "name",
+              "size",
+              "revision",
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "file"
+                ]
+              },
+              "name": {
+                "type": "string",
+                "description": "One path component."
+              },
+              "revision": {
+                "type": "string",
+                "description": "Opaque identity scoped to this session open, directory and file."
+              },
+              "size": {
+                "type": "integer",
+                "format": "int64",
+                "description": "Total length in bytes.",
+                "minimum": 0
+              }
+            }
+          }
+        ],
+        "description": "A leaf within a directory listing. Links and special files never appear."
+      },
+      "LibraryPage": {
+        "type": "object",
+        "description": "A single directory page. Empty path denotes the root.",
+        "required": [
+          "root",
+          "path",
+          "page"
+        ],
+        "properties": {
+          "page": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Zero-based page number.",
+            "minimum": 0
+          },
+          "path": {
+            "type": "string",
+            "description": "Directory below that root."
+          },
+          "root": {
+            "$ref": "#/components/schemas/LibraryRoot",
+            "description": "Session directory."
+          }
+        },
+        "additionalProperties": false
+      },
+      "LibraryRead": {
+        "type": "object",
+        "description": "One explicit read. The offset is in decoded bytes.",
+        "required": [
+          "directory",
+          "name",
+          "size",
+          "revision",
+          "offset"
+        ],
+        "properties": {
+          "directory": {
+            "$ref": "#/components/schemas/LibraryPage",
+            "description": "Page to return to after preview."
+          },
+          "name": {
+            "type": "string",
+            "description": "Leaf as listed."
+          },
+          "offset": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Start of this chunk.",
+            "minimum": 0
+          },
+          "revision": {
+            "type": "string",
+            "description": "Identity from the listing."
+          },
+          "size": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Expected length.",
+            "minimum": 0
+          }
+        },
+        "additionalProperties": false
+      },
+      "LibraryRoot": {
+        "type": "string",
+        "description": "The three roots in May's session layout.",
+        "enum": [
+          "files",
+          "outputs",
+          "artifacts"
+        ]
+      },
       "LinkHarnessAccount": {
         "type": "object",
         "description": "Request to link a Claude Code, Codex, Devin, or Antigravity account.",
@@ -19576,6 +19706,46 @@
         "oneOf": [
           {
             "type": "object",
+            "description": "Browse one directory of this session's library.",
+            "required": [
+              "directory",
+              "kind"
+            ],
+            "properties": {
+              "directory": {
+                "$ref": "#/components/schemas/LibraryPage",
+                "description": "Directory and page to load."
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "library"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Read one chunk of a listed file.",
+            "required": [
+              "target",
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "read_file"
+                ]
+              },
+              "target": {
+                "$ref": "#/components/schemas/LibraryRead",
+                "description": "Version and byte offset to read."
+              }
+            }
+          },
+          {
+            "type": "object",
             "description": "Read editable settings for the session's May home.",
             "required": [
               "kind"
@@ -19844,6 +20014,64 @@
       },
       "MayWorkspaceView": {
         "oneOf": [
+          {
+            "type": "object",
+            "description": "A page of this session's library.",
+            "required": [
+              "directory",
+              "entries",
+              "more",
+              "kind"
+            ],
+            "properties": {
+              "directory": {
+                "$ref": "#/components/schemas/LibraryPage",
+                "description": "The page requested."
+              },
+              "entries": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/LibraryEntry"
+                },
+                "description": "Visible child directories and regular files."
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "library"
+                ]
+              },
+              "more": {
+                "type": "boolean",
+                "description": "Whether a following page exists."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "A private file chunk, never a chat attachment.",
+            "required": [
+              "target",
+              "bytes",
+              "kind"
+            ],
+            "properties": {
+              "bytes": {
+                "type": "string",
+                "description": "Standard base64, including padding."
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "file"
+                ]
+              },
+              "target": {
+                "$ref": "#/components/schemas/LibraryRead",
+                "description": "Exact requested version and byte offset."
+              }
+            }
+          },
           {
             "type": "object",
             "description": "Home preferences without credentials or managed configuration.",

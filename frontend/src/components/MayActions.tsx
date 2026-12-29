@@ -57,6 +57,7 @@ import {
   stageStatusLabel,
 } from "./MayWork";
 import MayProfiles from "./MayProfiles";
+import MayLibrary, { libraryRoot } from "./MayLibrary";
 import MayWorkspace from "./MayWorkspace";
 import MayQuestions from "./MayQuestions";
 import MayTurns from "./MayTurns";
@@ -440,6 +441,7 @@ export default function MayActions(props: MayActionsProps) {
     | "output"
     | "questions"
     | "profiles"
+    | "library"
     | "queue"
     | "history"
   >("main");
@@ -458,11 +460,13 @@ export default function MayActions(props: MayActionsProps) {
   // another profile re-reads it under that id.
   const [profilesData, setProfilesData] = createSignal<MayProfileView>();
   const [profilesNotice, setProfilesNotice] = createSignal<string>();
-  const [workspace, setWorkspace] = createSignal<MayWorkspaceView>();
+  const [workspace, setWorkspace] = createSignal<Exclude<MayWorkspaceView, { kind: "library" | "file" }>>();
+  const [listing, setListing] = createSignal<Extract<MayWorkspaceView, { kind: "library" }>>();
   const [workspaceDirty, setWorkspaceDirty] = createSignal(false);
   const [acpChoice, setAcpChoice] = createSignal<MayAcpChoice>();
 
   function clearWorkspace() {
+    setListing(undefined);
     setAcpChoice(undefined);
     setWorkspace(undefined);
     setWorkspaceDirty(false);
@@ -765,10 +769,16 @@ export default function MayActions(props: MayActionsProps) {
           refreshQueued = false;
           setAcpChoice(r.choice);
         } else if (r.kind === "workspace") {
-          setAcpChoice(undefined);
           setProfilesNotice(undefined);
-          setWorkspaceDirty(false);
-          setWorkspace(r.view);
+          if (r.view.kind === "file") {
+            // Only the still-mounted preview consumes the bytes, via `then`.
+            refreshQueued = false;
+          } else {
+            setAcpChoice(undefined);
+            setWorkspaceDirty(false);
+            if (r.view.kind === "library") setListing(r.view);
+            else setWorkspace(r.view);
+          }
         } else if (r.kind === "profiles") {
           // A write's reply is the post-write view — it replaces the
           // one the write was made under.
@@ -939,6 +949,10 @@ export default function MayActions(props: MayActionsProps) {
     which: "jobs" | "tasks" | "repos" | "swarm" | "queue" | "history" | "profiles",
   ) {
     if (which === "profiles") {
+      if (view() === "library") {
+        if (!workspaceDirty()) runTool({ kind: "library", directory: listing()?.directory ?? libraryRoot });
+        return;
+      }
       const tool = workspace();
       if (tool !== undefined) {
         if (workspaceDirty()) {
@@ -1136,7 +1150,7 @@ export default function MayActions(props: MayActionsProps) {
     run("Workspace", { action: "workspace", request });
   }
 
-  function reloadTool(tool: MayWorkspaceView) {
+  function reloadTool(tool: NonNullable<ReturnType<typeof workspace>>) {
     if (tool.kind === "skills") {
       runTool({ kind: "skills", profile: tool.profile });
     } else {
@@ -1262,6 +1276,7 @@ export default function MayActions(props: MayActionsProps) {
   ): "jobs" | "tasks" | "repos" | "swarm" | "queue" | "history" | "profiles" | undefined {
     if (section === "all") {
       const v = view();
+      if (v === "library") return "profiles";
       return v === "output"
         ? "jobs"
         : v === "jobs" ||
@@ -1632,6 +1647,16 @@ export default function MayActions(props: MayActionsProps) {
               onClick={openProfiles}
             >
               Profiles
+            </button>
+            <button type="button" class={styles.action} disabled={pending() !== undefined}
+              onClick={() => {
+                clearWorkspace();
+                setView("library");
+                setWorkOpen(true);
+                autosBlocked = false;
+                runTool({ kind: "library", directory: libraryRoot });
+              }}>
+              Library
             </button>
             <button
               type="button"
@@ -2032,7 +2057,7 @@ export default function MayActions(props: MayActionsProps) {
             </div>
             <SwarmView pending={pending()} boards={boards()} />
           </Show>
-          <Show when={pending() !== undefined}>
+          <Show when={pending() !== undefined && view() !== "library"}>
             <p class={styles.meta} aria-live="polite">
               {pending()}…
             </p>
@@ -2067,6 +2092,27 @@ export default function MayActions(props: MayActionsProps) {
               onCancelRewind={cancelRewind}
               onSend={sendTurn}
               onRemove={removeQueued}
+            />
+          </Show>
+          <Show when={view() === "library"}>
+            <MayLibrary
+              listing={listing()}
+              pending={pending() !== undefined}
+              notice={profilesNotice()}
+              onPreview={setWorkspaceDirty}
+              onBack={() => {
+                clearWorkspace();
+                setProfilesNotice(undefined);
+                setView("main");
+                setWorkOpen(false);
+              }}
+              onBrowse={(directory) => runTool({ kind: "library", directory })}
+              onRead={(target, receive) => {
+                setProfilesNotice(undefined);
+                run("Read file", { action: "workspace", request: { kind: "read_file", target } }, (reply) => {
+                  if (reply.kind === "workspace" && reply.view.kind === "file") receive(reply.view);
+                });
+              }}
             />
           </Show>
           <Show when={view() === "profiles" && workspace()} keyed>

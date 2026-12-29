@@ -8,12 +8,12 @@ use flyco_core::may::{
 use serde::Deserialize;
 use serde_json::json;
 
-use super::MayError;
 use super::client::REQUEST_BUDGET;
-use super::connections::{self, Mounted};
+use super::connections;
 use super::profiles::{ApiOk, notify_changed, profile_rows};
 use super::settings;
 use super::work::{WorkContext, identity_of};
+use super::{MayActions, MayError, library};
 
 #[derive(Deserialize)]
 struct Memory {
@@ -51,13 +51,15 @@ impl From<SkillListing> for View {
     }
 }
 
-pub(super) async fn perform(
-    ctx: &WorkContext,
-    mounted: &Mounted,
-    provider: flyco_core::ModelProvider,
-    request: &Request,
-) -> Result<MayReply, MayError> {
+pub(super) async fn perform(actions: &MayActions, request: &Request) -> Result<MayReply, MayError> {
+    let ctx = &actions.work();
+    let mounted = &actions.mounted;
+    let provider = actions.provider;
     let view = match request {
+        Request::Library { directory } => return library::load(actions, directory, None).await,
+        Request::ReadFile { target } => {
+            return library::load(actions, &target.directory, Some(target)).await;
+        }
         Request::Settings => settings::read(ctx, provider).await?,
         Request::SaveSettings {
             revision,

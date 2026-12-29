@@ -486,6 +486,11 @@ pub(crate) enum BgResult {
         generation: u64,
         result: Outcome<RegistryReply>,
     },
+    LibrarySaved {
+        session: SessionId,
+        generation: u64,
+        result: std::io::Result<()>,
+    },
     /// The retained history a `may_rewound` marker's read answered —
     /// spliced under the live tail, only while its session and the
     /// timeline's own generation still stand.
@@ -1221,6 +1226,18 @@ async fn handle_bg_result<'a>(
                 {
                     app.composer.set_text(draft);
                 }
+            }
+        }
+        BgResult::LibrarySaved {
+            session,
+            generation,
+            result,
+        } => {
+            if let Some(Overlay::MayProfiles(overlay)) = &mut app.overlay
+                && overlay.session == session
+                && overlay.generation == generation
+            {
+                overlay.saved(result);
             }
         }
         BgResult::Registry {
@@ -2508,6 +2525,7 @@ fn handle_main_key(
                     parse_slash(app.composer.text()),
                     Some((
                         SlashCommand::Btw
+                            | SlashCommand::Files
                             | SlashCommand::Login
                             | SlashCommand::Link
                             | SlashCommand::Config
@@ -2869,6 +2887,7 @@ fn execute_slash(
         SlashCommand::Jobs => open_may_work(api, app, bg_tx, WorkView::Jobs),
         SlashCommand::Questions => open_may_questions(api, app, bg_tx),
         SlashCommand::Profiles
+        | SlashCommand::Files
         | SlashCommand::Mcp
         | SlashCommand::Connect
         | SlashCommand::Config => {
@@ -3926,6 +3945,7 @@ fn open_may_profiles(
     let generation = app.may_generation;
     let mut overlay = MayProfilesOverlay::new(session, generation);
     match cmd {
+        SlashCommand::Files => overlay.open_tool(super::may_library::first_page(), ""),
         SlashCommand::Config => overlay.open_tool(MayWorkspaceRequest::Settings, ""),
         SlashCommand::Connect => overlay.open_tool(MayWorkspaceRequest::Acp, args),
         SlashCommand::Mcp => overlay.open_tool(MayWorkspaceRequest::Mcp, ""),
@@ -3973,6 +3993,22 @@ fn handle_may_profiles_key(
         }
         ProfilesOutcome::Load(profile) => MayAction::Profiles { profile },
         ProfilesOutcome::Workspace(request) => MayAction::Workspace { request },
+        ProfilesOutcome::SaveFile(save) => {
+            app.may_generation += 1;
+            let generation = app.may_generation;
+            overlay.generation = generation;
+            overlay.loading = true;
+            let tx = bg_tx.clone();
+            tokio::spawn(async move {
+                let result = save.write().await;
+                let _ = tx.send(BgResult::LibrarySaved {
+                    session,
+                    generation,
+                    result,
+                });
+            });
+            return;
+        }
         ProfilesOutcome::Registry(request) => {
             if cooling {
                 overlay.fail("the control plane asked us to wait", None);
