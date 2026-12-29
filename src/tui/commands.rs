@@ -78,6 +78,12 @@ pub enum SlashCommand {
     Swarm,
     /// The May session's outstanding questions (`/questions`).
     Questions,
+    /// The May session's profiles and organization (`/profile`).
+    Profiles,
+    /// May's mounted MCP servers.
+    Mcp,
+    /// Installed ACP agents and private connection trials.
+    Connect,
     /// The May session's queued messages and turn sends (`/queue [text]`).
     Queue,
     /// Queue a message that interrupts the running turn (`/steer <text>`).
@@ -111,7 +117,7 @@ pub struct CommandSpec {
 
 impl SlashCommand {
     /// Ordered table of all TUI slash commands.
-    pub const ALL: [Self; 44] = [
+    pub const ALL: [Self; 47] = [
         Self::Sessions,
         Self::Resume,
         Self::Model,
@@ -148,6 +154,9 @@ impl SlashCommand {
         Self::Repositories,
         Self::Swarm,
         Self::Questions,
+        Self::Profiles,
+        Self::Mcp,
+        Self::Connect,
         Self::Queue,
         Self::Steer,
         Self::History,
@@ -206,6 +215,9 @@ impl SlashCommand {
             Self::Repositories => ("/repos", "", "Issues, PRs & clones"),
             Self::Swarm => ("/swarm", "", "Swarm board"),
             Self::Questions => ("/questions", "", "Answer May's questions"),
+            Self::Profiles => ("/profile", "", "Profiles, folders, memory & skills"),
+            Self::Mcp => ("/mcp", "", "Mounted MCP servers & reconnect"),
+            Self::Connect => ("/connect", "[command args...]", "Connect ACP agents"),
             Self::Queue => ("/queue", "[text]", "Queued messages & sends"),
             Self::Steer => ("/steer", "<text>", "Interrupt the turn with a message"),
             Self::History => ("/history", "", "The stored conversation"),
@@ -262,6 +274,9 @@ impl SlashCommand {
                 | Self::History
                 | Self::Rewind
                 | Self::Questions
+                | Self::Profiles
+                | Self::Mcp
+                | Self::Connect
         )
     }
 
@@ -431,6 +446,9 @@ mod tests {
             ("/repos", SlashCommand::Repositories),
             ("/swarm", SlashCommand::Swarm),
             ("/questions", SlashCommand::Questions),
+            ("/profile", SlashCommand::Profiles),
+            ("/mcp", SlashCommand::Mcp),
+            ("/connect", SlashCommand::Connect),
             ("/queue", SlashCommand::Queue),
             ("/steer", SlashCommand::Steer),
             ("/history", SlashCommand::History),

@@ -1,5 +1,6 @@
 //! UTF-8 / CJK-aware composer input editor with history navigation.
 
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use unicode_width::{UnicodeWidthChar as _, UnicodeWidthStr as _};
 
 /// Maximum prompt history entries retained in memory.
@@ -17,6 +18,34 @@ pub struct Composer {
 }
 
 impl Composer {
+    /// Edit a private document without submitting or recalling chat history.
+    pub fn edit_document(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Enter => self.insert_char('\n'),
+            KeyCode::Left => self.move_left(),
+            KeyCode::Right => self.move_right(),
+            KeyCode::Home => self.move_home(),
+            KeyCode::End => self.move_end(),
+            KeyCode::Up => self.move_vertical(true),
+            KeyCode::Down => self.move_vertical(false),
+            KeyCode::Backspace => self.backspace(),
+            KeyCode::Delete => self.delete(),
+            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.kill_to_start();
+            }
+            KeyCode::Char('k') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.kill_to_end();
+            }
+            KeyCode::Char('w') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.delete_prev_word();
+            }
+            KeyCode::Char(ch) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.insert_char(ch);
+            }
+            _ => {}
+        }
+    }
+
     /// Current text buffer.
     #[must_use]
     pub fn text(&self) -> &str {

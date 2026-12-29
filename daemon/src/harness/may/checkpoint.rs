@@ -250,7 +250,7 @@ pub fn dump_archived(dump: &[u8]) -> Result<bool, MayError> {
 /// One `python3 -I` helper run — as the agent user when the session runs
 /// unprivileged, so a file inside the agent's own home is never written
 /// by a root that follows its links.
-async fn run_helper(
+pub(super) async fn run_helper(
     script: &str,
     args: &[String],
     stdin: Vec<u8>,
@@ -280,7 +280,7 @@ async fn run_helper(
         }
     }
     let mut child = command.spawn().map_err(|source| MayError::Daemon {
-        context: "python3 could not run the checkpoint helper",
+        context: "python3 could not run the May home helper",
         source,
     })?;
     let mut feed = child.stdin.take().expect("stdin piped");
@@ -292,20 +292,20 @@ async fn run_helper(
     let output =
         if let Ok(output) = tokio::time::timeout(HELPER_BUDGET, child.wait_with_output()).await {
             output.map_err(|source| MayError::Daemon {
-                context: "the checkpoint helper never reported",
+                context: "the May home helper never reported",
                 source,
             })?
         } else {
             feeding.abort();
             return Err(MayError::Daemon {
-                context: "the checkpoint helper took too long",
+                context: "the May home helper took too long",
                 source: std::io::Error::from(std::io::ErrorKind::TimedOut),
             });
         };
     let _ = feeding.await;
     if !output.status.success() {
         return Err(MayError::Internal(format!(
-            "the checkpoint helper failed with status {}",
+            "the May home helper failed with status {}",
             output.status
         )));
     }

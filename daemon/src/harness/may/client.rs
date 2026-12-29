@@ -3,7 +3,7 @@
 //! Every call is one fresh `http1` handshake — the socket is local, a
 //! pooled connection buys nothing, and a client that holds no long-lived
 //! connection cannot leak one across a daemon restart. Answers are
-//! bounded JSON; a non-success returns the status only — the body of an
+//! bounded JSON; except for typed ACP choices, a non-success returns the status only — the body of an
 //! error page is free-form and is the one thing this surface never logs.
 
 use std::path::{Path, PathBuf};
@@ -11,8 +11,8 @@ use std::time::Duration;
 
 use eventsource_stream::Eventsource as _;
 use flyco_core::may::{
-    MayCacheMiss, MayCacheMissCause, MayExecution, MayMissCause, MayModelUsage, MayModes, MayPlan,
-    MayRoleUsage, MayTruman, MayUsage, MayWallSplit,
+    MayAcpChoice, MayAcpDraft, MayCacheMiss, MayCacheMissCause, MayExecution, MayMissCause,
+    MayModelUsage, MayModes, MayPlan, MayRoleUsage, MayTruman, MayUsage, MayWallSplit,
 };
 use flyco_core::money::Usd;
 use futures_util::StreamExt as _;
@@ -26,11 +26,12 @@ use serde::de::DeserializeOwned;
 use tokio::net::UnixStream;
 
 use super::MayError;
+use super::profiles::ApiOk;
 
 /// The largest answer any endpoint here is allowed to give — session and
 /// report bodies are kilobytes; the bound exists so a broken peer cannot
 /// hold an unbounded buffer.
-const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+pub(super) const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 
 /// The bound on a context dump's text — the reply carrying it must fit
 /// the relay's 1 MiB frame, so the read stops well short of it.
@@ -173,6 +174,41 @@ impl MayClient {
                 context: "the daemon's answer did not parse",
                 source,
             })
+        })
+        .await
+        .map_err(|_| MayError::TimedOut { context })?
+    }
+
+    /// May uses 422 as a typed request for a model or mode. Decode just
+    /// those fields; its free-form `error` never leaves the socket client.
+    pub(super) async fn connect_acp(
+        &self,
+        draft: &MayAcpDraft,
+    ) -> Result<Option<MayAcpChoice>, MayError> {
+        let context = "connect ACP agent";
+        let body = serde_json::to_vec(draft).map_err(|_| MayError::Config("invalid ACP draft"))?;
+        // May probes the executable for 10s before its 60s trial.
+        let budget = GENERATION_BUDGET + Duration::from_secs(10);
+        tokio::time::timeout(budget, async {
+            let response = self
+                .request_open("POST", "/api/acp-agents", Some(body.into()))
+                .await?;
+            if response.status() == StatusCode::UNPROCESSABLE_ENTITY {
+                let choice: MayAcpChoice = self.json(response, context).await?;
+                if choice.valid.is_empty() || choice.valid.iter().any(|id| id.trim().is_empty()) {
+                    return Err(MayError::Protocol(
+                        "The agent offered no usable choices.".to_owned(),
+                    ));
+                }
+                return Ok(Some(choice));
+            }
+            let ack: ApiOk = self.json(required(response, context)?, context).await?;
+            if !ack.ok {
+                return Err(MayError::Protocol(
+                    "May refused the ACP connection.".to_owned(),
+                ));
+            }
+            Ok(None)
         })
         .await
         .map_err(|_| MayError::TimedOut { context })?
@@ -954,6 +990,20 @@ pub struct SessionPatch {
     /// route (unpinning and folder cleanup are its side effects).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub archived: Option<bool>,
+    /// The session's display title.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// Pinned in its profile.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pinned: Option<bool>,
+    /// Folder placement — `Some(None)` clears to top level,
+    /// `Some(Some(_))` places.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[expect(
+        clippy::option_option,
+        reason = "the wire needs all three: absent leaves it, null clears it, an id places"
+    )]
+    pub folder_id: Option<Option<String>>,
 }
 
 impl SessionPatch {
@@ -1132,6 +1182,10 @@ pub struct ApiSession {
     /// The cursor `/api/sessions/{id}/events` resumes after.
     #[serde(default)]
     pub cursor: Option<String>,
+    /// The profile the session belongs to — absent on a profile-less
+    /// row.
+    #[serde(default)]
+    pub profile_id: Option<String>,
     /// The runtime snapshot — `waitingPermission`/`waitingWorkspace`/
     /// `waitingAskUser` and the coarse state, exactly as
     /// `runtime.changed` carries them.

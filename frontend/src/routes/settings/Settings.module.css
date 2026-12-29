@@ -477,6 +477,7 @@
   color: var(--color-text-muted);
 }
 
+.argument,
 .field input,
 .field select,
 .field textarea {
@@ -492,6 +493,7 @@
     background var(--transition-fast);
 }
 
+.argument:focus,
 .field input:focus,
 .field select:focus,
 .field textarea:focus {

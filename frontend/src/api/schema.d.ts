@@ -2547,9 +2547,9 @@ export interface paths {
          *
          *     Cost per call: 1 D1 read (a two-column row, not the session's whole
          *     detail), then 1 Durable Object call held open until the daemon
-         *     answers or the room's May deadline (~70 s, covering the model
-         *     generation May bounds at 60 s) passes; the object writes the command
-         *     and reply rows the queue carries. No KV, no R2, no outbound
+         *     answers or the room's May deadline (110 s for ACP connection trials,
+         *     70 s otherwise) passes; the object queues one command
+         *     or private marker. Replies stay in memory. No KV, no R2, no outbound
          *     subrequests.
          */
         post: operations["flyco_api::app::may_action"];
@@ -5845,6 +5845,40 @@ export interface components {
             /** @description The GitHub repository, `owner/name`. */
             repo: string;
         };
+        /** @description An ACP connection already configured in the May home. */
+        MayAcpAgent: {
+            /** @description Mode id selected for this agent. */
+            mode?: string | null;
+            /** @description Model id selected for this agent. */
+            model?: string | null;
+            /** @description Subagent type. */
+            name: string;
+        };
+        /** @description A typed projection of May's 422 response. */
+        MayAcpChoice: {
+            /** @description Which selector to show. */
+            code: components["schemas"]["MayAcpChoiceKind"];
+            /** @description The ids the agent accepts. */
+            valid: string[];
+        };
+        /**
+         * @description The field the ACP trial still requires.
+         * @enum {string}
+         */
+        MayAcpChoiceKind: "model_required" | "mode_required";
+        /** @description One explicit ACP trial. Arguments are separate values, never a shell line. */
+        MayAcpDraft: {
+            /** @description Ordered arguments. */
+            args: string[];
+            /** @description Program on the session machine. */
+            command: string;
+            /** @description Agent-advertised mode id. */
+            mode?: string | null;
+            /** @description Agent-advertised model id. */
+            model?: string | null;
+            /** @description Subagent type to create. */
+            name: string;
+        };
         /** @description One action a user runs on a May session, outside the conversation. */
         MayAction: {
             /** @enum {string} */
@@ -5946,6 +5980,25 @@ export interface components {
             answers: components["schemas"]["MayAnswer"][];
             /** @description The request as it was listed. */
             request: string;
+        } | {
+            /** @enum {string} */
+            action: "profiles";
+            /** @description The profile to view — `None` is the session's own. */
+            profile?: string | null;
+        } | {
+            /** @enum {string} */
+            action: "workspace";
+            /** @description The read or revision-bound edit. */
+            request: components["schemas"]["MayWorkspaceRequest"];
+        } | {
+            /** @enum {string} */
+            action: "edit_profiles";
+            /** @description The write itself. */
+            change: components["schemas"]["MayProfileChange"];
+            /** @description The profile the change names. */
+            profile: string;
+            /** @description The view revision it was made under. */
+            revision: string;
         } | {
             /** @enum {string} */
             action: "queue";
@@ -6122,6 +6175,19 @@ export interface components {
          * @enum {string}
          */
         MayDelivery: "start" | "steer" | "queue";
+        /** @description A known installed agent that answered May's initialization probe. */
+        MayDetectedAgent: {
+            /** @description Catalog arguments for ACP mode. */
+            args: string[];
+            /** @description Program from May's known-agent catalog. */
+            command: string;
+            /** @description Existing subagent type for this candidate, if any. */
+            connectedAs?: string | null;
+            /** @description Reported display name. */
+            name: string;
+            /** @description Reported version. */
+            version: string;
+        };
         /**
          * @description A session's execution mode — May's own `ExecutionMode`, serialized the
          *     same way (`{"mode": "fusion", "sidekickModel": "…"}`).
@@ -6143,6 +6209,18 @@ export interface components {
              *     always pick up, and the schema must say what the wire says.
              */
             sidekickModel: string;
+        };
+        /** @description One folder in the selected profile. */
+        MayFolder: {
+            /** @description Folder id — opaque, echoed back to move or edit it. */
+            id: string;
+            /** @description Display name. */
+            name: string;
+            /**
+             * Format: int32
+             * @description Display order within the pinned section.
+             */
+            sortOrder: number;
         };
         /**
          * @description One row of the session's stored conversation.
@@ -6264,6 +6342,32 @@ export interface components {
              * @description The job's process id inside the session's environment.
              */
             pid: number;
+        };
+        /** @description A server provisioned into this session. */
+        MayMcpServer: {
+            /** @description Registry key. */
+            name: string;
+            /** @description May's observed state, or a managed mount mismatch. */
+            status: components["schemas"]["MayMcpStatus"];
+        };
+        /** @description The raw connection error may contain credentials and is never forwarded. */
+        MayMcpStatus: {
+            /** @enum {string} */
+            state: "disconnected";
+        } | {
+            /** @enum {string} */
+            state: "connecting";
+        } | {
+            /** @enum {string} */
+            state: "connected";
+            /** @description Tool count advertised by May. */
+            tool_count: number;
+        } | {
+            /** @enum {string} */
+            state: "error";
+        } | {
+            /** @enum {string} */
+            state: "unavailable";
         };
         /** @description The cache misses of one cause inside a session. */
         MayMissCause: {
@@ -6491,6 +6595,148 @@ export interface components {
             kind: string;
             /** @description When (RFC 3339). */
             time: string;
+        };
+        /**
+         * @description One write against the profiles surface — every variant names its
+         *     target inside the view and `EditProfiles` carries the revision it
+         *     was read under.
+         */
+        MayProfileChange: {
+            /** @enum {string} */
+            kind: "create_profile";
+            /** @description Its display name. */
+            name: string;
+        } | {
+            /** @enum {string} */
+            kind: "rename_profile";
+            /** @description The new name. */
+            name: string;
+        } | {
+            /** @description The new icon identifier. */
+            icon: string;
+            /** @enum {string} */
+            kind: "set_icon";
+        } | {
+            /** @description The new flag. */
+            enabled: boolean;
+            /** @enum {string} */
+            kind: "set_location_aware";
+        } | {
+            /** @enum {string} */
+            kind: "set_profile_order";
+            /**
+             * Format: int32
+             * @description The new sort order.
+             */
+            order: number;
+        } | {
+            /** @enum {string} */
+            kind: "delete_profile";
+        } | {
+            /** @enum {string} */
+            kind: "create_folder";
+            /** @description Its display name. */
+            name: string;
+        } | {
+            /** @description The folder id. */
+            folder: string;
+            /** @enum {string} */
+            kind: "rename_folder";
+            /** @description The new name. */
+            name: string;
+        } | {
+            /** @description The folder id. */
+            folder: string;
+            /** @enum {string} */
+            kind: "set_folder_order";
+            /**
+             * Format: int32
+             * @description The new sort order.
+             */
+            order: number;
+        } | {
+            /** @description The folder id. */
+            folder: string;
+            /** @enum {string} */
+            kind: "delete_folder";
+        } | {
+            /** @enum {string} */
+            kind: "rename_session";
+            /** @description The new title. */
+            title: string;
+        } | {
+            /** @description Target folder, or `None` for top level. */
+            folder?: string | null;
+            /** @enum {string} */
+            kind: "place_session";
+            /** @description Pinned or not. */
+            pinned: boolean;
+        };
+        /**
+         * @description A profile's home environment — only the kind reaches a client, never
+         *     container ids or mount details.
+         * @enum {string}
+         */
+        MayProfileEnvironment: "local" | "container";
+        /** @description One profile row — the id and the fields the UI lists. */
+        MayProfileRow: {
+            /** @description Where its agents run. */
+            environment: components["schemas"]["MayProfileEnvironment"];
+            /** @description Icon identifier, if any. */
+            icon?: string | null;
+            /** @description Profile id — an opaque May id, only ever echoed back. */
+            id: string;
+            /** @description Whether location context is injected. */
+            locationAware: boolean;
+            /** @description Display name. */
+            name: string;
+            /**
+             * Format: int32
+             * @description Maximum pinned items.
+             */
+            pinnedLimit: number;
+            /** @description Built-in slug (`daily`/`build`/`work`) — `None` on user profiles. */
+            slug?: string | null;
+            /**
+             * Format: int32
+             * @description Display order among profiles.
+             */
+            sortOrder: number;
+        };
+        /**
+         * @description The live session's own row — title, pin and placement — present only
+         *     while the selected profile is the session's own.
+         */
+        MayProfileSession: {
+            /** @description Whether it is archived. */
+            archived: boolean;
+            /** @description The folder holding it — `None` is top level. */
+            folderId?: string | null;
+            /** @description Whether it is pinned in the profile. */
+            pinned: boolean;
+            /** @description The session's display title, once assigned. */
+            title?: string | null;
+        };
+        /**
+         * @description The profiles surface of one open — a whole view whose `revision` is
+         *     the identity the open and the listing were read under. A write
+         *     quoting a stale revision is refused, never merged.
+         */
+        MayProfileView: {
+            /**
+             * @description The profile the live session runs under — `current == selected`
+             *     is the only way `session` is populated.
+             */
+            current: string;
+            /** @description The selected profile's folders, in display order. */
+            folders: components["schemas"]["MayFolder"][];
+            /** @description Every profile, in display order. */
+            profiles: components["schemas"]["MayProfileRow"][];
+            /** @description The view's identity — minted by the daemon, opaque to clients. */
+            revision: string;
+            /** @description The profile this view describes. */
+            selected: string;
+            session?: null | components["schemas"]["MayProfileSession"];
         };
         /** @description One question inside a request. */
         MayQuestion: {
@@ -6722,6 +6968,21 @@ export interface components {
             revision: string;
         } | {
             /** @enum {string} */
+            kind: "profiles";
+            /** @description The view itself. */
+            view: components["schemas"]["MayProfileView"];
+        } | {
+            /** @enum {string} */
+            kind: "workspace";
+            /** @description The requested scope only. */
+            view: components["schemas"]["MayWorkspaceView"];
+        } | {
+            /** @description Only the choice type and ids, never an upstream error. */
+            choice: components["schemas"]["MayAcpChoice"];
+            /** @enum {string} */
+            kind: "acp_choice";
+        } | {
+            /** @enum {string} */
             kind: "answered";
         } | {
             /** @description The recovered attachments' handles. */
@@ -6821,6 +7082,17 @@ export interface components {
          * @enum {string}
          */
         MaySecretScope: "session" | "global";
+        /** @description Skill metadata as listed by May. Never includes the skill body. */
+        MaySkill: {
+            /** @description What the skill does. */
+            description: string;
+            /** @description Directory within this profile. */
+            dirName: string;
+            /** @description Display name from the skill's frontmatter. */
+            name: string;
+            /** @description Canonical forge binding or origin kind. */
+            source: string;
+        };
         /** @description One pipeline stage's execution state. */
         MayStageStatus: {
             /** @enum {string} */
@@ -6974,7 +7246,108 @@ export interface components {
          *     reconnect sweep: any panel may be stale.
          * @enum {string}
          */
-        MayWorkSection: "background" | "tasks" | "repositories" | "swarm" | "queue" | "history" | "all";
+        MayWorkSection: "background" | "tasks" | "repositories" | "swarm" | "queue" | "history" | "profiles" | "all";
+        /**
+         * @description Private tools opened from the profile picker. Home memory deliberately
+         *     has no profile parameter: it is shared across the May home.
+         */
+        MayWorkspaceRequest: {
+            /** @enum {string} */
+            kind: "mcp";
+        } | {
+            /** @enum {string} */
+            kind: "reconnect_mcp";
+            /** @description Mounted server name. */
+            name: string;
+            /** @description Revision of the loaded mount listing. */
+            revision: string;
+        } | {
+            /** @enum {string} */
+            kind: "acp";
+        } | {
+            /** @description Private trial parameters. */
+            draft: components["schemas"]["MayAcpDraft"];
+            /** @enum {string} */
+            kind: "connect_acp";
+            /** @description Revision of the connected agents. */
+            revision: string;
+        } | {
+            /** @enum {string} */
+            kind: "disconnect_acp";
+            /** @description Subagent type to remove. */
+            name: string;
+            /** @description Revision of the connected agents. */
+            revision: string;
+        } | {
+            /** @enum {string} */
+            kind: "home_memory";
+        } | {
+            /** @description Complete replacement text. */
+            content: string;
+            /** @enum {string} */
+            kind: "save_home_memory";
+            /** @description Revision of the loaded index. */
+            revision: string;
+        } | {
+            /** @enum {string} */
+            kind: "skills";
+            /** @description Profile id from the picker. */
+            profile: string;
+        } | {
+            /** @enum {string} */
+            kind: "install_skills";
+            /** @description Selected profile id. */
+            profile: string;
+            /** @description May forge repository spec. */
+            repo: string;
+            /** @description Revision of that profile's skill listing. */
+            revision: string;
+        } | {
+            /** @description Directory from that listing. */
+            directory: string;
+            /** @enum {string} */
+            kind: "remove_skill";
+            /** @description Selected profile id. */
+            profile: string;
+            /** @description Revision of that profile's skill listing. */
+            revision: string;
+        };
+        /** @description One requested workspace view, never included in ordinary profile reads. */
+        MayWorkspaceView: {
+            /** @enum {string} */
+            kind: "mcp";
+            /** @description Bound to the current open and server sources. */
+            revision: string;
+            /** @description No process arguments, URLs or environment. */
+            servers: components["schemas"]["MayMcpServer"][];
+        } | {
+            /** @description Saved subagent types. */
+            connected: components["schemas"]["MayAcpAgent"][];
+            /** @description Known commands detected by May. */
+            detected: components["schemas"]["MayDetectedAgent"][];
+            /** @enum {string} */
+            kind: "acp";
+            /** @description Bound to the current open and saved definitions. */
+            revision: string;
+        } | {
+            /** @description The full index, with line breaks. */
+            content: string;
+            /** @enum {string} */
+            kind: "home_memory";
+            /** @description Bound to the session open and index contents. */
+            revision: string;
+        } | {
+            /** @enum {string} */
+            kind: "skills";
+            /** @description The target's display name. */
+            name: string;
+            /** @description Profile id to echo on writes. */
+            profile: string;
+            /** @description Bound to this open, profile and listing. */
+            revision: string;
+            /** @description Installed skills in May's order. */
+            skills: components["schemas"]["MaySkill"][];
+        };
         /** @description One page of `GET /v1/catalog/mcp-servers`. */
         McpCatalogPage: {
             /** @description Cursor for the next page, absent on the last. */
@@ -13840,6 +14213,25 @@ export interface operations {
                     request: string;
                 } | {
                     /** @enum {string} */
+                    action: "profiles";
+                    /** @description The profile to view — `None` is the session's own. */
+                    profile?: string | null;
+                } | {
+                    /** @enum {string} */
+                    action: "workspace";
+                    /** @description The read or revision-bound edit. */
+                    request: components["schemas"]["MayWorkspaceRequest"];
+                } | {
+                    /** @enum {string} */
+                    action: "edit_profiles";
+                    /** @description The write itself. */
+                    change: components["schemas"]["MayProfileChange"];
+                    /** @description The profile the change names. */
+                    profile: string;
+                    /** @description The view revision it was made under. */
+                    revision: string;
+                } | {
+                    /** @enum {string} */
                     action: "queue";
                 } | {
                     /** @enum {string} */
@@ -14049,6 +14441,21 @@ export interface operations {
                          *     one.
                          */
                         revision: string;
+                    } | {
+                        /** @enum {string} */
+                        kind: "profiles";
+                        /** @description The view itself. */
+                        view: components["schemas"]["MayProfileView"];
+                    } | {
+                        /** @enum {string} */
+                        kind: "workspace";
+                        /** @description The requested scope only. */
+                        view: components["schemas"]["MayWorkspaceView"];
+                    } | {
+                        /** @description Only the choice type and ids, never an upstream error. */
+                        choice: components["schemas"]["MayAcpChoice"];
+                        /** @enum {string} */
+                        kind: "acp_choice";
                     } | {
                         /** @enum {string} */
                         kind: "answered";

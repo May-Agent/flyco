@@ -1,0 +1,295 @@
+//! Private subviews of `/profile`. The parent owns transport and cooldowns.
+
+use std::fmt;
+
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use flyco_core::may::{
+    MayAcpChoice, MaySkill, MayWorkspaceRequest as Request, MayWorkspaceView as View,
+};
+use ratatui::Frame;
+use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::style::Stylize as _;
+use ratatui::text::Line;
+use ratatui::widgets::{Block, Paragraph, Wrap};
+use unicode_width::UnicodeWidthStr as _;
+
+use super::input::Composer;
+use super::may_connections::{Connections, Launch};
+use super::may_profiles::ProfilesOutcome as Outcome;
+
+enum SkillMode {
+    Browse,
+    Install,
+    Remove,
+}
+
+pub(super) struct Workspace {
+    view: View,
+    editor: Composer,
+    cursor: usize,
+    mode: SkillMode,
+    connections: Connections,
+}
+
+impl fmt::Debug for Workspace {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Workspace(private)")
+    }
+}
+
+impl Workspace {
+    pub(super) fn new(view: &View) -> Self {
+        let mut editor = Composer::default();
+        if let View::HomeMemory { content, .. } = view {
+            editor.set_text(content);
+            editor.move_home();
+        }
+        Self {
+            view: view.clone(),
+            editor,
+            cursor: 0,
+            mode: SkillMode::Browse,
+            connections: Connections::default(),
+        }
+    }
+
+    pub(super) fn read(&self) -> Request {
+        match &self.view {
+            View::Mcp { .. } => Request::Mcp,
+            View::Acp { .. } => Request::Acp,
+            View::HomeMemory { .. } => Request::HomeMemory,
+            View::Skills { profile, .. } => Request::Skills {
+                profile: profile.clone(),
+            },
+        }
+    }
+
+    pub(super) fn dirty(&self) -> bool {
+        match &self.view {
+            View::Mcp { .. } | View::Acp { .. } => self.connections.editing(),
+            View::HomeMemory { content, .. } => self.editor.text() != content,
+            View::Skills { .. } => {
+                matches!(self.mode, SkillMode::Install) && !self.editor.is_empty()
+            }
+        }
+    }
+
+    pub(super) fn paste(&mut self, text: &str) {
+        match self.view {
+            View::Mcp { .. } | View::Acp { .. } => self.connections.paste(text),
+            View::HomeMemory { .. } => self.editor.insert_raw_str(text),
+            View::Skills { .. } if matches!(self.mode, SkillMode::Install) => {
+                self.editor.insert_str(text);
+            }
+            View::Skills { .. } => {}
+        }
+    }
+
+    pub(super) fn prefill(&mut self, launch: Launch) {
+        if !launch.args.is_empty() && matches!(self.view, View::Acp { .. }) {
+            self.connections.edit(launch.args);
+        }
+    }
+
+    pub(super) fn choose(&mut self, choice: MayAcpChoice) {
+        self.connections.choose(choice);
+    }
+
+    pub(super) fn disarm(&mut self) {
+        self.connections.disarm();
+    }
+
+    pub(super) fn key(&mut self, key: KeyEvent) -> Outcome {
+        if key.modifiers == KeyModifiers::CONTROL && key.code == KeyCode::Char('r') {
+            self.disarm();
+            return Outcome::Workspace(self.read());
+        }
+        if key.code == KeyCode::Esc && !matches!(self.view, View::Mcp { .. } | View::Acp { .. }) {
+            if matches!(self.mode, SkillMode::Browse) {
+                return Outcome::Close;
+            }
+            self.editor.clear();
+            self.mode = SkillMode::Browse;
+            return Outcome::None;
+        }
+        match &self.view {
+            View::Mcp { .. } | View::Acp { .. } => return self.connections.key(&self.view, key),
+            View::HomeMemory { revision, .. } => {
+                if key.modifiers == KeyModifiers::CONTROL
+                    && key.code == KeyCode::Char('s')
+                    && self.dirty()
+                {
+                    return Outcome::Workspace(Request::SaveHomeMemory {
+                        revision: revision.clone(),
+                        content: self.editor.text().to_owned(),
+                    });
+                }
+                self.editor.edit_document(key);
+            }
+            View::Skills {
+                profile,
+                revision,
+                skills,
+                ..
+            } => match self.mode {
+                SkillMode::Install => {
+                    if key.code == KeyCode::Enter {
+                        let repo = self.editor.text().trim();
+                        if key.modifiers.is_empty() && !repo.is_empty() {
+                            return Outcome::Workspace(Request::InstallSkills {
+                                profile: profile.clone(),
+                                revision: revision.clone(),
+                                repo: repo.to_owned(),
+                            });
+                        }
+                    } else {
+                        self.editor.edit_document(key);
+                    }
+                }
+                SkillMode::Remove => {
+                    self.mode = SkillMode::Browse;
+                    if key.modifiers.is_empty()
+                        && key.code == KeyCode::Char('y')
+                        && let Some(skill) = skills.get(self.cursor)
+                    {
+                        return Outcome::Workspace(Request::RemoveSkill {
+                            profile: profile.clone(),
+                            revision: revision.clone(),
+                            directory: skill.dir_name.clone(),
+                        });
+                    }
+                }
+                SkillMode::Browse if key.modifiers.is_empty() => match key.code {
+                    KeyCode::Up => self.cursor = self.cursor.saturating_sub(1),
+                    KeyCode::Down => {
+                        self.cursor = (self.cursor + 1).min(skills.len().saturating_sub(1));
+                    }
+                    KeyCode::Char('i') => self.mode = SkillMode::Install,
+                    KeyCode::Char('d') if !skills.is_empty() => self.mode = SkillMode::Remove,
+                    KeyCode::Char('r') => return Outcome::Workspace(self.read()),
+                    _ => {}
+                },
+                SkillMode::Browse => {}
+            },
+        }
+        Outcome::None
+    }
+
+    pub(super) fn draw(
+        &self,
+        frame: &mut Frame,
+        area: Rect,
+        notice: Option<&str>,
+        spinner: Option<&str>,
+    ) {
+        let title = match &self.view {
+            View::Mcp { .. } => "MCP servers (managed)".to_owned(),
+            View::Acp { .. } => "ACP agents".to_owned(),
+            View::HomeMemory { .. } => "Home memory (all profiles)".to_owned(),
+            View::Skills { name, .. } => format!("Skills: {name}"),
+        };
+        let block = Block::bordered()
+            .title(format!(" {title} {} ", spinner.unwrap_or_default()))
+            .cyan();
+        let inner = block.inner(area);
+        frame.render_widget(block, area);
+        let [body, status, footer] = Layout::vertical([
+            Constraint::Min(1),
+            Constraint::Length(u16::from(notice.is_some())),
+            Constraint::Length(1),
+        ])
+        .areas(inner);
+        if let Some(text) = notice {
+            frame.render_widget(Paragraph::new(text).yellow(), status);
+        }
+        let hint = match &self.view {
+            View::Mcp { .. } | View::Acp { .. } => self.connections.draw(frame, body, &self.view),
+            View::HomeMemory { .. } => {
+                draw_document(frame, body, &self.editor);
+                "Ctrl+S save  Ctrl+R reload  Esc discard & back"
+            }
+            View::Skills { skills, .. } => match self.mode {
+                SkillMode::Install => {
+                    let [label, field] =
+                        Layout::vertical([Constraint::Length(1), Constraint::Min(1)]).areas(body);
+                    frame.render_widget(Paragraph::new("Skill repository"), label);
+                    draw_document(frame, field, &self.editor);
+                    "Enter install  Esc cancel"
+                }
+                SkillMode::Remove => {
+                    if let Some(skill) = skills.get(self.cursor) {
+                        frame.render_widget(
+                            Paragraph::new(format!("Remove {} ({})?", skill.dir_name, skill.name))
+                                .yellow()
+                                .wrap(Wrap { trim: false }),
+                            body,
+                        );
+                    }
+                    "y remove  Esc cancel"
+                }
+                SkillMode::Browse => {
+                    draw_skills(frame, body, skills, self.cursor);
+                    "i install  d remove  r refresh  Esc back"
+                }
+            },
+        };
+        frame.render_widget(Paragraph::new(hint).dark_gray(), footer);
+    }
+}
+
+fn draw_skills(frame: &mut Frame, area: Rect, skills: &[MaySkill], cursor: usize) {
+    let Some(selected) = skills.get(cursor) else {
+        frame.render_widget(Paragraph::new("No skills installed"), area);
+        return;
+    };
+    let [list, detail] = Layout::vertical([Constraint::Min(1), Constraint::Max(5)]).areas(area);
+    let skip = (cursor + 1).saturating_sub(usize::from(list.height));
+    let rows: Vec<_> = skills
+        .iter()
+        .enumerate()
+        .skip(skip)
+        .take(usize::from(list.height))
+        .map(|(i, skill)| {
+            let row = Line::from(format!("{}  {}", skill.name, skill.dir_name));
+            if i == cursor { row.reversed() } else { row }
+        })
+        .collect();
+    frame.render_widget(Paragraph::new(rows), list);
+    frame.render_widget(
+        Paragraph::new(vec![
+            Line::from(selected.source.as_str()).cyan(),
+            Line::from(selected.description.as_str()),
+        ])
+        .wrap(Wrap { trim: false }),
+        detail,
+    );
+}
+
+pub(super) fn draw_document(frame: &mut Frame, area: Rect, editor: &Composer) {
+    if area.is_empty() {
+        return;
+    }
+    let before = &editor.text()[..editor.cursor_byte()];
+    let row = before.bytes().filter(|b| *b == b'\n').count();
+    let col = before
+        .rsplit_once('\n')
+        .map_or(before, |(_, last)| last)
+        .width();
+    let top = (row + 1).saturating_sub(usize::from(area.height));
+    let left = (col + 1).saturating_sub(usize::from(area.width));
+    let rows: Vec<_> = editor
+        .text()
+        .split('\n')
+        .skip(top)
+        .take(usize::from(area.height))
+        .map(Line::from)
+        .collect();
+    frame.render_widget(
+        Paragraph::new(rows).scroll((0, u16::try_from(left).unwrap_or(u16::MAX))),
+        area,
+    );
+    frame.set_cursor_position((
+        area.x + u16::try_from(col - left).unwrap_or_default(),
+        area.y + u16::try_from(row - top).unwrap_or_default(),
+    ));
+}

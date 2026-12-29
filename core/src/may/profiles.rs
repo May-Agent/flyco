@@ -1,0 +1,363 @@
+//! The profiles a May session organizes into — `GET /api/profiles`, its
+//! sessions listing and the folder rows — carried typed end to end.
+//!
+//! Like the rest of the work surface, only fields a flyco client shows
+//! exist here — the daemon maps May's own wire types onto these, never
+//! serializes them through. A view binds `selected` to one profile in
+//! the list: selecting another profile re-reads, it never switches the
+//! live session's profile. The session row exists only when `selected`
+//! is `current` — no other session's identity crosses the wire.
+//!
+//! `EditProfiles` is private: a typed name or title is content, so the
+//! action rides the volatile part of the room's command queue like the
+//! questions and the queue, and its `Debug` names nothing.
+
+use serde::{Deserialize, Serialize};
+
+use super::{MayAcpAgent, MayAcpDraft, MayDetectedAgent, MayMcpServer};
+
+/// Private tools opened from the profile picker. Home memory deliberately
+/// has no profile parameter: it is shared across the May home.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum MayWorkspaceRequest {
+    /// Live state of this session's mounted servers.
+    Mcp,
+    /// Reconnect a registered server with its original source.
+    ReconnectMcp {
+        /// Revision of the loaded mount listing.
+        revision: String,
+        /// Mounted server name.
+        name: String,
+    },
+    /// List connected and available ACP subagents.
+    Acp,
+    /// Trial and save a new ACP connection.
+    ConnectAcp {
+        /// Revision of the connected agents.
+        revision: String,
+        /// Private trial parameters.
+        draft: Box<MayAcpDraft>,
+    },
+    /// Disconnect a previously listed agent.
+    DisconnectAcp {
+        /// Revision of the connected agents.
+        revision: String,
+        /// Subagent type to remove.
+        name: String,
+    },
+    /// Read the home's memory index.
+    HomeMemory,
+    /// An explicit user save, including clearing the entire index.
+    SaveHomeMemory {
+        /// Revision of the loaded index.
+        revision: String,
+        /// Complete replacement text.
+        content: String,
+    },
+    /// List skills in a selected profile.
+    Skills {
+        /// Profile id from the picker.
+        profile: String,
+    },
+    /// Install the repository's skills into a profile.
+    InstallSkills {
+        /// Selected profile id.
+        profile: String,
+        /// Revision of that profile's skill listing.
+        revision: String,
+        /// May forge repository spec.
+        repo: String,
+    },
+    /// Remove one installed directory, not a display name.
+    RemoveSkill {
+        /// Selected profile id.
+        profile: String,
+        /// Revision of that profile's skill listing.
+        revision: String,
+        /// Directory from that listing.
+        directory: String,
+    },
+}
+
+/// Skill metadata as listed by May. Never includes the skill body.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct MaySkill {
+    /// Directory within this profile.
+    pub dir_name: String,
+    /// Display name from the skill's frontmatter.
+    pub name: String,
+    /// What the skill does.
+    pub description: String,
+    /// Canonical forge binding or origin kind.
+    pub source: String,
+}
+
+impl std::fmt::Debug for MaySkill {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("MaySkill(private)")
+    }
+}
+
+/// One requested workspace view, never included in ordinary profile reads.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum MayWorkspaceView {
+    /// The provisioned MCP servers in this session.
+    Mcp {
+        /// Bound to the current open and server sources.
+        revision: String,
+        /// No process arguments, URLs or environment.
+        servers: Vec<MayMcpServer>,
+    },
+    /// May's home-wide ACP subagent connections.
+    Acp {
+        /// Bound to the current open and saved definitions.
+        revision: String,
+        /// Saved subagent types.
+        connected: Vec<MayAcpAgent>,
+        /// Known commands detected by May.
+        detected: Vec<MayDetectedAgent>,
+    },
+    /// The home's shared memory index.
+    HomeMemory {
+        /// Bound to the session open and index contents.
+        revision: String,
+        /// The full index, with line breaks.
+        content: String,
+    },
+    /// Skills scoped to the profile selected in the picker.
+    Skills {
+        /// Bound to this open, profile and listing.
+        revision: String,
+        /// Profile id to echo on writes.
+        profile: String,
+        /// The target's display name.
+        name: String,
+        /// Installed skills in May's order.
+        skills: Vec<MaySkill>,
+    },
+}
+
+impl MayWorkspaceRequest {
+    /// A reply must answer the requested scope, including the profile id.
+    #[must_use]
+    pub fn accepts(&self, view: &MayWorkspaceView) -> bool {
+        match (self, view) {
+            (Self::Mcp | Self::ReconnectMcp { .. }, MayWorkspaceView::Mcp { .. })
+            | (
+                Self::Acp | Self::ConnectAcp { .. } | Self::DisconnectAcp { .. },
+                MayWorkspaceView::Acp { .. },
+            )
+            | (
+                Self::HomeMemory | Self::SaveHomeMemory { .. },
+                MayWorkspaceView::HomeMemory { .. },
+            ) => true,
+            (
+                Self::Skills { profile }
+                | Self::InstallSkills { profile, .. }
+                | Self::RemoveSkill { profile, .. },
+                MayWorkspaceView::Skills {
+                    profile: actual, ..
+                },
+            ) => profile == actual,
+            _ => false,
+        }
+    }
+}
+
+impl std::fmt::Debug for MayWorkspaceRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("MayWorkspaceRequest(private)")
+    }
+}
+
+impl std::fmt::Debug for MayWorkspaceView {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("MayWorkspaceView(private)")
+    }
+}
+
+/// One profile row — the id and the fields the UI lists.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct MayProfileRow {
+    /// Profile id — an opaque May id, only ever echoed back.
+    pub id: String,
+    /// Display name.
+    pub name: String,
+    /// Icon identifier, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
+    /// Built-in slug (`daily`/`build`/`work`) — `None` on user profiles.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slug: Option<String>,
+    /// Where its agents run.
+    pub environment: MayProfileEnvironment,
+    /// Whether location context is injected.
+    pub location_aware: bool,
+    /// Maximum pinned items.
+    pub pinned_limit: i32,
+    /// Display order among profiles.
+    pub sort_order: i32,
+}
+
+/// A profile's home environment — only the kind reaches a client, never
+/// container ids or mount details.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum MayProfileEnvironment {
+    /// Agents run on the host.
+    Local,
+    /// Agents run inside a container.
+    Container,
+}
+
+/// One folder in the selected profile.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct MayFolder {
+    /// Folder id — opaque, echoed back to move or edit it.
+    pub id: String,
+    /// Display name.
+    pub name: String,
+    /// Display order within the pinned section.
+    pub sort_order: i32,
+}
+
+/// The live session's own row — title, pin and placement — present only
+/// while the selected profile is the session's own.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct MayProfileSession {
+    /// The session's display title, once assigned.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// Whether it is pinned in the profile.
+    pub pinned: bool,
+    /// Whether it is archived.
+    pub archived: bool,
+    /// The folder holding it — `None` is top level.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder_id: Option<String>,
+}
+
+/// The profiles surface of one open — a whole view whose `revision` is
+/// the identity the open and the listing were read under. A write
+/// quoting a stale revision is refused, never merged.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct MayProfileView {
+    /// The view's identity — minted by the daemon, opaque to clients.
+    pub revision: String,
+    /// Every profile, in display order.
+    pub profiles: Vec<MayProfileRow>,
+    /// The profile this view describes.
+    pub selected: String,
+    /// The profile the live session runs under — `current == selected`
+    /// is the only way `session` is populated.
+    pub current: String,
+    /// The selected profile's folders, in display order.
+    pub folders: Vec<MayFolder>,
+    /// The session's own row — `None` unless `selected == current`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<MayProfileSession>,
+}
+
+/// One write against the profiles surface — every variant names its
+/// target inside the view and `EditProfiles` carries the revision it
+/// was read under.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum MayProfileChange {
+    /// Create a profile — becomes the selected one.
+    CreateProfile {
+        /// Its display name.
+        name: String,
+    },
+    /// Rename the selected profile.
+    RenameProfile {
+        /// The new name.
+        name: String,
+    },
+    /// Set the selected profile's icon.
+    SetIcon {
+        /// The new icon identifier.
+        icon: String,
+    },
+    /// Toggle location awareness on the selected profile.
+    SetLocationAware {
+        /// The new flag.
+        enabled: bool,
+    },
+    /// Reorder the selected profile.
+    SetProfileOrder {
+        /// The new sort order.
+        order: i32,
+    },
+    /// Delete the selected profile — refused while it holds sessions or
+    /// is the session's own or a built-in.
+    DeleteProfile,
+    /// Create a folder on the selected profile.
+    CreateFolder {
+        /// Its display name.
+        name: String,
+    },
+    /// Rename one folder of the selected profile.
+    RenameFolder {
+        /// The folder id.
+        folder: String,
+        /// The new name.
+        name: String,
+    },
+    /// Reorder one folder of the selected profile.
+    SetFolderOrder {
+        /// The folder id.
+        folder: String,
+        /// The new sort order.
+        order: i32,
+    },
+    /// Delete one empty folder of the selected profile.
+    DeleteFolder {
+        /// The folder id.
+        folder: String,
+    },
+    /// Rename the session — selected must be current.
+    RenameSession {
+        /// The new title.
+        title: String,
+    },
+    /// Pin, unpin or place the session — `folder: None` is top level;
+    /// `folder` must belong to the selected (= current) profile.
+    PlaceSession {
+        /// Pinned or not.
+        pinned: bool,
+        /// Target folder, or `None` for top level.
+        folder: Option<String>,
+    },
+}
+
+impl std::fmt::Debug for MayProfileChange {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Names and titles are content — the debug form says which write,
+        // never what it writes.
+        let kind = match self {
+            Self::CreateProfile { .. } => "create_profile",
+            Self::RenameProfile { .. } => "rename_profile",
+            Self::SetIcon { .. } => "set_icon",
+            Self::SetLocationAware { .. } => "set_location_aware",
+            Self::SetProfileOrder { .. } => "set_profile_order",
+            Self::DeleteProfile => "delete_profile",
+            Self::CreateFolder { .. } => "create_folder",
+            Self::RenameFolder { .. } => "rename_folder",
+            Self::SetFolderOrder { .. } => "set_folder_order",
+            Self::DeleteFolder { .. } => "delete_folder",
+            Self::RenameSession { .. } => "rename_session",
+            Self::PlaceSession { .. } => "place_session",
+        };
+        f.debug_struct("MayProfileChange")
+            .field("kind", &kind)
+            .finish()
+    }
+}

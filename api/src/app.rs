@@ -1959,9 +1959,9 @@ pub(crate) const MAY_COMMAND_BYTES_MAX: usize = 1024 * 1024;
 ///
 /// Cost per call: 1 D1 read (a two-column row, not the session's whole
 /// detail), then 1 Durable Object call held open until the daemon
-/// answers or the room's May deadline (~70 s, covering the model
-/// generation May bounds at 60 s) passes; the object writes the command
-/// and reply rows the queue carries. No KV, no R2, no outbound
+/// answers or the room's May deadline (110 s for ACP connection trials,
+/// 70 s otherwise) passes; the object queues one command
+/// or private marker. Replies stay in memory. No KV, no R2, no outbound
 /// subrequests.
 #[skyzen::openapi]
 async fn may_action(
@@ -2107,6 +2107,10 @@ fn may_reply_matches(command: &ControlToDaemon, reply: &MayReply) -> bool {
         | (MayAction::KillJob { .. } | MayAction::CancelSubagent { .. }, MayReply::Stopped)
         | (MayAction::Tasks | MayAction::SaveTasks { .. }, MayReply::Tasks { .. })
         | (MayAction::Questions, MayReply::Questions { .. })
+        | (
+            MayAction::Profiles { .. } | MayAction::EditProfiles { .. },
+            MayReply::Profiles { .. },
+        )
         | (MayAction::AnswerQuestions { .. }, MayReply::Answered)
         | (
             MayAction::Queue | MayAction::SendTurn { .. } | MayAction::RemoveQueued { .. },
@@ -2115,6 +2119,13 @@ fn may_reply_matches(command: &ControlToDaemon, reply: &MayReply) -> bool {
         | (MayAction::History { .. }, MayReply::History { .. })
         | (MayAction::Repositories, MayReply::Repositories { .. })
         | (MayAction::Swarm, MayReply::Swarm { .. }) => true,
+        (MayAction::Workspace { request }, MayReply::Workspace { view }) => request.accepts(view),
+        (
+            MayAction::Workspace {
+                request: flyco_core::may::MayWorkspaceRequest::ConnectAcp { .. },
+            },
+            MayReply::AcpChoice { choice },
+        ) => !choice.valid.is_empty(),
         // An output reply is the read's own when it echoes the target
         // asked for — bytes of another row are not an answer.
         (MayAction::ReadOutput { target: asked, .. }, MayReply::Output { target: got, .. }) => {
@@ -4645,6 +4656,7 @@ pub fn router_from_environment() -> Router {
 mod tests {
     use flyco_core::may::{
         MayAction, MayBackground, MayJobStatus, MayJobTarget, MayOutputTarget, MayReply,
+        MayWorkspaceRequest, MayWorkspaceView,
     };
     use flyco_core::wire::ControlToDaemon;
     use flyco_core::{ApiKeySummary, CreateApiKey, CreatedApiKey, CurrentUser, Problem};
@@ -4662,6 +4674,34 @@ mod tests {
             id: flyco_core::WorkdirRequestId::generate(),
             action,
         }
+    }
+
+    #[test]
+    fn may_workspace_reply_must_match_the_requested_profile() {
+        let command = may_command(MayAction::Workspace {
+            request: MayWorkspaceRequest::Skills {
+                profile: "selected".to_owned(),
+            },
+        });
+        let reply = |profile: &str| MayReply::Workspace {
+            view: MayWorkspaceView::Skills {
+                profile: profile.to_owned(),
+                name: "Same display name".to_owned(),
+                revision: "revision".to_owned(),
+                skills: vec![],
+            },
+        };
+        assert!(may_reply_matches(&command, &reply("selected")));
+        assert!(!may_reply_matches(&command, &reply("other")));
+        assert!(!may_reply_matches(
+            &command,
+            &MayReply::Workspace {
+                view: MayWorkspaceView::HomeMemory {
+                    revision: String::new(),
+                    content: String::new()
+                },
+            }
+        ));
     }
 
     #[test]
@@ -4787,6 +4827,34 @@ mod tests {
             &MayReply::Refused {
                 message: "paused".to_owned(),
             },
+        ));
+
+        // The profiles surface — both verbs answer a view.
+        let profiles = MayReply::Profiles {
+            view: flyco_core::may::MayProfileView {
+                revision: "r".to_owned(),
+                profiles: vec![],
+                selected: "p".to_owned(),
+                current: "p".to_owned(),
+                folders: vec![],
+                session: None,
+            },
+        };
+        assert!(may_reply_matches(
+            &may_command(MayAction::Profiles { profile: None }),
+            &profiles,
+        ));
+        assert!(may_reply_matches(
+            &may_command(MayAction::EditProfiles {
+                profile: "p".to_owned(),
+                revision: "r".to_owned(),
+                change: Box::new(flyco_core::may::MayProfileChange::DeleteProfile),
+            }),
+            &profiles,
+        ));
+        assert!(!may_reply_matches(
+            &may_command(MayAction::Profiles { profile: None }),
+            &tasks
         ));
 
         // The rewind accepts only the echo of the exact row it named.

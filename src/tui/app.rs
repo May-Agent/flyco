@@ -16,7 +16,9 @@ use crossterm::execute;
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
-use flyco_core::may::{MayAction, MayExecution, MayPlan, MayReply, MayTruman};
+use flyco_core::may::{
+    MayAction, MayExecution, MayPlan, MayReply, MayTruman, MayWorkSection, MayWorkspaceRequest,
+};
 use flyco_core::wire::{ApprovalDecision, ClientEvent};
 use flyco_core::{
     ApprovalId, ApprovalView, CreateSession, DecideApproval, HarnessAccountView, HarnessKind,
@@ -37,9 +39,11 @@ use crate::tui::commands::{CommandSpec, SlashCommand, parse_slash};
 use crate::tui::input::Composer;
 use crate::tui::link::{self, LinkCapture, LinkTarget};
 use crate::tui::may::{MayOverlay, MayOverlayState};
+use crate::tui::may_profiles::{MayProfilesOverlay, ProfilesOutcome};
 use crate::tui::may_questions::{MayQuestionsOverlay, QuestionsOutcome};
 use crate::tui::may_turns::{MayTurnsOverlay, TurnView, TurnsOutcome};
 use crate::tui::may_work::{MayWorkOverlay, WorkKeyOutcome, WorkView};
+use crate::tui::mcp_registry::RegistryReply;
 use crate::tui::picker::{Picker, PickerEntry};
 use crate::tui::render;
 use crate::tui::transcript::{
@@ -133,6 +137,8 @@ pub enum Overlay {
     MayWork(Box<MayWorkOverlay>),
     /// The questions form — May's outstanding question sets.
     MayQuestions(Box<MayQuestionsOverlay>),
+    /// The profiles surface — `/profile`.
+    MayProfiles(Box<MayProfilesOverlay>),
     /// The turns surface — May's queue and history.
     MayTurns(Box<MayTurnsOverlay>),
     /// A pending May approval's detail view — bound to its approval id
@@ -382,6 +388,7 @@ impl AppState {
             || matches!(&self.overlay, Some(Overlay::May(overlay)) if overlay.state == MayOverlayState::Loading)
             || matches!(&self.overlay, Some(Overlay::MayWork(overlay)) if overlay.loading)
             || matches!(&self.overlay, Some(Overlay::MayQuestions(overlay)) if overlay.loading)
+            || matches!(&self.overlay, Some(Overlay::MayProfiles(overlay)) if overlay.loading)
             || matches!(&self.overlay, Some(Overlay::MayTurns(overlay)) if overlay.loading)
             || self.may_timeline_loading
             || self
@@ -470,6 +477,11 @@ pub(crate) enum BgResult {
         /// Which overlay open the answer belongs to.
         generation: u64,
         result: Outcome<MayReply>,
+    },
+    Registry {
+        session: SessionId,
+        generation: u64,
+        result: Outcome<RegistryReply>,
     },
     /// The retained history a `may_rewound` marker's read answered —
     /// spliced under the live tail, only while its session and the
@@ -1195,11 +1207,43 @@ async fn handle_bg_result<'a>(
                 }
             }
         }
+        BgResult::Registry {
+            session,
+            generation,
+            result,
+        } => {
+            if app.session.as_ref().map(|attached| attached.id) != Some(session) {
+                return;
+            }
+            if let Err(error) = &result
+                && let Some(wait) = error.retry_after
+            {
+                app.may_timeline_retry_after = Some(std::time::Instant::now() + wait);
+            }
+            if let Some(Overlay::MayProfiles(overlay)) = &mut app.overlay
+                && overlay.session == session
+                && overlay.generation == generation
+            {
+                overlay.apply_registry(result);
+            }
+        }
         BgResult::MayReply {
             session,
             generation,
             result,
         } => {
+            // A 429 cools the shared read budget on this session — the
+            // deadline lands even when the asking overlay is closed, so
+            // no panel re-opens into another burst.
+            if app.session.as_ref().map(|s| s.id) == Some(session)
+                && let Err(error) = &result
+                && let Some(wait) = error.retry_after
+            {
+                app.may_timeline_retry_after = Some(std::time::Instant::now() + wait);
+            }
+            // Read once, before the overlay's mutable borrow — a 429
+            // that just landed cools the queued refresh below too.
+            let cooling = may_timeline_cooling(app);
             // Stale answers are dropped: a session switch or a reopened
             // overlay makes the waiting one nobody's.
             if let Some(Overlay::May(overlay)) = &mut app.overlay
@@ -1276,6 +1320,36 @@ async fn handle_bg_result<'a>(
                                 api.clone(),
                                 session,
                                 MayAction::Questions,
+                                generation,
+                                bg_tx.clone(),
+                            );
+                        }
+                    }
+                    Err(error) => {
+                        overlay.fail(&error.text, error.retry_after);
+                    }
+                }
+            } else if let Some(Overlay::MayProfiles(overlay)) = &mut app.overlay
+                && overlay.session == session
+                && overlay.generation == generation
+            {
+                match result {
+                    Ok(reply) => {
+                        overlay.apply(&reply);
+                        // A queued invalidation fires exactly one
+                        // trailing refresh of the selected profile —
+                        // never inside a live cooldown.
+                        if overlay.take_queued_refresh() && !cooling {
+                            let generation = {
+                                app.may_generation += 1;
+                                app.may_generation
+                            };
+                            overlay.generation = generation;
+                            overlay.loading = true;
+                            spawn_may_action(
+                                api.clone(),
+                                session,
+                                overlay.refresh_action(),
                                 generation,
                                 bg_tx.clone(),
                             );
@@ -1547,6 +1621,50 @@ fn handle_stream_event(
                     bg_tx.clone(),
                 );
             }
+            // A replayed Profiles/All invalidation is noted on the open
+            // surface — the first live item flushes it into at most one
+            // refresh, like the work panel's catch-up.
+            if matches!(
+                work_replayed,
+                Some(MayWorkSection::Profiles | MayWorkSection::All)
+            ) && let Some(Overlay::MayProfiles(overlay)) = &mut app.overlay
+                && overlay.session == session_id
+            {
+                overlay.note_replayed();
+            }
+            let profiles_catchup = is_live
+                && matches!(
+                    app.overlay.as_mut().map(|o| match o {
+                        Overlay::MayProfiles(o) if o.session == session_id => o.take_catchup(),
+                        _ => false,
+                    }),
+                    Some(true)
+                );
+            // A live Profiles invalidation — or a mass `All`, or a
+            // flushed replay — refreshes the open surface once, never
+            // past a failure, never another session's overlay, never
+            // inside a live cooldown.
+            if (matches!(
+                work_changed,
+                Some(MayWorkSection::Profiles | MayWorkSection::All)
+            ) || profiles_catchup)
+                && !may_timeline_cooling(app)
+                && let Some(Overlay::MayProfiles(overlay)) = &mut app.overlay
+                && overlay.session == session_id
+                && overlay.wants_refresh()
+            {
+                app.may_generation += 1;
+                let generation = app.may_generation;
+                overlay.generation = generation;
+                overlay.loading = true;
+                spawn_may_action(
+                    api.clone(),
+                    session_id,
+                    overlay.refresh_action(),
+                    generation,
+                    bg_tx.clone(),
+                );
+            }
             // A queue or history section moving refreshes the matching
             // open panel once — coalesced, never past a failure.
             // A marker's recorded cut — whichever client landed it,
@@ -1672,6 +1790,7 @@ fn handle_terminal_event(
             // newlines are content, not submits.
             Some(Overlay::MayWork(overlay)) => overlay.paste(&text),
             Some(Overlay::MayQuestions(overlay)) => overlay.paste(&text),
+            Some(Overlay::MayProfiles(overlay)) => overlay.paste(&text),
             Some(Overlay::MayTurns(overlay)) => overlay.paste(&text),
             Some(_) => {}
             None => {
@@ -1727,6 +1846,11 @@ fn handle_overlay_key(
 
     // The questions form owns its key table — picks, the private
     // editor and the armed submit live in `may_questions::key`.
+    if matches!(app.overlay, Some(Overlay::MayProfiles(_))) {
+        handle_may_profiles_key(api, app, bg_tx, key);
+        return;
+    }
+
     if matches!(app.overlay, Some(Overlay::MayQuestions(_))) {
         handle_may_questions_key(api, app, bg_tx, key);
         return;
@@ -1981,6 +2105,7 @@ fn with_overlay_picker_mut(app: &mut AppState, f: impl FnOnce(&mut dyn PickerCon
             | Overlay::MayConfirm(_)
             | Overlay::MayWork(_)
             | Overlay::MayQuestions(_)
+            | Overlay::MayProfiles(_)
             | Overlay::MayTurns(_)
             | Overlay::MayApproval(_, _)
             | Overlay::Help,
@@ -2042,6 +2167,9 @@ fn confirm_overlay_selection(
         Overlay::MayWork(overlay) => app.overlay = Some(Overlay::MayWork(overlay)),
         Overlay::MayQuestions(overlay) => {
             app.overlay = Some(Overlay::MayQuestions(overlay));
+        }
+        Overlay::MayProfiles(overlay) => {
+            app.overlay = Some(Overlay::MayProfiles(overlay));
         }
         Overlay::MayTurns(overlay) => {
             app.overlay = Some(Overlay::MayTurns(overlay));
@@ -2329,6 +2457,7 @@ fn handle_main_key(
                     parse_slash(app.composer.text()),
                     Some((
                         SlashCommand::Btw
+                            | SlashCommand::Connect
                             | SlashCommand::ResumeMay
                             | SlashCommand::MayResumeCodex
                             | SlashCommand::MayResumeClaude,
@@ -2695,6 +2824,9 @@ fn execute_slash(
         }
         SlashCommand::Jobs => open_may_work(api, app, bg_tx, WorkView::Jobs),
         SlashCommand::Questions => open_may_questions(api, app, bg_tx),
+        SlashCommand::Profiles | SlashCommand::Mcp | SlashCommand::Connect => {
+            open_may_profiles(api, app, bg_tx, cmd, args);
+        }
         SlashCommand::Queue => {
             open_may_turns(
                 api,
@@ -3705,6 +3837,120 @@ fn open_may_questions(api: &Api, app: &mut AppState, bg_tx: &mpsc::UnboundedSend
         session,
         MayAction::Questions,
         generation,
+        bg_tx.clone(),
+    );
+}
+
+/// Opens `/profile` — May-only, fires the first `Profiles` read of the
+/// session's own profile.
+fn open_may_profiles(
+    api: &Api,
+    app: &mut AppState,
+    bg_tx: &mpsc::UnboundedSender<BgResult>,
+    cmd: SlashCommand,
+    args: &str,
+) {
+    let Some(session) = &app.session else {
+        app.push_warning("not attached to a session");
+        return;
+    };
+    if !matches!(session.harness, HarnessKind::May) {
+        app.push_warning("May actions exist only on May sessions");
+        return;
+    }
+    let session = session.id;
+    app.may_generation += 1;
+    let generation = app.may_generation;
+    let mut overlay = MayProfilesOverlay::new(session, generation);
+    match cmd {
+        SlashCommand::Connect => overlay.open_tool(MayWorkspaceRequest::Acp, args),
+        SlashCommand::Mcp => overlay.open_tool(MayWorkspaceRequest::Mcp, ""),
+        _ => {}
+    }
+    let action = overlay.refresh_action();
+    app.overlay = Some(Overlay::MayProfiles(Box::new(overlay)));
+    // A 429 on the shared read budget holds this open too — the
+    // overlay opens already failed, `R` retries after the wait.
+    if may_timeline_cooling(app) {
+        let wait = app
+            .may_timeline_retry_after
+            .map(|until| until.saturating_duration_since(std::time::Instant::now()));
+        if let Some(Overlay::MayProfiles(overlay)) = &mut app.overlay {
+            overlay.fail("the profiles read is cooling down", wait);
+        }
+        return;
+    }
+    spawn_may_action(api.clone(), session, action, generation, bg_tx.clone());
+}
+
+/// The profiles overlay's keys — bound to the session that opened it.
+fn handle_may_profiles_key(
+    api: &Api,
+    app: &mut AppState,
+    bg_tx: &mpsc::UnboundedSender<BgResult>,
+    key: KeyEvent,
+) {
+    // Read before the overlay's mutable borrow.
+    let cooling = may_timeline_cooling(app);
+    let Some(Overlay::MayProfiles(overlay)) = &mut app.overlay else {
+        return;
+    };
+    // The surface is bound to the session that opened it — after a
+    // switch its keys are dead, never another session's.
+    if app.session.as_ref().map(|s| s.id) != Some(overlay.session) {
+        return;
+    }
+    let session = overlay.session;
+    let action = match crate::tui::may_profiles::key(overlay, key) {
+        ProfilesOutcome::None => return,
+        ProfilesOutcome::Close => {
+            app.overlay = None;
+            return;
+        }
+        ProfilesOutcome::Load(profile) => MayAction::Profiles { profile },
+        ProfilesOutcome::Workspace(request) => MayAction::Workspace { request },
+        ProfilesOutcome::Registry(request) => {
+            if cooling {
+                overlay.fail("the control plane asked us to wait", None);
+                return;
+            }
+            app.may_generation += 1;
+            let generation = app.may_generation;
+            overlay.generation = generation;
+            overlay.loading = true;
+            let tx = bg_tx.clone();
+            let client = api.clone();
+            tokio::spawn(async move {
+                let result = request.run(&client).await;
+                let _ = tx.send(BgResult::Registry {
+                    session,
+                    generation,
+                    result,
+                });
+            });
+            return;
+        }
+        ProfilesOutcome::Edit(change) => {
+            let Some(view) = overlay.view() else { return };
+            MayAction::EditProfiles {
+                profile: view.selected.clone(),
+                revision: view.revision.clone(),
+                change,
+            }
+        }
+    };
+    if cooling {
+        overlay.fail("the profiles read is cooling down", None);
+        return;
+    }
+    app.may_generation += 1;
+    overlay.generation = app.may_generation;
+    overlay.loading = true;
+    spawn_may_action(
+        api.clone(),
+        session,
+        action,
+        overlay.generation,
         bg_tx.clone(),
     );
 }
@@ -5126,6 +5372,16 @@ mod tests {
             "the private question was recalled: {}",
             app.composer.text()
         );
+        app.composer.set_text("/connect agent 'private argument'");
+        handle_main_key(
+            &api,
+            &mut app,
+            &mut follow,
+            &bg_tx,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        );
+        app.composer.history_prev();
+        assert!(!app.composer.text().contains("private argument"));
 
         // An ordinary line, by contrast, is recalled — history itself
         // is not broken.
@@ -7105,5 +7361,452 @@ mod tests {
         transcript.splice_retained(&retained_fixture());
         assert!(transcript.entries.is_empty());
         assert!(transcript.may_rewind_prompts.is_none());
+    }
+
+    /// `/profile` on a May session opens the surface and fires its first
+    /// read; on another harness it refuses before any panel.
+    #[tokio::test]
+    async fn a_profile_slash_opens_the_profiles_surface_may_only() {
+        let api = Api::new("http://localhost".parse().expect("a url"), None);
+        let mut app = app();
+        let mut follow = None;
+        let (bg_tx, _bg_rx) = mpsc::unbounded_channel();
+        app.session = Some(SessionTranscript::new(bound_may_detail()));
+
+        execute_slash(
+            &api,
+            &mut app,
+            &mut follow,
+            &bg_tx,
+            SlashCommand::Profiles,
+            "",
+        );
+        assert!(
+            matches!(&app.overlay, Some(Overlay::MayProfiles(overlay)) if overlay.loading),
+            "/profile opens the surface"
+        );
+        app.overlay = None;
+
+        let mut detail = may_detail();
+        detail.summary.harness = HarnessKind::Codex;
+        app.session = Some(SessionTranscript::new(detail));
+        execute_slash(
+            &api,
+            &mut app,
+            &mut follow,
+            &bg_tx,
+            SlashCommand::Profiles,
+            "",
+        );
+        assert!(app.overlay.is_none(), "no surface on a Codex session");
+    }
+
+    /// A Profiles reply binds to its overlay's generation — a stale one
+    /// never lands, and an edit dispatches `EditProfiles` naming the
+    /// view's own profile and revision.
+    #[tokio::test]
+    async fn a_profiles_reply_binds_and_an_edit_dispatches() {
+        let (api, log) = stub_api().await;
+        let mut app = app();
+        let mut follow = None;
+        let (bg_tx, mut bg_rx) = mpsc::unbounded_channel();
+        let session = SessionId::generate();
+        app.session = Some(SessionTranscript::new(bound_may_detail()));
+        if let Some(attached) = &mut app.session {
+            attached.id = session;
+        }
+        app.overlay = Some(Overlay::MayProfiles(Box::new(
+            crate::tui::may_profiles::MayProfilesOverlay::new(session, 4),
+        )));
+
+        let reply = || MayReply::Profiles {
+            view: flyco_core::may::MayProfileView {
+                revision: "rev-1".to_owned(),
+                profiles: vec![flyco_core::may::MayProfileRow {
+                    id: "prof-1".to_owned(),
+                    name: "Daily".to_owned(),
+                    icon: None,
+                    slug: None,
+                    environment: flyco_core::may::MayProfileEnvironment::Local,
+                    location_aware: false,
+                    pinned_limit: 10,
+                    sort_order: 0,
+                }],
+                selected: "prof-1".to_owned(),
+                current: "prof-1".to_owned(),
+                folders: vec![],
+                session: Some(flyco_core::may::MayProfileSession {
+                    title: None,
+                    pinned: false,
+                    archived: false,
+                    folder_id: None,
+                }),
+            },
+        };
+
+        // A stale generation lands nowhere.
+        handle_bg_result(
+            &api,
+            &mut app,
+            &mut follow,
+            &bg_tx,
+            BgResult::MayReply {
+                session,
+                generation: 3,
+                result: Ok(reply()),
+            },
+        )
+        .await;
+        assert!(
+            matches!(&app.overlay, Some(Overlay::MayProfiles(overlay)) if overlay.loading),
+            "a stale reply leaves it loading"
+        );
+
+        handle_bg_result(
+            &api,
+            &mut app,
+            &mut follow,
+            &bg_tx,
+            BgResult::MayReply {
+                session,
+                generation: 4,
+                result: Ok(reply()),
+            },
+        )
+        .await;
+        let Some(Overlay::MayProfiles(overlay)) = &app.overlay else {
+            panic!("the surface is open");
+        };
+        assert!(!overlay.loading && overlay.view().is_some());
+
+        // `r` opens the rename editor; Enter submits the prefilled
+        // name — the write dispatches.
+        for key in [KeyCode::Char('r'), KeyCode::Enter] {
+            handle_may_profiles_key(
+                &api,
+                &mut app,
+                &bg_tx,
+                KeyEvent::new(key, KeyModifiers::NONE),
+            );
+        }
+        let Some(Overlay::MayProfiles(overlay)) = &app.overlay else {
+            panic!("the surface is open");
+        };
+        assert!(overlay.loading, "the write is in flight");
+        tokio::time::timeout(Duration::from_secs(5), bg_rx.recv())
+            .await
+            .expect("the edit answered in time");
+
+        // The spawned request went through the action route — the wire
+        // body names the selected profile, the view's revision and the
+        // typed change.
+        let requests = log.lock().expect("request log").clone();
+        let posted = requests
+            .iter()
+            .find(|r| r.contains("may"))
+            .expect("a May action was posted");
+        assert!(posted.contains("\"edit_profiles\""), "{posted}");
+        assert!(posted.contains("\"rev-1\""), "{posted}");
+        assert!(posted.contains("\"prof-1\""), "{posted}");
+        assert!(posted.contains("\"rename_profile\""), "{posted}");
+    }
+
+    /// A session plus its open profiles surface.
+    fn profiles_app(session: SessionId) -> AppState {
+        let mut app = app();
+        app.session = Some(SessionTranscript::new(bound_may_detail()));
+        if let Some(attached) = &mut app.session {
+            attached.id = session;
+        }
+        app.overlay = Some(Overlay::MayProfiles(Box::new(
+            crate::tui::may_profiles::MayProfilesOverlay::new(session, 4),
+        )));
+        app
+    }
+
+    /// A selected profile binds its own view to the next write — the
+    /// `Load` re-reads under the focused id and the following edit names
+    /// that view's selected profile and revision, never the old one's.
+    #[tokio::test]
+    async fn a_selected_profile_binds_the_wire_write() {
+        let (api, log) = stub_api().await;
+        let session = SessionId::generate();
+        let mut app = profiles_app(session);
+        let mut follow = None;
+        let (bg_tx, mut bg_rx) = mpsc::unbounded_channel();
+
+        let row = |id: &str, name: &str, order: i32| flyco_core::may::MayProfileRow {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            icon: None,
+            slug: None,
+            environment: flyco_core::may::MayProfileEnvironment::Local,
+            location_aware: false,
+            pinned_limit: 10,
+            sort_order: order,
+        };
+        let view = |selected: &str, revision: &str| MayReply::Profiles {
+            view: flyco_core::may::MayProfileView {
+                revision: revision.to_owned(),
+                profiles: vec![row("prof-1", "Daily", 0), row("prof-2", "Other", 1)],
+                selected: selected.to_owned(),
+                current: "prof-1".to_owned(),
+                folders: vec![],
+                session: None,
+            },
+        };
+        handle_bg_result(
+            &api,
+            &mut app,
+            &mut follow,
+            &bg_tx,
+            BgResult::MayReply {
+                session,
+                generation: 4,
+                result: Ok(view("prof-1", "rev-1")),
+            },
+        )
+        .await;
+
+        // Highlight `prof-2` without Enter — 'd' refuses; Enter loads
+        // it and the wire read names prof-2.
+        for code in [KeyCode::Down, KeyCode::Char('d'), KeyCode::Enter] {
+            handle_may_profiles_key(
+                &api,
+                &mut app,
+                &bg_tx,
+                KeyEvent::new(code, KeyModifiers::NONE),
+            );
+        }
+        tokio::time::timeout(Duration::from_secs(5), bg_rx.recv())
+            .await
+            .expect("the select read spawned");
+        let posted = log
+            .lock()
+            .expect("request log")
+            .iter()
+            .find(|r| r.contains("may"))
+            .cloned()
+            .expect("a May action was posted");
+        assert!(posted.contains("\"prof-2\""), "{posted}");
+        assert!(!posted.contains("edit_profiles"), "{posted}");
+
+        // The fresh view answers under the Load's own generation; the
+        // rename now targets prof-2 and signs rev-2.
+        let generation = match &app.overlay {
+            Some(Overlay::MayProfiles(o)) => o.generation,
+            _ => panic!("the surface is open"),
+        };
+        handle_bg_result(
+            &api,
+            &mut app,
+            &mut follow,
+            &bg_tx,
+            BgResult::MayReply {
+                session,
+                generation,
+                result: Ok(view("prof-2", "rev-2")),
+            },
+        )
+        .await;
+        for code in [KeyCode::Char('r'), KeyCode::Enter] {
+            handle_may_profiles_key(
+                &api,
+                &mut app,
+                &bg_tx,
+                KeyEvent::new(code, KeyModifiers::NONE),
+            );
+        }
+        tokio::time::timeout(Duration::from_secs(5), bg_rx.recv())
+            .await
+            .expect("the rename write spawned");
+        let posted = log
+            .lock()
+            .expect("request log")
+            .iter()
+            .rfind(|r| r.contains("may"))
+            .cloned()
+            .expect("the write posted");
+        for needle in ["edit_profiles", "prof-2", "rev-2", "rename_profile"] {
+            assert!(posted.contains(needle), "{posted}");
+        }
+    }
+
+    /// An armed confirm dies with the view it armed on — a fresh reply
+    /// drops it and `y` after the refresh posts nothing.
+    #[tokio::test]
+    async fn a_stale_profiles_confirm_never_posts_against_a_fresh_view() {
+        let (api, log) = stub_api().await;
+        let mut app = app();
+        let mut follow = None;
+        let (bg_tx, _bg_rx) = mpsc::unbounded_channel();
+        let session = SessionId::generate();
+        app.session = Some(SessionTranscript::new(bound_may_detail()));
+        if let Some(attached) = &mut app.session {
+            attached.id = session;
+        }
+        app.overlay = Some(Overlay::MayProfiles(Box::new(
+            crate::tui::may_profiles::MayProfilesOverlay::new(session, 4),
+        )));
+
+        let reply = |revision: &str| MayReply::Profiles {
+            view: flyco_core::may::MayProfileView {
+                revision: revision.to_owned(),
+                profiles: vec![flyco_core::may::MayProfileRow {
+                    id: "prof-1".to_owned(),
+                    name: "Daily".to_owned(),
+                    icon: None,
+                    slug: None,
+                    environment: flyco_core::may::MayProfileEnvironment::Local,
+                    location_aware: false,
+                    pinned_limit: 10,
+                    sort_order: 0,
+                }],
+                selected: "prof-1".to_owned(),
+                current: "prof-2".to_owned(),
+                folders: vec![flyco_core::may::MayFolder {
+                    id: "fold-1".to_owned(),
+                    name: "reviews".to_owned(),
+                    sort_order: 0,
+                }],
+                session: None,
+            },
+        };
+        handle_bg_result(
+            &api,
+            &mut app,
+            &mut follow,
+            &bg_tx,
+            BgResult::MayReply {
+                session,
+                generation: 4,
+                result: Ok(reply("rev-1")),
+            },
+        )
+        .await;
+
+        // Down onto the folder row, arm the delete, then a fresh view
+        // lands — the arm dies with the old view.
+        for code in [KeyCode::Down, KeyCode::Char('d')] {
+            handle_may_profiles_key(
+                &api,
+                &mut app,
+                &bg_tx,
+                KeyEvent::new(code, KeyModifiers::NONE),
+            );
+        }
+        handle_bg_result(
+            &api,
+            &mut app,
+            &mut follow,
+            &bg_tx,
+            BgResult::MayReply {
+                session,
+                generation: 4,
+                result: Ok(reply("rev-2")),
+            },
+        )
+        .await;
+        handle_may_profiles_key(
+            &api,
+            &mut app,
+            &bg_tx,
+            KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE),
+        );
+        let requests = log.lock().expect("request log").clone();
+        assert!(
+            requests.iter().all(|r| !r.contains("may")),
+            "the stale confirm posted nothing: {requests:?}"
+        );
+        assert_eq!(
+            bg_tx.strong_count(),
+            1,
+            "no read or write spawned for the stale confirm"
+        );
+    }
+
+    /// A `429` on the shared read budget holds the surface too — reopen
+    /// and every key stays silent until the deadline; `R` after it
+    /// re-reads. The deadline lands even with no overlay open.
+    #[tokio::test]
+    async fn a_limited_profiles_read_cools_the_next_ones() {
+        let (api, log) = stub_api().await;
+        let mut app = app();
+        let mut follow = None;
+        let (bg_tx, _bg_rx) = mpsc::unbounded_channel();
+        let session = SessionId::generate();
+        app.session = Some(SessionTranscript::new(bound_may_detail()));
+        if let Some(attached) = &mut app.session {
+            attached.id = session;
+        }
+
+        // A 429 lands on the closed surface — the shared deadline still
+        // records itself.
+        app.may_generation = 4;
+        handle_bg_result(
+            &api,
+            &mut app,
+            &mut follow,
+            &bg_tx,
+            BgResult::MayReply {
+                session,
+                generation: 4,
+                result: Err(crate::Failure::refused(
+                    crate::Exit::Problem,
+                    "the budget named a wait".to_owned(),
+                    Some(Duration::from_secs(60)),
+                )),
+            },
+        )
+        .await;
+        assert!(
+            app.may_timeline_retry_after.is_some(),
+            "the 429 cooled the session's reads"
+        );
+
+        // Reopening inside the window shows the failure, never fires.
+        execute_slash(
+            &api,
+            &mut app,
+            &mut follow,
+            &bg_tx,
+            SlashCommand::Profiles,
+            "",
+        );
+        let Some(Overlay::MayProfiles(overlay)) = &app.overlay else {
+            panic!("the surface is open");
+        };
+        assert!(!overlay.loading, "the cooled open does not dispatch a read");
+        assert_eq!(bg_tx.strong_count(), 1, "the cooled open spawned no read");
+        assert!(
+            log.lock().expect("request log").is_empty(),
+            "no request left while cooling"
+        );
+
+        // A reconnect inside the window — `All` — is still silent.
+        handle_stream_event(
+            &api,
+            &mut app,
+            &mut follow,
+            &bg_tx,
+            (
+                session,
+                Ok(crate::follow::Item::Live(flyco_core::wire::SessionEvent {
+                    session,
+                    seq: None,
+                    at_unix: 0,
+                    event: ClientEvent::MachineConnection { connected: true },
+                })),
+            ),
+        );
+        assert_eq!(
+            bg_tx.strong_count(),
+            1,
+            "the reconnect refresh stayed quiet while cooling"
+        );
+        assert!(
+            log.lock().expect("request log").is_empty(),
+            "no request left while cooling"
+        );
     }
 }

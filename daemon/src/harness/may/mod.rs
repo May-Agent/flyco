@@ -12,9 +12,12 @@
 
 mod checkpoint;
 mod client;
+mod connections;
 mod events;
+mod profiles;
 mod turns;
 mod work;
+mod workspace;
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -345,6 +348,7 @@ impl crate::harness::Harness for MayHarness {
                 daemon_session: session_id.clone(),
                 actions: MayActions {
                     client,
+                    mounted: connections::Mounted::new(&self.mount),
                     session: session_id,
                     models: gateway.provider.models(),
                     instance: uuid::Uuid::new_v4().to_string(),
@@ -381,6 +385,8 @@ pub struct MaySession {
 /// plane is holding open, not work the session must serialize with.
 #[derive(Debug, Clone)]
 pub struct MayActions {
+    /// Source identities only, not the mounted server credentials.
+    mounted: connections::Mounted,
     /// The session-local daemon client.
     client: MayClient,
     /// The daemon's own session id.
@@ -599,6 +605,17 @@ impl MayActions {
             | MayAction::Swarm
             | MayAction::Questions
             | MayAction::AnswerQuestions { .. } => work::perform(&self.work(), action).await?,
+            MayAction::Profiles { profile } => {
+                profiles::view(&self.work(), profile.as_deref()).await?
+            }
+            MayAction::Workspace { request } => {
+                workspace::perform(&self.work(), &self.mounted, request).await?
+            }
+            MayAction::EditProfiles {
+                profile,
+                revision,
+                change,
+            } => profiles::edit(&self.work(), profile, revision, change).await?,
             MayAction::Queue => turns::queue(&self.work()).await?,
             MayAction::SendTurn {
                 mode,
@@ -675,6 +692,9 @@ impl MayActions {
             // the native PATCH settles them or refuses the write.
             let patch = client::SessionPatch {
                 archived: Some(archived),
+                // Archiving a session lifts it out of any folder — the
+                // explicit null keeps May from refusing the pair.
+                folder_id: archived.then_some(None),
                 ..client::SessionPatch::default()
             };
             self.client.patch_session(&self.session, &patch).await?;
@@ -951,6 +971,11 @@ enum Command {
     /// A task-list save landed — the driver flushes the checkpoint and
     /// invalidates the work sections, never the action beside the loop.
     TasksSaved {
+        /// Where the flush's outcome is sent back.
+        ack: oneshot::Sender<Result<(), MayError>>,
+    },
+    /// A profiles write landed — dirty the `Profiles` section.
+    ProfilesChanged {
         /// Where the flush's outcome is sent back.
         ack: oneshot::Sender<Result<(), MayError>>,
     },
@@ -1318,6 +1343,10 @@ impl Driver {
             }
             Command::TasksSaved { ack } => {
                 let _ = ack.send(self.tasks_saved().await);
+            }
+            Command::ProfilesChanged { ack } => {
+                self.profiles_changed();
+                let _ = ack.send(Ok(()));
             }
             Command::ArchiveChanged { ack } => {
                 let _ = ack.send(self.archive_changed().await);
@@ -2427,7 +2456,7 @@ impl Driver {
     /// connection, never a poll.
     async fn archive_changed(&mut self) -> Result<(), MayError> {
         self.checkpoint_dirty = true;
-        self.work_dirty |= events::sections::HISTORY;
+        self.work_dirty |= events::sections::HISTORY | events::sections::PROFILES;
         self.work_dirty_at
             .get_or_insert_with(|| tokio::time::Instant::now() + WORK_DEBOUNCE);
         self.checkpoint_if_dirty().await
@@ -2442,6 +2471,14 @@ impl Driver {
         self.work_dirty_at
             .get_or_insert_with(|| tokio::time::Instant::now() + WORK_DEBOUNCE);
         self.checkpoint_if_dirty().await
+    }
+
+    /// A profiles write landed — dirty the section; the checkpoint is
+    /// untouched: nothing here is transcript.
+    fn profiles_changed(&mut self) {
+        self.work_dirty |= events::sections::PROFILES;
+        self.work_dirty_at
+            .get_or_insert_with(|| tokio::time::Instant::now() + WORK_DEBOUNCE);
     }
 
     /// A completed turn or a finished compaction owes the checkpoint
@@ -2491,7 +2528,8 @@ async fn provision_home(
         })?;
     }
 
-    let config = may_config_toml(&gateway.origin, &gateway.key, model)?;
+    let saved = connections::saved(home, agent).await?;
+    let config = may_config_toml(&gateway.origin, &gateway.key, model, &saved)?;
     write_agent_file(
         &home.join(".may/config.toml"),
         config.as_bytes(),
@@ -2519,7 +2557,12 @@ async fn provision_home(
 
 /// `~/.may/config.toml`, rendered typed — the gateway's loopback origin
 /// and local key are the whole "credential" May ever sees.
-fn may_config_toml(origin: &str, key: &str, model: &str) -> Result<String, MayError> {
+fn may_config_toml(
+    origin: &str,
+    key: &str,
+    model: &str,
+    saved: &connections::SavedConnections,
+) -> Result<String, MayError> {
     #[derive(Serialize)]
     struct Daemon {
         port: u16,
@@ -2545,6 +2588,8 @@ fn may_config_toml(origin: &str, key: &str, model: &str) -> Result<String, MayEr
     }
     #[derive(Serialize)]
     struct Config<'a> {
+        #[serde(flatten)]
+        saved: &'a connections::SavedConnections,
         daemon: Daemon,
         provider: BTreeMap<&'a str, Provider<'a>>,
         models: Models<'a>,
@@ -2553,6 +2598,7 @@ fn may_config_toml(origin: &str, key: &str, model: &str) -> Result<String, MayEr
 
     let qualified = format!("flyco::{model}");
     let config = Config {
+        saved,
         daemon: Daemon { port: 0 },
         provider: BTreeMap::from([(
             "flyco",
@@ -2788,6 +2834,8 @@ async fn restore_dump_session(
     if restore_archived {
         let patch = client::SessionPatch {
             archived: Some(true),
+            // The restored session lifts out of any folder on archive.
+            folder_id: Some(None),
             ..client::SessionPatch::default()
         };
         let session = client.patch_session(&fresh, &patch).await?;

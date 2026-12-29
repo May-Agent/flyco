@@ -8270,7 +8270,7 @@
     "/v1/sessions/{id}/may": {
       "post": {
         "summary": "Runs one typed May side action on the session.",
-        "description": "Runs one typed May side action on the session.\n\nThe verbs of May's own daemon — a side question (`btw`), the\nremaining-work report (`progress`), the catch-up card (`recap`), the\nprovider usage report (`usage`), the context window's spend, a\ncontext dump and a compaction — carried typed end to end rather than\nproxied as raw JSON. The reply is addressed to this request alone: it\nnever enters the transcript, the event stream or any history — the\nsame addressed-request shape as the checkout's `workdir` route — and\n`NoStore` keeps a bearer-authenticated answer out of any cache.\n\nCost per call: 1 D1 read (a two-column row, not the session's whole\ndetail), then 1 Durable Object call held open until the daemon\nanswers or the room's May deadline (~70 s, covering the model\ngeneration May bounds at 60 s) passes; the object writes the command\nand reply rows the queue carries. No KV, no R2, no outbound\nsubrequests.",
+        "description": "Runs one typed May side action on the session.\n\nThe verbs of May's own daemon — a side question (`btw`), the\nremaining-work report (`progress`), the catch-up card (`recap`), the\nprovider usage report (`usage`), the context window's spend, a\ncontext dump and a compaction — carried typed end to end rather than\nproxied as raw JSON. The reply is addressed to this request alone: it\nnever enters the transcript, the event stream or any history — the\nsame addressed-request shape as the checkout's `workdir` route — and\n`NoStore` keeps a bearer-authenticated answer out of any cache.\n\nCost per call: 1 D1 read (a two-column row, not the session's whole\ndetail), then 1 Durable Object call held open until the daemon\nanswers or the room's May deadline (110 s for ACP connection trials,\n70 s otherwise) passes; the object queues one command\nor private marker. Replies stay in memory. No KV, no R2, no outbound\nsubrequests.",
         "operationId": "flyco_api::app::may_action",
         "parameters": [
           {
@@ -8713,6 +8713,78 @@
                       "request": {
                         "type": "string",
                         "description": "The request as it was listed."
+                      }
+                    }
+                  },
+                  {
+                    "type": "object",
+                    "description": "The profiles surface — `profile` selects the one the view\ndescribes; `None` describes the session's own. Selecting never\nswitches the live session's profile.",
+                    "required": [
+                      "action"
+                    ],
+                    "properties": {
+                      "action": {
+                        "type": "string",
+                        "enum": [
+                          "profiles"
+                        ]
+                      },
+                      "profile": {
+                        "type": [
+                          "string",
+                          "null"
+                        ],
+                        "description": "The profile to view — `None` is the session's own."
+                      }
+                    }
+                  },
+                  {
+                    "type": "object",
+                    "description": "An explicitly opened private workspace tool.",
+                    "required": [
+                      "request",
+                      "action"
+                    ],
+                    "properties": {
+                      "action": {
+                        "type": "string",
+                        "enum": [
+                          "workspace"
+                        ]
+                      },
+                      "request": {
+                        "$ref": "#/components/schemas/MayWorkspaceRequest",
+                        "description": "The read or revision-bound edit."
+                      }
+                    }
+                  },
+                  {
+                    "type": "object",
+                    "description": "One write against the profiles surface — `profile` names the\nview it applies to, `revision` the view it was read under. Both\ncome from a `Profiles` reply; a stale or foreign one is refused.\n\nPrivate like `Btw`: a typed name or title is content, so the\npayload rides the volatile per-activation map, never the\npersisted command stream.",
+                    "required": [
+                      "profile",
+                      "revision",
+                      "change",
+                      "action"
+                    ],
+                    "properties": {
+                      "action": {
+                        "type": "string",
+                        "enum": [
+                          "edit_profiles"
+                        ]
+                      },
+                      "change": {
+                        "$ref": "#/components/schemas/MayProfileChange",
+                        "description": "The write itself."
+                      },
+                      "profile": {
+                        "type": "string",
+                        "description": "The profile the change names."
+                      },
+                      "revision": {
+                        "type": "string",
+                        "description": "The view revision it was made under."
                       }
                     }
                   },
@@ -9371,6 +9443,66 @@
                         "revision": {
                           "type": "string",
                           "description": "The view's opaque identity — bound to this open and the\nstate the page was read under; `SetArchived` and rewind must\necho it back so a stale panel can never write over a newer\none."
+                        }
+                      }
+                    },
+                    {
+                      "type": "object",
+                      "description": "The profiles surface — one whole view, revisioned as it was\nread.",
+                      "required": [
+                        "view",
+                        "kind"
+                      ],
+                      "properties": {
+                        "kind": {
+                          "type": "string",
+                          "enum": [
+                            "profiles"
+                          ]
+                        },
+                        "view": {
+                          "$ref": "#/components/schemas/MayProfileView",
+                          "description": "The view itself."
+                        }
+                      }
+                    },
+                    {
+                      "type": "object",
+                      "description": "A private workspace read or verified write.",
+                      "required": [
+                        "view",
+                        "kind"
+                      ],
+                      "properties": {
+                        "kind": {
+                          "type": "string",
+                          "enum": [
+                            "workspace"
+                          ]
+                        },
+                        "view": {
+                          "$ref": "#/components/schemas/MayWorkspaceView",
+                          "description": "The requested scope only."
+                        }
+                      }
+                    },
+                    {
+                      "type": "object",
+                      "description": "The submitted connection needs an explicit choice before retrying.",
+                      "required": [
+                        "choice",
+                        "kind"
+                      ],
+                      "properties": {
+                        "choice": {
+                          "$ref": "#/components/schemas/MayAcpChoice",
+                          "description": "Only the choice type and ids, never an upstream error."
+                        },
+                        "kind": {
+                          "type": "string",
+                          "enum": [
+                            "acp_choice"
+                          ]
                         }
                       }
                     },
@@ -15671,6 +15803,103 @@
           }
         }
       },
+      "MayAcpAgent": {
+        "type": "object",
+        "description": "An ACP connection already configured in the May home.",
+        "required": [
+          "name"
+        ],
+        "properties": {
+          "mode": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Mode id selected for this agent."
+          },
+          "model": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Model id selected for this agent."
+          },
+          "name": {
+            "type": "string",
+            "description": "Subagent type."
+          }
+        }
+      },
+      "MayAcpChoice": {
+        "type": "object",
+        "description": "A typed projection of May's 422 response.",
+        "required": [
+          "code",
+          "valid"
+        ],
+        "properties": {
+          "code": {
+            "$ref": "#/components/schemas/MayAcpChoiceKind",
+            "description": "Which selector to show."
+          },
+          "valid": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The ids the agent accepts."
+          }
+        }
+      },
+      "MayAcpChoiceKind": {
+        "type": "string",
+        "description": "The field the ACP trial still requires.",
+        "enum": [
+          "model_required",
+          "mode_required"
+        ]
+      },
+      "MayAcpDraft": {
+        "type": "object",
+        "description": "One explicit ACP trial. Arguments are separate values, never a shell line.",
+        "required": [
+          "name",
+          "command",
+          "args"
+        ],
+        "properties": {
+          "args": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Ordered arguments."
+          },
+          "command": {
+            "type": "string",
+            "description": "Program on the session machine."
+          },
+          "mode": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Agent-advertised mode id."
+          },
+          "model": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Agent-advertised model id."
+          },
+          "name": {
+            "type": "string",
+            "description": "Subagent type to create."
+          }
+        },
+        "additionalProperties": false
+      },
       "MayAction": {
         "oneOf": [
           {
@@ -16098,6 +16327,78 @@
               "request": {
                 "type": "string",
                 "description": "The request as it was listed."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "The profiles surface — `profile` selects the one the view\ndescribes; `None` describes the session's own. Selecting never\nswitches the live session's profile.",
+            "required": [
+              "action"
+            ],
+            "properties": {
+              "action": {
+                "type": "string",
+                "enum": [
+                  "profiles"
+                ]
+              },
+              "profile": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "The profile to view — `None` is the session's own."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "An explicitly opened private workspace tool.",
+            "required": [
+              "request",
+              "action"
+            ],
+            "properties": {
+              "action": {
+                "type": "string",
+                "enum": [
+                  "workspace"
+                ]
+              },
+              "request": {
+                "$ref": "#/components/schemas/MayWorkspaceRequest",
+                "description": "The read or revision-bound edit."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "One write against the profiles surface — `profile` names the\nview it applies to, `revision` the view it was read under. Both\ncome from a `Profiles` reply; a stale or foreign one is refused.\n\nPrivate like `Btw`: a typed name or title is content, so the\npayload rides the volatile per-activation map, never the\npersisted command stream.",
+            "required": [
+              "profile",
+              "revision",
+              "change",
+              "action"
+            ],
+            "properties": {
+              "action": {
+                "type": "string",
+                "enum": [
+                  "edit_profiles"
+                ]
+              },
+              "change": {
+                "$ref": "#/components/schemas/MayProfileChange",
+                "description": "The write itself."
+              },
+              "profile": {
+                "type": "string",
+                "description": "The profile the change names."
+              },
+              "revision": {
+                "type": "string",
+                "description": "The view revision it was made under."
               }
             }
           },
@@ -16555,6 +16856,44 @@
           "queue"
         ]
       },
+      "MayDetectedAgent": {
+        "type": "object",
+        "description": "A known installed agent that answered May's initialization probe.",
+        "required": [
+          "name",
+          "version",
+          "command",
+          "args"
+        ],
+        "properties": {
+          "args": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Catalog arguments for ACP mode."
+          },
+          "command": {
+            "type": "string",
+            "description": "Program from May's known-agent catalog."
+          },
+          "connectedAs": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Existing subagent type for this candidate, if any."
+          },
+          "name": {
+            "type": "string",
+            "description": "Reported display name."
+          },
+          "version": {
+            "type": "string",
+            "description": "Reported version."
+          }
+        }
+      },
       "MayExecution": {
         "oneOf": [
           {
@@ -16609,6 +16948,31 @@
           }
         ],
         "description": "A session's execution mode — May's own `ExecutionMode`, serialized the\nsame way (`{\"mode\": \"fusion\", \"sidekickModel\": \"…\"}`)."
+      },
+      "MayFolder": {
+        "type": "object",
+        "description": "One folder in the selected profile.",
+        "required": [
+          "id",
+          "name",
+          "sortOrder"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "Folder id — opaque, echoed back to move or edit it."
+          },
+          "name": {
+            "type": "string",
+            "description": "Display name."
+          },
+          "sortOrder": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Display order within the pinned section."
+          }
+        },
+        "additionalProperties": false
       },
       "MayHistoryEntry": {
         "oneOf": [
@@ -16914,6 +17278,110 @@
           }
         },
         "additionalProperties": false
+      },
+      "MayMcpServer": {
+        "type": "object",
+        "description": "A server provisioned into this session.",
+        "required": [
+          "name",
+          "status"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "Registry key."
+          },
+          "status": {
+            "$ref": "#/components/schemas/MayMcpStatus",
+            "description": "May's observed state, or a managed mount mismatch."
+          }
+        }
+      },
+      "MayMcpStatus": {
+        "oneOf": [
+          {
+            "type": "object",
+            "description": "Not connected.",
+            "required": [
+              "state"
+            ],
+            "properties": {
+              "state": {
+                "type": "string",
+                "enum": [
+                  "disconnected"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "May is establishing a connection.",
+            "required": [
+              "state"
+            ],
+            "properties": {
+              "state": {
+                "type": "string",
+                "enum": [
+                  "connecting"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Connected and exposing tools.",
+            "required": [
+              "tool_count",
+              "state"
+            ],
+            "properties": {
+              "state": {
+                "type": "string",
+                "enum": [
+                  "connected"
+                ]
+              },
+              "tool_count": {
+                "type": "integer",
+                "description": "Tool count advertised by May.",
+                "minimum": 0
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Last attempt failed.",
+            "required": [
+              "state"
+            ],
+            "properties": {
+              "state": {
+                "type": "string",
+                "enum": [
+                  "error"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "No matching source in May, so reconnect is unavailable.",
+            "required": [
+              "state"
+            ],
+            "properties": {
+              "state": {
+                "type": "string",
+                "enum": [
+                  "unavailable"
+                ]
+              }
+            }
+          }
+        ],
+        "description": "The raw connection error may contain credentials and is never forwarded."
       },
       "MayMissCause": {
         "type": "object",
@@ -17374,6 +17842,412 @@
             "description": "When (RFC 3339)."
           }
         }
+      },
+      "MayProfileChange": {
+        "oneOf": [
+          {
+            "type": "object",
+            "description": "Create a profile — becomes the selected one.",
+            "required": [
+              "name",
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "create_profile"
+                ]
+              },
+              "name": {
+                "type": "string",
+                "description": "Its display name."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Rename the selected profile.",
+            "required": [
+              "name",
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "rename_profile"
+                ]
+              },
+              "name": {
+                "type": "string",
+                "description": "The new name."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Set the selected profile's icon.",
+            "required": [
+              "icon",
+              "kind"
+            ],
+            "properties": {
+              "icon": {
+                "type": "string",
+                "description": "The new icon identifier."
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "set_icon"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Toggle location awareness on the selected profile.",
+            "required": [
+              "enabled",
+              "kind"
+            ],
+            "properties": {
+              "enabled": {
+                "type": "boolean",
+                "description": "The new flag."
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "set_location_aware"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Reorder the selected profile.",
+            "required": [
+              "order",
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "set_profile_order"
+                ]
+              },
+              "order": {
+                "type": "integer",
+                "format": "int32",
+                "description": "The new sort order."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Delete the selected profile — refused while it holds sessions or\nis the session's own or a built-in.",
+            "required": [
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "delete_profile"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Create a folder on the selected profile.",
+            "required": [
+              "name",
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "create_folder"
+                ]
+              },
+              "name": {
+                "type": "string",
+                "description": "Its display name."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Rename one folder of the selected profile.",
+            "required": [
+              "folder",
+              "name",
+              "kind"
+            ],
+            "properties": {
+              "folder": {
+                "type": "string",
+                "description": "The folder id."
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "rename_folder"
+                ]
+              },
+              "name": {
+                "type": "string",
+                "description": "The new name."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Reorder one folder of the selected profile.",
+            "required": [
+              "folder",
+              "order",
+              "kind"
+            ],
+            "properties": {
+              "folder": {
+                "type": "string",
+                "description": "The folder id."
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "set_folder_order"
+                ]
+              },
+              "order": {
+                "type": "integer",
+                "format": "int32",
+                "description": "The new sort order."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Delete one empty folder of the selected profile.",
+            "required": [
+              "folder",
+              "kind"
+            ],
+            "properties": {
+              "folder": {
+                "type": "string",
+                "description": "The folder id."
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "delete_folder"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Rename the session — selected must be current.",
+            "required": [
+              "title",
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "rename_session"
+                ]
+              },
+              "title": {
+                "type": "string",
+                "description": "The new title."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Pin, unpin or place the session — `folder: None` is top level;\n`folder` must belong to the selected (= current) profile.",
+            "required": [
+              "pinned",
+              "kind"
+            ],
+            "properties": {
+              "folder": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "Target folder, or `None` for top level."
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "place_session"
+                ]
+              },
+              "pinned": {
+                "type": "boolean",
+                "description": "Pinned or not."
+              }
+            }
+          }
+        ],
+        "description": "One write against the profiles surface — every variant names its\ntarget inside the view and `EditProfiles` carries the revision it\nwas read under."
+      },
+      "MayProfileEnvironment": {
+        "type": "string",
+        "description": "A profile's home environment — only the kind reaches a client, never\ncontainer ids or mount details.",
+        "enum": [
+          "local",
+          "container"
+        ]
+      },
+      "MayProfileRow": {
+        "type": "object",
+        "description": "One profile row — the id and the fields the UI lists.",
+        "required": [
+          "id",
+          "name",
+          "environment",
+          "locationAware",
+          "pinnedLimit",
+          "sortOrder"
+        ],
+        "properties": {
+          "environment": {
+            "$ref": "#/components/schemas/MayProfileEnvironment",
+            "description": "Where its agents run."
+          },
+          "icon": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Icon identifier, if any."
+          },
+          "id": {
+            "type": "string",
+            "description": "Profile id — an opaque May id, only ever echoed back."
+          },
+          "locationAware": {
+            "type": "boolean",
+            "description": "Whether location context is injected."
+          },
+          "name": {
+            "type": "string",
+            "description": "Display name."
+          },
+          "pinnedLimit": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Maximum pinned items."
+          },
+          "slug": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Built-in slug (`daily`/`build`/`work`) — `None` on user profiles."
+          },
+          "sortOrder": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Display order among profiles."
+          }
+        },
+        "additionalProperties": false
+      },
+      "MayProfileSession": {
+        "type": "object",
+        "description": "The live session's own row — title, pin and placement — present only\nwhile the selected profile is the session's own.",
+        "required": [
+          "pinned",
+          "archived"
+        ],
+        "properties": {
+          "archived": {
+            "type": "boolean",
+            "description": "Whether it is archived."
+          },
+          "folderId": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The folder holding it — `None` is top level."
+          },
+          "pinned": {
+            "type": "boolean",
+            "description": "Whether it is pinned in the profile."
+          },
+          "title": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The session's display title, once assigned."
+          }
+        },
+        "additionalProperties": false
+      },
+      "MayProfileView": {
+        "type": "object",
+        "description": "The profiles surface of one open — a whole view whose `revision` is\nthe identity the open and the listing were read under. A write\nquoting a stale revision is refused, never merged.",
+        "required": [
+          "revision",
+          "profiles",
+          "selected",
+          "current",
+          "folders"
+        ],
+        "properties": {
+          "current": {
+            "type": "string",
+            "description": "The profile the live session runs under — `current == selected`\nis the only way `session` is populated."
+          },
+          "folders": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/MayFolder"
+            },
+            "description": "The selected profile's folders, in display order."
+          },
+          "profiles": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/MayProfileRow"
+            },
+            "description": "Every profile, in display order."
+          },
+          "revision": {
+            "type": "string",
+            "description": "The view's identity — minted by the daemon, opaque to clients."
+          },
+          "selected": {
+            "type": "string",
+            "description": "The profile this view describes."
+          },
+          "session": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/MayProfileSession",
+                "description": "The session's own row — `None` unless `selected == current`."
+              }
+            ]
+          }
+        },
+        "additionalProperties": false
       },
       "MayQuestion": {
         "type": "object",
@@ -18004,6 +18878,66 @@
           },
           {
             "type": "object",
+            "description": "The profiles surface — one whole view, revisioned as it was\nread.",
+            "required": [
+              "view",
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "profiles"
+                ]
+              },
+              "view": {
+                "$ref": "#/components/schemas/MayProfileView",
+                "description": "The view itself."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "A private workspace read or verified write.",
+            "required": [
+              "view",
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "workspace"
+                ]
+              },
+              "view": {
+                "$ref": "#/components/schemas/MayWorkspaceView",
+                "description": "The requested scope only."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "The submitted connection needs an explicit choice before retrying.",
+            "required": [
+              "choice",
+              "kind"
+            ],
+            "properties": {
+              "choice": {
+                "$ref": "#/components/schemas/MayAcpChoice",
+                "description": "Only the choice type and ids, never an upstream error."
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "acp_choice"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
             "description": "The answers were delivered — the answer to\n[`MayAction::AnswerQuestions`]. Carries nothing: the daemon's\nown reply is never returned through.",
             "required": [
               "kind"
@@ -18213,6 +19147,34 @@
           "session",
           "global"
         ]
+      },
+      "MaySkill": {
+        "type": "object",
+        "description": "Skill metadata as listed by May. Never includes the skill body.",
+        "required": [
+          "dirName",
+          "name",
+          "description",
+          "source"
+        ],
+        "properties": {
+          "description": {
+            "type": "string",
+            "description": "What the skill does."
+          },
+          "dirName": {
+            "type": "string",
+            "description": "Directory within this profile."
+          },
+          "name": {
+            "type": "string",
+            "description": "Display name from the skill's frontmatter."
+          },
+          "source": {
+            "type": "string",
+            "description": "Canonical forge binding or origin kind."
+          }
+        }
       },
       "MayStageStatus": {
         "oneOf": [
@@ -18532,8 +19494,371 @@
           "swarm",
           "queue",
           "history",
+          "profiles",
           "all"
         ]
+      },
+      "MayWorkspaceRequest": {
+        "oneOf": [
+          {
+            "type": "object",
+            "description": "Live state of this session's mounted servers.",
+            "required": [
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "mcp"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Reconnect a registered server with its original source.",
+            "required": [
+              "revision",
+              "name",
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "reconnect_mcp"
+                ]
+              },
+              "name": {
+                "type": "string",
+                "description": "Mounted server name."
+              },
+              "revision": {
+                "type": "string",
+                "description": "Revision of the loaded mount listing."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "List connected and available ACP subagents.",
+            "required": [
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "acp"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Trial and save a new ACP connection.",
+            "required": [
+              "revision",
+              "draft",
+              "kind"
+            ],
+            "properties": {
+              "draft": {
+                "$ref": "#/components/schemas/MayAcpDraft",
+                "description": "Private trial parameters."
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "connect_acp"
+                ]
+              },
+              "revision": {
+                "type": "string",
+                "description": "Revision of the connected agents."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Disconnect a previously listed agent.",
+            "required": [
+              "revision",
+              "name",
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "disconnect_acp"
+                ]
+              },
+              "name": {
+                "type": "string",
+                "description": "Subagent type to remove."
+              },
+              "revision": {
+                "type": "string",
+                "description": "Revision of the connected agents."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Read the home's memory index.",
+            "required": [
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "home_memory"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "An explicit user save, including clearing the entire index.",
+            "required": [
+              "revision",
+              "content",
+              "kind"
+            ],
+            "properties": {
+              "content": {
+                "type": "string",
+                "description": "Complete replacement text."
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "save_home_memory"
+                ]
+              },
+              "revision": {
+                "type": "string",
+                "description": "Revision of the loaded index."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "List skills in a selected profile.",
+            "required": [
+              "profile",
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "skills"
+                ]
+              },
+              "profile": {
+                "type": "string",
+                "description": "Profile id from the picker."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Install the repository's skills into a profile.",
+            "required": [
+              "profile",
+              "revision",
+              "repo",
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "install_skills"
+                ]
+              },
+              "profile": {
+                "type": "string",
+                "description": "Selected profile id."
+              },
+              "repo": {
+                "type": "string",
+                "description": "May forge repository spec."
+              },
+              "revision": {
+                "type": "string",
+                "description": "Revision of that profile's skill listing."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Remove one installed directory, not a display name.",
+            "required": [
+              "profile",
+              "revision",
+              "directory",
+              "kind"
+            ],
+            "properties": {
+              "directory": {
+                "type": "string",
+                "description": "Directory from that listing."
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "remove_skill"
+                ]
+              },
+              "profile": {
+                "type": "string",
+                "description": "Selected profile id."
+              },
+              "revision": {
+                "type": "string",
+                "description": "Revision of that profile's skill listing."
+              }
+            }
+          }
+        ],
+        "description": "Private tools opened from the profile picker. Home memory deliberately\nhas no profile parameter: it is shared across the May home."
+      },
+      "MayWorkspaceView": {
+        "oneOf": [
+          {
+            "type": "object",
+            "description": "The provisioned MCP servers in this session.",
+            "required": [
+              "revision",
+              "servers",
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "mcp"
+                ]
+              },
+              "revision": {
+                "type": "string",
+                "description": "Bound to the current open and server sources."
+              },
+              "servers": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/MayMcpServer"
+                },
+                "description": "No process arguments, URLs or environment."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "May's home-wide ACP subagent connections.",
+            "required": [
+              "revision",
+              "connected",
+              "detected",
+              "kind"
+            ],
+            "properties": {
+              "connected": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/MayAcpAgent"
+                },
+                "description": "Saved subagent types."
+              },
+              "detected": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/MayDetectedAgent"
+                },
+                "description": "Known commands detected by May."
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "acp"
+                ]
+              },
+              "revision": {
+                "type": "string",
+                "description": "Bound to the current open and saved definitions."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "The home's shared memory index.",
+            "required": [
+              "revision",
+              "content",
+              "kind"
+            ],
+            "properties": {
+              "content": {
+                "type": "string",
+                "description": "The full index, with line breaks."
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "home_memory"
+                ]
+              },
+              "revision": {
+                "type": "string",
+                "description": "Bound to the session open and index contents."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Skills scoped to the profile selected in the picker.",
+            "required": [
+              "revision",
+              "profile",
+              "name",
+              "skills",
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "skills"
+                ]
+              },
+              "name": {
+                "type": "string",
+                "description": "The target's display name."
+              },
+              "profile": {
+                "type": "string",
+                "description": "Profile id to echo on writes."
+              },
+              "revision": {
+                "type": "string",
+                "description": "Bound to this open, profile and listing."
+              },
+              "skills": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/MaySkill"
+                },
+                "description": "Installed skills in May's order."
+              }
+            }
+          }
+        ],
+        "description": "One requested workspace view, never included in ordinary profile reads."
       },
       "McpCatalogPage": {
         "type": "object",

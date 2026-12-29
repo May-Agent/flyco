@@ -319,6 +319,8 @@ pub enum MayWorkSection {
     Queue,
     /// The session's stored conversation gained entries.
     History,
+    /// The profiles surface — rows, folders or the session's placement.
+    Profiles,
     /// Anything may have changed — the stream reconnected.
     All,
 }

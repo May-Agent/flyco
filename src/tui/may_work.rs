@@ -78,7 +78,8 @@ mod sections {
     pub const SWARM: u8 = 8;
     pub const QUEUE: u8 = 16;
     pub const HISTORY: u8 = 32;
-    pub const ALL: u8 = BACKGROUND | TASKS | REPOSITORIES | SWARM | QUEUE | HISTORY;
+    pub const PROFILES: u8 = 64;
+    pub const ALL: u8 = BACKGROUND | TASKS | REPOSITORIES | SWARM | QUEUE | HISTORY | PROFILES;
 }
 
 /// A `MayWorkSection` as its bit.
@@ -90,6 +91,7 @@ const fn section_bits(section: MayWorkSection) -> u8 {
         MayWorkSection::Swarm => sections::SWARM,
         MayWorkSection::Queue => sections::QUEUE,
         MayWorkSection::History => sections::HISTORY,
+        MayWorkSection::Profiles => sections::PROFILES,
         MayWorkSection::All => sections::ALL,
     }
 }
@@ -1122,15 +1124,6 @@ pub fn key(overlay: &mut MayWorkOverlay, key: KeyEvent) -> WorkKeyOutcome {
                 }
                 return WorkKeyOutcome::None;
             }
-            KeyCode::Enter => {
-                overlay.editor.insert_char('\n');
-            }
-            KeyCode::Left => overlay.editor.move_left(),
-            KeyCode::Right => overlay.editor.move_right(),
-            KeyCode::Home => overlay.editor.move_home(),
-            KeyCode::End => overlay.editor.move_end(),
-            KeyCode::Up => overlay.editor.move_vertical(true),
-            KeyCode::Down => overlay.editor.move_vertical(false),
             KeyCode::Char('r') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 // Ctrl-R: while a newer read waits it adopts it; otherwise
                 // it is the panel's refresh. Plain `r` types a letter.
@@ -1147,21 +1140,7 @@ pub fn key(overlay: &mut MayWorkOverlay, key: KeyEvent) -> WorkKeyOutcome {
                     return WorkKeyOutcome::Refresh;
                 }
             }
-            KeyCode::Backspace => overlay.editor.backspace(),
-            KeyCode::Delete => overlay.editor.delete(),
-            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                overlay.editor.kill_to_start();
-            }
-            KeyCode::Char('k') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                overlay.editor.kill_to_end();
-            }
-            KeyCode::Char('w') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                overlay.editor.delete_prev_word();
-            }
-            KeyCode::Char(ch) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
-                overlay.editor.insert_char(ch);
-            }
-            _ => {}
+            _ => overlay.editor.edit_document(key),
         }
         if let Some(tasks) = &mut overlay.tasks {
             tasks.dirty = overlay.editor.text() != tasks.saved;

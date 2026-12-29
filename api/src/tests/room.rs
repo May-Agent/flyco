@@ -9,6 +9,7 @@
 
 use std::time::Duration;
 
+use flyco_core::may::{MayAction, MayReply, MayWorkspaceRequest, MayWorkspaceView};
 use flyco_core::{
     ApprovalId, ClientEvent, ControlToDaemon, DaemonToControl, HarnessEvent, SessionId,
     ShellOutcome, ShellRunId, ShellStream, WIRE_PROTOCOL_VERSION,
@@ -1367,6 +1368,16 @@ async fn a_may_action_is_answered_to_the_one_who_asked() {
         vec![],
         "a May reply is addressed, not fanned out"
     );
+    let key = id.to_string();
+    let db = DurableDb::new(room.db.clone());
+    let stored: Option<String> = skyzen::sql!(
+        db,
+        "SELECT json FROM workdir_replies WHERE id = {key.as_str()}"
+    )
+    .fetch_scalar_optional()
+    .await
+    .expect("the reply table reads");
+    assert!(stored.is_none(), "even an unread May reply stays volatile");
 
     // The reply arrives on the request that asked — a `reply` event —
     // and the stream ends behind it.
@@ -1383,15 +1394,64 @@ async fn a_may_action_is_answered_to_the_one_who_asked() {
         other => panic!("the stream ended with its answer, then produced {other:?}"),
     }
 
-    // Single use: the row went with the answer.
-    let key = id.to_string();
-    let db = DurableDb::new(room.db.clone());
+    // A late duplicate cannot outlive the request.
+    room.deliver(&DaemonToControl::MayReply { id, reply }).await;
     let left: Option<String> =
         skyzen::sql!(db, "SELECT json FROM workdir_replies WHERE id = {key}")
             .fetch_scalar_optional()
             .await
             .expect("the reply table reads");
     assert!(left.is_none(), "a served reply is gone");
+}
+
+#[skyzen::test]
+async fn may_workspace_replies_are_request_bound_even_in_reverse_order() {
+    let mut room = Room::open().await;
+    room.greet().await;
+    let mut waits = Vec::new();
+    for (action, reply) in [
+        (
+            MayAction::Workspace {
+                request: MayWorkspaceRequest::HomeMemory,
+            },
+            MayReply::Workspace {
+                view: MayWorkspaceView::HomeMemory {
+                    content: "private index".to_owned(),
+                    revision: "first".to_owned(),
+                },
+            },
+        ),
+        (MayAction::Queue, MayReply::Queue { entries: vec![] }),
+    ] {
+        let id = flyco_core::WorkdirRequestId::generate();
+        let command = ControlToDaemon::MayAction { id, action };
+        let response = room
+            .post_streaming(
+                "/internal/workdir",
+                Some(serde_json::to_vec(&command).expect("command")),
+            )
+            .await;
+        assert_eq!(room.next_command().await.command, command);
+        waits.push((id, reply, response.into_body().into_sse()));
+    }
+    for (id, reply, _) in waits.iter().rev() {
+        let emitted = room
+            .deliver(&DaemonToControl::MayReply {
+                id: *id,
+                reply: reply.clone(),
+            })
+            .await;
+        assert_eq!(emitted.events, Vec::<EmittedEvent>::new());
+    }
+    for (_, reply, mut waiting) in waits {
+        let event = tokio_select_quiet(&mut waiting, PATIENCE)
+            .await
+            .expect("in time")
+            .expect("open")
+            .expect("frame");
+        let actual: MayReply = event.data().expect("May reply");
+        assert_eq!(actual, reply);
+    }
 }
 
 /// The May action rows behind held asks, by `seq` — test plumbing
@@ -1614,6 +1674,56 @@ async fn a_private_may_command_never_rests_its_payload() {
     // already consumed it.
     room.open_commands().await;
     room.expect_quiet().await;
+}
+
+/// An `EditProfiles` write is private too — a typed profile name is
+/// content, so the row at rest is the marker alone.
+#[skyzen::test]
+async fn an_edit_profiles_command_never_rests_its_payload() {
+    let mut room = Room::open().await;
+    room.attach().await;
+
+    let typed = "a private profile name";
+    let id = flyco_core::WorkdirRequestId::generate();
+    let response = room
+        .post_streaming(
+            "/internal/workdir",
+            Some(
+                serde_json::to_vec(&ControlToDaemon::MayAction {
+                    id,
+                    action: flyco_core::may::MayAction::EditProfiles {
+                        profile: "prof-1".to_owned(),
+                        revision: "rev-1".to_owned(),
+                        change: Box::new(flyco_core::may::MayProfileChange::RenameProfile {
+                            name: typed.to_owned(),
+                        }),
+                    },
+                })
+                .expect("serialize"),
+            ),
+        )
+        .await;
+    assert_eq!(response.status().as_u16(), 200);
+
+    let rows: Vec<PrivateMarkerRow> = skyzen::sql!(
+        DurableDb::new(room.db.clone()),
+        "SELECT json FROM daemon_commands WHERE json_extract(json, '$.may_epoch') IS NOT NULL"
+    )
+    .fetch_all::<PrivateMarkerRow>()
+    .await
+    .expect("the command table reads");
+    assert_eq!(rows.len(), 1);
+    assert!(!rows[0].json.contains(typed), "{}", rows[0].json);
+    assert!(!rows[0].json.contains("rev-1"), "{}", rows[0].json);
+    let stored: serde_json::Value = serde_json::from_str(&rows[0].json).expect("the row is JSON");
+    let mut keys = stored
+        .as_object()
+        .expect("an object")
+        .keys()
+        .cloned()
+        .collect::<Vec<_>>();
+    keys.sort();
+    assert_eq!(keys, ["may_epoch", "may_private"]);
 }
 
 /// A private ask dropped before the daemon's stream claims its marker

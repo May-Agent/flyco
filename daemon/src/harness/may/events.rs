@@ -402,8 +402,11 @@ pub mod sections {
     /// The stored-conversation bit.
     pub const HISTORY: u8 = 32;
 
+    /// The profiles surface bit.
+    pub const PROFILES: u8 = 64;
+
     /// Every section — a rewind's whole-timeline invalidation.
-    pub const ALL: u8 = BACKGROUND | TASKS | REPOSITORIES | SWARM | QUEUE | HISTORY;
+    pub const ALL: u8 = BACKGROUND | TASKS | REPOSITORIES | SWARM | QUEUE | HISTORY | PROFILES;
 }
 
 /// One work-surface event: the sections it dirties and, for a row the
@@ -430,6 +433,7 @@ pub const fn work_section(bits: u8) -> MayWorkSection {
         sections::SWARM => MayWorkSection::Swarm,
         sections::QUEUE => MayWorkSection::Queue,
         sections::HISTORY => MayWorkSection::History,
+        sections::PROFILES => MayWorkSection::Profiles,
         _ => MayWorkSection::All,
     }
 }

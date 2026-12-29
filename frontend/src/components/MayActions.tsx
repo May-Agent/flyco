@@ -13,6 +13,7 @@ import type { JSX } from "solid-js";
 import {
   mayAction,
   type MayAction,
+  type MayAcpChoice,
   type MayBackground,
   type MayBoard,
   type MayClone,
@@ -21,6 +22,8 @@ import {
   type MayAnswer,
   type MayModes,
   type MayOutputTarget,
+  type MayProfileChange,
+  type MayProfileView,
   type MayQuestionSet,
   type MayDelivery,
   type MayAttachmentInput,
@@ -31,6 +34,8 @@ import {
   type MayReply,
   type MayUsage,
   type MayWorkSection,
+  type MayWorkspaceRequest,
+  type MayWorkspaceView,
   type ContextUsage,
   type ModelOption,
 } from "../api/client";
@@ -51,6 +56,8 @@ import {
   jobStatusLabel,
   stageStatusLabel,
 } from "./MayWork";
+import MayProfiles from "./MayProfiles";
+import MayWorkspace from "./MayWorkspace";
 import MayQuestions from "./MayQuestions";
 import MayTurns from "./MayTurns";
 
@@ -432,6 +439,7 @@ export default function MayActions(props: MayActionsProps) {
     | "swarm"
     | "output"
     | "questions"
+    | "profiles"
     | "queue"
     | "history"
   >("main");
@@ -446,6 +454,19 @@ export default function MayActions(props: MayActionsProps) {
   // The questions surface — the last `questions` reply, refreshed by
   // `may_questions_changed` events while its view is open.
   const [questionsData, setQuestionsData] = createSignal<MayQuestionSet[]>();
+  // The profiles surface — the last `profiles` reply; selecting
+  // another profile re-reads it under that id.
+  const [profilesData, setProfilesData] = createSignal<MayProfileView>();
+  const [profilesNotice, setProfilesNotice] = createSignal<string>();
+  const [workspace, setWorkspace] = createSignal<MayWorkspaceView>();
+  const [workspaceDirty, setWorkspaceDirty] = createSignal(false);
+  const [acpChoice, setAcpChoice] = createSignal<MayAcpChoice>();
+
+  function clearWorkspace() {
+    setAcpChoice(undefined);
+    setWorkspace(undefined);
+    setWorkspaceDirty(false);
+  }
   // The turns surface — the last `queue` reply and the paged history.
   const [queueData, setQueueData] = createSignal<MayQueuedEntry[]>();
   const [historyData, setHistoryData] = createSignal<MayHistoryEntry[]>();
@@ -567,6 +588,9 @@ export default function MayActions(props: MayActionsProps) {
         setBoards(undefined);
         setQuestionsData(undefined);
         setQuestionsNotice(undefined);
+        setProfilesData(undefined);
+        setProfilesNotice(undefined);
+        clearWorkspace();
         answeringRequest = undefined;
         setQueueData(undefined);
         setHistoryData(undefined);
@@ -619,11 +643,12 @@ export default function MayActions(props: MayActionsProps) {
     const gen = ++generation;
     const epoch = propsEpoch;
     const atReset = resetEpoch;
+    const session = props.sessionId;
     setPending(label);
     setError(undefined);
     setReply(undefined);
     setReplyLabel(label);
-    void mayAction(props.sessionId, action)
+    void mayAction(session, action)
       .then((r) => {
         if (gen !== generation) {
           return;
@@ -665,6 +690,8 @@ export default function MayActions(props: MayActionsProps) {
           } else if (action.action === "questions" || action.action === "answer_questions") {
             answeringRequest = undefined;
             setQuestionsNotice(r.message);
+          } else if (action.action === "profiles" || action.action === "edit_profiles" || action.action === "workspace") {
+            setProfilesNotice(r.message);
           } else {
             setError(r.message);
           }
@@ -734,6 +761,19 @@ export default function MayActions(props: MayActionsProps) {
         } else if (r.kind === "questions") {
           setQuestionsNotice(undefined);
           setQuestionsData(r.requests);
+        } else if (r.kind === "acp_choice") {
+          refreshQueued = false;
+          setAcpChoice(r.choice);
+        } else if (r.kind === "workspace") {
+          setAcpChoice(undefined);
+          setProfilesNotice(undefined);
+          setWorkspaceDirty(false);
+          setWorkspace(r.view);
+        } else if (r.kind === "profiles") {
+          // A write's reply is the post-write view — it replaces the
+          // one the write was made under.
+          setProfilesNotice(undefined);
+          setProfilesData(r.view);
         } else if (r.kind === "answered") {
           setQuestionsNotice(undefined);
           const done = answeringRequest;
@@ -817,6 +857,11 @@ export default function MayActions(props: MayActionsProps) {
         then?.(r);
       })
       .catch((cause: unknown) => {
+        // Dismissing a panel drops its answer, not a wait on this route.
+        if (session === props.sessionId && cause instanceof ApiProblem && cause.retryAfterMs != null) {
+          retryCooldownUntil = Math.max(retryCooldownUntil, Date.now() + cause.retryAfterMs);
+          props.onRetryUntil?.(retryCooldownUntil);
+        }
         if (gen !== generation) {
           return;
         }
@@ -832,9 +877,6 @@ export default function MayActions(props: MayActionsProps) {
           submittedRewind = undefined;
         }
         if (cause instanceof ApiProblem && cause.retryAfterMs != null) {
-          retryCooldownUntil = Date.now() + cause.retryAfterMs;
-          // The panel's wait is the timeline's wait too — report it.
-          props.onRetryUntil?.(retryCooldownUntil);
           setError(
             `${cause.message} — try again after ${Math.ceil(cause.retryAfterMs / 1000)}s`,
           );
@@ -894,8 +936,22 @@ export default function MayActions(props: MayActionsProps) {
 
   /** One work view's refresh — the panel's only automatic read. */
   function refreshView(
-    which: "jobs" | "tasks" | "repos" | "swarm" | "queue" | "history",
+    which: "jobs" | "tasks" | "repos" | "swarm" | "queue" | "history" | "profiles",
   ) {
+    if (which === "profiles") {
+      const tool = workspace();
+      if (tool !== undefined) {
+        if (workspaceDirty()) {
+          setProfilesNotice("Workspace changed. Reload to discard this draft.");
+          return;
+        }
+        return reloadTool(tool);
+      }
+      return run("Profiles", {
+        action: "profiles",
+        profile: profilesData()?.selected ?? null,
+      });
+    }
     return run("Refresh", viewAction(which));
   }
 
@@ -1061,6 +1117,54 @@ export default function MayActions(props: MayActionsProps) {
     void run("Questions", { action: "questions" });
   }
 
+  /** Opens the profiles surface with its first read. */
+  function openProfiles() {
+    setConfirming(undefined);
+    setPager(undefined);
+    decoder = undefined;
+    refreshQueued = false;
+    setProfilesData(undefined);
+    setProfilesNotice(undefined);
+    setView("profiles");
+    setWorkOpen(true);
+    autosBlocked = false;
+    void run("Profiles", { action: "profiles" });
+  }
+
+  function runTool(request: MayWorkspaceRequest) {
+    setProfilesNotice(undefined);
+    run("Workspace", { action: "workspace", request });
+  }
+
+  function reloadTool(tool: MayWorkspaceView) {
+    if (tool.kind === "skills") {
+      runTool({ kind: "skills", profile: tool.profile });
+    } else {
+      runTool({ kind: tool.kind });
+    }
+  }
+
+  /** Selecting another profile re-reads it — never a live switch. */
+  function selectProfile(id: string) {
+    setProfilesNotice(undefined);
+    void run("Profiles", { action: "profiles", profile: id });
+  }
+
+  /** One profiles write — signed with the view's own revision. */
+  function editProfiles(change: MayProfileChange) {
+    const view = profilesData();
+    if (view === undefined) {
+      return;
+    }
+    setProfilesNotice(undefined);
+    void run("Profiles", {
+      action: "edit_profiles",
+      profile: view.selected,
+      revision: view.revision,
+      change,
+    });
+  }
+
   /** A confirmed submit — the set's own request, its own order. */
   function submitAnswers(request: string, answers: MayAnswer[]) {
     answeringRequest = request;
@@ -1155,7 +1259,7 @@ export default function MayActions(props: MayActionsProps) {
   /** A `may_work` section → the view it concerns — `all` the open one. */
   function sectionView(
     section: MayWorkSection,
-  ): "jobs" | "tasks" | "repos" | "swarm" | "queue" | "history" | undefined {
+  ): "jobs" | "tasks" | "repos" | "swarm" | "queue" | "history" | "profiles" | undefined {
     if (section === "all") {
       const v = view();
       return v === "output"
@@ -1165,9 +1269,13 @@ export default function MayActions(props: MayActionsProps) {
             v === "repos" ||
             v === "swarm" ||
             v === "queue" ||
-            v === "history"
+            v === "history" ||
+            v === "profiles"
           ? v
           : undefined;
+    }
+    if (section === "profiles") {
+      return view() === "profiles" ? "profiles" : undefined;
     }
     const which =
       section === "background"
@@ -1282,6 +1390,10 @@ export default function MayActions(props: MayActionsProps) {
         return;
       }
       const which = sectionView("all");
+      if (which === "profiles" && !autosBlocked && pending() !== undefined && Date.now() >= retryCooldownUntil) {
+        refreshQueued = true;
+        return;
+      }
       if (
         which !== undefined &&
         !autosBlocked &&
@@ -1426,6 +1538,9 @@ export default function MayActions(props: MayActionsProps) {
           setQuestionsData(undefined);
           setQuestionsNotice(undefined);
           answeringRequest = undefined;
+          setProfilesData(undefined);
+          setProfilesNotice(undefined);
+          clearWorkspace();
         }
       }}
       trigger={(attrs) => (
@@ -1509,6 +1624,14 @@ export default function MayActions(props: MayActionsProps) {
                   {props.questionsEvent!.pending}
                 </span>
               </Show>
+            </button>
+            <button
+              type="button"
+              class={styles.action}
+              disabled={pending() !== undefined}
+              onClick={openProfiles}
+            >
+              Profiles
             </button>
             <button
               type="button"
@@ -1944,6 +2067,55 @@ export default function MayActions(props: MayActionsProps) {
               onCancelRewind={cancelRewind}
               onSend={sendTurn}
               onRemove={removeQueued}
+            />
+          </Show>
+          <Show when={view() === "profiles" && workspace()} keyed>
+            {(tool) => (
+              <MayWorkspace
+                tool={tool}
+                choice={acpChoice()}
+                clearChoice={() => setAcpChoice(undefined)}
+                pending={pending() !== undefined}
+                notice={profilesNotice()}
+                dirty={workspaceDirty()}
+                onDirty={setWorkspaceDirty}
+                onRequest={runTool}
+                onRefresh={() => reloadTool(tool)}
+                onBack={() => {
+                  clearWorkspace();
+                  setProfilesNotice(undefined);
+                  refreshView("profiles");
+                }}
+              />
+            )}
+          </Show>
+          <Show when={view() === "profiles" && workspace() === undefined}>
+            <MayProfiles
+              view={profilesData()}
+              pending={pending()}
+              notice={profilesNotice()}
+              onBack={() => {
+                setConfirming(undefined);
+                setProfilesData(undefined);
+                setProfilesNotice(undefined);
+                setView("main");
+              }}
+              onRefresh={() => {
+                autosBlocked = false;
+                void run("Profiles", {
+                  action: "profiles",
+                  profile: profilesData()?.selected ?? null,
+                });
+              }}
+              onSelect={selectProfile}
+              onTool={runTool}
+              onEdit={editProfiles}
+              onCreateProfile={(name) =>
+                editProfiles({ kind: "create_profile", name })
+              }
+              onCreateFolder={(name) =>
+                editProfiles({ kind: "create_folder", name })
+              }
             />
           </Show>
           <Show when={view() === "questions"}>
