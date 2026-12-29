@@ -36,6 +36,10 @@ impl std::fmt::Debug for SaveFile {
 }
 
 impl SaveFile {
+    pub(super) const fn new(path: String, data: Arc<Vec<u8>>) -> Self {
+        Self { path, data }
+    }
+
     pub(super) async fn write(self) -> std::io::Result<()> {
         let mut options = tokio::fs::OpenOptions::new();
         #[cfg(unix)]
@@ -108,10 +112,7 @@ impl Preview {
                     if !input.is_empty() {
                         let path = input.take_private();
                         self.save = None;
-                        return Outcome::SaveFile(SaveFile {
-                            path,
-                            data: Arc::clone(&self.data),
-                        });
+                        return Outcome::SaveFile(SaveFile::new(path, Arc::clone(&self.data)));
                     }
                 }
                 _ => input.edit_document(key),

@@ -6186,6 +6186,23 @@ export interface components {
             /** @description The board's key — its worktree group. */
             name: string;
         };
+        /** @description The complete allowlist for local report downloads. */
+        MayBugReport: {
+            /**
+             * Format: int64
+             * @description Snapshot time in seconds since the Unix epoch.
+             */
+            capturedAt: number;
+            health?: null | components["schemas"]["MayHealth"];
+            network?: null | components["schemas"]["MayNetworkStats"];
+            notifications?: null | components["schemas"]["MayDeliveryStats"];
+            requests?: null | components["schemas"]["MayRequestStats"];
+            /**
+             * Format: int32
+             * @description Relay protocol version.
+             */
+            wireVersion: number;
+        };
         /** @description One recorded cache miss. */
         MayCacheMiss: {
             /** @description Why it missed. */
@@ -6242,6 +6259,36 @@ export interface components {
          * @enum {string}
          */
         MayDelivery: "start" | "steer" | "queue";
+        /** @description Delivery metadata for one notification. */
+        MayDeliveryLog: {
+            /** @description Notification category. */
+            category: components["schemas"]["MayNoticeKind"];
+            /** @description When May created the notification. */
+            createdAt: string;
+            /** @description When it was delivered, if recorded. */
+            deliveredAt?: string | null;
+            /**
+             * Format: int32
+             * @description May's reported send count.
+             */
+            sentCount: number;
+            /** @description Current delivery state. */
+            status: components["schemas"]["MayDeliveryStatus"];
+        };
+        /** @description Counts by delivery state. */
+        MayDeliveryStats: {
+            /** @description Delivery succeeded. */
+            delivered: number;
+            /** @description Delivery failed. */
+            failed: number;
+            /** @description Waiting for delivery. */
+            pending: number;
+        };
+        /**
+         * @description Native May mailbox state.
+         * @enum {string}
+         */
+        MayDeliveryStatus: "pending" | "delivered" | "failed";
         /** @description A known installed agent that answered May's initialization probe. */
         MayDetectedAgent: {
             /** @description Catalog arguments for ACP mode. */
@@ -6254,6 +6301,17 @@ export interface components {
             name: string;
             /** @description Reported version. */
             version: string;
+        };
+        /** @description A single session's slice of May's recent activity windows. */
+        MayDiagnostics: {
+            /** @description Sandbox network policy decisions, newest first. */
+            network?: components["schemas"]["MayNetworkLog"][] | null;
+            /** @description Notification delivery records, newest first. */
+            notifications?: components["schemas"]["MayDeliveryLog"][] | null;
+            /** @description Exportable counters and daemon health, without log entries. */
+            report: components["schemas"]["MayBugReport"];
+            /** @description Model calls, newest first. */
+            requests?: components["schemas"]["MayRequestLog"][] | null;
         };
         /**
          * @description A session's execution mode — May's own `ExecutionMode`, serialized the
@@ -6288,6 +6346,20 @@ export interface components {
              * @description Display order within the pinned section.
              */
             sortOrder: number;
+        };
+        /** @description Daemon and search index health. No listener address or raw error. */
+        MayHealth: {
+            /** @description Running executable's build identifier. */
+            build: string;
+            /** @description Whether the last indexing attempt failed. */
+            indexFailed: boolean;
+            /** @description Whether the daemon reports healthy. */
+            ok: boolean;
+            /**
+             * Format: int64
+             * @description Search entries awaiting indexing.
+             */
+            pending: number;
         };
         /**
          * @description One row of the session's stored conversation.
@@ -6521,6 +6593,39 @@ export interface components {
             /** @description Whether unattended approvals run. */
             yolo: boolean;
         };
+        /** @description A session network decision. URLs, credentials and raw reasons are excluded. */
+        MayNetworkLog: {
+            /** @description Whether access was allowed. */
+            allowed: boolean;
+            /** @description Host only, absent if the original value was not a host. */
+            domain?: string | null;
+            /**
+             * Format: int32
+             * @description Destination port.
+             */
+            port: number;
+            /** @description Initiating process. */
+            source: components["schemas"]["MayNetworkSource"];
+            /** @description When the decision was made. */
+            timestamp: string;
+        };
+        /**
+         * @description Which May operation requested the connection.
+         * @enum {string}
+         */
+        MayNetworkSource: "chat" | "exec" | "task_local" | "task_validation_local" | "task_remote" | "task_container" | "task_validation_container";
+        /** @description Counts of May's sandbox decisions. */
+        MayNetworkStats: {
+            /** @description Requests allowed. */
+            allowed: number;
+            /** @description Requests denied. */
+            denied: number;
+        };
+        /**
+         * @description Only fixed notification categories cross the relay, not the approval payload.
+         * @enum {string}
+         */
+        MayNoticeKind: "command" | "ssh" | "publication" | "workspace" | "session";
         /**
          * @description What a `read_output` action reads — one job's stream or one retained
          *     pipeline stage.
@@ -7064,6 +7169,79 @@ export interface components {
             /** @description Why it was refused. */
             message: string;
         };
+        /** @description A model call without prompt, response or upstream error text. */
+        MayRequestLog: {
+            /**
+             * Format: int32
+             * @description Read from the prompt cache.
+             */
+            cacheReadTokens?: number | null;
+            /**
+             * Format: int32
+             * @description Written to the prompt cache.
+             */
+            cacheWriteTokens?: number | null;
+            /**
+             * Format: int32
+             * @description Completion tokens.
+             */
+            completionTokens?: number | null;
+            /**
+             * Format: int32
+             * @description The model's context capacity.
+             */
+            contextWindow?: number | null;
+            /**
+             * Format: int64
+             * @description Wall time in milliseconds.
+             */
+            elapsedMs: number;
+            /** @description Cache refresh only. */
+            keepWarm: boolean;
+            /** @description Catalog model, absent for an unrecognized selector. */
+            model?: string | null;
+            /** @description Success flag. */
+            ok: boolean;
+            /**
+             * Format: int32
+             * @description Prompt tokens.
+             */
+            promptTokens?: number | null;
+            /** @description When the request ran. */
+            timestamp: string;
+            /**
+             * Format: int32
+             * @description Total tokens reported.
+             */
+            totalTokens?: number | null;
+        };
+        /** @description Aggregates over the returned model calls. */
+        MayRequestStats: {
+            /**
+             * Format: int64
+             * @description Mean latency in milliseconds, absent for an empty window.
+             */
+            averageMs?: number | null;
+            /**
+             * Format: int64
+             * @description Reported cache reads.
+             */
+            cacheReadTokens?: number | null;
+            /**
+             * Format: int64
+             * @description Reported cache writes.
+             */
+            cacheWriteTokens?: number | null;
+            /** @description Number of requests. */
+            count: number;
+            /** @description Requests that did not succeed. */
+            failed: number;
+            /**
+             * Format: int64
+             * @description Reported prompt tokens, absent if nobody reported usage.
+             */
+            promptTokens?: number | null;
+        };
         /**
          * @description One attachment a rewind recovered, as the reply names it — the
          *     display name and the opaque handle `SendTurn` re-uses it through.
@@ -7339,6 +7517,9 @@ export interface components {
          *     has no profile parameter: it is shared across the May home.
          */
         MayWorkspaceRequest: {
+            /** @enum {string} */
+            kind: "diagnostics";
+        } | {
             /** @description Directory and page to load. */
             directory: components["schemas"]["LibraryPage"];
             /** @enum {string} */
@@ -7421,6 +7602,11 @@ export interface components {
         };
         /** @description One requested workspace view, never included in ordinary profile reads. */
         MayWorkspaceView: {
+            /** @enum {string} */
+            kind: "diagnostics";
+            /** @description Independently available sources, read on demand. */
+            snapshot: components["schemas"]["MayDiagnostics"];
+        } | {
             /** @description The page requested. */
             directory: components["schemas"]["LibraryPage"];
             /** @description Visible child directories and regular files. */

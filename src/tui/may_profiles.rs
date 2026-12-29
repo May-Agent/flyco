@@ -304,7 +304,7 @@ impl MayProfilesOverlay {
                     .map(str::to_owned);
             }
             MayReply::Workspace { view } => {
-                let mut tool = Workspace::new(view);
+                let mut tool = Workspace::refreshed(view, self.workspace.take());
                 if let Some(launch) = self.launch.take() {
                     tool.prefill(launch);
                 }
@@ -1330,6 +1330,71 @@ mod tests {
         assert!(
             matches!(body.config, flyco_core::McpServerConfig::Stdio { command,args,.. } if command=="launch" && args==["two words"])
         );
+    }
+
+    #[tokio::test]
+    async fn diagnostics_refresh_keeps_the_filter_and_exports_only_the_summary() {
+        let mut overlay = MayProfilesOverlay::new(id(), 1);
+        overlay.open_tool(MayWorkspaceRequest::Diagnostics, "");
+        assert!(matches!(
+            overlay.refresh_action(),
+            MayAction::Workspace {
+                request: MayWorkspaceRequest::Diagnostics
+            }
+        ));
+        let report = serde_json::json!({
+            "capturedAt":123,"wireVersion":flyco_core::WIRE_PROTOCOL_VERSION,
+            "health":null,"requests":null,"notifications":null,"network":{"denied":1,"allowed":1}
+        });
+        let reply = MayReply::Workspace {view:MayWorkspaceView::Diagnostics {
+            snapshot: serde_json::from_value(serde_json::json!({
+                "report":report,
+                "network":[
+                    {"domain":"private.test","source":"chat","allowed":false,"port":443,"timestamp":"2026-01-01T00:01:00Z"},
+                    {"domain":"other.test","source":"chat","allowed":true,"port":80,"timestamp":"2026-01-01T00:00:00Z"}
+                ]
+            })).expect("snapshot"),
+        }};
+        overlay.apply(&reply);
+        for ch in ['3', 'f'] {
+            assert!(matches!(
+                press(&mut overlay, KeyCode::Char(ch)),
+                ProfilesOutcome::None
+            ));
+        }
+        assert!(overlay.wants_refresh());
+        overlay.apply(&reply);
+        let mut term = Terminal::new(TestBackend::new(92, 20)).expect("terminal");
+        term.draw(|frame| draw(frame, frame.area(), &overlay, ""))
+            .expect("draw");
+        let screen = term
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(ratatui::buffer::Cell::symbol)
+            .collect::<String>();
+        assert!(screen.contains("private.test:443") && !screen.contains("other.test"));
+        assert!(!format!("{overlay:?}").contains("private.test"));
+        let path =
+            std::env::temp_dir().join(format!("flyco-diagnostics-{}", rand::random::<u64>()));
+        press(&mut overlay, KeyCode::Char('s'));
+        overlay.paste(path.to_str().expect("test path"));
+        assert!(!overlay.wants_refresh());
+        let ProfilesOutcome::SaveFile(save) = press(&mut overlay, KeyCode::Enter) else {
+            panic!("save")
+        };
+        save.write().await.expect("saved");
+        let written = tokio::fs::read(&path).await.expect("read");
+        tokio::fs::remove_file(path).await.expect("cleanup");
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&written).expect("report"),
+            report
+        );
+        assert!(matches!(
+            press(&mut overlay, KeyCode::Char('r')),
+            ProfilesOutcome::Workspace(MayWorkspaceRequest::Diagnostics)
+        ));
     }
 
     #[tokio::test]

@@ -16916,6 +16916,72 @@
           }
         }
       },
+      "MayBugReport": {
+        "type": "object",
+        "description": "The complete allowlist for local report downloads.",
+        "required": [
+          "capturedAt",
+          "wireVersion"
+        ],
+        "properties": {
+          "capturedAt": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Snapshot time in seconds since the Unix epoch."
+          },
+          "health": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/MayHealth",
+                "description": "Health of the May daemon, when reachable."
+              }
+            ]
+          },
+          "network": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/MayNetworkStats",
+                "description": "Recent outbound decisions."
+              }
+            ]
+          },
+          "notifications": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/MayDeliveryStats",
+                "description": "Recent mailbox delivery states."
+              }
+            ]
+          },
+          "requests": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/MayRequestStats",
+                "description": "Recent requests in this session, not May's home-wide cache totals."
+              }
+            ]
+          },
+          "wireVersion": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Relay protocol version.",
+            "minimum": 0
+          }
+        },
+        "additionalProperties": false
+      },
       "MayCacheMiss": {
         "type": "object",
         "description": "One recorded cache miss.",
@@ -17014,6 +17080,79 @@
           "queue"
         ]
       },
+      "MayDeliveryLog": {
+        "type": "object",
+        "description": "Delivery metadata for one notification.",
+        "required": [
+          "category",
+          "status",
+          "sentCount",
+          "createdAt"
+        ],
+        "properties": {
+          "category": {
+            "$ref": "#/components/schemas/MayNoticeKind",
+            "description": "Notification category."
+          },
+          "createdAt": {
+            "type": "string",
+            "description": "When May created the notification."
+          },
+          "deliveredAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "When it was delivered, if recorded."
+          },
+          "sentCount": {
+            "type": "integer",
+            "format": "int32",
+            "description": "May's reported send count.",
+            "minimum": 0
+          },
+          "status": {
+            "$ref": "#/components/schemas/MayDeliveryStatus",
+            "description": "Current delivery state."
+          }
+        }
+      },
+      "MayDeliveryStats": {
+        "type": "object",
+        "description": "Counts by delivery state.",
+        "required": [
+          "pending",
+          "delivered",
+          "failed"
+        ],
+        "properties": {
+          "delivered": {
+            "type": "integer",
+            "description": "Delivery succeeded.",
+            "minimum": 0
+          },
+          "failed": {
+            "type": "integer",
+            "description": "Delivery failed.",
+            "minimum": 0
+          },
+          "pending": {
+            "type": "integer",
+            "description": "Waiting for delivery.",
+            "minimum": 0
+          }
+        },
+        "additionalProperties": false
+      },
+      "MayDeliveryStatus": {
+        "type": "string",
+        "description": "Native May mailbox state.",
+        "enum": [
+          "pending",
+          "delivered",
+          "failed"
+        ]
+      },
       "MayDetectedAgent": {
         "type": "object",
         "description": "A known installed agent that answered May's initialization probe.",
@@ -17051,6 +17190,50 @@
             "description": "Reported version."
           }
         }
+      },
+      "MayDiagnostics": {
+        "type": "object",
+        "description": "A single session's slice of May's recent activity windows.",
+        "required": [
+          "report"
+        ],
+        "properties": {
+          "network": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "$ref": "#/components/schemas/MayNetworkLog"
+            },
+            "description": "Sandbox network policy decisions, newest first."
+          },
+          "notifications": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "$ref": "#/components/schemas/MayDeliveryLog"
+            },
+            "description": "Notification delivery records, newest first."
+          },
+          "report": {
+            "$ref": "#/components/schemas/MayBugReport",
+            "description": "Exportable counters and daemon health, without log entries."
+          },
+          "requests": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "$ref": "#/components/schemas/MayRequestLog"
+            },
+            "description": "Model calls, newest first."
+          }
+        },
+        "additionalProperties": false
       },
       "MayExecution": {
         "oneOf": [
@@ -17128,6 +17311,37 @@
             "type": "integer",
             "format": "int32",
             "description": "Display order within the pinned section."
+          }
+        },
+        "additionalProperties": false
+      },
+      "MayHealth": {
+        "type": "object",
+        "description": "Daemon and search index health. No listener address or raw error.",
+        "required": [
+          "ok",
+          "build",
+          "pending",
+          "indexFailed"
+        ],
+        "properties": {
+          "build": {
+            "type": "string",
+            "description": "Running executable's build identifier."
+          },
+          "indexFailed": {
+            "type": "boolean",
+            "description": "Whether the last indexing attempt failed."
+          },
+          "ok": {
+            "type": "boolean",
+            "description": "Whether the daemon reports healthy."
+          },
+          "pending": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Search entries awaiting indexing.",
+            "minimum": 0
           }
         },
         "additionalProperties": false
@@ -17700,6 +17914,88 @@
             "description": "Whether unattended approvals run."
           }
         }
+      },
+      "MayNetworkLog": {
+        "type": "object",
+        "description": "A session network decision. URLs, credentials and raw reasons are excluded.",
+        "required": [
+          "timestamp",
+          "port",
+          "source",
+          "allowed"
+        ],
+        "properties": {
+          "allowed": {
+            "type": "boolean",
+            "description": "Whether access was allowed."
+          },
+          "domain": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Host only, absent if the original value was not a host."
+          },
+          "port": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Destination port.",
+            "minimum": 0
+          },
+          "source": {
+            "$ref": "#/components/schemas/MayNetworkSource",
+            "description": "Initiating process."
+          },
+          "timestamp": {
+            "type": "string",
+            "description": "When the decision was made."
+          }
+        }
+      },
+      "MayNetworkSource": {
+        "type": "string",
+        "description": "Which May operation requested the connection.",
+        "enum": [
+          "chat",
+          "exec",
+          "task_local",
+          "task_validation_local",
+          "task_remote",
+          "task_container",
+          "task_validation_container"
+        ]
+      },
+      "MayNetworkStats": {
+        "type": "object",
+        "description": "Counts of May's sandbox decisions.",
+        "required": [
+          "allowed",
+          "denied"
+        ],
+        "properties": {
+          "allowed": {
+            "type": "integer",
+            "description": "Requests allowed.",
+            "minimum": 0
+          },
+          "denied": {
+            "type": "integer",
+            "description": "Requests denied.",
+            "minimum": 0
+          }
+        },
+        "additionalProperties": false
+      },
+      "MayNoticeKind": {
+        "type": "string",
+        "description": "Only fixed notification categories cross the relay, not the approval payload.",
+        "enum": [
+          "command",
+          "ssh",
+          "publication",
+          "workspace",
+          "session"
+        ]
       },
       "MayOutputTarget": {
         "oneOf": [
@@ -19160,6 +19456,154 @@
         ],
         "description": "The answer to a [`MayAction`].\n\nOne flat enum like [`crate::workdir::WorkdirReply`]: a refusal is a\n`kind` of its own rather than a transport error, so the control plane\ncan carry it to the waiting request without inventing a status."
       },
+      "MayRequestLog": {
+        "type": "object",
+        "description": "A model call without prompt, response or upstream error text.",
+        "required": [
+          "timestamp",
+          "elapsedMs",
+          "ok",
+          "keepWarm"
+        ],
+        "properties": {
+          "cacheReadTokens": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Read from the prompt cache.",
+            "minimum": 0
+          },
+          "cacheWriteTokens": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Written to the prompt cache.",
+            "minimum": 0
+          },
+          "completionTokens": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Completion tokens.",
+            "minimum": 0
+          },
+          "contextWindow": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "The model's context capacity.",
+            "minimum": 0
+          },
+          "elapsedMs": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Wall time in milliseconds.",
+            "minimum": 0
+          },
+          "keepWarm": {
+            "type": "boolean",
+            "description": "Cache refresh only."
+          },
+          "model": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Catalog model, absent for an unrecognized selector."
+          },
+          "ok": {
+            "type": "boolean",
+            "description": "Success flag."
+          },
+          "promptTokens": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Prompt tokens.",
+            "minimum": 0
+          },
+          "timestamp": {
+            "type": "string",
+            "description": "When the request ran."
+          },
+          "totalTokens": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Total tokens reported.",
+            "minimum": 0
+          }
+        }
+      },
+      "MayRequestStats": {
+        "type": "object",
+        "description": "Aggregates over the returned model calls.",
+        "required": [
+          "count",
+          "failed"
+        ],
+        "properties": {
+          "averageMs": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Mean latency in milliseconds, absent for an empty window.",
+            "minimum": 0
+          },
+          "cacheReadTokens": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Reported cache reads.",
+            "minimum": 0
+          },
+          "cacheWriteTokens": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Reported cache writes.",
+            "minimum": 0
+          },
+          "count": {
+            "type": "integer",
+            "description": "Number of requests.",
+            "minimum": 0
+          },
+          "failed": {
+            "type": "integer",
+            "description": "Requests that did not succeed.",
+            "minimum": 0
+          },
+          "promptTokens": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Reported prompt tokens, absent if nobody reported usage.",
+            "minimum": 0
+          }
+        },
+        "additionalProperties": false
+      },
       "MayRestoredAttachment": {
         "type": "object",
         "description": "One attachment a rewind recovered, as the reply names it — the\ndisplay name and the opaque handle `SendTurn` re-uses it through.",
@@ -19706,6 +20150,21 @@
         "oneOf": [
           {
             "type": "object",
+            "description": "Health and recent activity for the attached session only.",
+            "required": [
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "diagnostics"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
             "description": "Browse one directory of this session's library.",
             "required": [
               "directory",
@@ -20014,6 +20473,26 @@
       },
       "MayWorkspaceView": {
         "oneOf": [
+          {
+            "type": "object",
+            "description": "Private diagnostic snapshot. Only its summary is exportable.",
+            "required": [
+              "snapshot",
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "diagnostics"
+                ]
+              },
+              "snapshot": {
+                "$ref": "#/components/schemas/MayDiagnostics",
+                "description": "Independently available sources, read on demand."
+              }
+            }
+          },
           {
             "type": "object",
             "description": "A page of this session's library.",

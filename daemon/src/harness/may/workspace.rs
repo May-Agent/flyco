@@ -13,7 +13,7 @@ use super::connections;
 use super::profiles::{ApiOk, notify_changed, profile_rows};
 use super::settings;
 use super::work::{WorkContext, identity_of};
-use super::{MayActions, MayError, library};
+use super::{MayActions, MayError, diagnostics, library};
 
 #[derive(Deserialize)]
 struct Memory {
@@ -56,6 +56,7 @@ pub(super) async fn perform(actions: &MayActions, request: &Request) -> Result<M
     let mounted = &actions.mounted;
     let provider = actions.provider;
     let view = match request {
+        Request::Diagnostics => diagnostics::read(actions).await?,
         Request::Library { directory } => return library::load(actions, directory, None).await,
         Request::ReadFile { target } => {
             return library::load(actions, &target.directory, Some(target)).await;
