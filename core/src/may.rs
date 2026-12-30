@@ -19,6 +19,7 @@ pub mod diagnostics;
 pub mod library;
 pub mod profiles;
 pub mod questions;
+pub mod rules;
 pub mod settings;
 pub mod turns;
 pub mod work;
@@ -32,6 +33,7 @@ pub use profiles::{
     MayProfileView, MaySkill, MayWorkspaceRequest, MayWorkspaceView,
 };
 pub use questions::{MayAnswer, MayQuestion, MayQuestionSet, MaySecretRequest, MaySecretScope};
+pub use rules::{MayRules, MayRulesApproval, MayRulesSource, MayRulesState};
 pub use settings::MaySettings;
 pub use turns::{
     MayAttachmentInput, MayDelivery, MayHistoryEntry, MayQueueState, MayQueuedEntry,

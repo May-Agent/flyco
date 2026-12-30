@@ -20,6 +20,7 @@ use super::may_connections::{Connections, Launch};
 use super::may_diagnostics::Diagnostics;
 use super::may_library::Library;
 use super::may_profiles::ProfilesOutcome as Outcome;
+use super::may_rules::Rules;
 use super::may_secrets::Secrets;
 use super::may_settings::SettingsEditor;
 
@@ -40,6 +41,7 @@ pub(super) struct Workspace {
     diagnostics: Diagnostics,
     access: Access,
     secrets: Secrets,
+    rules: Option<Rules>,
 }
 
 impl fmt::Debug for Workspace {
@@ -49,7 +51,12 @@ impl fmt::Debug for Workspace {
 }
 
 impl Workspace {
-    pub(super) fn refreshed(view: &View, previous: Option<Self>) -> Self {
+    pub(super) fn refreshed(
+        view: &View,
+        previous: Option<Self>,
+        session: flyco_core::id::SessionId,
+        generation: u64,
+    ) -> Self {
         let mut editor = Composer::default();
         if let View::HomeMemory { content, .. } = view {
             editor.set_text(content);
@@ -65,6 +72,11 @@ impl Workspace {
             library: Library::default(),
             access: Access::new(view),
             secrets: Secrets::default(),
+            rules: if let View::Rules { rules } = view {
+                Some(Rules::new(rules, session, generation))
+            } else {
+                None
+            },
             diagnostics: previous
                 .filter(|_| matches!(view, View::Diagnostics { .. }))
                 .map_or_else(Diagnostics::default, |old| old.diagnostics.refreshed()),
@@ -74,6 +86,9 @@ impl Workspace {
     pub(super) fn read(&self) -> Request {
         match &self.view {
             View::Secrets { .. } => Request::Secrets,
+            View::Rules { rules } => Request::Rules {
+                source: rules.source,
+            },
             View::Access { access } => Request::Access {
                 repo: access.repo.clone(),
             },
@@ -103,7 +118,8 @@ impl Workspace {
     pub(super) fn dirty(&self) -> bool {
         match &self.view {
             View::Secrets { .. } => self.secrets.editing(),
-            View::Access { .. }
+            View::Rules { .. }
+            | View::Access { .. }
             | View::Diagnostics { .. }
             | View::Library { .. }
             | View::File { .. } => false,
@@ -119,6 +135,11 @@ impl Workspace {
     pub(super) fn paste(&mut self, text: &str) {
         match self.view {
             View::Secrets { .. } => self.secrets.paste(text),
+            View::Rules { .. } => {
+                if let Some(rules) = &mut self.rules {
+                    rules.paste(text);
+                }
+            }
             View::Diagnostics { .. } => self.diagnostics.paste(text),
             View::Library { .. } | View::File { .. } => self.library.paste(text),
             View::Settings { .. } => self.settings.paste(text),
@@ -160,6 +181,9 @@ impl Workspace {
         self.secrets.disarm();
         self.access.disarm();
         self.connections.disarm();
+        if let Some(rules) = &mut self.rules {
+            rules.disarm();
+        }
     }
 
     pub(super) fn key(&mut self, key: KeyEvent) -> Outcome {
@@ -182,6 +206,12 @@ impl Workspace {
         }
         match &self.view {
             View::Secrets { entries, revision } => return self.secrets.key(key, entries, revision),
+            View::Rules { rules } => {
+                return self
+                    .rules
+                    .as_mut()
+                    .map_or(Outcome::None, |tool| tool.key(key, rules));
+            }
             View::Access { access } => return self.access.key(key, access),
             View::Diagnostics { snapshot } => return self.diagnostics.key(key, snapshot),
             View::Library { .. } | View::File { .. } => return self.library.key(&self.view, key),
@@ -259,6 +289,13 @@ impl Workspace {
     ) {
         let title = match &self.view {
             View::Secrets { .. } => "May secrets".to_owned(),
+            View::Rules { rules } => format!(
+                "Import {} rules & skills",
+                match rules.source {
+                    flyco_core::may::MayRulesSource::Claude => "Claude Code",
+                    flyco_core::may::MayRulesSource::Codex => "Codex",
+                }
+            ),
             View::Access { .. } => "Project access".to_owned(),
             View::Diagnostics { .. } => "May diagnostics".to_owned(),
             View::Library { .. } | View::File { .. } => "Session library".to_owned(),
@@ -285,15 +322,25 @@ impl Workspace {
             frame.render_widget(Paragraph::new(text).yellow(), status);
         }
         let hint = match &self.view {
-            View::Secrets { entries, .. } => self.secrets.draw(frame, body, entries),
-            View::Access { access } => self.access.draw(frame, body, access),
-            View::Diagnostics { snapshot } => self.diagnostics.draw(frame, body, snapshot),
-            View::Library { .. } | View::File { .. } => self.library.draw(frame, body, &self.view),
-            View::Settings { settings, .. } => self.settings.draw(frame, body, settings),
-            View::Mcp { .. } | View::Acp { .. } => self.connections.draw(frame, body, &self.view),
+            View::Secrets { entries, .. } => self.secrets.draw(frame, body, entries).to_owned(),
+            View::Rules { rules } => self.rules.as_ref().map_or_else(
+                || "Ctrl+R refresh  Esc back".to_owned(),
+                |tool| tool.draw(frame, body, rules),
+            ),
+            View::Access { access } => self.access.draw(frame, body, access).to_owned(),
+            View::Diagnostics { snapshot } => {
+                self.diagnostics.draw(frame, body, snapshot).to_owned()
+            }
+            View::Library { .. } | View::File { .. } => {
+                self.library.draw(frame, body, &self.view).to_owned()
+            }
+            View::Settings { settings, .. } => self.settings.draw(frame, body, settings).to_owned(),
+            View::Mcp { .. } | View::Acp { .. } => {
+                self.connections.draw(frame, body, &self.view).to_owned()
+            }
             View::HomeMemory { .. } => {
                 draw_document(frame, body, &self.editor);
-                "Ctrl+S save  Ctrl+R reload  Esc discard & back"
+                "Ctrl+S save  Ctrl+R reload  Esc discard & back".to_owned()
             }
             View::Skills { skills, .. } => match self.mode {
                 SkillMode::Install => {
@@ -301,7 +348,7 @@ impl Workspace {
                         Layout::vertical([Constraint::Length(1), Constraint::Min(1)]).areas(body);
                     frame.render_widget(Paragraph::new("Skill repository"), label);
                     draw_document(frame, field, &self.editor);
-                    "Enter install  Esc cancel"
+                    "Enter install  Esc cancel".to_owned()
                 }
                 SkillMode::Remove => {
                     if let Some(skill) = skills.get(self.cursor) {
@@ -312,11 +359,11 @@ impl Workspace {
                             body,
                         );
                     }
-                    "y remove  Esc cancel"
+                    "y remove  Esc cancel".to_owned()
                 }
                 SkillMode::Browse => {
                     draw_skills(frame, body, skills, self.cursor);
-                    "i install  d remove  r refresh  Esc back"
+                    "i install  d remove  r refresh  Esc back".to_owned()
                 }
             },
         };

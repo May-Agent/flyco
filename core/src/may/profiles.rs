@@ -14,6 +14,9 @@
 
 use serde::{Deserialize, Serialize};
 
+use super::questions::MayAnswer;
+use super::rules::{MayRules, MayRulesSource};
+
 use super::access::{MayAccess, MayAccessLevel};
 use super::diagnostics::MayDiagnostics;
 use super::library::{LibraryEntry, LibraryPage, LibraryRead};
@@ -46,6 +49,45 @@ pub enum MayWorkspaceRequest {
         revision: String,
         /// Environment name and scope.
         target: MaySecretRequest,
+    },
+    /// Preview importing one foreign agent's rules and skills.
+    Rules {
+        /// `claude` or `codex`.
+        source: MayRulesSource,
+    },
+    /// Start the import signed by the loaded sheet.
+    ImportRules {
+        /// `claude` or `codex`.
+        source: MayRulesSource,
+        /// The exact sheet revision reviewed.
+        revision: String,
+    },
+    /// Answer the import child's current question set.
+    AnswerRules {
+        /// `claude` or `codex`.
+        source: MayRulesSource,
+        /// The exact sheet revision reviewed.
+        revision: String,
+        /// The question set being answered.
+        request: String,
+        /// Chosen answers.
+        answers: Vec<MayAnswer>,
+    },
+    /// Allow or deny the approval the import child is blocked on.
+    DecideRules {
+        /// `claude` or `codex`.
+        source: MayRulesSource,
+        /// The exact sheet revision reviewed.
+        revision: String,
+        /// Grant or refuse.
+        approved: bool,
+    },
+    /// Stop the dedicated import child.
+    StopRules {
+        /// `claude` or `codex`.
+        source: MayRulesSource,
+        /// The exact sheet revision reviewed.
+        revision: String,
     },
     /// Read this session's project access decision.
     Access {
@@ -241,6 +283,11 @@ pub enum MayWorkspaceView {
         /// Installed skills in May's order.
         skills: Vec<MaySkill>,
     },
+    /// The rules-import sheet for one source.
+    Rules {
+        /// Bound to this open, parent session and source world.
+        rules: Box<MayRules>,
+    },
 }
 
 impl MayWorkspaceRequest {
@@ -300,6 +347,14 @@ impl MayWorkspaceRequest {
                     profile: actual, ..
                 },
             ) => profile == actual,
+            (
+                Self::Rules { source }
+                | Self::ImportRules { source, .. }
+                | Self::AnswerRules { source, .. }
+                | Self::DecideRules { source, .. }
+                | Self::StopRules { source, .. },
+                MayWorkspaceView::Rules { rules },
+            ) => source == &rules.source,
             _ => false,
         }
     }

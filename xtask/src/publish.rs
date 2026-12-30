@@ -533,6 +533,7 @@ async fn stage_image_sources(workspace_root: &Path, stage_dir: &Path) -> Result<
         "may-access.patch",
         "flyco_access.rs",
         "flyco_secrets.rs",
+        "flyco_rules.rs",
     ] {
         let from = image_dir.join(source);
         let bytes = fs::read(&from)
@@ -855,6 +856,7 @@ mod tests {
             ("xtask/image/may-access.patch", b"patch\n".as_slice()),
             ("xtask/image/flyco_access.rs", b"source\n".as_slice()),
             ("xtask/image/flyco_secrets.rs", b"secrets\n".as_slice()),
+            ("xtask/image/flyco_rules.rs", b"rules\n".as_slice()),
             (
                 "xtask/image/flyco-session",
                 b"#!/bin/sh\nentry\n".as_slice(),
@@ -936,6 +938,7 @@ mod tests {
             "xtask/image/may-access.patch",
             "xtask/image/flyco_access.rs",
             "xtask/image/flyco_secrets.rs",
+            "xtask/image/flyco_rules.rs",
             "xtask/image/flyco-session",
             "xtask/install/flycod.service",
             "xtask/install/flycod-host.service",

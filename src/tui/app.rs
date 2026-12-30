@@ -2894,6 +2894,8 @@ fn execute_slash(
         | SlashCommand::Bug
         | SlashCommand::Permission
         | SlashCommand::Secret
+        | SlashCommand::ImportClaude
+        | SlashCommand::ImportCodex
         | SlashCommand::Mcp
         | SlashCommand::Connect
         | SlashCommand::Config => {
@@ -3954,6 +3956,18 @@ fn open_may_profiles(
         SlashCommand::Files => overlay.open_tool(super::may_library::first_page(), ""),
         SlashCommand::Bug => overlay.open_tool(MayWorkspaceRequest::Diagnostics, ""),
         SlashCommand::Secret => overlay.open_tool(MayWorkspaceRequest::Secrets, args),
+        SlashCommand::ImportClaude => overlay.open_tool(
+            MayWorkspaceRequest::Rules {
+                source: flyco_core::may::MayRulesSource::Claude,
+            },
+            "",
+        ),
+        SlashCommand::ImportCodex => overlay.open_tool(
+            MayWorkspaceRequest::Rules {
+                source: flyco_core::may::MayRulesSource::Codex,
+            },
+            "",
+        ),
         SlashCommand::Permission => {
             overlay.open_tool(MayWorkspaceRequest::Access { repo: None }, "");
         }

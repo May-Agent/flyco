@@ -18,6 +18,7 @@ mod diagnostics;
 mod events;
 mod library;
 mod profiles;
+mod rules;
 mod secrets;
 mod settings;
 mod turns;
