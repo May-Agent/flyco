@@ -77,6 +77,27 @@ function press(field: HTMLTextAreaElement, key: string): void {
 }
 
 describe("SessionComposer", () => {
+  it("keeps May secret commands out of the palette, message and draft", () => {
+    const { props, getByLabelText, queryByRole } = mount({
+      may: true, commands: [{ name: "secret", description: "Keychain", argument_hint: null }],
+    });
+    const field = getByLabelText("Message the agent") as HTMLTextAreaElement;
+    type(field, "/sec");
+    expect(queryByRole("option")).toBeNull();
+    for (const prefix of [
+      "/secret",
+      "  /SECRET",
+      "/queue /secret",
+      "/steer /secret",
+      "/queue /steer /queue /SECRET",
+    ]) {
+      type(field, `${prefix} KEY private-value`);
+      press(field, "Enter");
+      expect(field.value).not.toContain("private-value");
+      expect(props.onSend).not.toHaveBeenCalled();
+    }
+  });
+
   it("takes a message when the session is running", () => {
     const { props, getByLabelText, getByRole } = mount();
     const field = getByLabelText("Message the agent") as HTMLTextAreaElement;

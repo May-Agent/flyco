@@ -62,6 +62,7 @@ import MayProfiles from "./MayProfiles";
 import MayLibrary, { libraryRoot } from "./MayLibrary";
 import MayDiagnosticsPanel from "./MayDiagnosticsPanel";
 import MayProjectAccess from "./MayProjectAccess";
+import MaySecrets from "./MaySecrets";
 import MayWorkspace from "./MayWorkspace";
 import MayQuestions from "./MayQuestions";
 import MayTurns from "./MayTurns";
@@ -448,6 +449,7 @@ export default function MayActions(props: MayActionsProps) {
     | "library"
     | "diagnostics"
     | "access"
+    | "secrets"
     | "queue"
     | "history"
   >("main");
@@ -466,7 +468,8 @@ export default function MayActions(props: MayActionsProps) {
   // another profile re-reads it under that id.
   const [profilesData, setProfilesData] = createSignal<MayProfileView>();
   const [profilesNotice, setProfilesNotice] = createSignal<string>();
-  const [workspace, setWorkspace] = createSignal<Exclude<MayWorkspaceView, { kind: "library" | "file" | "diagnostics" | "access" }>>();
+  const [workspace, setWorkspace] = createSignal<Exclude<MayWorkspaceView, { kind: "library" | "file" | "diagnostics" | "access" | "secrets" }>>();
+  const [secrets, setSecrets] = createSignal<Extract<MayWorkspaceView, { kind: "secrets" }>>();
   const [access, setAccess] = createSignal<MayAccess>();
   const [diagnostics, setDiagnostics] = createSignal<MayDiagnostics>();
   const [listing, setListing] = createSignal<Extract<MayWorkspaceView, { kind: "library" }>>();
@@ -474,6 +477,7 @@ export default function MayActions(props: MayActionsProps) {
   const [acpChoice, setAcpChoice] = createSignal<MayAcpChoice>();
 
   function clearWorkspace() {
+    setSecrets(undefined);
     setAccess(undefined);
     setDiagnostics(undefined);
     setListing(undefined);
@@ -787,6 +791,7 @@ export default function MayActions(props: MayActionsProps) {
             setAcpChoice(undefined);
             setWorkspaceDirty(false);
             if (r.view.kind === "library") setListing(r.view);
+            else if (r.view.kind === "secrets") setSecrets(r.view);
             else if (r.view.kind === "access") setAccess(r.view.access);
             else if (r.view.kind === "diagnostics") setDiagnostics(r.view.snapshot);
             else setWorkspace(r.view);
@@ -961,6 +966,12 @@ export default function MayActions(props: MayActionsProps) {
     which: "jobs" | "tasks" | "repos" | "swarm" | "queue" | "history" | "profiles",
   ) {
     if (which === "profiles") {
+      if (view() === "secrets") {
+        // Secrets drafts die on the invalidation itself — this arm
+        // just re-reads.
+        runTool({ kind: "secrets" });
+        return;
+      }
       if (view() === "access") return runTool({ kind: "access", repo: access()?.repo ?? null });
       if (view() === "diagnostics") return runTool({ kind: "diagnostics" });
       if (view() === "library") {
@@ -1290,7 +1301,7 @@ export default function MayActions(props: MayActionsProps) {
   ): "jobs" | "tasks" | "repos" | "swarm" | "queue" | "history" | "profiles" | undefined {
     if (section === "all") {
       const v = view();
-      if (v === "library" || v === "diagnostics" || v === "access") return "profiles";
+      if (v === "library" || v === "diagnostics" || v === "access" || v === "secrets") return "profiles";
       return v === "output"
         ? "jobs"
         : v === "jobs" ||
@@ -1304,7 +1315,7 @@ export default function MayActions(props: MayActionsProps) {
           : undefined;
     }
     if (section === "profiles") {
-      return view() === "profiles" || view() === "access" ? "profiles" : undefined;
+      return view() === "profiles" || view() === "access" || view() === "secrets" ? "profiles" : undefined;
     }
     const which =
       section === "background"
@@ -1333,6 +1344,11 @@ export default function MayActions(props: MayActionsProps) {
         const which = sectionView(latest.section);
         if (which === undefined) {
           return;
+        }
+        // Secrets are volatile — the invalidation drops armed edits
+        // and the listing before any refresh decides anything.
+        if (view() === "secrets") {
+          clearWorkspace();
         }
         // Older pages on screen hold the latest read — an event or a
         // queued invalidation waits for an explicit Refresh.
@@ -1367,6 +1383,9 @@ export default function MayActions(props: MayActionsProps) {
       (latest) => {
         if (latest == null) {
           return;
+        }
+        if (view() === "secrets") {
+          clearWorkspace();
         }
         setConfirming(undefined);
         setRewindArmed(undefined);
@@ -1411,6 +1430,17 @@ export default function MayActions(props: MayActionsProps) {
     const up = (props.machineUp ?? false) && (props.relayLive ?? true);
     const was = lastUp;
     lastUp = up;
+    if (was === true && !up && workOpen() && view() === "secrets") {
+      // No stale secrets readback after a disconnect: the listing and
+      // edits die, and a pending secrets request's reply is refused by
+      // generation so it never lands.
+      clearWorkspace();
+      if (pending() === "Workspace") {
+        generation += 1;
+        setPending(undefined);
+        refreshQueued = false;
+      }
+    }
     if (was === false && up && workOpen()) {
       if (view() === "questions") {
         if (!autosBlocked && pending() === undefined && Date.now() >= retryCooldownUntil) {
@@ -1671,6 +1701,16 @@ export default function MayActions(props: MayActionsProps) {
                 runTool({ kind: "access", repo: null });
               }}>
               Project access
+            </button>
+            <button type="button" class={styles.action} disabled={pending() !== undefined}
+              onClick={() => {
+                clearWorkspace();
+                setView("secrets");
+                setWorkOpen(true);
+                autosBlocked = false;
+                runTool({ kind: "secrets" });
+              }}>
+              Secrets
             </button>
             <button type="button" class={styles.action} disabled={pending() !== undefined}
               onClick={() => {
@@ -2127,6 +2167,24 @@ export default function MayActions(props: MayActionsProps) {
               onSend={sendTurn}
               onRemove={removeQueued}
             />
+          </Show>
+          <Show when={view() === "secrets"}>
+            <div class={styles.actions}>
+              <button type="button" class={styles.action} disabled={pending() !== undefined}
+                onClick={() => {
+                  clearWorkspace();
+                  setProfilesNotice(undefined);
+                  setView("main");
+                  setWorkOpen(false);
+                }}>{workspaceDirty() ? "Discard & back" : "Back"}</button>
+              <button type="button" class={styles.action} disabled={pending() !== undefined || workspaceDirty()}
+                onClick={() => runTool({ kind: "secrets" })}>Refresh</button>
+            </div>
+            <Show when={profilesNotice()}>{(notice) => <p role="alert">{notice()}</p>}</Show>
+            <Show when={secrets()} keyed>{(listing) =>
+              <MaySecrets listing={listing} pending={pending() !== undefined}
+                onDirty={setWorkspaceDirty} onRequest={runTool} />
+            }</Show>
           </Show>
           <Show when={view() === "access"}>
             <MayProjectAccess access={access()} pending={pending() !== undefined}

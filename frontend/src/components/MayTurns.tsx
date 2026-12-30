@@ -12,6 +12,7 @@ import {
   type MayQueuedEntry,
 } from "../api/client";
 import { ApiProblem } from "../api/problem";
+import { isSecretCommand, protectMayDraft } from "./ComposerShell";
 import actions from "./MayActions.module.css";
 import styles from "./MayTurns.module.css";
 
@@ -203,6 +204,10 @@ function QueuePanel(props: {
    * The wire frame caps at 1 MiB: preflight the whole action before
    * anything leaves — a refusal keeps the draft. */
   function send(mode: MayDelivery) {
+    if (isSecretCommand(text())) {
+      setRefused("Use May → Secrets for keychain values.");
+      return;
+    }
     if (text().trim() === "" && attachments().length === 0) {
       return;
     }
@@ -289,7 +294,7 @@ function QueuePanel(props: {
           aria-label="Message"
           placeholder="Message…"
           value={text()}
-          onInput={(event) => setText(event.currentTarget.value)}
+          onInput={(event) => setText(protectMayDraft(event.currentTarget))}
           disabled={props.pending !== undefined}
         />
         <Show when={attachments().length > 0}>

@@ -21,7 +21,7 @@ use unicode_width::UnicodeWidthStr as _;
 
 use crate::local_sessions::harness_label;
 use crate::tui::app::{AppState, Overlay};
-use crate::tui::commands::SlashCommand;
+use crate::tui::commands::{SlashCommand, contains_secret_command};
 use crate::tui::link::{LinkCapture, SignIn};
 use crate::tui::picker::Picker;
 use crate::tui::transcript::{Entry, format_approval, format_model_choice, state_label};
@@ -779,7 +779,13 @@ fn draw_composer(frame: &mut Frame<'_>, area: Rect, app: &AppState) {
     let prefix = if is_shell { "! " } else { "❯ " };
     let prefix_w = 2_usize;
     let avail = usize::from(inner.width).saturating_sub(prefix_w);
-    let (visible, cursor_col) = app.composer.visible_window(avail);
+    let (visible, cursor_col) = if contains_secret_command(app.composer.text())
+        && app.composer.text().trim().len() > "/secret".len()
+    {
+        ("/secret ********", 16.min(avail))
+    } else {
+        app.composer.visible_window(avail)
+    };
 
     let line = if app.composer.is_empty() {
         let placeholder = if app.pending_approval().is_some() {

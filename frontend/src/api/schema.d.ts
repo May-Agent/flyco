@@ -7546,6 +7546,27 @@ export interface components {
          */
         MayWorkspaceRequest: {
             /** @enum {string} */
+            kind: "secrets";
+        } | {
+            /** @enum {string} */
+            kind: "save_secret";
+            /** @description An explicit replacement, never an implicit upsert. */
+            replace: boolean;
+            /** @description The exact session-bound listing reviewed by the user. */
+            revision: string;
+            /** @description Environment name and scope, never a client-supplied session id. */
+            target: components["schemas"]["MaySecretRequest"];
+            /** @description Write-only credential. Never echoed by a reply. */
+            value: string;
+        } | {
+            /** @enum {string} */
+            kind: "remove_secret";
+            /** @description The exact session-bound listing reviewed by the user. */
+            revision: string;
+            /** @description Environment name and scope. */
+            target: components["schemas"]["MaySecretRequest"];
+        } | {
+            /** @enum {string} */
             kind: "access";
             /** @description Registered checkout name or the launch directory. */
             repo?: string | null;
@@ -7644,6 +7665,13 @@ export interface components {
         };
         /** @description One requested workspace view, never included in ordinary profile reads. */
         MayWorkspaceView: {
+            /** @description Names and scopes visible to the attached session. */
+            entries: components["schemas"]["MaySecretRequest"][];
+            /** @enum {string} */
+            kind: "secrets";
+            /** @description Opaque revision for a subsequent change. */
+            revision: string;
+        } | {
             /** @description Current profile and project binding. */
             access: components["schemas"]["MayAccess"];
             /** @enum {string} */

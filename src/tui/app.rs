@@ -35,7 +35,7 @@ use crate::cli::SessionSpec;
 use crate::client::Api;
 use crate::follow::{Follow, Item};
 use crate::local_sessions::{self, LocalSession, harness_label};
-use crate::tui::commands::{CommandSpec, SlashCommand, parse_slash};
+use crate::tui::commands::{CommandSpec, SlashCommand, contains_secret_command, parse_slash};
 use crate::tui::input::Composer;
 use crate::tui::link::{self, LinkCapture, LinkTarget, SignIn};
 use crate::tui::may::{MayOverlay, MayOverlayState};
@@ -2521,6 +2521,7 @@ fn handle_main_key(
             let decision = approval_decision(app.composer.text()).is_some()
                 && (bound.is_some() || app.pending_approval().is_some());
             let raw = if decision
+                || contains_secret_command(app.composer.text())
                 || matches!(
                     parse_slash(app.composer.text()),
                     Some((
@@ -2892,6 +2893,7 @@ fn execute_slash(
         | SlashCommand::Files
         | SlashCommand::Bug
         | SlashCommand::Permission
+        | SlashCommand::Secret
         | SlashCommand::Mcp
         | SlashCommand::Connect
         | SlashCommand::Config => {
@@ -3951,6 +3953,7 @@ fn open_may_profiles(
     match cmd {
         SlashCommand::Files => overlay.open_tool(super::may_library::first_page(), ""),
         SlashCommand::Bug => overlay.open_tool(MayWorkspaceRequest::Diagnostics, ""),
+        SlashCommand::Secret => overlay.open_tool(MayWorkspaceRequest::Secrets, args),
         SlashCommand::Permission => {
             overlay.open_tool(MayWorkspaceRequest::Access { repo: None }, "");
         }
@@ -5624,6 +5627,32 @@ mod tests {
         );
         app.composer.history_prev();
         assert!(!app.composer.text().contains("private argument"));
+
+        for prefix in [
+            "/secret",
+            " /SECRET",
+            "/queue /secret",
+            "/steer /secret",
+            "/queue /steer /queue /SECRET",
+        ] {
+            app.composer
+                .set_text(format!("{prefix} TOKEN private-value"));
+            assert!(!format!("{:?}", app.composer).contains("private-value"));
+            handle_main_key(
+                &api,
+                &mut app,
+                &mut follow,
+                &bg_tx,
+                KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            );
+            app.composer.history_prev();
+            assert!(!app.composer.text().contains("private-value"));
+            assert!(
+                !lobby_warnings(&app)
+                    .iter()
+                    .any(|text| text.contains("private-value"))
+            );
+        }
 
         // An ordinary line, by contrast, is recalled — history itself
         // is not broken.

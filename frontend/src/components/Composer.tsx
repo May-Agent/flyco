@@ -26,7 +26,7 @@ import {
   X,
 } from "lucide-solid";
 import BudgetPicker, { DEFAULT_BUDGET } from "./BudgetPicker";
-import ComposerShell from "./ComposerShell";
+import ComposerShell, { isSecretCommand } from "./ComposerShell";
 import MachinePicker from "./MachinePicker";
 import ModelChip from "./ModelChip";
 import Popover from "./Popover";
@@ -437,6 +437,7 @@ export default function Composer(props: ComposerProps) {
 
   /** What stops this session from being started, in the order to fix it. */
   const blocker = createMemo<string | null>(() => {
+    if (harness() === "may" && isSecretCommand(prompt())) return "Open May → Secrets in a session";
     if (agents().length === 0) {
       return "Connect an agent first";
     }
@@ -613,6 +614,7 @@ export default function Composer(props: ComposerProps) {
 
   return (
     <ComposerShell
+      may={harness() === "may"}
       value={prompt()}
       onInput={setPrompt}
       onSubmit={() => void send()}

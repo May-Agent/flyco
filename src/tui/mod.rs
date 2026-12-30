@@ -18,6 +18,7 @@ mod may_diagnostics;
 mod may_library;
 pub mod may_profiles;
 pub mod may_questions;
+mod may_secrets;
 mod may_settings;
 pub mod may_timeline;
 pub mod may_turns;

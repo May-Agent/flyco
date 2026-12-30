@@ -8974,6 +8974,51 @@ async fn may_workspace_access_only_accepts_registered_targets_on_a_local_profile
     );
 }
 
+/// A secrets request never escapes the attached session: once the
+/// session is gone every read and write is refused before the native
+/// helper runs — the keyring is never touched.
+#[tokio::test]
+async fn may_workspace_secrets_require_the_attached_session() {
+    let dir = ScratchDir::new();
+    let (mock, mut started, _listener) = started(&dir).await;
+    await_started(&mut started.outputs).await;
+    let actions = started.session.may_actions().expect("May handle");
+    mock.known.lock().expect("known").clear();
+    let target = flyco_core::may::MaySecretRequest {
+        scope: MaySecretScope::Session,
+        name: "TOKEN".to_owned(),
+    };
+    for request in [
+        WorkspaceRequest::Secrets,
+        WorkspaceRequest::SaveSecret {
+            revision: "stale".to_owned(),
+            target: target.clone(),
+            replace: false,
+            value: "private-value".to_owned(),
+        },
+        WorkspaceRequest::RemoveSecret {
+            revision: "stale".to_owned(),
+            target: target.clone(),
+        },
+    ] {
+        let reply = workspace_request(&actions, request).await.expect("request");
+        assert!(
+            matches!(reply,MayReply::Refused { ref message } if message == "May session is unavailable."),
+            "{reply:?}"
+        );
+    }
+    // A forged session id inside the target or beside the request is
+    // rejected at decode — `deny_unknown_fields`, never a keyring read.
+    for body in [
+        serde_json::json!({"kind":"save_secret","revision":"stale","replace":false,"value":"x",
+            "target":{"scope":"session","name":"TOKEN","session":"forged"}}),
+        serde_json::json!({"kind":"save_secret","revision":"stale","replace":false,"value":"x",
+            "session":"forged","target":{"scope":"session","name":"TOKEN"}}),
+    ] {
+        assert!(serde_json::from_value::<WorkspaceRequest>(body).is_err());
+    }
+}
+
 #[tokio::test]
 async fn may_workspace_diagnostics_scope_rows_before_aggregation_and_drop_private_payloads() {
     let dir = ScratchDir::new();

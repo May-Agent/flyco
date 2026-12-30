@@ -18,6 +18,7 @@ mod diagnostics;
 mod events;
 mod library;
 mod profiles;
+mod secrets;
 mod settings;
 mod turns;
 mod work;
@@ -357,6 +358,7 @@ impl crate::harness::Harness for MayHarness {
                     session: session_id,
                     models: gateway.provider.models(),
                     instance: uuid::Uuid::new_v4().to_string(),
+                    secret_binding: secrets::Binding::new(),
                     write_gate: std::sync::Arc::new(tokio::sync::Mutex::new(())),
                     command_tx,
                     home: actions_home,
@@ -405,6 +407,8 @@ pub struct MayActions {
     /// fresh on every open so a target minted by a former open is
     /// always stale.
     instance: String,
+    /// Never shared with clients, unlike some work identities.
+    secret_binding: secrets::Binding,
     /// The one gate serializing task saves against plan changes — a
     /// `/tasks` PUT echoes the plan it read, so the read-modify-write
     /// must be atomic with the mode PATCH.

@@ -18,6 +18,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 
+use crate::tui::commands::contains_secret_command;
 use crate::tui::input::Composer;
 use crate::tui::render::centered_rect;
 
@@ -641,6 +642,9 @@ impl MayTurnsOverlay {
     /// The action `s`'s confirm would send — the draft, or nothing.
     fn send_action(&self) -> Option<MayAction> {
         let draft = self.draft.as_ref()?;
+        if contains_secret_command(draft.composer.text()) {
+            return None;
+        }
         if draft.composer.text().trim().is_empty() && draft.attachments.is_empty() {
             return None;
         }
@@ -1079,7 +1083,11 @@ pub fn draw(frame: &mut Frame<'_>, area: Rect, overlay: &MayTurnsOverlay) {
                     Style::default().fg(Color::Yellow),
                 )));
                 lines.push(Line::from(Span::styled(
-                    format!("    {}", draft.composer.text()),
+                    if contains_secret_command(draft.composer.text()) {
+                        "    Use /secret outside the queue".to_owned()
+                    } else {
+                        format!("    {}", draft.composer.text())
+                    },
                     Style::default().fg(Color::Yellow),
                 )));
                 for attachment in &draft.attachments {
@@ -1314,6 +1322,24 @@ mod tests {
                 },
             ],
         }
+    }
+
+    #[test]
+    fn secret_commands_never_become_queued_turns() {
+        let mut overlay = MayTurnsOverlay::new(SessionId::generate(), 1, TurnView::Queue);
+        overlay.apply(&queue_reply());
+        overlay.prefill(MayDelivery::Steer, "/secret KEY private-value");
+        assert!(overlay.send_action().is_none());
+        assert!(!format!("{overlay:?}").contains("private-value"));
+
+        // A nested `/queue /steer /queue /SECRET` is still a secret
+        // command — it never drafts, never sends.
+        overlay.prefill(
+            MayDelivery::Steer,
+            "/queue /steer /queue /SECRET TOKEN private-value",
+        );
+        assert!(overlay.send_action().is_none());
+        assert!(!format!("{overlay:?}").contains("private-value"));
     }
 
     /// `/queue <text>` seeds the draft; `s`+Enter sends it; `d`+Enter
