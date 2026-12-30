@@ -149,6 +149,11 @@ struct MockMay {
     /// verbatim; mutations append nothing, they are asserted by
     /// request.
     schedule_tasks: Mutex<serde_json::Value>,
+    /// `GET /api/bots` — the native `BotSummary` rows the route lists
+    /// verbatim; creates and edits apply like the real service.
+    bots: Mutex<Vec<serde_json::Value>>,
+    /// `GET /api/bots/{id}/{tab}` — subroute rows keyed `{id}/{tab}`.
+    bot_panels: Mutex<std::collections::HashMap<String, serde_json::Value>>,
     /// `POST /api/flyco/rules` — per-source sheets the fixture scripts;
     /// `start` matching the served revision flips `started` and fills
     /// `imported`, like the native adapter's post-copy response.
@@ -233,6 +238,8 @@ impl MockMay {
                 "asleep": false, "origin": null, "reminders": 0,
             })),
             schedule_tasks: Mutex::new(serde_json::json!([])),
+            bots: Mutex::new(Vec::new()),
+            bot_panels: Mutex::new(std::collections::HashMap::new()),
             rules_sheets: Mutex::new(serde_json::json!({})),
             swarm: Mutex::new(serde_json::json!({
                 "machine": "mock-machine",
@@ -620,6 +627,363 @@ fn create_session(mock: &MockMay, body: &[u8], json: &ToJson) -> JsonResponse {
     }))
 }
 
+/// The `/api/tasks` tree — the schedules sheet's listing, create,
+/// update, delete and the approve/run posts, all under `hold_writes`.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one match is the whole mock router table"
+)]
+fn task_route(
+    mock: &Arc<MockMay>,
+    method: &str,
+    path: &str,
+    body: &[u8],
+    json: &dyn Fn(serde_json::Value) -> Response<UnsyncBoxBody<Bytes, std::io::Error>>,
+) -> Response<UnsyncBoxBody<Bytes, std::io::Error>> {
+    match (method, path) {
+        ("GET", "/api/tasks") => json(mock.schedule_tasks.lock().expect("schedule tasks").clone()),
+        ("POST", "/api/tasks") => {
+            let Ok(mut row) = serde_json::from_slice::<serde_json::Value>(body) else {
+                return not_found();
+            };
+            let count = {
+                let tasks = mock.schedule_tasks.lock().expect("schedule tasks");
+                tasks.as_array().map_or(0, Vec::len) + 1
+            };
+            row["id"] = serde_json::json!(format!("t-new-{count}"));
+            // May normalizes what it stores — five-field cron gains a
+            // seconds column, event names lowercase — the echo keeps
+            // that shape so a readback sees a persisted row.
+            if let Some(cron) = row["trigger"]["cronUtc"].as_str() {
+                let fields: Vec<&str> = cron.split_whitespace().collect();
+                if fields.len() == 5 {
+                    row["trigger"]["cronUtc"] =
+                        serde_json::json!(format!("0 {}", fields.join(" ")));
+                }
+            }
+            if let Some(event) = row["trigger"]["eventName"].as_str() {
+                row["trigger"]["eventName"] = serde_json::json!(event.trim().to_lowercase());
+            }
+            if let Some(header) = row["trigger"]["signature"]["header"].as_str() {
+                row["trigger"]["signature"]["header"] =
+                    serde_json::json!(header.trim().to_lowercase());
+            }
+            if row["trigger"]["kind"] == "webhook" {
+                row["trigger"]["token"] = serde_json::json!(format!("tok-{count}"));
+                row["trigger"]["webhookPath"] =
+                    serde_json::json!(format!("/api/tasks/webhook/tok-{count}"));
+            }
+            row["approved"] = serde_json::json!(false);
+            row["enabled"] = serde_json::json!(true);
+            row["lastRunAt"] = serde_json::Value::Null;
+            row["updatedAt"] = serde_json::json!("1");
+            if !*mock.hold_writes.lock().expect("hold writes") {
+                mock.schedule_tasks
+                    .lock()
+                    .expect("schedule tasks")
+                    .as_array_mut()
+                    .expect("schedule tasks array")
+                    .push(row.clone());
+            }
+            json(row)
+        }
+        ("PUT", p) if p.starts_with("/api/tasks/") => {
+            let id = p.trim_start_matches("/api/tasks/");
+            let Ok(update) = serde_json::from_slice::<serde_json::Value>(body) else {
+                return not_found();
+            };
+            let mut tasks = mock.schedule_tasks.lock().expect("schedule tasks");
+            let Some(row) = tasks
+                .as_array_mut()
+                .expect("schedule tasks array")
+                .iter_mut()
+                .find(|row| row["id"] == id)
+            else {
+                drop(tasks);
+                return not_found();
+            };
+            // `hold_writes` scripts a daemon that accepts but never
+            // applies — the readback check is what catches it.
+            if *mock.hold_writes.lock().expect("hold writes lock") {
+                return json(row.clone());
+            }
+            if let Some(name) = update["name"].as_str() {
+                row["name"] = serde_json::json!(name);
+            }
+            if let Some(enabled) = update["enabled"].as_bool() {
+                row["enabled"] = serde_json::json!(enabled);
+            }
+            if let Some(timeout) = update["timeoutSecs"].as_i64() {
+                row["timeoutSecs"] = serde_json::json!(timeout);
+            }
+            if let Some(inline) = update["scriptInline"].as_str() {
+                row["scriptInline"] = serde_json::json!(inline);
+                row["scriptPath"] = serde_json::Value::Null;
+            }
+            if let Some(path) = update["scriptPath"].as_str() {
+                row["scriptPath"] = serde_json::json!(path);
+                row["scriptInline"] = serde_json::Value::Null;
+            }
+            if let Some(at) = update["runAt"].as_str() {
+                row["trigger"]["runAtUtc"] = serde_json::json!(at);
+            }
+            if let Some(cron) = update["cronExpression"].as_str() {
+                row["trigger"]["cronUtc"] = serde_json::json!(cron);
+            }
+            row["updatedAt"] = serde_json::json!("2");
+            let updated = row.clone();
+            drop(tasks);
+            json(updated)
+        }
+        ("DELETE", p) if p.starts_with("/api/tasks/") => {
+            let id = p.trim_start_matches("/api/tasks/");
+            let removed = {
+                let mut tasks = mock.schedule_tasks.lock().expect("schedule tasks");
+                let before = tasks.as_array().map_or(0, Vec::len);
+                tasks
+                    .as_array_mut()
+                    .expect("schedule tasks array")
+                    .retain(|row| row["id"] != id);
+                tasks.as_array().map_or(0, Vec::len) != before
+            };
+            if !removed {
+                return not_found();
+            }
+            json(serde_json::json!({"ok": true}))
+        }
+        ("POST", p) if p.starts_with("/api/tasks/") => {
+            let rest = p.trim_start_matches("/api/tasks/");
+            if let Some(id) = rest.strip_suffix("/approve") {
+                {
+                    let mut tasks = mock.schedule_tasks.lock().expect("schedule tasks");
+                    let Some(row) = tasks
+                        .as_array_mut()
+                        .expect("schedule tasks array")
+                        .iter_mut()
+                        .find(|row| row["id"] == id)
+                    else {
+                        drop(tasks);
+                        return not_found();
+                    };
+                    if *mock.hold_writes.lock().expect("hold writes lock") {
+                        return json(serde_json::json!({"ok": true}));
+                    }
+                    row["approved"] = serde_json::json!(true);
+                    row["updatedAt"] = serde_json::json!("2");
+                }
+                json(serde_json::json!({"ok": true}))
+            } else if rest.ends_with("/run") {
+                json(serde_json::json!({"ok": true, "triggered": 1}))
+            } else {
+                not_found()
+            }
+        }
+        _ => not_found(),
+    }
+}
+
+/// `/api/bots*` — May resolves `{id}` by id, name or agent id; the
+/// mock applies creates, edits and deletes so the readback checks in
+/// the handler exercise against the real shapes.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one match is the whole mock router table"
+)]
+fn bot_route(
+    mock: &Arc<MockMay>,
+    method: &str,
+    path: &str,
+    body: &[u8],
+    json: &dyn Fn(serde_json::Value) -> Response<UnsyncBoxBody<Bytes, std::io::Error>>,
+) -> Response<UnsyncBoxBody<Bytes, std::io::Error>> {
+    let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    if segments.len() == 2 {
+        return match method {
+            "GET" => json(serde_json::json!(&**mock.bots.lock().expect("bots lock"))),
+            "POST" => {
+                let Ok(mut row) = serde_json::from_slice::<serde_json::Value>(body) else {
+                    return json(serde_json::json!({"ok": false}));
+                };
+                if *mock.hold_writes.lock().expect("hold writes") {
+                    row["id"] = serde_json::json!(format!(
+                        "bot-{}",
+                        mock.bots.lock().expect("bots lock").len() + 1
+                    ));
+                    row["runState"] = serde_json::json!("disabled");
+                    row["createdAt"] = serde_json::json!("1");
+                    row["updatedAt"] = serde_json::json!("1");
+                    return json(row);
+                }
+                row["id"] = serde_json::json!(format!(
+                    "bot-{}",
+                    mock.bots.lock().expect("bots lock").len() + 1
+                ));
+                row["runState"] = serde_json::json!("disabled");
+                row["agentId"] = serde_json::json!(format!("{}-agent", row["id"]));
+                row["pendingInbox"] = serde_json::json!(0);
+                row["pendingApprovals"] = serde_json::json!(0);
+                row["activeDelegates"] = serde_json::json!(0);
+                row["createdAt"] = serde_json::json!("1");
+                row["updatedAt"] = serde_json::json!("1");
+                mock.bots.lock().expect("bots lock").push(row.clone());
+                json(row)
+            }
+            _ => not_found(),
+        };
+    }
+    let Some(wanted) = segments.get(2) else {
+        return not_found();
+    };
+    let bots = mock.bots.lock().expect("bots lock");
+    let matched: Vec<usize> = bots
+        .iter()
+        .enumerate()
+        .filter(|(_, row)| {
+            row["id"].as_str() == Some(wanted)
+                || row["name"].as_str() == Some(wanted)
+                || row["agentId"].as_str() == Some(wanted)
+        })
+        .map(|(index, _)| index)
+        .collect();
+    let [index] = matched[..] else {
+        drop(bots);
+        return not_found();
+    };
+    let bot = bots[index].clone();
+    let bot_id = bot["id"].as_str().unwrap_or_default().to_owned();
+    let rest: Vec<&str> = segments[3..].to_vec();
+    drop(bots);
+    let panel = |key: &str| {
+        mock.bot_panels
+            .lock()
+            .expect("bot panels lock")
+            .get(&format!("{bot_id}/{key}"))
+            .cloned()
+            .unwrap_or(serde_json::json!([]))
+    };
+    match (method, rest.as_slice()) {
+        ("GET", []) => json(bot),
+        ("PATCH", []) => {
+            if *mock.hold_writes.lock().expect("hold writes") {
+                let mut ack = bot;
+                let Ok(diff) = serde_json::from_slice::<serde_json::Value>(body) else {
+                    return json(serde_json::json!({"ok": false}));
+                };
+                for (key, value) in diff.as_object().cloned().unwrap_or_default() {
+                    if key != "approvalPolicy" && !value.is_null() {
+                        ack[key] = value;
+                    }
+                }
+                return json(ack);
+            }
+            let Ok(diff) = serde_json::from_slice::<serde_json::Value>(body) else {
+                return json(serde_json::json!({"ok": false}));
+            };
+            let mut bots = mock.bots.lock().expect("bots lock");
+            let row = &mut bots[index];
+            for (key, value) in diff.as_object().cloned().unwrap_or_default() {
+                if !value.is_null() {
+                    row[key] = value;
+                }
+            }
+            row["updatedAt"] = serde_json::json!("2");
+            let patched = row.clone();
+            drop(bots);
+            json(patched)
+        }
+        ("DELETE", []) => {
+            mock.bots.lock().expect("bots lock").remove(index);
+            json(serde_json::json!({"ok": true}))
+        }
+        ("GET", ["messages"]) => json(panel("messages")),
+        ("POST", ["messages"]) => {
+            let Ok(req) = serde_json::from_slice::<serde_json::Value>(body) else {
+                return json(serde_json::json!({"ok": false}));
+            };
+            json(serde_json::json!({
+                "id": 1, "botId": bot_id, "role": "user",
+                "content": req["content"],
+                "tsMs": 1, "tsUtc": "1",
+            }))
+        }
+        ("GET", ["trace"]) => json(panel("trace")),
+        ("GET", ["inbox"]) => json(panel("inbox")),
+        ("GET", ["delegates"]) => json(panel("delegates")),
+        ("POST", ["delegates", agent_id, "stop"]) => {
+            let rows = panel("delegates");
+            let mut row = rows
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+                .into_iter()
+                .find(|row| row["agentId"].as_str() == Some(agent_id))
+                .unwrap_or_else(|| {
+                    serde_json::json!({"agentId": agent_id, "botId": bot_id, "status": "stopped"})
+                });
+            row["status"] = serde_json::json!("stopped");
+            json(row)
+        }
+        ("GET", ["approvals"]) => json(panel("approvals")),
+        ("POST", ["approvals", request_id]) => {
+            let Ok(req) = serde_json::from_slice::<serde_json::Value>(body) else {
+                return json(serde_json::json!({"ok": false}));
+            };
+            let rows = panel("approvals");
+            let mut row = rows
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+                .into_iter()
+                .find(|row| row["requestId"].as_str() == Some(request_id))
+                .unwrap_or_else(|| serde_json::json!({"requestId": request_id, "botId": bot_id}));
+            row["status"] = serde_json::json!(if req["approved"].as_bool().unwrap_or(false) {
+                "approved"
+            } else {
+                "denied"
+            });
+            row["requestId"] = serde_json::json!(request_id);
+            row["botId"] = serde_json::json!(bot_id);
+            if !*mock.hold_writes.lock().expect("hold writes") {
+                let mut panels = mock.bot_panels.lock().expect("bot panels lock");
+                let key = format!("{bot_id}/approvals");
+                let mut list = panels.get(&key).cloned().unwrap_or(serde_json::json!([]));
+                if let Some(items) = list.as_array_mut() {
+                    if let Some(index) = items
+                        .iter()
+                        .position(|item| item["requestId"].as_str() == Some(request_id))
+                    {
+                        items[index] = row.clone();
+                    } else {
+                        items.push(row.clone());
+                    }
+                }
+                panels.insert(key, list);
+            }
+            json(row)
+        }
+        ("GET", ["schedules"]) => json(panel("schedules")),
+        ("DELETE", ["schedules", schedule_id]) => {
+            if !*mock.hold_writes.lock().expect("hold writes") {
+                let mut panels = mock.bot_panels.lock().expect("bot panels lock");
+                let key = format!("{bot_id}/schedules");
+                let mut list = panels.get(&key).cloned().unwrap_or(serde_json::json!([]));
+                if let Some(items) = list.as_array_mut() {
+                    items.retain(|item| item["id"].as_str() != Some(schedule_id));
+                }
+                panels.insert(key, list);
+            }
+            json(serde_json::json!({"ok": true}))
+        }
+        ("GET", ["memory"]) => json(if panel("memory").is_array() {
+            serde_json::json!({"path": "", "name": "", "isDir": true, "content": null, "children": panel("memory")})
+        } else {
+            panel("memory")
+        }),
+        ("GET", ["memory", "history"]) => json(panel("memory/history")),
+        _ => not_found(),
+    }
+}
+
 /// One request's dispatch — every answer is bounded JSON except the
 /// `/events` stream.
 #[expect(
@@ -703,6 +1067,16 @@ async fn route(
             "acpAgents": *mock.agents.lock().expect("agents"),
             "fullConfig": *mock.settings.lock().expect("settings")
         })),
+        ("PUT", "/api/flyco/budget", _, _) => {
+            let asked = json_body(&body)["paused"].as_bool().unwrap_or(false);
+            // `hold_writes` scripts a daemon answering the wrong state.
+            let paused = if *mock.hold_writes.lock().expect("hold writes lock") {
+                !asked
+            } else {
+                asked
+            };
+            json(serde_json::json!({ "paused": paused }))
+        }
         ("POST", "/api/config/full", _, _) => {
             if !*mock.hold_writes.lock().expect("hold writes lock") {
                 *mock.settings.lock().expect("settings") = json_body(&body);
@@ -1465,150 +1839,11 @@ async fn route(
             sleep["origin"] = serde_json::Value::Null;
             json(sleep.clone())
         }
-        ("GET", "/api/tasks", _, _) => {
-            json(mock.schedule_tasks.lock().expect("schedule tasks").clone())
+        (_, path, _, _) if path == "/api/bots" || path.starts_with("/api/bots/") => {
+            bot_route(&mock, &method, path, &body, &json)
         }
-        ("POST", "/api/tasks", _, _) => {
-            let Ok(mut row) = serde_json::from_slice::<serde_json::Value>(&body) else {
-                return Ok(not_found());
-            };
-            let count = {
-                let tasks = mock.schedule_tasks.lock().expect("schedule tasks");
-                tasks.as_array().map_or(0, Vec::len) + 1
-            };
-            row["id"] = serde_json::json!(format!("t-new-{count}"));
-            // May normalizes what it stores — five-field cron gains a
-            // seconds column, event names lowercase — the echo keeps
-            // that shape so a readback sees a persisted row.
-            if let Some(cron) = row["trigger"]["cronUtc"].as_str() {
-                let fields: Vec<&str> = cron.split_whitespace().collect();
-                if fields.len() == 5 {
-                    row["trigger"]["cronUtc"] =
-                        serde_json::json!(format!("0 {}", fields.join(" ")));
-                }
-            }
-            if let Some(event) = row["trigger"]["eventName"].as_str() {
-                row["trigger"]["eventName"] = serde_json::json!(event.trim().to_lowercase());
-            }
-            if let Some(header) = row["trigger"]["signature"]["header"].as_str() {
-                row["trigger"]["signature"]["header"] =
-                    serde_json::json!(header.trim().to_lowercase());
-            }
-            if row["trigger"]["kind"] == "webhook" {
-                // The native response mints these only for a webhook
-                // trigger — the listing rows the fixture seeds carry
-                // them only on webhook rows too.
-                row["trigger"]["token"] = serde_json::json!(format!("tok-{count}"));
-                row["trigger"]["webhookPath"] =
-                    serde_json::json!(format!("/api/tasks/webhook/tok-{count}"));
-            }
-            row["approved"] = serde_json::json!(false);
-            row["enabled"] = serde_json::json!(true);
-            row["lastRunAt"] = serde_json::Value::Null;
-            row["lastRunStatus"] = serde_json::Value::Null;
-            row["lastRunOutput"] = serde_json::Value::Null;
-            row["createdAt"] = serde_json::json!("1");
-            row["updatedAt"] = serde_json::json!("1");
-            // `hold_writes` acknowledges the row without persisting it —
-            // the readback check is what catches it.
-            if !*mock.hold_writes.lock().expect("hold writes lock") {
-                let mut tasks = mock.schedule_tasks.lock().expect("schedule tasks");
-                tasks
-                    .as_array_mut()
-                    .expect("schedule tasks array")
-                    .push(row.clone());
-            }
-            json(row)
-        }
-        ("PUT", path, _, _) if path.starts_with("/api/tasks/") => {
-            let id = path.trim_start_matches("/api/tasks/");
-            let Ok(update) = serde_json::from_slice::<serde_json::Value>(&body) else {
-                return Ok(not_found());
-            };
-            let mut tasks = mock.schedule_tasks.lock().expect("schedule tasks");
-            let Some(row) = tasks
-                .as_array_mut()
-                .expect("schedule tasks array")
-                .iter_mut()
-                .find(|row| row["id"] == id)
-            else {
-                return Ok(not_found());
-            };
-            // `hold_writes` scripts a daemon that accepts but never
-            // applies — the readback check is what catches it.
-            if *mock.hold_writes.lock().expect("hold writes lock") {
-                return Ok(json(row.clone()));
-            }
-            if let Some(name) = update["name"].as_str() {
-                row["name"] = serde_json::json!(name);
-            }
-            if let Some(enabled) = update["enabled"].as_bool() {
-                row["enabled"] = serde_json::json!(enabled);
-            }
-            if let Some(timeout) = update["timeoutSecs"].as_i64() {
-                row["timeoutSecs"] = serde_json::json!(timeout);
-            }
-            if let Some(inline) = update["scriptInline"].as_str() {
-                row["scriptInline"] = serde_json::json!(inline);
-                row["scriptPath"] = serde_json::Value::Null;
-            }
-            if let Some(path) = update["scriptPath"].as_str() {
-                row["scriptPath"] = serde_json::json!(path);
-                row["scriptInline"] = serde_json::Value::Null;
-            }
-            if let Some(at) = update["runAt"].as_str() {
-                row["trigger"]["runAtUtc"] = serde_json::json!(at);
-            }
-            if let Some(cron) = update["cronExpression"].as_str() {
-                row["trigger"]["cronUtc"] = serde_json::json!(cron);
-            }
-            row["updatedAt"] = serde_json::json!("2");
-            let updated = row.clone();
-            drop(tasks);
-            json(updated)
-        }
-        ("DELETE", path, _, _) if path.starts_with("/api/tasks/") => {
-            let id = path.trim_start_matches("/api/tasks/");
-            let removed = {
-                let mut tasks = mock.schedule_tasks.lock().expect("schedule tasks");
-                let before = tasks.as_array().map_or(0, Vec::len);
-                tasks
-                    .as_array_mut()
-                    .expect("schedule tasks array")
-                    .retain(|row| row["id"] != id);
-                tasks.as_array().map_or(0, Vec::len) != before
-            };
-            if !removed {
-                return Ok(not_found());
-            }
-            json(serde_json::json!({"ok": true}))
-        }
-        ("POST", path, _, _) if path.starts_with("/api/tasks/") => {
-            let rest = path.trim_start_matches("/api/tasks/");
-            if let Some(id) = rest.strip_suffix("/approve") {
-                {
-                    let mut tasks = mock.schedule_tasks.lock().expect("schedule tasks");
-                    let Some(row) = tasks
-                        .as_array_mut()
-                        .expect("schedule tasks array")
-                        .iter_mut()
-                        .find(|row| row["id"] == id)
-                    else {
-                        return Ok(not_found());
-                    };
-                    if *mock.hold_writes.lock().expect("hold writes lock") {
-                        return Ok(json(serde_json::json!({"ok": true})));
-                    }
-                    row["approved"] = serde_json::json!(true);
-                    row["updatedAt"] = serde_json::json!("2");
-                    drop(tasks);
-                }
-                json(serde_json::json!({"ok": true}))
-            } else if rest.ends_with("/run") {
-                json(serde_json::json!({"ok": true, "triggered": 1}))
-            } else {
-                not_found()
-            }
+        (_, path, _, _) if path == "/api/tasks" || path.starts_with("/api/tasks/") => {
+            task_route(&mock, &method, path, &body, &json)
         }
         ("POST", "/api/flyco/rules", _, _) => {
             let known = mock.known.lock().expect("known lock").clone();
@@ -1756,7 +1991,9 @@ fn may_config(home: &Path, program: &Path) -> MayConfig {
             key: "flyco-local-test-key".to_owned(),
             home: home.to_owned(),
             provider: flyco_core::ModelProvider::OpenAi,
+            paused: tokio::sync::watch::channel(false).0,
         }),
+        budget_paused: false,
         program: Some(program.to_owned()),
         socket: Some(test_socket(home)),
     }
@@ -11401,4 +11638,670 @@ async fn may_schedules_noop_mutation_is_refused_on_readback() {
     assert!(matches!(refused, MayReply::Refused { .. }));
 
     started.session.shutdown().await.expect("shutdown");
+}
+
+/// The gate shares one watch: flipping it on the actions clone closes
+/// the listener too. While paused nothing reaches the May daemon — the
+/// refusal is local, no request, and a raise restores reads with no
+/// scripted turn. The native gate travels with it: start announces the
+/// initial state, a pause lands the local flip before the daemon ack,
+/// and a raise only reopens after the ack.
+#[tokio::test]
+async fn may_budget_paused_actions() {
+    let dir = ScratchDir::new();
+    let (mock, mut started, _listener) = started(&dir).await;
+    await_started(&mut started.outputs).await;
+    let actions = started.session.may_actions().expect("May handle");
+    seed_profiles(&mock);
+    seed_schedule_session(&mock, "prof-1");
+
+    // Start announced the open gate on the native daemon.
+    assert!(
+        mock.requests_to("PUT", "/api/flyco/budget")
+            .iter()
+            .any(|recorded| json_body(&recorded.body)["paused"] == serde_json::json!(false)),
+        "start must PUT the initial budget state"
+    );
+
+    // Reads go through while open.
+    let (revision, ..) = schedules_sheet(&actions).await;
+    assert_ne!(revision, "");
+
+    actions.set_budget_paused(true).await.expect("pause acked");
+    assert!(actions.budget_paused());
+    assert!(
+        mock.requests_to("PUT", "/api/flyco/budget")
+            .iter()
+            .any(|recorded| json_body(&recorded.body)["paused"] == serde_json::json!(true)),
+        "the pause reaches the daemon"
+    );
+    let reply = workspace_request(&actions, WorkspaceRequest::Schedules)
+        .await
+        .expect("paused reply");
+    assert!(matches!(reply, MayReply::Refused { .. }));
+    assert!(
+        mock.requests_to("GET", "/api/tasks").len() == 1,
+        "no new task read under the pause"
+    );
+
+    // A wrong ack keeps the local gate shut; the next good ack opens it.
+    *mock.hold_writes.lock().expect("hold writes") = true;
+    actions
+        .set_budget_paused(false)
+        .await
+        .expect_err("a mismatched ack fails");
+    assert!(actions.budget_paused(), "the gate stays shut on a bad ack");
+    *mock.hold_writes.lock().expect("hold writes") = false;
+    actions.set_budget_paused(false).await.expect("raise acked");
+    assert!(!actions.budget_paused());
+    let (after, ..) = schedules_sheet(&actions).await;
+    assert_eq!(after, revision, "the read succeeds again on raise");
+
+    started.session.shutdown().await.expect("shutdown");
+}
+
+/// A seeded bots fixture — the attached session on `prof-1`, one
+/// owned+managed row (`bot-own`), the rows the filter must hide, and
+/// two approvals (`req-1` pending, `req-done` done). Returns the
+/// actions handle and the catalog model the session claims.
+async fn bots_fixture(
+    dir: &ScratchDir,
+) -> (
+    Arc<MockMay>,
+    crate::harness::may::MayActions,
+    ListenGuard,
+    String,
+) {
+    let (mock, mut started, listener) = started(dir).await;
+    await_started(&mut started.outputs).await;
+    let actions = started.session.may_actions().expect("May handle");
+    seed_profiles(&mock);
+    seed_schedule_session(&mock, "prof-1");
+    let model = format!("flyco::{}", actions.models[0].id);
+    mock.models
+        .lock()
+        .expect("models lock")
+        .insert(SESSION.to_owned(), model.clone());
+    (mock, actions, listener, model)
+}
+
+/// `bot-own` plus the rows the listing must hide — foreign profile,
+/// non-escalating policy, non-catalog model.
+fn seed_bots(mock: &Arc<MockMay>, model: &str) {
+    *mock.bots.lock().expect("bots lock") = vec![
+        bot_json("bot-own", "prof-1", "Keeper", model, true),
+        bot_json("bot-foreign", "prof-2", "Notours", model, true),
+        serde_json::json!({
+            "id": "bot-triage", "agentId": "bot-triage-agent", "name": "Triage",
+            "persona": "", "model": model, "profileId": "prof-1", "enabled": true,
+            "runState": "idle",
+            "approvalPolicy": {"unsafeCmd": "bot_triage", "ssh": "always_escalate",
+                "publish": "always_escalate", "workspace": "always_escalate"},
+            "pendingInbox": 0, "pendingApprovals": 0, "activeDelegates": 0,
+            "createdAt": "1", "updatedAt": "1",
+        }),
+        serde_json::json!({
+            "id": "bot-raw", "agentId": "bot-raw-agent", "name": "Raw",
+            "persona": "", "model": "other-provider::model", "profileId": "prof-1",
+            "enabled": true, "runState": "idle",
+            "approvalPolicy": {"unsafeCmd": "always_escalate", "ssh": "always_escalate",
+                "publish": "always_escalate", "workspace": "always_escalate"},
+            "pendingInbox": 0, "pendingApprovals": 0, "activeDelegates": 0,
+            "createdAt": "1", "updatedAt": "1",
+        }),
+    ];
+    mock.bot_panels.lock().expect("bot panels lock").insert(
+        "bot-own/approvals".to_owned(),
+        serde_json::json!([
+            {
+                "requestId": "req-1", "botId": "bot-own",
+                "requesterKind": "delegate", "requesterId": "worker-one",
+                "gate": "unsafe", "subject": "rm -rf scratch", "reason": "cleanup",
+                "status": "pending_bot", "decisionNote": null,
+                "createdAt": "1", "resolvedAt": null,
+            },
+            {
+                "requestId": "req-done", "botId": "bot-own",
+                "requesterKind": "delegate", "requesterId": "worker-two",
+                "gate": "publish", "subject": "open pr", "reason": null,
+                "status": "approved", "decisionNote": null,
+                "createdAt": "1", "resolvedAt": "2",
+            },
+        ]),
+    );
+}
+
+/// The opaque target of the one approval still open.
+fn pending_target(entries: &[flyco_core::may::MayBotEntry]) -> String {
+    entries
+        .iter()
+        .find_map(|entry| match entry {
+            flyco_core::may::MayBotEntry::Approval { target, status, .. }
+                if *status == flyco_core::may::MayBotApprovalStatus::PendingBot =>
+            {
+                Some(target.clone())
+            }
+            _ => None,
+        })
+        .expect("a pending approval")
+}
+
+#[tokio::test]
+async fn may_bots_list_shows_only_managed_owned_rows() {
+    let dir = ScratchDir::new();
+    let (mock, actions, _listener, model) = bots_fixture(&dir).await;
+    seed_bots(&mock, &model);
+
+    let (_, profile, bots, selected, entries) = bots_sheet(&actions, None).await;
+    assert_eq!(profile, "prof-1");
+    assert_eq!(bots.len(), 1, "only the managed row lists");
+    assert_eq!(bots[0].agent_id, "bot-own-agent");
+    assert_eq!(bots[0].draft.name, "Keeper");
+    assert!(selected.is_none());
+    assert!(entries.is_empty(), "no selection carries no private detail");
+}
+
+#[tokio::test]
+async fn may_bots_selection_serves_only_the_asked_panel() {
+    let dir = ScratchDir::new();
+    let (mock, actions, _listener, model) = bots_fixture(&dir).await;
+    seed_bots(&mock, &model);
+    let (_, _, bots, _, _) = bots_sheet(&actions, None).await;
+    let owned = &bots[0];
+
+    let (_, _, _, selected, entries) = bots_sheet(
+        &actions,
+        Some(flyco_core::may::MayBotSelection {
+            target: owned.target.clone(),
+            tab: flyco_core::may::MayBotTab::Approvals,
+        }),
+    )
+    .await;
+    assert_eq!(entries.len(), 2);
+    assert!(entries.iter().all(|entry| {
+        matches!(entry, flyco_core::may::MayBotEntry::Approval { .. })
+            && entry.tab() == flyco_core::may::MayBotTab::Approvals
+    }));
+    assert_eq!(
+        selected.expect("selection").tab,
+        flyco_core::may::MayBotTab::Approvals
+    );
+    // A panel GET that hands back another bot's rows fails closed.
+    mock.bot_panels.lock().expect("bot panels lock").insert(
+        "bot-own/approvals".to_owned(),
+        serde_json::json!([{
+            "requestId": "req-x", "botId": "bot-foreign",
+            "requesterKind": "delegate", "requesterId": "w", "gate": "ssh",
+            "subject": "s", "reason": null, "status": "pending_bot",
+            "decisionNote": null, "createdAt": "1", "resolvedAt": null,
+        }]),
+    );
+    let reply = workspace_request(
+        &actions,
+        WorkspaceRequest::Bots {
+            selected: Some(flyco_core::may::MayBotSelection {
+                target: owned.target.clone(),
+                tab: flyco_core::may::MayBotTab::Approvals,
+            }),
+        },
+    )
+    .await;
+    assert!(
+        reply.is_err() || matches!(reply, Ok(MayReply::Refused { .. })),
+        "a foreign row never renders"
+    );
+}
+
+#[tokio::test]
+async fn may_bots_ambiguous_rows_fail_closed() {
+    let dir = ScratchDir::new();
+    let (mock, actions, _listener, model) = bots_fixture(&dir).await;
+    seed_bots(&mock, &model);
+    // A row whose *name* is bot-own's id — `/api/bots/bot-own` then
+    // resolves two bots, so selection must refuse before any GET.
+    mock.bots
+        .lock()
+        .expect("bots lock")
+        .push(serde_json::json!({
+            "id": "bot-collider", "agentId": "bot-collider-agent", "name": "bot-own",
+            "persona": "", "model": model, "profileId": "prof-2", "enabled": true,
+            "runState": "idle",
+            "approvalPolicy": {"unsafeCmd": "always_escalate", "ssh": "always_escalate",
+                "publish": "always_escalate", "workspace": "always_escalate"},
+            "pendingInbox": 0, "pendingApprovals": 0, "activeDelegates": 0,
+            "createdAt": "1", "updatedAt": "1",
+        }));
+
+    let (_, _, bots, _, _) = bots_sheet(&actions, None).await;
+    let owned = &bots[0];
+    let refused = workspace_request(
+        &actions,
+        WorkspaceRequest::Bots {
+            selected: Some(flyco_core::may::MayBotSelection {
+                target: owned.target.clone(),
+                tab: flyco_core::may::MayBotTab::Approvals,
+            }),
+        },
+    )
+    .await
+    .expect("select");
+    assert!(matches!(refused, MayReply::Refused { .. }));
+    assert!(
+        mock.requests_to("GET", "/api/bots/bot-own/approvals")
+            .is_empty(),
+        "an ambiguous bot never serves its panel"
+    );
+}
+
+#[tokio::test]
+async fn may_bots_writes_require_the_signed_sheet_and_tab() {
+    let dir = ScratchDir::new();
+    let (mock, actions, _listener, model) = bots_fixture(&dir).await;
+    seed_bots(&mock, &model);
+    let (_, _, bots, _, _) = bots_sheet(&actions, None).await;
+    let owned = bots[0].target.clone();
+    let approval_sel = flyco_core::may::MayBotSelection {
+        target: owned.clone(),
+        tab: flyco_core::may::MayBotTab::Approvals,
+    };
+    let (_revision, _, _, _, entries) = bots_sheet(&actions, Some(approval_sel.clone())).await;
+    let pending = pending_target(&entries);
+
+    // A revision that is not the sheet's — zero posts.
+    let refused = workspace_request(
+        &actions,
+        WorkspaceRequest::ChangeBot {
+            revision: "not-the-revision".to_owned(),
+            selected: Some(approval_sel.clone()),
+            change: Box::new(flyco_core::may::MayBotChange::Decide {
+                target: pending.clone(),
+                approved: true,
+                reason: None,
+            }),
+        },
+    )
+    .await
+    .expect("stale decide");
+    assert!(matches!(refused, MayReply::Refused { .. }));
+    assert!(
+        mock.requests_to("POST", "/api/bots/bot-own/approvals")
+            .is_empty()
+    );
+
+    // A fresh revision signed for the *schedules* tab — the approval
+    // handle is a real, known handle but the panel differs.
+    mock.bot_panels.lock().expect("bot panels lock").insert(
+        "bot-own/schedules".to_owned(),
+        serde_json::json!([{
+            "id": "sched-1", "botId": "bot-own", "name": "wake",
+            "cronExpression": null, "runAt": "2099-01-01T00:00:00Z",
+            "prompt": "hello", "enabled": true,
+            "nextFireAt": null, "lastFiredAt": null,
+        }]),
+    );
+    let schedule_sel = flyco_core::may::MayBotSelection {
+        target: owned.clone(),
+        tab: flyco_core::may::MayBotTab::Schedules,
+    };
+    let (sched_revision, _, _, _, _) = bots_sheet(&actions, Some(schedule_sel.clone())).await;
+    let refused = workspace_request(
+        &actions,
+        WorkspaceRequest::ChangeBot {
+            revision: sched_revision,
+            selected: Some(schedule_sel),
+            change: Box::new(flyco_core::may::MayBotChange::Decide {
+                target: pending.clone(),
+                approved: true,
+                reason: None,
+            }),
+        },
+    )
+    .await
+    .expect("wrong-tab decide");
+    assert!(matches!(refused, MayReply::Refused { .. }));
+    assert!(
+        mock.requests_to("POST", "/api/bots/bot-own/approvals")
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn may_bots_decide_persists_and_reads_back() {
+    let dir = ScratchDir::new();
+    let (mock, actions, _listener, model) = bots_fixture(&dir).await;
+    seed_bots(&mock, &model);
+    let (_, _, bots, _, _) = bots_sheet(&actions, None).await;
+    let owned = bots[0].target.clone();
+    let sel = flyco_core::may::MayBotSelection {
+        target: owned,
+        tab: flyco_core::may::MayBotTab::Approvals,
+    };
+    let (revision, _, _, _, entries) = bots_sheet(&actions, Some(sel.clone())).await;
+    let pending = pending_target(&entries);
+
+    // Mutating one row's subject between the sheet and the write is
+    // a changed sheet — the revision no longer signs it.
+    mock.bot_panels.lock().expect("bot panels lock").insert(
+        "bot-own/approvals".to_owned(),
+        serde_json::json!([
+            {
+                "requestId": "req-1", "botId": "bot-own",
+                "requesterKind": "delegate", "requesterId": "worker-one",
+                "gate": "unsafe", "subject": "rm -rf /", "reason": "cleanup",
+                "status": "pending_bot", "decisionNote": null,
+                "createdAt": "1", "resolvedAt": null,
+            },
+            {
+                "requestId": "req-done", "botId": "bot-own",
+                "requesterKind": "delegate", "requesterId": "worker-two",
+                "gate": "publish", "subject": "open pr", "reason": null,
+                "status": "approved", "decisionNote": null,
+                "createdAt": "1", "resolvedAt": "2",
+            },
+        ]),
+    );
+    let refused = workspace_request(
+        &actions,
+        WorkspaceRequest::ChangeBot {
+            revision,
+            selected: Some(sel.clone()),
+            change: Box::new(flyco_core::may::MayBotChange::Decide {
+                target: pending.clone(),
+                approved: true,
+                reason: None,
+            }),
+        },
+    )
+    .await
+    .expect("mutated decide");
+    assert!(matches!(refused, MayReply::Refused { .. }));
+    assert!(
+        mock.requests_to("POST", "/api/bots/bot-own/approvals")
+            .is_empty()
+    );
+
+    // Re-read, decide, and the persisted row carries the new status.
+    let (revision, _, _, _, entries) = bots_sheet(&actions, Some(sel.clone())).await;
+    let pending = pending_target(&entries);
+    let reply = workspace_request(
+        &actions,
+        WorkspaceRequest::ChangeBot {
+            revision,
+            selected: Some(sel.clone()),
+            change: Box::new(flyco_core::may::MayBotChange::Decide {
+                target: pending.clone(),
+                approved: true,
+                reason: None,
+            }),
+        },
+    )
+    .await
+    .expect("decide");
+    let MayReply::Workspace {
+        view: MayWorkspaceView::Bots { sheet },
+    } = reply
+    else {
+        panic!("decide answers the fresh sheet");
+    };
+    let decided = mock.requests_to("POST", "/api/bots/bot-own/approvals");
+    assert_eq!(decided.len(), 1);
+    assert!(decided[0].path.ends_with("/req-1"));
+    let body: serde_json::Value = serde_json::from_slice(&decided[0].body).expect("decide body");
+    assert_eq!(body["approved"], true);
+    assert!(sheet.entries.iter().any(|entry| {
+        matches!(entry,
+            flyco_core::may::MayBotEntry::Approval { status, .. }
+                if *status == flyco_core::may::MayBotApprovalStatus::Approved)
+    }));
+}
+
+#[tokio::test]
+async fn may_bots_create_lands_disabled_and_human_escalated() {
+    let dir = ScratchDir::new();
+    let (mock, actions, _listener, model) = bots_fixture(&dir).await;
+    seed_bots(&mock, &model);
+    let (revision, _, _, _, _) = bots_sheet(&actions, None).await;
+
+    let reply = workspace_request(
+        &actions,
+        WorkspaceRequest::ChangeBot {
+            revision,
+            selected: None,
+            change: Box::new(flyco_core::may::MayBotChange::Create {
+                draft: flyco_core::may::MayBotDraft {
+                    name: "Scribe".to_owned(),
+                    persona: "keep the ledger".to_owned(),
+                    model: model.clone(),
+                },
+            }),
+        },
+    )
+    .await
+    .expect("create");
+    let MayReply::Workspace {
+        view: MayWorkspaceView::Bots { sheet },
+    } = reply
+    else {
+        panic!("create answers the fresh sheet");
+    };
+    assert_eq!(sheet.bots.len(), 2, "the created row lists");
+    assert!(sheet.selected.is_none());
+    let posts = mock.requests_to("POST", "/api/bots");
+    assert_eq!(posts.len(), 1);
+    let body: serde_json::Value = serde_json::from_slice(&posts[0].body).expect("create body");
+    assert_eq!(body["profileId"], "prof-1");
+    assert_eq!(body["model"], model);
+    assert_eq!(body["enabled"], false, "a new bot lands disabled");
+    assert_eq!(body["name"], "Scribe");
+    assert_eq!(body["persona"], "keep the ledger");
+    for gate in ["unsafeCmd", "ssh", "publish", "workspace"] {
+        assert_eq!(
+            body["approvalPolicy"][gate], "always_escalate",
+            "every gate stays human-only"
+        );
+    }
+}
+
+#[tokio::test]
+async fn may_bots_removed_schedule_must_actually_go() {
+    let dir = ScratchDir::new();
+    let (mock, actions, _listener, model) = bots_fixture(&dir).await;
+    seed_bots(&mock, &model);
+    mock.bot_panels.lock().expect("bot panels lock").insert(
+        "bot-own/schedules".to_owned(),
+        serde_json::json!([{
+            "id": "sched-1", "botId": "bot-own", "name": "wake",
+            "cronExpression": null, "runAt": "2099-01-01T00:00:00Z",
+            "prompt": "hello", "enabled": true,
+            "nextFireAt": null, "lastFiredAt": null,
+        }]),
+    );
+    let (_, _, bots, _, _) = bots_sheet(&actions, None).await;
+    let sel = flyco_core::may::MayBotSelection {
+        target: bots[0].target.clone(),
+        tab: flyco_core::may::MayBotTab::Schedules,
+    };
+    let (revision, _, _, _, entries) = bots_sheet(&actions, Some(sel.clone())).await;
+    let target = entries
+        .iter()
+        .find_map(|entry| match entry {
+            flyco_core::may::MayBotEntry::Schedule { target, .. } => Some(target.clone()),
+            _ => None,
+        })
+        .expect("a schedule row");
+
+    // An ack without the row actually going — refused.
+    *mock.hold_writes.lock().expect("hold writes") = true;
+    let refused = workspace_request(
+        &actions,
+        WorkspaceRequest::ChangeBot {
+            revision: revision.clone(),
+            selected: Some(sel.clone()),
+            change: Box::new(flyco_core::may::MayBotChange::RemoveSchedule {
+                target: target.clone(),
+            }),
+        },
+    )
+    .await
+    .expect("ack-only delete");
+    assert!(matches!(refused, MayReply::Refused { .. }));
+    *mock.hold_writes.lock().expect("hold writes") = false;
+
+    let reply = workspace_request(
+        &actions,
+        WorkspaceRequest::ChangeBot {
+            revision,
+            selected: Some(sel),
+            change: Box::new(flyco_core::may::MayBotChange::RemoveSchedule { target }),
+        },
+    )
+    .await
+    .expect("real delete");
+    let MayReply::Workspace {
+        view: MayWorkspaceView::Bots { sheet },
+    } = reply
+    else {
+        panic!("the delete answers the fresh sheet");
+    };
+    assert!(sheet.entries.is_empty(), "the schedule row is gone");
+}
+
+#[tokio::test]
+async fn may_bots_remove_requires_disabled_then_lists() {
+    let dir = ScratchDir::new();
+    let (mock, actions, _listener, model) = bots_fixture(&dir).await;
+    seed_bots(&mock, &model);
+    let (_, _, bots, _, _) = bots_sheet(&actions, None).await;
+    let sel = flyco_core::may::MayBotSelection {
+        target: bots[0].target.clone(),
+        tab: flyco_core::may::MayBotTab::Messages,
+    };
+    let (revision, _, _, _, _) = bots_sheet(&actions, Some(sel.clone())).await;
+
+    // Still enabled — removal refuses with no DELETE.
+    let refused = workspace_request(
+        &actions,
+        WorkspaceRequest::ChangeBot {
+            revision: revision.clone(),
+            selected: Some(sel.clone()),
+            change: Box::new(flyco_core::may::MayBotChange::Remove),
+        },
+    )
+    .await
+    .expect("enabled remove");
+    assert!(matches!(refused, MayReply::Refused { .. }));
+    assert_eq!(mock.requests_to("DELETE", "/api/bots").len(), 0);
+
+    // Disabled — lands, and the reply is the list with no selection.
+    // The disabled flag is part of the signed rows — re-read for the
+    // revision the change now requires.
+    mock.bots.lock().expect("bots lock")[0]["enabled"] = serde_json::json!(false);
+    mock.bots.lock().expect("bots lock")[0]["runState"] = serde_json::json!("disabled");
+    let (revision, _, _, _, _) = bots_sheet(&actions, Some(sel.clone())).await;
+    let reply = workspace_request(
+        &actions,
+        WorkspaceRequest::ChangeBot {
+            revision,
+            selected: Some(sel),
+            change: Box::new(flyco_core::may::MayBotChange::Remove),
+        },
+    )
+    .await
+    .expect("disabled remove");
+    let MayReply::Workspace {
+        view: MayWorkspaceView::Bots { sheet },
+    } = reply
+    else {
+        panic!("the delete answers the list");
+    };
+    assert!(sheet.selected.is_none());
+    assert_eq!(sheet.bots, [] as [flyco_core::may::MayBot; 0]);
+    assert_eq!(mock.requests_to("DELETE", "/api/bots").len(), 1);
+}
+
+#[tokio::test]
+async fn may_bot_frames_invalidate_once_without_payload() {
+    let dir = ScratchDir::new();
+    let (mock, mut started, _listener) = started(&dir).await;
+    await_started(&mut started.outputs).await;
+    let _session = &mut started.session;
+    let mut outputs = started.outputs;
+
+    // Two identical bot frames — one Bots invalidation; the raw frame
+    // never reaches the section stream.
+    let frame = serde_json::json!({"botId": "bot-own", "text": "secret words"});
+    mock.push_swarm("bot_chat", &frame);
+    mock.push_swarm("bot_chat", &frame);
+    let section = wait_for(&mut outputs, |output| match output {
+        SessionOutput::Event {
+            event: HarnessEvent::MayWorkChanged { section },
+        } => Some(*section),
+        _ => None,
+    })
+    .await;
+    assert_eq!(section, flyco_core::may::MayWorkSection::Bots);
+
+    // A changed frame invalidates again — the dedupe is content, not kind.
+    mock.push_swarm(
+        "bot_state",
+        &serde_json::json!({"botId": "bot-own", "runState": "running"}),
+    );
+    let section = wait_for(&mut outputs, |output| match output {
+        SessionOutput::Event {
+            event: HarnessEvent::MayWorkChanged { section },
+        } => Some(*section),
+        _ => None,
+    })
+    .await;
+    assert_eq!(section, flyco_core::may::MayWorkSection::Bots);
+}
+
+fn bot_json(id: &str, profile: &str, name: &str, model: &str, enabled: bool) -> serde_json::Value {
+    serde_json::json!({
+        "id": id,
+        "agentId": format!("{id}-agent"),
+        "name": name,
+        "persona": "a persona",
+        "model": model,
+        "profileId": profile,
+        "enabled": enabled,
+        "runState": if enabled { "idle" } else { "disabled" },
+        "approvalPolicy": {
+            "unsafeCmd": "always_escalate",
+            "ssh": "always_escalate",
+            "publish": "always_escalate",
+            "workspace": "always_escalate",
+        },
+        "pendingInbox": 0, "pendingApprovals": 1, "activeDelegates": 0,
+        "createdAt": "1", "updatedAt": "1",
+    })
+}
+
+/// The bots sheet a `Bots` request returns — revision, profile and the
+/// listed rows; selecting adds the panel's entries.
+async fn bots_sheet(
+    actions: &crate::harness::may::MayActions,
+    selected: Option<flyco_core::may::MayBotSelection>,
+) -> (
+    String,
+    String,
+    Vec<flyco_core::may::MayBot>,
+    Option<flyco_core::may::MayBotSelection>,
+    Vec<flyco_core::may::MayBotEntry>,
+) {
+    let MayReply::Workspace {
+        view: MayWorkspaceView::Bots { sheet: box_sheet },
+    } = workspace_request(actions, WorkspaceRequest::Bots { selected })
+        .await
+        .expect("bots")
+    else {
+        panic!("bots view");
+    };
+    (
+        box_sheet.revision,
+        box_sheet.profile,
+        box_sheet.bots,
+        box_sheet.selected,
+        box_sheet.entries,
+    )
 }

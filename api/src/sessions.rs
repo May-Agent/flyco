@@ -1505,11 +1505,12 @@ pub async fn harness_session(db: &Db, id: SessionId) -> Result<HarnessSessionVie
         model: Option<String>,
         effort: Option<String>,
         permission_mode: Option<PermissionMode>,
+        paused_reason: Option<PausedReason>,
     }
 
     let row: Row = sql!(
         db,
-        "SELECT harness_session_id, harness, model, effort, permission_mode \
+        "SELECT harness_session_id, harness, model, effort, permission_mode, paused_reason \
          FROM sessions WHERE id = {id}"
     )
     .fetch_optional()
@@ -1519,6 +1520,7 @@ pub async fn harness_session(db: &Db, id: SessionId) -> Result<HarnessSessionVie
         harness_session_id: row.harness_session_id,
         model: model_of(row.harness, row.model, row.effort)?,
         permission_mode: mode_of(row.permission_mode),
+        budget_paused: row.paused_reason == Some(PausedReason::Budget),
     })
 }
 

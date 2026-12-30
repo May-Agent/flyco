@@ -30,10 +30,10 @@ struct NativeSheet {
 
 /// The attached session's verified binding — what the native adapter
 /// validates the import against.
-struct Parent {
-    profile: String,
-    model: String,
-    effort: Option<String>,
+pub(super) struct Parent {
+    pub(super) profile: String,
+    pub(super) model: String,
+    pub(super) effort: Option<String>,
 }
 
 /// This source's dedicated child — one snapshot verified once, reused
@@ -166,7 +166,7 @@ pub(super) async fn perform(actions: &MayActions, request: &Request) -> Result<M
 }
 
 /// The attached session — live, on a local profile, catalog-bound.
-async fn attached_parent(actions: &MayActions) -> Result<Parent, MayError> {
+pub(super) async fn attached_parent(actions: &MayActions) -> Result<Parent, MayError> {
     let row = actions
         .client
         .get_session(&actions.session)
@@ -186,7 +186,7 @@ async fn attached_parent(actions: &MayActions) -> Result<Parent, MayError> {
         flyco_core::may::MayProfileEnvironment::Local
     ) {
         return Err(MayError::Protocol(
-            "rules import requires a local profile".to_owned(),
+            "the session's profile is not local".to_owned(),
         ));
     }
     flyco_core::may::check_may_companion(
@@ -203,7 +203,7 @@ async fn attached_parent(actions: &MayActions) -> Result<Parent, MayError> {
 }
 
 /// A child id must be a single safe path segment, never the parent.
-fn safe_segment(id: &str) -> bool {
+pub(super) fn safe_segment(id: &str) -> bool {
     !id.is_empty()
         && id
             .chars()

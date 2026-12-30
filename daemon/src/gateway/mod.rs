@@ -88,6 +88,10 @@ pub struct Gateway {
     task: tokio::task::JoinHandle<()>,
     address: SocketAddr,
     key: String,
+    /// The budget gate — only a May session flips it: `true` drops
+    /// every accepted connection and refuses new ones until it clears.
+    /// Other gateways never change it.
+    pub(crate) paused: tokio::sync::watch::Sender<bool>,
     /// The listener's state — held only for tests, which reach the
     /// refresh guards through it; the accept task's own `Arc` is what
     /// keeps the state alive otherwise.
@@ -203,11 +207,18 @@ impl Gateway {
             upstream,
             key: key.clone(),
         }));
-        let task = tokio::spawn(accept_loop(listener, address, Arc::clone(&service)));
+        let (paused, pause_rx) = tokio::sync::watch::channel(false);
+        let task = tokio::spawn(accept_loop(
+            listener,
+            address,
+            Arc::clone(&service),
+            pause_rx,
+        ));
         Ok(Self {
             task,
             address,
             key,
+            paused,
             #[cfg(test)]
             service,
         })
@@ -238,11 +249,18 @@ impl Gateway {
             managed.account_id.clone(),
             managed.version.clone(),
         )));
-        let task = tokio::spawn(accept_loop(listener, address, Arc::clone(&service)));
+        let (paused, pause_rx) = tokio::sync::watch::channel(false);
+        let task = tokio::spawn(accept_loop(
+            listener,
+            address,
+            Arc::clone(&service),
+            pause_rx,
+        ));
         Ok(Self {
             task,
             address,
             key: capability,
+            paused,
             #[cfg(test)]
             service,
         })
@@ -294,8 +312,14 @@ enum Service {
 }
 
 /// Accepts connections until the accept task is aborted; each is served
-/// in the `JoinSet`, whose drop aborts them all.
-async fn accept_loop(listener: TcpListener, address: SocketAddr, service: Arc<Service>) {
+/// in the `JoinSet`, whose drop aborts them all. A paused budget drops
+/// the socket before it is served — nothing upstream while it stands.
+async fn accept_loop(
+    listener: TcpListener,
+    address: SocketAddr,
+    service: Arc<Service>,
+    mut pause_rx: tokio::sync::watch::Receiver<bool>,
+) {
     let mut connections = JoinSet::new();
     loop {
         tokio::select! {
@@ -305,6 +329,12 @@ async fn accept_loop(listener: TcpListener, address: SocketAddr, service: Arc<Se
                         if !peer.ip().is_loopback() {
                             continue;
                         }
+                        // The latest gate the listener has seen — a pause
+                        // wins over an accept already in flight.
+                        if *pause_rx.borrow_and_update() {
+                            continue;
+                        }
+                        let mut budget = pause_rx.clone();
                         let service = Arc::clone(&service);
                         connections.spawn(async move {
                             let io = TokioIo::new(socket);
@@ -316,14 +346,19 @@ async fn accept_loop(listener: TcpListener, address: SocketAddr, service: Arc<Se
                                     )
                                 }
                             });
-                            // A connection-level error (dropped client, bad
-                            // HTTP) is between this daemon and its harness;
-                            // nothing worth a log line carries a token.
-                            drop(
-                                hyper::server::conn::http1::Builder::new()
-                                    .serve_connection(io, handler)
-                                    .await,
-                            );
+                            let builder = hyper::server::conn::http1::Builder::new();
+                            // A pause mid-connection drops it — response
+                            // bodies in flight die with the socket, and no
+                            // stale keepalive survives a quick toggle.
+                            tokio::select! {
+                                biased;
+                                _ = budget.changed() => {}
+                                // A connection-level error (dropped client,
+                                // bad HTTP) is between this daemon and its
+                                // harness; nothing worth a log line
+                                // carries a token.
+                                _ = builder.serve_connection(io, handler) => {}
+                            }
                         });
                     }
                     // A listener that cannot accept has nothing left to do.

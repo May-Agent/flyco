@@ -5181,6 +5181,11 @@ export interface components {
          *     is every session until its first daemon connects.
          */
         HarnessSessionView: {
+            /**
+             * @description The session is paused because its budget ran out — the daemon
+             *     must come up quiet: no model traffic until the budget rises.
+             */
+            budget_paused: boolean;
             /** @description Harness-native session id; resume reopens this conversation. */
             harness_session_id?: string | null;
             /**
@@ -6214,6 +6219,258 @@ export interface components {
             /** @description The board's key — its worktree group. */
             name: string;
         };
+        /**
+         * @description One bot row — the fields the UI lists, with the opaque target every
+         *     mutation and selection names.
+         */
+        MayBot: {
+            /**
+             * Format: int64
+             * @description Running delegated workers.
+             */
+            activeDelegates: number;
+            /** @description The bot's stable `word-word-word` agent directory id. */
+            agentId: string;
+            /** @description The draft fields as configured. */
+            draft: components["schemas"]["MayBotDraft"];
+            /** @description Whether its resident loop is enabled. */
+            enabled: boolean;
+            /**
+             * Format: int64
+             * @description Pending or escalated approvals.
+             */
+            pendingApprovals: number;
+            /**
+             * Format: int64
+             * @description Unconsumed inbox entries.
+             */
+            pendingInbox: number;
+            /** @description Current runtime state. */
+            state: components["schemas"]["MayBotState"];
+            /** @description Opaque per-open identity — never the native id. */
+            target: string;
+        };
+        /**
+         * @description A routed approval request's resolution.
+         * @enum {string}
+         */
+        MayBotApprovalStatus: "pending_bot" | "escalated" | "approved" | "denied";
+        /** @description One mutation against the reviewed sheet. */
+        MayBotChange: {
+            /** @description The complete draft. */
+            draft: components["schemas"]["MayBotDraft"];
+            /** @enum {string} */
+            kind: "create";
+        } | {
+            /** @description The complete draft. */
+            draft: components["schemas"]["MayBotDraft"];
+            /** @enum {string} */
+            kind: "edit";
+        } | {
+            /** @description The new state. */
+            enabled: boolean;
+            /** @enum {string} */
+            kind: "enable";
+        } | {
+            /** @enum {string} */
+            kind: "remove";
+        } | {
+            /** @description The message body. */
+            content: string;
+            /** @enum {string} */
+            kind: "message";
+        } | {
+            /** @description Grant or refuse. */
+            approved: boolean;
+            /** @enum {string} */
+            kind: "decide";
+            /** @description Optional reason for a denial. */
+            reason?: string | null;
+            /** @description The listed row's opaque target. */
+            target: string;
+        } | {
+            /** @enum {string} */
+            kind: "stop_delegate";
+            /** @description The listed row's opaque target. */
+            target: string;
+        } | {
+            /** @enum {string} */
+            kind: "remove_schedule";
+            /** @description The listed row's opaque target. */
+            target: string;
+        };
+        /**
+         * @description A delegated worker's lifecycle.
+         * @enum {string}
+         */
+        MayBotDelegateStatus: "running" | "stopped" | "completed" | "failed";
+        /** @description The editable fields of a bot — nothing else is the client's. */
+        MayBotDraft: {
+            /** @description Explicit catalog model selector (`flyco::model`). */
+            model: string;
+            /** @description Display name. */
+            name: string;
+            /** @description Persona instructions. */
+            persona: string;
+        };
+        /** @description One row of a selected bot's panel — only the fields the UI displays. */
+        MayBotEntry: {
+            /** @description UTC timestamp. */
+            at: string;
+            /** @description Message text. */
+            content: string;
+            /** @enum {string} */
+            kind: "message";
+            /** @description `user` or `bot`. */
+            role: string;
+        } | {
+            /** @description UTC timestamp. */
+            at: string;
+            /** @description Trace body. */
+            content: string;
+            /** @description Entry kind (`text`, `tool_call`, `tool_result`, ...). */
+            event: string;
+            /** @enum {string} */
+            kind: "trace";
+        } | {
+            /** @description UTC timestamp. */
+            at: string;
+            /** @description Whether the bot consumed it already. */
+            consumed: boolean;
+            /** @description Event payload. */
+            content: string;
+            /** @description Event kind (`user_message`, `schedule_wake`, ...). */
+            event: string;
+            /** @enum {string} */
+            kind: "inbox";
+            /** @description Sender display name, if any. */
+            sender?: string | null;
+        } | {
+            /** @description Its agent directory id. */
+            agent_id: string;
+            /** @description Active shell command, if running one. */
+            command?: string | null;
+            /**
+             * Format: int64
+             * @description Completion tokens consumed.
+             */
+            completion_tokens: number;
+            /**
+             * Format: int64
+             * @description Accumulated runtime in milliseconds.
+             */
+            elapsed_ms: number;
+            /** @enum {string} */
+            kind: "delegate";
+            /** @description Display label. */
+            name: string;
+            /** @description Final or latest output. */
+            output?: string | null;
+            /**
+             * Format: int64
+             * @description Prompt tokens consumed.
+             */
+            prompt_tokens: number;
+            /** @description Current status. */
+            status: components["schemas"]["MayBotDelegateStatus"];
+            /** @description Opaque per-open identity for `StopDelegate`. */
+            target: string;
+        } | {
+            /** @description The gate it hit. */
+            gate: components["schemas"]["MayBotGate"];
+            /** @enum {string} */
+            kind: "approval";
+            /** @description The bot's escalation note or denial reason. */
+            note?: string | null;
+            /** @description The requester's reason, if any. */
+            reason?: string | null;
+            /** @description The worker or session asking. */
+            requester_id: string;
+            /** @description `delegate` or `session`. */
+            requester_kind: string;
+            /** @description Current status. */
+            status: components["schemas"]["MayBotApprovalStatus"];
+            /** @description What is being requested. */
+            subject: string;
+            /** @description Opaque per-open identity for `Decide`. */
+            target: string;
+        } | {
+            /** @description Cron expression for a cron schedule. */
+            cron?: string | null;
+            /** @description Whether active. */
+            enabled: boolean;
+            /** @enum {string} */
+            kind: "schedule";
+            /** @description Display name. */
+            name: string;
+            /** @description Next fire time. */
+            next_fire?: string | null;
+            /** @description Wake message it enqueues. */
+            prompt: string;
+            /** @description Fire time for a once schedule. */
+            run_at?: string | null;
+            /** @description Opaque per-open identity for `RemoveSchedule`. */
+            target: string;
+        } | {
+            /** @description File contents. */
+            content: string;
+            /** @enum {string} */
+            kind: "memory";
+            /** @description Path under `memory/` (POSIX slashes). */
+            path: string;
+        } | {
+            /** @description UTC timestamp. */
+            at: string;
+            /** @description Author name. */
+            author: string;
+            /** @enum {string} */
+            kind: "commit";
+            /** @description Full commit message. */
+            message: string;
+            /** @description Commit SHA. */
+            sha: string;
+            /** @description Subject line. */
+            subject: string;
+        };
+        /**
+         * @description The permission gate an approval request hit.
+         * @enum {string}
+         */
+        MayBotGate: "unsafe" | "ssh" | "publish" | "workspace";
+        /**
+         * @description A selected bot plus the panel to open — the opaque target, never the
+         *     native id.
+         */
+        MayBotSelection: {
+            /** @description The panel to read. */
+            tab: components["schemas"]["MayBotTab"];
+            /** @description A listed bot's opaque target. */
+            target: string;
+        };
+        /** @description The bots sheet — the session's own bots plus the selected panel. */
+        MayBotSheet: {
+            /** @description The session's bots, stably ordered. */
+            bots: components["schemas"]["MayBot"][];
+            /** @description The selected panel's rows — empty without a selection. */
+            entries: components["schemas"]["MayBotEntry"][];
+            /** @description The catalog models a bot may run (`flyco::model`). */
+            models: string[];
+            /** @description The attached session's profile — never a client's choice. */
+            profile: string;
+            /** @description Bound to this open, profile, every listed row and the selection. */
+            revision: string;
+            selected?: null | components["schemas"]["MayBotSelection"];
+        };
+        /**
+         * @description A live bot's runtime state.
+         * @enum {string}
+         */
+        MayBotState: "idle" | "running" | "disabled" | "error";
+        /**
+         * @description Which panel of a selected bot to read.
+         * @enum {string}
+         */
+        MayBotTab: "messages" | "trace" | "inbox" | "delegates" | "approvals" | "schedules" | "memory" | "history";
         /** @description The complete allowlist for local report downloads. */
         MayBugReport: {
             /**
@@ -7740,7 +7997,7 @@ export interface components {
          *     reconnect sweep: any panel may be stale.
          * @enum {string}
          */
-        MayWorkSection: "background" | "tasks" | "repositories" | "swarm" | "queue" | "history" | "profiles" | "all";
+        MayWorkSection: "background" | "tasks" | "repositories" | "swarm" | "queue" | "history" | "profiles" | "bots" | "all";
         /**
          * @description Private tools opened from the profile picker. Home memory deliberately
          *     has no profile parameter: it is shared across the May home.
@@ -7832,6 +8089,18 @@ export interface components {
             revision: string;
             /** @description The listing's opaque target for a webhook task. */
             target: string;
+        } | {
+            /** @enum {string} */
+            kind: "bots";
+            selected?: null | components["schemas"]["MayBotSelection"];
+        } | {
+            /** @description The change, bound to the sheet's opaque targets. */
+            change: components["schemas"]["MayBotChange"];
+            /** @enum {string} */
+            kind: "change_bot";
+            /** @description The exact bots sheet reviewed. */
+            revision: string;
+            selected?: null | components["schemas"]["MayBotSelection"];
         } | {
             /** @enum {string} */
             kind: "access";
@@ -8026,6 +8295,11 @@ export interface components {
             reminders: number;
             /** @description Bound to this open and the read state. */
             revision: string;
+        } | {
+            /** @enum {string} */
+            kind: "bots";
+            /** @description The session-bound bots sheet. */
+            sheet: components["schemas"]["MayBotSheet"];
         } | {
             /** @enum {string} */
             kind: "schedules";
@@ -14651,6 +14925,11 @@ export interface operations {
                 };
                 content: {
                     "application/json": {
+                        /**
+                         * @description The session is paused because its budget ran out — the daemon
+                         *     must come up quiet: no model traffic until the budget rises.
+                         */
+                        budget_paused: boolean;
                         /** @description Harness-native session id; resume reopens this conversation. */
                         harness_session_id?: string | null;
                         /**

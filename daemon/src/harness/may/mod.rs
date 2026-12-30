@@ -12,6 +12,7 @@
 
 mod access;
 mod automation;
+mod bots;
 mod checkpoint;
 mod client;
 mod connections;
@@ -294,6 +295,10 @@ impl crate::harness::Harness for MayHarness {
         // begins against an unsubscribed session has already lost its
         // opening events.
         let stream = client.events(&opened.id, opened.cursor.as_deref()).await?;
+        // The native gate opens at the state the control plane left it —
+        // the local watch already holds it.
+        let paused = *gateway.paused.borrow();
+        client.set_budget_paused(paused).await?;
         let session_id = opened.id.clone();
         let cursor = opened.cursor.clone();
         let initial_runtime = opened.runtime;
@@ -345,6 +350,7 @@ impl crate::harness::Harness for MayHarness {
             swarm_pending: None,
             swarm_sig: None,
             sleep_sig: None,
+            bots_sig: None,
             swarm_attempt: 0,
             swarm_opened_at: None,
             swarm_retry_at: None,
@@ -367,6 +373,7 @@ impl crate::harness::Harness for MayHarness {
                     home: actions_home,
                     agent: self.agent.clone(),
                     restored: actions_restored,
+                    budget: gateway.paused.clone(),
                 },
             },
             outputs: output_rx,
@@ -427,9 +434,44 @@ pub struct MayActions {
     /// The rewind's recovered attachment handles — `send_turn` reads
     /// and spends them; the driver replaces on a landed rewind.
     restored: watch::Sender<Vec<turns::RestoreHandle>>,
+    /// The gateway's budget gate — the control plane's pause/raise,
+    /// shared with the listener so a flip reaches both surfaces.
+    budget: watch::Sender<bool>,
 }
 
 impl MayActions {
+    /// Whether the budget gate is shut — the wire reads it on attach,
+    /// the workspace refuses new actions while it stands.
+    pub(crate) fn budget_paused(&self) -> bool {
+        *self.budget.borrow()
+    }
+
+    /// The local half of the gate — the gateway listener and every
+    /// action see the flip at once. Only a change sends.
+    fn gate(&self, paused: bool) {
+        self.budget.send_if_modified(|value| {
+            if *value == paused {
+                return false;
+            }
+            *value = paused;
+            true
+        });
+    }
+
+    /// Moves the budget gate on the daemon and locally. A pause drops
+    /// the local gate FIRST so nothing new enters while the daemon
+    /// catches up; an unpause releases the local gate only after the
+    /// daemon's ack — a failed notify never reopens it.
+    pub(crate) async fn set_budget_paused(&self, paused: bool) -> Result<(), MayError> {
+        if paused {
+            self.gate(true);
+            return self.client.set_budget_paused(true).await;
+        }
+        self.client.set_budget_paused(false).await?;
+        self.gate(false);
+        Ok(())
+    }
+
     /// The work surface this open's identities are bound to.
     fn work(&self) -> work::WorkContext {
         work::WorkContext {
@@ -476,6 +518,11 @@ impl MayActions {
         action: &MayAction,
         workspace: Option<crate::workdir::Workspace>,
     ) -> Result<MayReply, MayError> {
+        if *self.budget.borrow() {
+            return Ok(MayReply::refused(
+                "the session is budget-paused — its model gateway is shut",
+            ));
+        }
         Ok(match action {
             MayAction::Btw { question } => MayReply::Btw {
                 answer: self.client.btw(&self.session, question).await?.answer,
@@ -945,6 +992,9 @@ impl crate::harness::HarnessSession for MaySession {
     }
 
     async fn shutdown(self) -> Result<(), MayError> {
+        // The gate drops first — no model traffic survives the teardown.
+        // A failed native notify still closes; the call is bounded.
+        let _ = self.actions.set_budget_paused(true).await;
         self.ask(|ack| Command::Shutdown { ack }).await
     }
 }
@@ -990,6 +1040,11 @@ enum Command {
     },
     /// A profiles write landed — dirty the `Profiles` section.
     ProfilesChanged {
+        /// Where the flush's outcome is sent back.
+        ack: oneshot::Sender<Result<(), MayError>>,
+    },
+    /// A bots write landed — dirty the `Bots` section only.
+    BotsChanged {
         /// Where the flush's outcome is sent back.
         ack: oneshot::Sender<Result<(), MayError>>,
     },
@@ -1112,7 +1167,7 @@ struct Driver {
     /// repeated upsert with an unchanged marker is no change.
     work_marks: HashMap<String, String>,
     /// Section bits dirty and not yet announced — a burst coalesces.
-    work_dirty: u8,
+    work_dirty: u16,
     /// When the next coalesced `MayWorkChanged` may fire.
     work_dirty_at: Option<tokio::time::Instant>,
     /// The daemon-wide swarm event stream — auxiliary, its loss only
@@ -1126,6 +1181,8 @@ struct Driver {
     /// frame is a no-op, a membership or activity shift invalidates.
     swarm_sig: Option<work::WireSwarmBoard>,
     sleep_sig: Option<(bool, bool, u64)>,
+    /// Last bot frame's dedupe digest — never the payload.
+    bots_sig: Option<String>,
     /// The swarm stream's own reconnect rung — bounded, independent of
     /// the session stream's ladder.
     swarm_attempt: u32,
@@ -1361,6 +1418,12 @@ impl Driver {
             }
             Command::ProfilesChanged { ack } => {
                 self.profiles_changed();
+                let _ = ack.send(Ok(()));
+            }
+            Command::BotsChanged { ack } => {
+                self.work_dirty |= events::sections::BOTS;
+                self.work_dirty_at
+                    .get_or_insert_with(|| tokio::time::Instant::now() + WORK_DEBOUNCE);
                 let _ = ack.send(Ok(()));
             }
             Command::ArchiveChanged { ack } => {
@@ -2381,6 +2444,21 @@ impl Driver {
             if Some(signature) != self.sleep_sig {
                 self.sleep_sig = Some(signature);
                 self.work_dirty |= events::sections::PROFILES;
+                self.work_dirty_at
+                    .get_or_insert_with(|| tokio::time::Instant::now() + WORK_DEBOUNCE);
+            }
+            return;
+        }
+        if matches!(
+            event.kind.as_str(),
+            "bot_state" | "bot_chat" | "bot_trace" | "bot_approval" | "bot_memory"
+        ) {
+            // Bot frames are opaque here — the digest of kind + data
+            // is the dedupe marker; nothing raw is kept or forwarded.
+            let signature = work::identity_of(&serde_json::json!([event.kind, event.data]));
+            if self.bots_sig.as_ref() != Some(&signature) {
+                self.bots_sig = Some(signature);
+                self.work_dirty |= events::sections::BOTS;
                 self.work_dirty_at
                     .get_or_insert_with(|| tokio::time::Instant::now() + WORK_DEBOUNCE);
             }

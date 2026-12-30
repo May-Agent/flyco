@@ -657,7 +657,7 @@ impl MayClient {
     /// Returns [`MayError`] when the daemon refuses the subscribe.
     pub async fn swarm_events(&self) -> Result<super::client::EventStream, MayError> {
         let response = self
-            .request("GET", "/api/events?topics=swarm,sleep", None)
+            .request("GET", "/api/events?topics=swarm,sleep,bots", None)
             .await?;
         let response = required(response, "subscribe swarm events")?;
         Ok(eventsource_stream(response))

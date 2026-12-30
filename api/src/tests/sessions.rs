@@ -2266,6 +2266,13 @@ async fn raising_the_budget_past_the_spend_releases_a_paused_session(
     assert_eq!(under.summary.state, SessionState::Paused);
     assert_eq!(under.budget.limit, Usd::from_dollars(9));
     assert_eq!(under.budget.stage, BudgetStage::Exhausted);
+    assert!(
+        sessions::harness_session(&db, id)
+            .await
+            .expect("restart")
+            .budget_paused,
+        "a restarting daemon reads the budget pause back"
+    );
 
     let raised = client
         .patch(&path)
@@ -2287,6 +2294,13 @@ async fn raising_the_budget_past_the_spend_releases_a_paused_session(
         raised.budget.stage,
         BudgetStage::Ok,
         "$10 of a $25 budget is below every threshold, so the replay says so"
+    );
+    assert!(
+        !sessions::harness_session(&db, id)
+            .await
+            .expect("restart")
+            .budget_paused,
+        "the raise clears the flag a restarting daemon reads"
     );
 
     // The ledger is untouched by any of it: a limit is re-read against the

@@ -46,6 +46,9 @@ struct Answer {
     content_type: &'static str,
     headers: Vec<(&'static str, &'static str)>,
     body: Bytes,
+    /// Held until this many answers are in flight — synchronizes
+    /// overlapping requests before the route replies.
+    wait_for: Option<Arc<tokio::sync::Barrier>>,
 }
 
 impl Answer {
@@ -55,6 +58,7 @@ impl Answer {
             content_type: "application/json",
             headers: Vec::new(),
             body,
+            wait_for: None,
         }
     }
 
@@ -150,6 +154,14 @@ async fn fake(route: impl Fn(&Recorded) -> Answer + Send + Sync + 'static) -> Fa
                             };
                             let answer = route(&recorded);
                             requests.lock().expect("recorded").push(recorded);
+                            if let Some(barrier) = answer.wait_for {
+                                tokio::time::timeout(
+                                    std::time::Duration::from_secs(5),
+                                    barrier.wait(),
+                                )
+                                .await
+                                .expect("both stale requests must reach the provider");
+                            }
                             let mut response = Response::builder()
                                 .status(answer.status)
                                 .header("content-type", answer.content_type);
@@ -383,6 +395,7 @@ fn sse(events: &str) -> Answer {
         content_type: "text/event-stream",
         headers: Vec::new(),
         body: Bytes::from(events.to_owned()),
+        wait_for: None,
     }
 }
 
@@ -392,6 +405,7 @@ fn plain(status: u16, body: &'static [u8]) -> Answer {
         content_type: "application/json",
         headers: Vec::new(),
         body: Bytes::from_static(body),
+        wait_for: None,
     }
 }
 
@@ -1741,24 +1755,25 @@ async fn a_grok_token_answer_without_token_ids_is_502() {
 async fn overlapping_stale_401s_rotate_once() {
     // Both calls leave before either rotates: two 401s on the same
     // version, one control-plane renewal, both replay on the winner.
-    // The sequence fake: 401, 401, then 200s for the replays.
-    let order = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let order2 = order.clone();
+    // The barrier holds the two v1 401s until both arrive, so a replay
+    // can never consume a scripted stale answer.
+    let both = Arc::new(tokio::sync::Barrier::new(2));
     let (gateway, control, upstream) = start(
         ControlAnswers::of(vec![
             Answer::json(200, grant("v1", future_expiry())),
             Answer::json(200, grant("v2", future_expiry())),
         ]),
-        move |_| {
-            let position = order2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            if position < 2 {
-                Answer::json(
+        move |r| match r.header("authorization") {
+            Some("Bearer access-v1") => {
+                let mut answer = Answer::json(
                     401,
-                    Bytes::from_static(b"{\"error\":{\"message\":\"expired\"}}"),
-                )
-            } else {
-                sse(COMPLETED)
+                    Bytes::from_static(br#"{"error":{"message":"expired"}}"#),
+                );
+                answer.wait_for = Some(both.clone());
+                answer
             }
+            Some("Bearer access-v2") => sse(COMPLETED),
+            _ => panic!("unexpected provider credential"),
         },
     )
     .await;
@@ -1780,6 +1795,13 @@ async fn overlapping_stale_401s_rotate_once() {
     // The replays carried the new bearer and the provider headers.
     let upstream_requests = upstream.all();
     assert_eq!(upstream_requests.len(), 4);
+    assert_eq!(
+        upstream_requests
+            .iter()
+            .filter(|r| r.header("authorization") == Some("Bearer access-v2"))
+            .count(),
+        2
+    );
     let replay = upstream_requests
         .iter()
         .find(|r| r.header("authorization") == Some("Bearer access-v2"))
@@ -1790,7 +1812,6 @@ async fn overlapping_stale_401s_rotate_once() {
             .header("session-id")
             .is_some_and(|value| !value.is_empty())
     );
-    drop(order);
 }
 
 #[tokio::test]
@@ -2040,6 +2061,7 @@ fn canned(_: &Recorded) -> Answer {
         body: Bytes::from_static(
             b"data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"output\":[]}}\n\n",
         ),
+        wait_for: None,
     }
 }
 
@@ -2268,6 +2290,7 @@ async fn a_rendered_may_gateway_session_binds_the_agent_home() {
         config.session,
         "fd_test".to_owned(),
     );
+    config.may.as_mut().expect("may").budget_paused = true;
     let gateway = super::start_for(&mut config, Some(&api))
         .await
         .expect("the gateway launches")
@@ -2279,6 +2302,15 @@ async fn a_rendered_may_gateway_session_binds_the_agent_home() {
     assert_eq!(binding.key, gateway.key());
     assert_eq!(binding.home, std::path::PathBuf::from(flycod::MAY_HOME));
     assert_eq!(config.harness, flyco_core::DriverKind::May);
+    // The session's recorded pause arms the gate before anything connects.
+    assert!(
+        *binding.paused.borrow(),
+        "a budget-paused session's binding carries the shut gate"
+    );
+    assert!(
+        *gateway.paused.borrow(),
+        "the listener itself opened paused"
+    );
     let debug = format!("{config:?}");
     assert!(
         !debug.contains(gateway.key()),
@@ -2474,6 +2506,7 @@ async fn the_selected_effort_reaches_the_messages_upstream_with_summary_intact()
                 body: Bytes::from_static(
                     b"data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r\",\"output\":[]}}\n\n",
                 ),
+                wait_for: None,
             }
         },
     )
@@ -2862,4 +2895,115 @@ async fn a_managed_chatgpt_session_opens_a_refresh_listener() {
     assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
     let answer: serde_json::Value = serde_json::from_slice(&body).expect("JSON");
     assert_eq!(answer["access_token"], "access-v1");
+}
+
+/// The budget gate is not a polite refusal — a pause drops a connection
+/// already serving, and while it stands nothing new reaches the upstream
+/// or the control plane, even a request carrying a valid key.
+#[tokio::test]
+async fn a_budget_pause_shuts_the_gate_mid_connection() {
+    let (gateway, control, upstream) = start_may(
+        vec![may_model("may-a", &[])],
+        ControlAnswers::single(),
+        |_| sse(COMPLETED),
+    )
+    .await;
+
+    let responses = || {
+        serde_json::json!({
+            "model": "may-a",
+            "stream": false,
+            "input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "go"}]}],
+        })
+        .to_string()
+        .into_bytes()
+    };
+
+    let (status, _, _) = post(&gateway, "/v1/responses", responses()).await;
+    assert_eq!(status, 200);
+    let calls = |fake: &Fake| fake.all().len();
+    let upstream_calls = calls(&upstream);
+    let control_calls = calls(&control);
+
+    let address = gateway.address;
+    let mut held = tokio::net::TcpStream::connect(address)
+        .await
+        .expect("connect");
+    held.write_all(
+        format!(
+            "POST /v1/responses HTTP/1.1\r\nhost: {address}\r\nauthorization: Bearer {}\r\ncontent-type: application/json\r\nexpect: 100-continue\r\ncontent-length: 10000\r\n\r\n",
+            gateway.key()
+        )
+        .as_bytes(),
+    )
+    .await
+    .expect("headers");
+    let mut continued = [0_u8; b"HTTP/1.1 100 Continue\r\n\r\n".len()];
+    tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        held.read_exact(&mut continued),
+    )
+    .await
+    .expect("continue deadline")
+    .expect("continue headers");
+    assert_eq!(&continued, b"HTTP/1.1 100 Continue\r\n\r\n");
+
+    gateway.paused.send_replace(true);
+    assert_closed(&mut held).await;
+
+    let mut refused = tokio::net::TcpStream::connect(address)
+        .await
+        .expect("connect while paused");
+    match refused
+        .write_all(
+            format!(
+                "POST /v1/responses HTTP/1.1\r\nhost: {address}\r\nauthorization: Bearer {}\r\ncontent-type: application/json\r\ncontent-length: 2\r\n\r\n{{}}",
+                gateway.key()
+            )
+            .as_bytes(),
+        )
+        .await
+    {
+        Ok(()) => assert_closed(&mut refused).await,
+        Err(error) => assert!(
+            matches!(
+                error.kind(),
+                std::io::ErrorKind::BrokenPipe
+                    | std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::NotConnected
+            ),
+            "unexpected write failure: {error}"
+        ),
+    }
+    assert_eq!(
+        calls(&upstream),
+        upstream_calls,
+        "no upstream call under the pause"
+    );
+    assert_eq!(
+        calls(&control),
+        control_calls,
+        "no control-plane call under the pause either"
+    );
+
+    gateway.paused.send_replace(false);
+    let (status, _, _) = post(&gateway, "/v1/responses", responses()).await;
+    assert_eq!(status, 200);
+    assert_eq!(
+        calls(&upstream),
+        upstream_calls + 1,
+        "the resumed gateway serves again"
+    );
+}
+
+/// A closed socket — only a clean EOF or a reset is a close; anything
+/// else read is the peer still answering.
+async fn assert_closed(socket: &mut tokio::net::TcpStream) {
+    let mut buf = [0_u8; 64];
+    match tokio::time::timeout(std::time::Duration::from_secs(2), socket.read(&mut buf)).await {
+        Err(elapsed) => panic!("the socket did not close within {elapsed}"),
+        Ok(Err(error)) => assert_eq!(error.kind(), std::io::ErrorKind::ConnectionReset),
+        Ok(Ok(0)) => {}
+        Ok(Ok(n)) => panic!("the closed socket still answers: {n} bytes"),
+    }
 }

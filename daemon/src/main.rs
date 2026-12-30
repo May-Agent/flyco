@@ -564,6 +564,7 @@ async fn conversation_to_continue(
         may.model = Some(view.model.model.clone());
         may.effort.clone_from(&view.model.effort);
         may.permission_mode = view.permission_mode;
+        may.budget_paused = view.budget_paused;
     }
 
     if let Some(recorded) = view.harness_session_id {

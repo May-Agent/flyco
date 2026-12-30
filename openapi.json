@@ -7998,9 +7998,14 @@
                   "description": "What `GET /v1/sessions/{id}/harness-session` answers.\n\nThe conversation a daemon starting on this session must continue, as the\ncontrol plane last recorded it. Asked rather than read out of the\ndaemon's own configuration, because that file was written when the\nmachine was *created*: a machine that was stopped and started again on\nthe same disk — which is what recovering from a spot reclamation is —\nboots the same file, and a daemon that trusted it would open a second\nconversation beside the one the user is watching.\n\n`None` is a session whose harness has never announced an identity, which\nis every session until its first daemon connects.",
                   "required": [
                     "model",
-                    "permission_mode"
+                    "permission_mode",
+                    "budget_paused"
                   ],
                   "properties": {
+                    "budget_paused": {
+                      "type": "boolean",
+                      "description": "The session is paused because its budget ran out — the daemon\nmust come up quiet: no model traffic until the budget rises."
+                    },
                     "harness_session_id": {
                       "type": [
                         "string",
@@ -14796,9 +14801,14 @@
         "description": "What `GET /v1/sessions/{id}/harness-session` answers.\n\nThe conversation a daemon starting on this session must continue, as the\ncontrol plane last recorded it. Asked rather than read out of the\ndaemon's own configuration, because that file was written when the\nmachine was *created*: a machine that was stopped and started again on\nthe same disk — which is what recovering from a spot reclamation is —\nboots the same file, and a daemon that trusted it would open a second\nconversation beside the one the user is watching.\n\n`None` is a session whose harness has never announced an identity, which\nis every session until its first daemon connects.",
         "required": [
           "model",
-          "permission_mode"
+          "permission_mode",
+          "budget_paused"
         ],
         "properties": {
+          "budget_paused": {
+            "type": "boolean",
+            "description": "The session is paused because its budget ran out — the daemon\nmust come up quiet: no model traffic until the budget rises."
+          },
           "harness_session_id": {
             "type": [
               "string",
@@ -16998,6 +17008,741 @@
             "description": "The board's key — its worktree group."
           }
         }
+      },
+      "MayBot": {
+        "type": "object",
+        "description": "One bot row — the fields the UI lists, with the opaque target every\nmutation and selection names.",
+        "required": [
+          "target",
+          "agentId",
+          "draft",
+          "enabled",
+          "state",
+          "pendingInbox",
+          "pendingApprovals",
+          "activeDelegates"
+        ],
+        "properties": {
+          "activeDelegates": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Running delegated workers.",
+            "minimum": 0
+          },
+          "agentId": {
+            "type": "string",
+            "description": "The bot's stable `word-word-word` agent directory id."
+          },
+          "draft": {
+            "$ref": "#/components/schemas/MayBotDraft",
+            "description": "The draft fields as configured."
+          },
+          "enabled": {
+            "type": "boolean",
+            "description": "Whether its resident loop is enabled."
+          },
+          "pendingApprovals": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Pending or escalated approvals.",
+            "minimum": 0
+          },
+          "pendingInbox": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Unconsumed inbox entries.",
+            "minimum": 0
+          },
+          "state": {
+            "$ref": "#/components/schemas/MayBotState",
+            "description": "Current runtime state."
+          },
+          "target": {
+            "type": "string",
+            "description": "Opaque per-open identity — never the native id."
+          }
+        },
+        "additionalProperties": false
+      },
+      "MayBotApprovalStatus": {
+        "type": "string",
+        "description": "A routed approval request's resolution.",
+        "enum": [
+          "pending_bot",
+          "escalated",
+          "approved",
+          "denied"
+        ]
+      },
+      "MayBotChange": {
+        "oneOf": [
+          {
+            "type": "object",
+            "description": "Create a bot from a fresh draft — it lands disabled.",
+            "required": [
+              "draft",
+              "kind"
+            ],
+            "properties": {
+              "draft": {
+                "$ref": "#/components/schemas/MayBotDraft",
+                "description": "The complete draft."
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "create"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Replace the selected bot's draft fields.",
+            "required": [
+              "draft",
+              "kind"
+            ],
+            "properties": {
+              "draft": {
+                "$ref": "#/components/schemas/MayBotDraft",
+                "description": "The complete draft."
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "edit"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Enable or disable the selected bot's resident loop.",
+            "required": [
+              "enabled",
+              "kind"
+            ],
+            "properties": {
+              "enabled": {
+                "type": "boolean",
+                "description": "The new state."
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "enable"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Remove the selected bot — only while disabled.",
+            "required": [
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "remove"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Send the selected bot a private message.",
+            "required": [
+              "content",
+              "kind"
+            ],
+            "properties": {
+              "content": {
+                "type": "string",
+                "description": "The message body."
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "message"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Approve or deny one listed approval request.",
+            "required": [
+              "target",
+              "approved",
+              "kind"
+            ],
+            "properties": {
+              "approved": {
+                "type": "boolean",
+                "description": "Grant or refuse."
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "decide"
+                ]
+              },
+              "reason": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "Optional reason for a denial."
+              },
+              "target": {
+                "type": "string",
+                "description": "The listed row's opaque target."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Stop one listed delegate.",
+            "required": [
+              "target",
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "stop_delegate"
+                ]
+              },
+              "target": {
+                "type": "string",
+                "description": "The listed row's opaque target."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Remove one listed schedule.",
+            "required": [
+              "target",
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "remove_schedule"
+                ]
+              },
+              "target": {
+                "type": "string",
+                "description": "The listed row's opaque target."
+              }
+            }
+          }
+        ],
+        "description": "One mutation against the reviewed sheet."
+      },
+      "MayBotDelegateStatus": {
+        "type": "string",
+        "description": "A delegated worker's lifecycle.",
+        "enum": [
+          "running",
+          "stopped",
+          "completed",
+          "failed"
+        ]
+      },
+      "MayBotDraft": {
+        "type": "object",
+        "description": "The editable fields of a bot — nothing else is the client's.",
+        "required": [
+          "name",
+          "persona",
+          "model"
+        ],
+        "properties": {
+          "model": {
+            "type": "string",
+            "description": "Explicit catalog model selector (`flyco::model`)."
+          },
+          "name": {
+            "type": "string",
+            "description": "Display name."
+          },
+          "persona": {
+            "type": "string",
+            "description": "Persona instructions."
+          }
+        },
+        "additionalProperties": false
+      },
+      "MayBotEntry": {
+        "oneOf": [
+          {
+            "type": "object",
+            "description": "One user <-> bot message.",
+            "required": [
+              "role",
+              "content",
+              "at",
+              "kind"
+            ],
+            "properties": {
+              "at": {
+                "type": "string",
+                "description": "UTC timestamp."
+              },
+              "content": {
+                "type": "string",
+                "description": "Message text."
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "message"
+                ]
+              },
+              "role": {
+                "type": "string",
+                "description": "`user` or `bot`."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "One internal trace entry.",
+            "required": [
+              "event",
+              "content",
+              "at",
+              "kind"
+            ],
+            "properties": {
+              "at": {
+                "type": "string",
+                "description": "UTC timestamp."
+              },
+              "content": {
+                "type": "string",
+                "description": "Trace body."
+              },
+              "event": {
+                "type": "string",
+                "description": "Entry kind (`text`, `tool_call`, `tool_result`, ...)."
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "trace"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "One inbox event.",
+            "required": [
+              "event",
+              "content",
+              "at",
+              "consumed",
+              "kind"
+            ],
+            "properties": {
+              "at": {
+                "type": "string",
+                "description": "UTC timestamp."
+              },
+              "consumed": {
+                "type": "boolean",
+                "description": "Whether the bot consumed it already."
+              },
+              "content": {
+                "type": "string",
+                "description": "Event payload."
+              },
+              "event": {
+                "type": "string",
+                "description": "Event kind (`user_message`, `schedule_wake`, ...)."
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "inbox"
+                ]
+              },
+              "sender": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "Sender display name, if any."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "One delegated worker.",
+            "required": [
+              "target",
+              "agent_id",
+              "name",
+              "status",
+              "elapsed_ms",
+              "prompt_tokens",
+              "completion_tokens",
+              "kind"
+            ],
+            "properties": {
+              "agent_id": {
+                "type": "string",
+                "description": "Its agent directory id."
+              },
+              "command": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "Active shell command, if running one."
+              },
+              "completion_tokens": {
+                "type": "integer",
+                "format": "int64",
+                "description": "Completion tokens consumed.",
+                "minimum": 0
+              },
+              "elapsed_ms": {
+                "type": "integer",
+                "format": "int64",
+                "description": "Accumulated runtime in milliseconds.",
+                "minimum": 0
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "delegate"
+                ]
+              },
+              "name": {
+                "type": "string",
+                "description": "Display label."
+              },
+              "output": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "Final or latest output."
+              },
+              "prompt_tokens": {
+                "type": "integer",
+                "format": "int64",
+                "description": "Prompt tokens consumed.",
+                "minimum": 0
+              },
+              "status": {
+                "$ref": "#/components/schemas/MayBotDelegateStatus",
+                "description": "Current status."
+              },
+              "target": {
+                "type": "string",
+                "description": "Opaque per-open identity for `StopDelegate`."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "One routed permission request.",
+            "required": [
+              "target",
+              "gate",
+              "requester_kind",
+              "requester_id",
+              "subject",
+              "status",
+              "kind"
+            ],
+            "properties": {
+              "gate": {
+                "$ref": "#/components/schemas/MayBotGate",
+                "description": "The gate it hit."
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "approval"
+                ]
+              },
+              "note": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "The bot's escalation note or denial reason."
+              },
+              "reason": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "The requester's reason, if any."
+              },
+              "requester_id": {
+                "type": "string",
+                "description": "The worker or session asking."
+              },
+              "requester_kind": {
+                "type": "string",
+                "description": "`delegate` or `session`."
+              },
+              "status": {
+                "$ref": "#/components/schemas/MayBotApprovalStatus",
+                "description": "Current status."
+              },
+              "subject": {
+                "type": "string",
+                "description": "What is being requested."
+              },
+              "target": {
+                "type": "string",
+                "description": "Opaque per-open identity for `Decide`."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "One wake schedule.",
+            "required": [
+              "target",
+              "name",
+              "prompt",
+              "enabled",
+              "kind"
+            ],
+            "properties": {
+              "cron": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "Cron expression for a cron schedule."
+              },
+              "enabled": {
+                "type": "boolean",
+                "description": "Whether active."
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "schedule"
+                ]
+              },
+              "name": {
+                "type": "string",
+                "description": "Display name."
+              },
+              "next_fire": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "Next fire time."
+              },
+              "prompt": {
+                "type": "string",
+                "description": "Wake message it enqueues."
+              },
+              "run_at": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "Fire time for a once schedule."
+              },
+              "target": {
+                "type": "string",
+                "description": "Opaque per-open identity for `RemoveSchedule`."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "One file in the bot's memory tree.",
+            "required": [
+              "path",
+              "content",
+              "kind"
+            ],
+            "properties": {
+              "content": {
+                "type": "string",
+                "description": "File contents."
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "memory"
+                ]
+              },
+              "path": {
+                "type": "string",
+                "description": "Path under `memory/` (POSIX slashes)."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "One commit of the memory's git history.",
+            "required": [
+              "sha",
+              "author",
+              "subject",
+              "message",
+              "at",
+              "kind"
+            ],
+            "properties": {
+              "at": {
+                "type": "string",
+                "description": "UTC timestamp."
+              },
+              "author": {
+                "type": "string",
+                "description": "Author name."
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "commit"
+                ]
+              },
+              "message": {
+                "type": "string",
+                "description": "Full commit message."
+              },
+              "sha": {
+                "type": "string",
+                "description": "Commit SHA."
+              },
+              "subject": {
+                "type": "string",
+                "description": "Subject line."
+              }
+            }
+          }
+        ],
+        "description": "One row of a selected bot's panel — only the fields the UI displays."
+      },
+      "MayBotGate": {
+        "type": "string",
+        "description": "The permission gate an approval request hit.",
+        "enum": [
+          "unsafe",
+          "ssh",
+          "publish",
+          "workspace"
+        ]
+      },
+      "MayBotSelection": {
+        "type": "object",
+        "description": "A selected bot plus the panel to open — the opaque target, never the\nnative id.",
+        "required": [
+          "target",
+          "tab"
+        ],
+        "properties": {
+          "tab": {
+            "$ref": "#/components/schemas/MayBotTab",
+            "description": "The panel to read."
+          },
+          "target": {
+            "type": "string",
+            "description": "A listed bot's opaque target."
+          }
+        },
+        "additionalProperties": false
+      },
+      "MayBotSheet": {
+        "type": "object",
+        "description": "The bots sheet — the session's own bots plus the selected panel.",
+        "required": [
+          "revision",
+          "profile",
+          "models",
+          "bots",
+          "entries"
+        ],
+        "properties": {
+          "bots": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/MayBot"
+            },
+            "description": "The session's bots, stably ordered."
+          },
+          "entries": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/MayBotEntry"
+            },
+            "description": "The selected panel's rows — empty without a selection."
+          },
+          "models": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The catalog models a bot may run (`flyco::model`)."
+          },
+          "profile": {
+            "type": "string",
+            "description": "The attached session's profile — never a client's choice."
+          },
+          "revision": {
+            "type": "string",
+            "description": "Bound to this open, profile, every listed row and the selection."
+          },
+          "selected": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/MayBotSelection",
+                "description": "The selected bot and tab, if any."
+              }
+            ]
+          }
+        },
+        "additionalProperties": false
+      },
+      "MayBotState": {
+        "type": "string",
+        "description": "A live bot's runtime state.",
+        "enum": [
+          "idle",
+          "running",
+          "disabled",
+          "error"
+        ]
+      },
+      "MayBotTab": {
+        "type": "string",
+        "description": "Which panel of a selected bot to read.",
+        "enum": [
+          "messages",
+          "trace",
+          "inbox",
+          "delegates",
+          "approvals",
+          "schedules",
+          "memory",
+          "history"
+        ]
       },
       "MayBugReport": {
         "type": "object",
@@ -20798,6 +21543,7 @@
           "queue",
           "history",
           "profiles",
+          "bots",
           "all"
         ]
       },
@@ -21119,6 +21865,68 @@
               "target": {
                 "type": "string",
                 "description": "The listing's opaque target for a webhook task."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Read this session's resident bots, or one selected bot's panel.",
+            "required": [
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "bots"
+                ]
+              },
+              "selected": {
+                "oneOf": [
+                  {
+                    "type": "null"
+                  },
+                  {
+                    "$ref": "#/components/schemas/MayBotSelection",
+                    "description": "A listed bot plus the tab to open — `None` is the list\nalone, never private detail."
+                  }
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Mutate the bots sheet reviewed — a change to the list keeps the\n`None` selection; everything else re-reads its tab.",
+            "required": [
+              "revision",
+              "change",
+              "kind"
+            ],
+            "properties": {
+              "change": {
+                "$ref": "#/components/schemas/MayBotChange",
+                "description": "The change, bound to the sheet's opaque targets."
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "change_bot"
+                ]
+              },
+              "revision": {
+                "type": "string",
+                "description": "The exact bots sheet reviewed."
+              },
+              "selected": {
+                "oneOf": [
+                  {
+                    "type": "null"
+                  },
+                  {
+                    "$ref": "#/components/schemas/MayBotSelection",
+                    "description": "The selection the reply re-reads."
+                  }
+                ]
               }
             }
           },
@@ -21838,6 +22646,26 @@
               "revision": {
                 "type": "string",
                 "description": "Bound to this open and the read state."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "The session's resident bots and the selected panel.",
+            "required": [
+              "sheet",
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "bots"
+                ]
+              },
+              "sheet": {
+                "$ref": "#/components/schemas/MayBotSheet",
+                "description": "The session-bound bots sheet."
               }
             }
           },

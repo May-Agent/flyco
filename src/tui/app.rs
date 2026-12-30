@@ -1669,12 +1669,23 @@ fn handle_stream_event(
             }
             // A replayed Profiles/All invalidation is noted on the open
             // surface — the first live item flushes it into at most one
-            // refresh, like the work panel's catch-up.
+            // refresh, like the work panel's catch-up. A replayed Bots
+            // section notes the same only on an open bots sheet.
             if matches!(
                 work_replayed,
                 Some(MayWorkSection::Profiles | MayWorkSection::All)
             ) && let Some(Overlay::MayProfiles(overlay)) = &mut app.overlay
                 && overlay.session == session_id
+            {
+                overlay.note_replayed();
+            }
+            if matches!(work_replayed, Some(MayWorkSection::Bots))
+                && matches!(
+                    app.overlay.as_ref(),
+                    Some(Overlay::MayProfiles(overlay))
+                        if overlay.session == session_id && overlay.workspace_is_bots()
+                )
+                && let Some(Overlay::MayProfiles(overlay)) = &mut app.overlay
             {
                 overlay.note_replayed();
             }
@@ -1686,6 +1697,14 @@ fn handle_stream_event(
                     }),
                     Some(true)
                 );
+            // A `Bots` section moving refreshes only an open bots
+            // sheet — other tools are untouched.
+            let bots_changed = matches!(work_changed, Some(MayWorkSection::Bots))
+                && matches!(
+                    app.overlay.as_ref(),
+                    Some(Overlay::MayProfiles(overlay))
+                        if overlay.session == session_id && overlay.workspace_is_bots()
+                );
             // A live Profiles invalidation — or a mass `All`, or a
             // flushed replay — refreshes the open surface once, never
             // past a failure, never another session's overlay, never
@@ -1693,7 +1712,8 @@ fn handle_stream_event(
             if (matches!(
                 work_changed,
                 Some(MayWorkSection::Profiles | MayWorkSection::All)
-            ) || profiles_catchup)
+            ) || profiles_catchup
+                || bots_changed)
                 && !may_timeline_cooling(app)
                 && let Some(Overlay::MayProfiles(overlay)) = &mut app.overlay
                 && overlay.session == session_id
@@ -2916,6 +2936,7 @@ fn execute_slash(
         | SlashCommand::ImportCodex
         | SlashCommand::Sleep
         | SlashCommand::Schedules
+        | SlashCommand::Bots
         | SlashCommand::Mcp
         | SlashCommand::Connect
         | SlashCommand::Config => {
@@ -3990,6 +4011,7 @@ fn open_may_profiles(
         ),
         SlashCommand::Sleep => overlay.open_tool(MayWorkspaceRequest::Sleep, args),
         SlashCommand::Schedules => overlay.open_tool(MayWorkspaceRequest::Schedules, ""),
+        SlashCommand::Bots => overlay.open_tool(MayWorkspaceRequest::Bots { selected: None }, ""),
         SlashCommand::Permission => {
             overlay.open_tool(MayWorkspaceRequest::Access { repo: None }, "");
         }

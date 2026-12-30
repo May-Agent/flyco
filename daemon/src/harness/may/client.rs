@@ -448,6 +448,33 @@ impl MayClient {
         self.call("GET", &path, None, REQUEST_BUDGET, "queue").await
     }
 
+    /// `PUT /api/flyco/budget` — the daemon's shared gate. The ack must
+    /// echo the asked state; anything else is a protocol fault.
+    pub(super) async fn set_budget_paused(&self, paused: bool) -> Result<(), MayError> {
+        #[derive(serde::Deserialize)]
+        struct Ack {
+            paused: bool,
+        }
+        let body = serde_json::to_vec(&serde_json::json!({ "paused": paused }))
+            .map_err(|error| MayError::Internal(error.to_string()))?;
+        let ack: Ack = self
+            .call(
+                "PUT",
+                "/api/flyco/budget",
+                Some(Bytes::from(body)),
+                REQUEST_BUDGET,
+                "budget",
+            )
+            .await?;
+        if ack.paused == paused {
+            Ok(())
+        } else {
+            Err(MayError::Protocol(
+                "the daemon's budget answer disagreed with the gate".to_owned(),
+            ))
+        }
+    }
+
     /// `POST /api/sessions/{id}/turns` — one message, delivered the way
     /// `body.mode` says. The response's runtime carries the new queue.
     ///

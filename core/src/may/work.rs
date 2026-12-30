@@ -321,6 +321,8 @@ pub enum MayWorkSection {
     History,
     /// The profiles surface — rows, folders or the session's placement.
     Profiles,
+    /// The session's resident bots — list, panels or inbox moved.
+    Bots,
     /// Anything may have changed — the stream reconnected.
     All,
 }

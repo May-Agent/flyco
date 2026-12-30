@@ -780,6 +780,9 @@ pub struct HarnessSessionView {
     /// machine was provisioned with, so a session put on `plan` while it
     /// ran would otherwise come back on whatever it was provisioned under.
     pub permission_mode: crate::harness::PermissionMode,
+    /// The session is paused because its budget ran out — the daemon
+    /// must come up quiet: no model traffic until the budget rises.
+    pub budget_paused: bool,
 }
 
 /// Request body of `PUT /v1/sessions/{id}/awake`.

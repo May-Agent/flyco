@@ -60,3 +60,1661 @@ diff --git a/daemon/src/server.rs b/daemon/src/server.rs
              "/tasks".route(Route::new((
                  "".at(list_tasks),
                  "".post(create_task),
+diff --git a/agent-core/src/bot/approvals.rs b/agent-core/src/bot/approvals.rs
+index 4941c0e..b37669e 100644
+--- a/agent-core/src/bot/approvals.rs
++++ b/agent-core/src/bot/approvals.rs
+@@ -297,6 +297,9 @@ impl BotApprovalRouter {
+         if existing.bot_id != bot_id {
+             return Err(BotApprovalError::Unauthorized(request_id.to_string()));
+         }
++        if existing.status == BotApprovalStatus::Escalated {
++            return Err(BotApprovalError::Unauthorized(request_id.to_string()));
++        }
+         if matches!(
+             existing.status,
+             BotApprovalStatus::Approved | BotApprovalStatus::Denied
+@@ -310,11 +313,12 @@ impl BotApprovalRouter {
+                     .db
+                     .update_bot_approval_status(
+                         request_id,
++                        existing.status,
+                         BotApprovalStatus::Approved,
+                         Some("approved by bot"),
+                     )
+                     .await?
+-                    .ok_or_else(|| BotApprovalError::NotFound(request_id.to_string()))?;
++                    .ok_or_else(|| BotApprovalError::AlreadyResolved(request_id.to_string()))?;
+                 self.wake_parked(request_id, ApprovalOutcome::Approved);
+                 self.emit_approval(updated.clone());
+                 Ok(updated)
+@@ -324,11 +328,12 @@ impl BotApprovalRouter {
+                     .db
+                     .update_bot_approval_status(
+                         request_id,
++                        existing.status,
+                         BotApprovalStatus::Denied,
+                         Some(&reason),
+                     )
+                     .await?
+-                    .ok_or_else(|| BotApprovalError::NotFound(request_id.to_string()))?;
++                    .ok_or_else(|| BotApprovalError::AlreadyResolved(request_id.to_string()))?;
+                 self.wake_parked(request_id, ApprovalOutcome::Denied(reason));
+                 self.emit_approval(updated.clone());
+                 Ok(updated)
+@@ -338,11 +343,12 @@ impl BotApprovalRouter {
+                     .db
+                     .update_bot_approval_status(
+                         request_id,
++                        existing.status,
+                         BotApprovalStatus::Escalated,
+                         Some(&note),
+                     )
+                     .await?
+-                    .ok_or_else(|| BotApprovalError::NotFound(request_id.to_string()))?;
++                    .ok_or_else(|| BotApprovalError::AlreadyResolved(request_id.to_string()))?;
+                 self.emit_approval(updated.clone());
+                 self.promote_to_user_wait(&updated, &note).await;
+                 Ok(updated)
+@@ -383,9 +389,9 @@ impl BotApprovalRouter {
+         };
+         let updated = self
+             .db
+-            .update_bot_approval_status(request_id, status, note.as_deref())
++            .update_bot_approval_status(request_id, existing.status, status, note.as_deref())
+             .await?
+-            .ok_or_else(|| BotApprovalError::NotFound(request_id.to_string()))?;
++            .ok_or_else(|| BotApprovalError::AlreadyResolved(request_id.to_string()))?;
+         let outcome = if approved {
+             ApprovalOutcome::Approved
+         } else {
+@@ -665,6 +671,46 @@ mod tests {
+             .expect("UserWait MUST fire after Escalate");
+         assert_eq!(wait_event.session_id, "bot-a");
+
++        // Escalation hands the row to the human — the bot can no
++        // longer decide it at all.
++        for decision in [
++            BotApprovalDecision::Approve,
++            BotApprovalDecision::Deny {
++                reason: "no".to_owned(),
++            },
++        ] {
++            let error = router
++                .decide_by_bot("bot-a", &req_id, decision)
++                .await
++                .expect_err("bot decide on an escalated row");
++            assert!(
++                matches!(error, BotApprovalError::Unauthorized(_)),
++                "{error:?}"
++            );
++        }
++        // A write racing with a lost CAS lands nothing — the row
++        // stays escalated and the parked waiter is undisturbed.
++        assert!(
++            db.update_bot_approval_status(
++                &req_id,
++                BotApprovalStatus::PendingBot,
++                BotApprovalStatus::Approved,
++                None,
++            )
++            .await
++            .expect("stale decision")
++            .is_none()
++        );
++        assert_eq!(
++            db.get_bot_approval(&req_id)
++                .await
++                .expect("get")
++                .expect("row")
++                .status,
++            BotApprovalStatus::Escalated
++        );
++        assert!(!waiter.is_finished(), "the waiter still parks");
++
+         // Human approves -> parked waiter resumes with Approved.
+         router
+             .resolve_by_user(&req_id, true, None)
+@@ -672,5 +718,13 @@ mod tests {
+             .expect("human approve");
+         let outcome = waiter.await.expect("join").expect("outcome");
+         assert_eq!(outcome, ApprovalOutcome::Approved);
++        // A second resolution finds an already-resolved row.
++        assert!(matches!(
++            router
++                .resolve_by_user(&req_id, false, None)
++                .await
++                .expect_err("second resolution"),
++            BotApprovalError::AlreadyResolved(_)
++        ));
+     }
+ }
+diff --git a/agent-core/src/bot/delegates.rs b/agent-core/src/bot/delegates.rs
+index aedace3..1a9a603 100644
+--- a/agent-core/src/bot/delegates.rs
++++ b/agent-core/src/bot/delegates.rs
+@@ -581,6 +581,7 @@ pub struct BotDelegateManager {
+     runner: Arc<dyn DelegateRunner>,
+     wake_bot: BotWakeFn,
+     running: Arc<Mutex<HashMap<String, RunningDelegate>>>,
++    budget: Option<tokio::sync::watch::Receiver<bool>>,
+ }
+
+ impl std::fmt::Debug for BotDelegateManager {
+@@ -606,6 +607,32 @@ impl BotDelegateManager {
+             runner,
+             wake_bot,
+             running: Arc::new(Mutex::new(HashMap::new())),
++            budget: None,
++        }
++    }
++
++    /// Shares the session budget gate — delegates refuse work while
++    /// paused and a pause cancels what already runs.
++    #[must_use]
++    pub fn with_budget(mut self, budget: tokio::sync::watch::Receiver<bool>) -> Self {
++        self.budget = Some(budget);
++        self
++    }
++
++    fn paused(&self) -> bool {
++        self.budget.as_ref().is_some_and(|rx| *rx.borrow())
++    }
++
++    /// Cancels every handle currently held — a placeholder's cancel is
++    /// honoured when the real handle installs.
++    pub fn cancel_all(&self) {
++        for entry in self
++            .running
++            .lock()
++            .expect("running delegates lock")
++            .values()
++        {
++            entry.cancel.cancel();
+         }
+     }
+
+@@ -618,6 +645,11 @@ impl BotDelegateManager {
+         &self,
+         spec: DelegateSpawnSpec,
+     ) -> Result<BotDelegateSummary, DelegateError> {
++        if self.paused() {
++            return Err(DelegateError::Launch(
++                "the session budget is paused".to_owned(),
++            ));
++        }
+         let agent_id = crate::id::new();
+         let paths = MayHomePaths::new(self.may_dir.clone()).bot_paths(&spec.bot_id);
+         let work_dir = paths.delegate_dir(&agent_id);
+@@ -702,6 +734,11 @@ impl BotDelegateManager {
+         agent_id: &str,
+         prompt: Option<String>,
+     ) -> Result<BotDelegateSummary, DelegateError> {
++        if self.paused() {
++            return Err(DelegateError::Launch(
++                "the session budget is paused".to_owned(),
++            ));
++        }
+         let existing = self
+             .db
+             .get_bot_delegate(agent_id)
+@@ -871,6 +908,7 @@ impl BotDelegateManager {
+         let runner = self.runner.clone();
+         let wake_bot = self.wake_bot.clone();
+         let running_map = self.running.clone();
++        let sync_budget = self.budget.clone();
+
+         tokio::spawn(async move {
+             let pause = ApprovalPause::new();
+@@ -887,12 +925,18 @@ impl BotDelegateManager {
+             let handle_sync = tokio::spawn(async move {
+                 loop {
+                     if let Some(real_cancel) = sync_slot.lock().ok().and_then(|g| g.clone()) {
+-                        if let Some(entry) = sync_map.lock().ok().and_then(|mut g| {
++                        // A pause between the placeholder and the real
++                        // handle must not leave a running worker.
++                        let paused = sync_budget.as_ref().is_some_and(|rx| *rx.borrow());
++                        let stale = sync_map.lock().ok().and_then(|mut g| {
+                             g.get_mut(&sync_id).map(|e| {
++                                let stale = e.cancel.is_cancelled() || paused;
+                                 e.cancel = real_cancel.clone();
++                                stale
+                             })
+-                        }) {
+-                            let () = entry;
++                        });
++                        if stale.unwrap_or(true) {
++                            real_cancel.cancel();
+                         }
+                         break;
+                     }
+diff --git a/agent-core/src/bot/integration_tests.rs b/agent-core/src/bot/integration_tests.rs
+index 72301b7..e84a39e 100644
+--- a/agent-core/src/bot/integration_tests.rs
++++ b/agent-core/src/bot/integration_tests.rs
+@@ -1211,3 +1211,138 @@ async fn bot_turn_boundary_inbox_drain_preserves_thinking_blocks_and_survives_re
+         "restarted BotService must restore persisted context snapshot from history.db: {restored_debug}"
+     );
+ }
++
++/// A paused budget consumes nothing: a due `once` schedule stays
++/// unfired and unrequested until the gate opens, then fires exactly
++/// once, and a re-pause stops a live loop.
++#[tokio::test]
++async fn flyco_budget_does_not_consume_a_due_wake() {
++    let dir = tempfile::tempdir().expect("tempdir");
++    let db = ChatDb::open(&dir.path().join("history.db"))
++        .await
++        .expect("open db");
++    let ui_bus = UiEventBus::new();
++    let sleep = Arc::new(SleepState::load(dir.path(), ui_bus.clone(), db.clone()));
++    let sse_events: Arc<Mutex<Vec<BotSseEvent>>> = Arc::new(Mutex::new(Vec::new()));
++
++    let (llm, requests) = ScriptedBotLlm::new(vec![vec![Event::Text(
++        "the scheduled turn's work".to_string(),
++    )]]);
++    let factory = Arc::new(PerBotModelFactory {
++        models: Mutex::new(std::collections::HashMap::new()),
++        default_model: llm,
++    });
++    let events_sink = sse_events.clone();
++    let (budget, _) = tokio::sync::watch::channel(true);
++    let service = BotService::with_budget(
++        BotServiceDeps {
++            db: db.clone(),
++            may_dir: dir.path().to_path_buf(),
++            model_factory: factory,
++            curator_factory: Arc::new(ScriptedCuratorFactory {
++                fail_first_invariant: false,
++            }),
++            delegate_runner: Arc::new(NoopDelegateRunner),
++            search_backend: MemoryCollections::default(),
++            sessions: Arc::new(NoopSessionBridge),
++            runtime_service: None,
++            notifications: None,
++            sleep: Some(sleep.clone()),
++            ui_event_bus: ui_bus,
++            publish_event: Arc::new(move |evt| {
++                events_sink.lock().expect("sse").push(evt);
++            }),
++        },
++        budget,
++    );
++
++    // The managed bot survives the supervised start filter — seeded
++    // directly, since the service refuses new loops while paused.
++    db.create_bot(may_db::NewBotRow {
++        id: "bot-keep",
++        agent_id: "bold-cedar-wren",
++        name: "keeper",
++        persona: Some("keeps the gate"),
++        model: Some("flyco::test"),
++        profile_id: Some("prof-1"),
++        enabled: true,
++        approval_policy: &BotApprovalPolicy {
++            unsafe_cmd: may_protocol::bot::GatePolicy::AlwaysEscalate,
++            ssh: may_protocol::bot::GatePolicy::AlwaysEscalate,
++            publish: may_protocol::bot::GatePolicy::AlwaysEscalate,
++            workspace: may_protocol::bot::GatePolicy::AlwaysEscalate,
++        },
++    })
++    .await
++    .expect("create bot");
++    let bot = db.get_bot("bot-keep").await.expect("get").expect("bot");
++    db.create_bot_schedule(may_db::NewBotSchedule {
++        id: "once",
++        bot_id: &bot.id,
++        name: "once",
++        kind: "once",
++        cron_expression: None,
++        run_at: Some("2025-01-01T00:00:00Z"),
++        prompt: "wake",
++        next_fire_at: Some("2025-01-01T00:00:00Z"),
++    })
++    .await
++    .expect("schedule");
++
++    // Paused: the due schedule fires nothing, the bot stays enabled,
++    // no inbox row, no model request.
++    assert_eq!(
++        service
++            .tick_schedules_once(jiff::Timestamp::now())
++            .await
++            .expect("tick"),
++        0,
++        "a paused tick fires nothing"
++    );
++    let current = db.get_bot(&bot.id).await.expect("get").expect("bot");
++    assert!(current.enabled);
++    assert_eq!(
++        db.count_unconsumed_bot_inbox(&bot.id)
++            .await
++            .unwrap_or_default(),
++        0
++    );
++    assert!(requests.lock().expect("requests").is_empty());
++
++    // Resume: the same due row fires exactly once — the tick returns
++    // it, the next tick consumes nothing new, and the loop reaches the
++    // model exactly once.
++    service.set_budget_paused(false).await.expect("resume");
++    assert_eq!(
++        service
++            .tick_schedules_once(jiff::Timestamp::now())
++            .await
++            .expect("tick"),
++        1,
++        "the deferred schedule fires once"
++    );
++    wait_until(|| {
++        let reqs = requests.clone();
++        async move { reqs.lock().expect("requests").len() >= 1 }
++    })
++    .await;
++    assert_eq!(
++        service
++            .tick_schedules_once(jiff::Timestamp::now())
++            .await
++            .expect("tick"),
++        0,
++        "nothing fires a second time"
++    );
++
++    // Re-pause mid-life: the pause itself is bounded, then the
++    // shutdown, and no further model requests arrive.
++    tokio::time::timeout(Duration::from_secs(10), service.set_budget_paused(true))
++        .await
++        .expect("pause is bounded")
++        .expect("pause");
++    tokio::time::timeout(Duration::from_secs(10), service.shutdown())
++        .await
++        .expect("shutdown is bounded");
++    assert_eq!(requests.lock().expect("requests").len(), 1);
++}
+diff --git a/agent-core/src/bot/runner.rs b/agent-core/src/bot/runner.rs
+index 9a4fee4..3a7f1db 100644
+--- a/agent-core/src/bot/runner.rs
++++ b/agent-core/src/bot/runner.rs
+@@ -312,6 +312,12 @@ where
+     ui_event_bus: UiEventBus,
+     publish_event: BotEventPublishFn,
+     wake_bot_fn: BotWakeFn,
++    /// Budget gate shared with the daemon — true pauses every bot
++    /// loop, delegate and schedule tick owned by this service.
++    budget: tokio::sync::watch::Sender<bool>,
++    /// `with_budget` marks the service daemon-managed — `start_all`
++    /// then starts only Flyco-managed bots.
++    supervised: bool,
+     loops: Arc<Mutex<HashMap<String, BotLoopHandle>>>,
+ }
+
+@@ -377,6 +383,25 @@ where
+     /// Builds a [`BotService`] and spawns its central wake router.
+     #[must_use]
+     pub fn new(deps: BotServiceDeps<LLM, B>) -> Arc<Self> {
++        Self::build(deps, tokio::sync::watch::channel(false).0, false)
++    }
++
++    /// Creates the service sharing the daemon's budget gate — true
++    /// pauses every loop, delegate and schedule owned here. Marks the
++    /// service managed: `start_all` starts only Flyco-managed bots.
++    #[must_use]
++    pub fn with_budget(
++        deps: BotServiceDeps<LLM, B>,
++        budget: tokio::sync::watch::Sender<bool>,
++    ) -> Arc<Self> {
++        Self::build(deps, budget, true)
++    }
++
++    fn build(
++        deps: BotServiceDeps<LLM, B>,
++        budget: tokio::sync::watch::Sender<bool>,
++        supervised: bool,
++    ) -> Arc<Self> {
+         let (central_wake_tx, central_wake_rx) = async_channel::unbounded::<String>();
+         let wake_bot_fn: BotWakeFn = Arc::new(move |bot_id: &str| {
+             let _ = central_wake_tx.try_send(bot_id.to_string());
+@@ -404,7 +429,8 @@ where
+             approvals.clone(),
+             deps.delegate_runner,
+             wake_bot_fn.clone(),
+-        );
++        )
++        .with_budget(budget.subscribe());
+
+         let loops: Arc<Mutex<HashMap<String, BotLoopHandle>>> =
+             Arc::new(Mutex::new(HashMap::new()));
+@@ -424,6 +450,8 @@ where
+             ui_event_bus: deps.ui_event_bus,
+             publish_event: deps.publish_event,
+             wake_bot_fn,
++            budget,
++            supervised,
+             loops: loops.clone(),
+         });
+
+@@ -468,7 +496,45 @@ where
+         (self.wake_bot_fn)(bot_id);
+     }
+
++    /// Whether the session budget is currently paused.
++    #[must_use]
++    pub fn budget_paused(&self) -> bool {
++        *self.budget.borrow()
++    }
++
++    /// Moves the budget gate. Pausing cancels running delegates and
++    /// stops every resident loop; unpausing starts the managed set —
++    /// a failed start re-pauses, cleans up and propagates the error.
++    ///
++    /// # Errors
++    /// Returns [`BotServiceError`] if re-starting fails.
++    pub async fn set_budget_paused(self: &Arc<Self>, paused: bool) -> Result<(), BotServiceError> {
++        self.budget.send_if_modified(|current| {
++            if *current == paused {
++                false
++            } else {
++                *current = paused;
++                true
++            }
++        });
++        if paused {
++            self.delegates.cancel_all();
++            self.shutdown().await;
++            return Ok(());
++        }
++        if let Err(error) = self.start_all().await {
++            let _ = self.budget.send(true);
++            self.delegates.cancel_all();
++            self.shutdown().await;
++            return Err(error);
++        }
++        Ok(())
++    }
++
+     /// Starts resident loops for all enabled bots persisted in SQLite.
++    /// A managed service starts only Flyco-managed bots — explicit
++    /// `flyco::` model, owning profile and all four gates on human
++    /// review — never a remote-provider bot it cannot supervise.
+     ///
+     /// # Errors
+     /// Returns [`BotServiceError`] if bots cannot be listed.
+@@ -476,6 +542,9 @@ where
+         let bots = self.db.list_bots().await?;
+         for bot in bots {
+             if bot.enabled {
++                if self.supervised && !bot_managed(&bot) {
++                    continue;
++                }
+                 self.ensure_bot_loop_started(&bot).await?;
+             }
+         }
+@@ -519,14 +588,23 @@ where
+         &self,
+         now: jiff::Timestamp,
+     ) -> Result<usize, BotServiceError> {
++        if self.budget_paused() {
++            return Ok(0);
++        }
+         let now_iso = format_monotonic_utc(now.as_millisecond());
+         let due = self.db.list_due_bot_schedules(&now_iso).await?;
+         let mut fired = 0usize;
+         for sched in due {
++            if self.budget_paused() {
++                break;
++            }
+             let Some(bot) = self.db.get_bot(&sched.bot_id).await? else {
+                 continue;
+             };
+-            if !bot.enabled {
++            if self.budget_paused() {
++                break;
++            }
++            if !bot.enabled || (self.supervised && !bot_managed(&bot)) {
+                 continue;
+             }
+             let body = format!(
+@@ -998,6 +1076,11 @@ where
+         self: &Arc<Self>,
+         bot: &BotRow,
+     ) -> Result<(), BotServiceError> {
++        if self.budget_paused() {
++            return Err(BotServiceError::Invalid(
++                "the session budget is paused".to_owned(),
++            ));
++        }
+         if self
+             .loops
+             .lock()
+@@ -1115,6 +1198,26 @@ where
+                 break;
+             }
+
++            // A paused budget parks the loop before any inbox work —
++            // stop wins, else it waits for the gate to reopen.
++            if self.budget_paused() {
++                let mut budget_rx = self.budget.subscribe();
++                futures_lite::future::or(
++                    async {
++                        let _ = stop_rx.recv().await;
++                    },
++                    async {
++                        while *budget_rx.borrow_and_update() {
++                            if budget_rx.changed().await.is_err() {
++                                break;
++                            }
++                        }
++                    },
++                )
++                .await;
++                continue;
++            }
++
+             let Some(bot_row) = self.db.get_bot(&bot_id).await.ok().flatten() else {
+                 break;
+             };
+@@ -1199,6 +1302,10 @@ where
+             self.emit_state().await;
+
+             sent_to_user_flag.store(false, Ordering::Release);
++            // A pause that landed during setup drains nothing.
++            if self.budget_paused() {
++                break;
++            }
+             let mut batch = self.db.drain_bot_inbox(&bot_id).await.unwrap_or_default();
+             if batch.is_empty() {
+                 if let Ok(mut s) = run_state.lock() {
+@@ -1274,35 +1381,42 @@ where
+                 let mut tool_names: HashMap<String, String> = HashMap::new();
+
+                 let run = active_agent.resume();
++                let run_stop = stop_rx.clone();
+                 let driven = run
+-                    .drive((), std::future::pending::<()>(), |(), timed| {
+-                        match timed.event {
+-                            AgentEvent::BlockDelta {
+-                                kind: aither_agent::OutputKind::Text,
+-                                text,
+-                                ..
+-                            } => {
+-                                // Plain assistant text stays internal run trace ONLY (never user chat!).
+-                                text_buf.push_str(&text);
+-                            }
+-                            AgentEvent::ToolCallStarted { call, name, .. } => {
+-                                tool_names.insert(call.as_str().to_owned(), name.clone());
+-                                tool_traces.push(format!("tool `{name}` started"));
++                    .drive(
++                        (),
++                        async move {
++                            let _ = run_stop.recv().await;
++                        },
++                        |(), timed| {
++                            match timed.event {
++                                AgentEvent::BlockDelta {
++                                    kind: aither_agent::OutputKind::Text,
++                                    text,
++                                    ..
++                                } => {
++                                    // Plain assistant text stays internal run trace ONLY (never user chat!).
++                                    text_buf.push_str(&text);
++                                }
++                                AgentEvent::ToolCallStarted { call, name, .. } => {
++                                    tool_names.insert(call.as_str().to_owned(), name.clone());
++                                    tool_traces.push(format!("tool `{name}` started"));
++                                }
++                                AgentEvent::ToolCallEnded { call, result, .. } => {
++                                    let name = tool_names
++                                        .remove(call.as_str())
++                                        .unwrap_or_else(|| call.as_str().to_owned());
++                                    let status = if result.is_error() { "error" } else { "ok" };
++                                    tool_traces.push(format!("tool `{name}` finished ({status})"));
++                                }
++                                AgentEvent::RunEnded { outcome, .. } => {
++                                    run_outcome = Some(outcome);
++                                }
++                                _ => {}
+                             }
+-                            AgentEvent::ToolCallEnded { call, result, .. } => {
+-                                let name = tool_names
+-                                    .remove(call.as_str())
+-                                    .unwrap_or_else(|| call.as_str().to_owned());
+-                                let status = if result.is_error() { "error" } else { "ok" };
+-                                tool_traces.push(format!("tool `{name}` finished ({status})"));
+-                            }
+-                            AgentEvent::RunEnded { outcome, .. } => {
+-                                run_outcome = Some(outcome);
+-                            }
+-                            _ => {}
+-                        }
+-                        std::future::ready(ControlFlow::<(), _>::Continue(()))
+-                    })
++                            std::future::ready(ControlFlow::<(), _>::Continue(()))
++                        },
++                    )
+                     .await;
+
+                 for line in tool_traces {
+@@ -1332,6 +1446,10 @@ where
+                     break;
+                 }
+
++                // A pause between turns drains nothing.
++                if self.budget_paused() {
++                    break;
++                }
+                 // Drain any newly arrived inbox entries immediately while keeping
+                 // the warm agent and thinking blocks intact!
+                 let next_batch = self.db.drain_bot_inbox(&bot_id).await.unwrap_or_default();
+@@ -1576,3 +1694,26 @@ impl DelegateRunner for NoopDelegateRunner {
+         })
+     }
+ }
++
++/// A bot the supervised daemon may run: explicit `flyco::` model, an
++/// owning profile and every gate on human review.
++fn bot_managed(bot: &BotRow) -> bool {
++    bot.model
++        .as_deref()
++        .is_some_and(|model| model.starts_with("flyco::"))
++        && bot.profile_id.is_some()
++        && matches!(
++            (
++                bot.approval_policy.unsafe_cmd,
++                bot.approval_policy.ssh,
++                bot.approval_policy.publish,
++                bot.approval_policy.workspace,
++            ),
++            (
++                may_protocol::bot::GatePolicy::AlwaysEscalate,
++                may_protocol::bot::GatePolicy::AlwaysEscalate,
++                may_protocol::bot::GatePolicy::AlwaysEscalate,
++                may_protocol::bot::GatePolicy::AlwaysEscalate,
++            )
++        )
++}
+diff --git a/daemon/src/bots.rs b/daemon/src/bots.rs
+index 244dac5..338ae52 100644
+--- a/daemon/src/bots.rs
++++ b/daemon/src/bots.rs
+@@ -222,10 +222,37 @@ impl SessionBridge for DaemonSessionBridge {
+             let Some(state) = self.state.load_full() else {
+                 return Err("daemon state not bound yet".to_string());
+             };
+-            let cfg = state.config_snapshot();
+-            let resolved_model = resolve_default_model(&cfg, model)
+-                .ok_or_else(|| "no model configured to create a session".to_string())?;
+-            let target_profile = profile_id.unwrap_or_else(|| state.default_profile_id.clone());
++            if state.bot_service.budget_paused() {
++                return Err("the session budget is paused".to_string());
++            }
++            // The session is pinned to the bot's own profile and model —
++            // a bot never rides the daemon defaults or another provider.
++            let bot_row = state
++                .db()
++                .get_bot(&bot_id)
++                .await
++                .map_err(|e| e.to_string())?
++                .ok_or_else(|| format!("bot `{bot_id}` not found"))?;
++            let bot_model = bot_row
++                .model
++                .as_deref()
++                .ok_or_else(|| format!("bot `{bot_id}` has no explicit model"))?;
++            if !bot_model.starts_with("flyco::") {
++                return Err(format!("bot `{bot_id}` model is not flyco-managed"));
++            }
++            let bot_profile = bot_row
++                .profile_id
++                .as_deref()
++                .ok_or_else(|| format!("bot `{bot_id}` has no owning profile"))?;
++            if model.as_deref().is_some_and(|asked| asked != bot_model)
++                || profile_id
++                    .as_deref()
++                    .is_some_and(|asked| asked != bot_profile)
++            {
++                return Err(format!("session args conflict with bot `{bot_id}`"));
++            }
++            let resolved_model = bot_model.to_string();
++            let target_profile = bot_profile.to_string();
+             let session_id = super::sessions::create_session_for_profile(
+                 &state,
+                 super::sessions::SessionName::Generate,
+@@ -256,6 +283,9 @@ impl SessionBridge for DaemonSessionBridge {
+                 .register_bot_supervised_session(&session_id, &bot_id)
+                 .await
+                 .map_err(|e| e.to_string())?;
++            if state.bot_service.budget_paused() {
++                return Err("the session budget is paused".to_string());
++            }
+             state.notify_ui_events(crate::ui_event_bus::UiEventTopics::PROFILE_SESSIONS);
+
+             super::chat::deliver_user_message(
+@@ -346,6 +376,7 @@ pub async fn list_bots(State(state): State<Arc<DaemonState>>) -> SkyResult<Json<
+
+ /// `POST /api/bots`
+ pub async fn create_bot(
++    _supervisor: super::serve::FlycoSupervisor,
+     State(state): State<Arc<DaemonState>>,
+     Json(req): Json<CreateBotRequest>,
+ ) -> SkyResult<Json<BotSummary>> {
+@@ -374,6 +405,7 @@ pub async fn get_bot(
+ /// `PATCH /api/bots/{id}`
+ pub async fn update_bot(
+     params: Params,
++    _supervisor: super::serve::FlycoSupervisor,
+     State(state): State<Arc<DaemonState>>,
+     Json(req): Json<UpdateBotRequest>,
+ ) -> SkyResult<Json<BotSummary>> {
+@@ -389,6 +421,7 @@ pub async fn update_bot(
+ /// `DELETE /api/bots/{id}`
+ pub async fn delete_bot(
+     params: Params,
++    _supervisor: super::serve::FlycoSupervisor,
+     State(state): State<Arc<DaemonState>>,
+ ) -> SkyResult<Json<ApiHealth>> {
+     let id = params.get("id").map_err(bad_request_error)?.to_string();
+@@ -416,9 +449,43 @@ pub async fn list_bot_messages(
+     Ok(Json(msgs))
+ }
+
++/// `PUT /api/flyco/budget` request body — the supervising process's
++/// budget gate, shared by every session this daemon runs.
++#[derive(Debug, serde::Deserialize, serde::Serialize, skyzen::ToSchema)]
++pub(crate) struct FlycoBudget {
++    /// Whether the session budget is paused.
++    paused: bool,
++}
++
++/// `PUT /api/flyco/budget`
++pub(crate) async fn flyco_budget(
++    _supervisor: super::serve::FlycoSupervisor,
++    State(state): State<Arc<DaemonState>>,
++    Json(req): Json<FlycoBudget>,
++) -> SkyResult<Json<FlycoBudget>> {
++    state
++        .bot_service
++        .set_budget_paused(req.paused)
++        .await
++        .map_err(|error| SkyError::msg(format!("the budget could not be changed: {error}")))?;
++    // A pause ends session-owned runs at once — one daemon, one session.
++    if req.paused {
++        for id in state.runtime_service.runs().live_session_ids() {
++            let _ = state
++                .runtime_service
++                .runs()
++                .cancel(&id, crate::session::CancelReason::User);
++        }
++    }
++    Ok(Json(FlycoBudget {
++        paused: state.bot_service.budget_paused(),
++    }))
++}
++
+ /// `POST /api/bots/{id}/messages`
+ pub async fn post_bot_message(
+     params: Params,
++    _supervisor: super::serve::FlycoSupervisor,
+     State(state): State<Arc<DaemonState>>,
+     Json(req): Json<SendBotMessageRequest>,
+ ) -> SkyResult<Json<BotChatMessage>> {
+@@ -480,6 +547,7 @@ pub async fn list_bot_delegates(
+ /// `POST /api/bots/{id}/delegates/{agentId}/stop`
+ pub async fn stop_bot_delegate(
+     params: Params,
++    _supervisor: super::serve::FlycoSupervisor,
+     State(state): State<Arc<DaemonState>>,
+ ) -> SkyResult<Json<BotDelegateSummary>> {
+     let id = params.get("id").map_err(bad_request_error)?.to_string();
+@@ -512,6 +580,7 @@ pub async fn list_bot_approvals(
+ /// `POST /api/bots/{id}/approvals/{requestId}`
+ pub async fn resolve_bot_approval(
+     params: Params,
++    _supervisor: super::serve::FlycoSupervisor,
+     State(state): State<Arc<DaemonState>>,
+     Json(req): Json<ResolveBotApprovalRequest>,
+ ) -> SkyResult<Json<BotApprovalItem>> {
+@@ -545,6 +614,7 @@ pub async fn list_bot_schedules(
+ /// `DELETE /api/bots/{id}/schedules/{scheduleId}`
+ pub async fn delete_bot_schedule(
+     params: Params,
++    _supervisor: super::serve::FlycoSupervisor,
+     State(state): State<Arc<DaemonState>>,
+ ) -> SkyResult<Json<ApiHealth>> {
+     let id = params.get("id").map_err(bad_request_error)?.to_string();
+diff --git a/daemon/src/bots_tests.rs b/daemon/src/bots_tests.rs
+index f922a67..d937126 100644
+--- a/daemon/src/bots_tests.rs
++++ b/daemon/src/bots_tests.rs
+@@ -35,6 +35,16 @@ fn json_request<T: serde::Serialize>(method: &str, uri: &str, body: &T) -> Reque
+         .expect("request builds")
+ }
+
++/// Mark `request` as arriving on the supervising process's connection —
++/// what `serve::supervisor_of` puts in the extensions on a real socket.
++fn supervised(request: Request) -> Request {
++    let mut request = request;
++    request
++        .extensions_mut()
++        .insert(super::serve::FlycoSupervisor);
++    request
++}
++
+ fn empty_request(method: &str, uri: &str) -> Request {
+     hyper::Request::builder()
+         .method(method)
+@@ -129,7 +139,7 @@ async fn bots_rest_crud_live_policy_memory_and_single_sse_stream() {
+     // 2. Create a bot over REST (with CJK persona covering Chinese, Japanese, Korean).
+     let created: BotSummary = read_json(
+         &router,
+-        json_request(
++        supervised(json_request(
+             "POST",
+             "/api/bots",
+             &CreateBotRequest {
+@@ -140,7 +150,7 @@ async fn bots_rest_crud_live_policy_memory_and_single_sse_stream() {
+                 enabled: false,
+                 approval_policy: BotApprovalPolicy::default(),
+             },
+-        ),
++        )),
+         StatusCode::OK,
+     )
+     .await;
+@@ -178,7 +188,7 @@ async fn bots_rest_crud_live_policy_memory_and_single_sse_stream() {
+     // 4. Live policy update via PATCH (no restart required).
+     let updated: BotSummary = read_json(
+         &router,
+-        json_request(
++        supervised(json_request(
+             "PATCH",
+             &format!("/api/bots/{}", created.id),
+             &UpdateBotRequest {
+@@ -193,7 +203,7 @@ async fn bots_rest_crud_live_policy_memory_and_single_sse_stream() {
+                     workspace: GatePolicy::AutoApprove,
+                 }),
+             },
+-        ),
++        )),
+         StatusCode::OK,
+     )
+     .await;
+@@ -203,13 +213,13 @@ async fn bots_rest_crud_live_policy_memory_and_single_sse_stream() {
+     // 5. Post a user message via REST and verify `bot_chat` multiplexes onto `/api/events`.
+     let posted: BotChatMessage = read_json(
+         &router,
+-        json_request(
++        supervised(json_request(
+             "POST",
+             &format!("/api/bots/{}/messages", created.id),
+             &SendBotMessageRequest {
+                 content: "你好 / こんにちは / 안녕하세요".to_string(),
+             },
+-        ),
++        )),
+         StatusCode::OK,
+     )
+     .await;
+@@ -277,10 +287,10 @@ async fn bots_rest_crud_live_policy_memory_and_single_sse_stream() {
+
+     // 8. Delete bot over REST.
+     let resp = router
+-        .go(empty_request(
++        .go(supervised(empty_request(
+             "DELETE",
+             &format!("/api/bots/{}", created.id),
+-        ))
++        )))
+         .await
+         .expect("delete answers");
+     assert_eq!(resp.status(), StatusCode::OK);
+diff --git a/daemon/src/scheduler.rs b/daemon/src/scheduler.rs
+index 5e9c27d..492b3a9 100644
+--- a/daemon/src/scheduler.rs
++++ b/daemon/src/scheduler.rs
+@@ -66,6 +66,8 @@ pub struct TaskRuntime {
+     job_server: Option<crate::jobserver::JobServer>,
+     /// Where a run's `wake` command stores its prompt.
+     session_prompts: Option<crate::task_wake::SessionPrompts>,
++    /// Session budget gate — a paused daemon fires nothing.
++    budget: tokio::sync::watch::Sender<bool>,
+     /// Where webhook signing secrets are read.
+     secrets: crate::secrets::SecretStore,
+ }
+@@ -444,6 +446,7 @@ impl TaskRuntime {
+             connectivity: None,
+             job_server: None,
+             session_prompts: None,
++            budget: tokio::sync::watch::channel(false).0,
+         };
+         runtime.db.backfill_next_fire_times().await?;
+         runtime.reload_active_tasks().await?;
+@@ -458,6 +461,13 @@ impl TaskRuntime {
+         self
+     }
+
++    /// Shares the session budget gate.
++    #[must_use]
++    pub fn with_budget(mut self, budget: tokio::sync::watch::Sender<bool>) -> Self {
++        self.budget = budget;
++        self
++    }
++
+     /// Give task runs a `wake` command that prompts the session that created
+     /// the task through `session_prompts`.
+     #[must_use]
+@@ -734,6 +744,9 @@ impl TaskRuntime {
+     /// # Errors
+     /// Returns [`crate::db::ChatDbError`] when the task rows fail to load.
+     pub async fn tick_due_tasks(&self) -> Result<(), crate::db::ChatDbError> {
++        if *self.budget.borrow() {
++            return Ok(());
++        }
+         let tasks = self.db.list_due_tasks().await?;
+         let now = jiff::Timestamp::now();
+
+@@ -930,16 +943,10 @@ impl TaskRuntime {
+         due: &str,
+         now: jiff::Timestamp,
+     ) -> Result<bool, crate::db::ChatDbError> {
+-        let next = match trigger_type {
+-            TimeTriggerType::Once => None,
+-            TimeTriggerType::Cron => task.next_fire_after(now, false).map_err(|error| {
+-                task_value_error(task.id.as_str(), "invalid schedule stored in task ", &error)
+-            })?,
+-        };
+-        let run_id = crate::id::new();
+-        if !self.db.start_time_run(&run_id, task, due, next).await? {
++        let Some((run_id, budget)) = self.claim_time_task(task, trigger_type, due, now).await?
++        else {
+             return Ok(false);
+-        }
++        };
+         let runtime = self.clone();
+         let task = task.clone();
+         tokio::spawn(async move {
+@@ -947,24 +954,57 @@ impl TaskRuntime {
+                 run_id.as_str(),
+                 &task,
+                 TaskInvocation::Time { trigger_type },
++                budget,
+             ))
+             .await;
+         });
+         Ok(true)
+     }
+
++    /// Claims one time fire: `None` while the budget gate stands or
++    /// another claimant won; `Some((run_id, budget))` carries the exact
++    /// receiver generation captured before the claim — a later raise
++    /// never slips under it.
++    async fn claim_time_task(
++        &self,
++        task: &scheduled_tasks::Model,
++        trigger_type: TimeTriggerType,
++        due: &str,
++        now: jiff::Timestamp,
++    ) -> Result<Option<(String, tokio::sync::watch::Receiver<bool>)>, crate::db::ChatDbError> {
++        let budget = self.budget.subscribe();
++        if *budget.borrow() {
++            return Ok(None);
++        }
++        let next = match trigger_type {
++            TimeTriggerType::Once => None,
++            TimeTriggerType::Cron => task.next_fire_after(now, false).map_err(|error| {
++                task_value_error(task.id.as_str(), "invalid schedule stored in task ", &error)
++            })?,
++        };
++        let run_id = crate::id::new();
++        if !self.db.start_time_run(&run_id, task, due, next).await? {
++            return Ok(None);
++        }
++        Ok(Some((run_id, budget)))
++    }
++
+     async fn spawn_task(
+         &self,
+         task: scheduled_tasks::Model,
+         invocation: TaskInvocation,
+     ) -> Result<(), crate::db::ChatDbError> {
++        let budget = self.budget.subscribe();
++        if *budget.borrow() {
++            return Err(task_db_error("session budget paused".to_owned()));
++        }
+         let run_id = crate::id::new();
+         self.db
+             .start_task_run(&run_id, &task, Self::invocation_kind(&invocation))
+             .await?;
+         let runtime = self.clone();
+         tokio::spawn(async move {
+-            Box::pin(runtime.execute_task(run_id.as_str(), &task, invocation)).await;
++            Box::pin(runtime.execute_task(run_id.as_str(), &task, invocation, budget)).await;
+         });
+         Ok(())
+     }
+@@ -1004,6 +1044,7 @@ impl TaskRuntime {
+         run_id: &str,
+         task: &scheduled_tasks::Model,
+         invocation: TaskInvocation,
++        budget: tokio::sync::watch::Receiver<bool>,
+     ) {
+         tracing::info!(
+             task_id = %task.id,
+@@ -1013,7 +1054,7 @@ impl TaskRuntime {
+             "Executing scheduled task"
+         );
+
+-        let result = Box::pin(self.execute_task_inner(task, invocation)).await;
++        let result = Box::pin(self.execute_task_inner(task, invocation, budget)).await;
+
+         match result {
+             Ok(output) => {
+@@ -1093,6 +1134,7 @@ impl TaskRuntime {
+         &self,
+         task: &scheduled_tasks::Model,
+         invocation: TaskInvocation,
++        budget: tokio::sync::watch::Receiver<bool>,
+     ) -> Result<String, String> {
+         let profile = self
+             .db
+@@ -1116,11 +1158,17 @@ impl TaskRuntime {
+
+         let result = match profile_info.environment.kind() {
+             ProfileEnvironment::Local => {
+-                self.execute_local(task, &script, materialized.command.clone())
++                self.execute_local(task, &script, materialized.command.clone(), budget.clone())
+                     .await
+             }
+             ProfileEnvironment::Container { .. } => {
+-                Box::pin(self.execute_container(task, &profile, materialized.command.clone())).await
++                Box::pin(self.execute_container(
++                    task,
++                    &profile,
++                    materialized.command.clone(),
++                    budget.clone(),
++                ))
++                .await
+             }
+         };
+
+@@ -1273,6 +1321,7 @@ impl TaskRuntime {
+         task: &scheduled_tasks::Model,
+         script: &TaskScript,
+         command: String,
++        budget: tokio::sync::watch::Receiver<bool>,
+     ) -> Result<String, String> {
+         let config = self.shell_config().await?;
+         let timeout = TaskTimeout::from_stored(task.timeout_secs, config.shell.timeout_cap)?;
+@@ -1286,7 +1335,7 @@ impl TaskRuntime {
+                 Some(WakeScope { task }),
+             )
+             .await?;
+-        run_terminal_command(&shell, &script.host_working_dir, command, timeout).await
++        run_budgeted(&shell, &script.host_working_dir, command, timeout, budget).await
+     }
+
+     async fn validate_local(
+@@ -1576,6 +1625,7 @@ impl TaskRuntime {
+         task: &scheduled_tasks::Model,
+         profile: &profiles::Model,
+         command: String,
++        budget: tokio::sync::watch::Receiver<bool>,
+     ) -> Result<String, String> {
+         let config = self.shell_config().await?;
+         let timeout = TaskTimeout::from_stored(task.timeout_secs, config.shell.timeout_cap)?;
+@@ -1586,7 +1636,7 @@ impl TaskRuntime {
+             Some(task),
+         ))
+         .await?;
+-        let result = run_terminal_command(&shell, &workspace, command, timeout).await;
++        let result = run_budgeted(&shell, &workspace, command, timeout, budget).await;
+         container_manager.touch_activity(&container_id);
+         result
+     }
+@@ -1701,6 +1751,30 @@ impl TaskTimeout {
+     }
+ }
+
++/// Runs the task's terminal command under the captured budget
++/// generation — a pause that lands mid-run kills the shell's jobs
++/// and fails the run; a paused start fails before anything runs.
++async fn run_budgeted(
++    shell: &crate::ipc::SessionShell,
++    working_dir: &Path,
++    command: String,
++    timeout: TaskTimeout,
++    mut budget: tokio::sync::watch::Receiver<bool>,
++) -> Result<String, String> {
++    if *budget.borrow() {
++        return Err("session budget paused".to_owned());
++    }
++    let command = run_terminal_command(shell, working_dir, command, timeout);
++    tokio::select! {
++        biased;
++        _ = budget.changed() => {
++            shell.jobs().kill_all().await;
++            Err("session budget paused".to_owned())
++        }
++        result = command => result,
++    }
++}
++
+ /// Runs `script` in `dir` to its end, bounded by `timeout`; the foreground
+ /// window does not apply to it.
+ async fn run_terminal_command(
+@@ -2476,6 +2550,7 @@ mod tests {
+             crate::task_trigger::TaskInvocation::Time {
+                 trigger_type: crate::task_trigger::TimeTriggerType::Once,
+             },
++            host.runtime.budget.subscribe(),
+         ))
+         .await
+         .expect("the inline task run succeeds");
+@@ -2525,6 +2600,7 @@ mod tests {
+             crate::task_trigger::TaskInvocation::Time {
+                 trigger_type: crate::task_trigger::TimeTriggerType::Once,
+             },
++            host.runtime.budget.subscribe(),
+         ))
+         .await
+         .expect("the inline task run succeeds");
+@@ -2569,6 +2645,7 @@ mod tests {
+             crate::task_trigger::TaskInvocation::Time {
+                 trigger_type: crate::task_trigger::TimeTriggerType::Once,
+             },
++            host.runtime.budget.subscribe(),
+         ))
+         .await
+         .expect("the task run succeeds");
+@@ -2608,6 +2685,7 @@ mod tests {
+             crate::task_trigger::TaskInvocation::Time {
+                 trigger_type: crate::task_trigger::TimeTriggerType::Once,
+             },
++            host.runtime.budget.subscribe(),
+         ))
+         .await
+         .expect("the task run succeeds");
+@@ -2655,6 +2733,7 @@ mod tests {
+                     body_size_bytes: 15,
+                 },
+             },
++            host.runtime.budget.subscribe(),
+         ))
+         .await
+         .expect("the task run succeeds");
+@@ -2685,6 +2764,7 @@ mod tests {
+             crate::task_trigger::TaskInvocation::Time {
+                 trigger_type: crate::task_trigger::TimeTriggerType::Once,
+             },
++            host.runtime.budget.subscribe(),
+         ))
+         .await
+         .expect_err("wake must fail without a creating session");
+@@ -2803,6 +2883,110 @@ mod tests {
+         assert!(next > jiff::Timestamp::now(), "next fire {next}");
+     }
+
++    /// A paused budget claims nothing — no shell is provisioned, the
++    /// due row waits for the first tick after the gate reopens, and a
++    /// receiver captured before a claim marks a quick toggle.
++    #[tokio::test]
++    async fn flyco_budget_paused_claims_nothing() {
++        crate::test_support::install_global_executor();
++        let dir = tempdir().expect("tempdir");
++        let db = ChatDb::open(&dir.path().join("history.db"))
++            .await
++            .expect("db");
++        let profile_id = db.ensure_default_profiles().await.expect("profiles");
++        let (gate, _) = tokio::sync::watch::channel(true);
++        let runtime = TaskRuntime::load(
++            db.clone(),
++            dir.path().to_path_buf(),
++            Arc::new(crate::tools::embedded_distribution().expect("distribution")),
++        )
++        .await
++        .expect("runtime")
++        .with_budget(gate.clone());
++
++        db.create_scheduled_task(CreateScheduledTaskParams {
++            id: "once",
++            profile_id: &profile_id,
++            session_id: None,
++            name: "Once",
++            trigger: &TIME_ONCE,
++            cron_expression: None,
++            run_at: Some("2020-01-01T00:00:00Z"),
++            script_path: None,
++            script_inline: Some("true"),
++            needs_network: false,
++            timeout_secs: 60,
++        })
++        .await
++        .expect("task persists");
++        db.approve_scheduled_task("once").await.expect("approve");
++        let task = db
++            .get_scheduled_task("once")
++            .await
++            .expect("task reads")
++            .expect("task exists");
++
++        // Paused: no tick claim, no manual spawn, no direct claim.
++        runtime.tick_due_tasks().await.expect("tick");
++        assert!(
++            runtime
++                .spawn_task(task.clone(), crate::task_trigger::TaskInvocation::Manual)
++                .await
++                .is_err(),
++            "a manual spawn refuses under the pause"
++        );
++        assert!(
++            runtime
++                .claim_time_task(
++                    &task,
++                    crate::task_trigger::TimeTriggerType::Once,
++                    "2020-01-01T00:00:00Z",
++                    jiff::Timestamp::now(),
++                )
++                .await
++                .expect("claim")
++                .is_none(),
++            "a paused claim returns none"
++        );
++        assert_eq!(db.task_run_count("once").await.expect("count"), 0);
++
++        // The gate reopens: the same row claims exactly once and
++        // carries the pre-claim generation.
++        gate.send_replace(false);
++        let Some((_run_id, budget)) = runtime
++            .claim_time_task(
++                &task,
++                crate::task_trigger::TimeTriggerType::Once,
++                "2020-01-01T00:00:00Z",
++                jiff::Timestamp::now(),
++            )
++            .await
++            .expect("claim")
++        else {
++            panic!("the reopened gate claims")
++        };
++        assert!(
++            runtime
++                .claim_time_task(
++                    &task,
++                    crate::task_trigger::TimeTriggerType::Once,
++                    "2020-01-01T00:00:00Z",
++                    jiff::Timestamp::now(),
++                )
++                .await
++                .expect("claim")
++                .is_none(),
++            "a second claimant loses"
++        );
++        assert_eq!(db.task_run_count("once").await.expect("count"), 1);
++
++        // A quick pause/raise marks the claimed generation — its run
++        // sees the change even though the gate rests open.
++        gate.send_replace(true);
++        gate.send_replace(false);
++        assert!(budget.has_changed().expect("gate remains"));
++    }
++
+     /// A tick and a restart (a second claim of the same fire) cannot both
+     /// start it.
+     #[tokio::test]
+diff --git a/daemon/src/serve.rs b/daemon/src/serve.rs
+index 508585f..98a2ce1 100644
+--- a/daemon/src/serve.rs
++++ b/daemon/src/serve.rs
+@@ -32,6 +32,7 @@ async fn handle(
+     router: Arc<Router>,
+     peer: Option<SocketAddr>,
+     local: Option<LocalAddr>,
++    supervisor: Option<FlycoSupervisor>,
+     ids: ConnectionIds,
+     request: hyper::Request<Incoming>,
+ ) -> Result<hyper::Response<ResponseBody>, Infallible> {
+@@ -48,6 +49,9 @@ async fn handle(
+     if let Some(local) = local {
+         request.extensions_mut().insert(local);
+     }
++    if let Some(supervisor) = supervisor {
++        request.extensions_mut().insert(supervisor);
++    }
+     request.extensions_mut().insert(ids);
+     // WebSocket upgrade extraction needs the runtime executor skyzen's own
+     // launcher inserts per request.
+@@ -71,6 +75,36 @@ impl skyzen::HttpError for HandlerPanicked {
+     }
+ }
+
++/// Proof the request's connection came from the process supervising
++/// this daemon — flycod on the unix socket. It is attached per
++/// connection at accept time, never to any header a client could send.
++#[derive(Debug, Clone, Copy)]
++pub(crate) struct FlycoSupervisor;
++
++#[skyzen::error(status = skyzen::StatusCode::FORBIDDEN)]
++pub(crate) enum FlycoSupervisorError {
++    /// The request's connection did not come from the supervising
++    /// process — bot writes are refused.
++    #[error("bot writes only come from the supervising process")]
++    Missing,
++}
++
++impl skyzen::extract::Extractor for FlycoSupervisor {
++    type Error = FlycoSupervisorError;
++
++    fn extract(
++        request: &mut skyzen::Request,
++    ) -> impl std::future::Future<Output = Result<Self, Self::Error>> + Send {
++        std::future::ready(
++            request
++                .extensions()
++                .get::<Self>()
++                .copied()
++                .ok_or(FlycoSupervisorError::Missing),
++        )
++    }
++}
++
+ /// The router's answer to `request`; a handler that panics is logged with
+ /// its message and answered with a `500`, so its connection and the others
+ /// keep being served.
+@@ -97,6 +131,7 @@ fn serve_connection<IO>(
+     router: Arc<Router>,
+     peer: Option<SocketAddr>,
+     local: Option<LocalAddr>,
++    supervisor: Option<FlycoSupervisor>,
+ ) where
+     IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+ {
+@@ -105,7 +140,14 @@ fn serve_connection<IO>(
+         // connection closes and the service holding them drops.
+         let ids = ConnectionIds::default();
+         let service = hyper::service::service_fn(move |request| {
+-            handle(router.clone(), peer, local, ids.clone(), request)
++            handle(
++                router.clone(),
++                peer,
++                local,
++                supervisor,
++                ids.clone(),
++                request,
++            )
+         });
+         if let Err(error) = hyper::server::conn::http1::Builder::new()
+             .serve_connection(TokioIo::new(io), service)
+@@ -123,7 +165,7 @@ pub async fn serve_tcp(listener: tokio::net::TcpListener, router: Arc<Router>) {
+         match listener.accept().await {
+             Ok((stream, peer)) => {
+                 let local = stream.local_addr().ok().map(LocalAddr);
+-                serve_connection(stream, router.clone(), Some(peer), local);
++                serve_connection(stream, router.clone(), Some(peer), local, None);
+             }
+             Err(error) => {
+                 tracing::warn!(%error, "TCP accept failed");
+@@ -143,6 +185,19 @@ pub(super) async fn serve_tcp_tailnet(
+     serve_tcp(listener, router).await;
+ }
+
++/// The supervisor marker an accepted unix connection earns: `Some` only
++/// when the peer's pid is this daemon's parent — the flycod that spawned
++/// it. Anything else on the socket, and every TCP path, gets `None`.
++fn supervisor_of(stream: &tokio::net::UnixStream) -> Option<FlycoSupervisor> {
++    stream
++        .peer_cred()
++        .ok()
++        .and_then(|cred| cred.pid())
++        .zip(rustix::process::getppid())
++        .filter(|(pid, parent)| *pid == parent.as_raw_nonzero().get())
++        .map(|_| FlycoSupervisor)
++}
++
+ /// Accepts unix-socket connections on `listener` until it fails. Requests
+ /// on the socket carry no peer address; the socket's file mode is the
+ /// access control.
+@@ -150,7 +205,8 @@ pub async fn serve_unix(listener: tokio::net::UnixListener, router: Arc<Router>)
+     loop {
+         match listener.accept().await {
+             Ok((stream, _)) => {
+-                serve_connection(stream, router.clone(), None, None);
++                let supervisor = supervisor_of(&stream);
++                serve_connection(stream, router.clone(), None, None, supervisor);
+             }
+             Err(error) => {
+                 tracing::warn!(%error, "unix socket accept failed");
+@@ -184,6 +240,89 @@ mod tests {
+         answer(router, request, &hyper::Method::GET, path).await
+     }
+
++    async fn supervised_handler(_s: super::FlycoSupervisor) -> &'static str {
++        "ok"
++    }
++
++    #[tokio::test]
++    async fn flyco_supervisor_extracts_only_the_connection_marker() {
++        use super::FlycoSupervisor;
++
++        let router = Route::new("/write".post(supervised_handler)).build();
++        let build = || {
++            hyper::Request::builder()
++                .method("POST")
++                .uri("/write")
++                .body(skyzen::Body::empty())
++                .expect("request builds")
++        };
++        // Missing marker — refused before the handler runs.
++        let refused = answer(&router, build(), &hyper::Method::POST, "/write").await;
++        assert_eq!(refused.status(), StatusCode::FORBIDDEN);
++        // A client-sent header is not the marker.
++        let mut forged = build();
++        forged
++            .headers_mut()
++            .insert("x-flyco-supervisor", "true".parse().expect("header"));
++        let refused = answer(&router, forged, &hyper::Method::POST, "/write").await;
++        assert_eq!(refused.status(), StatusCode::FORBIDDEN);
++        // The marker the accept loop inserts passes.
++        let mut marked = build();
++        marked.extensions_mut().insert(FlycoSupervisor);
++        let served = answer(&router, marked, &hyper::Method::POST, "/write").await;
++        assert_eq!(served.status(), StatusCode::OK);
++    }
++
++    /// The pid check itself — the child process is the daemon side:
++    /// its parent's connection earns the marker, a connection it makes
++    /// to itself does not.
++    #[cfg(unix)]
++    #[tokio::test]
++    async fn flyco_supervisor_marks_only_the_parents_socket() {
++        if let Some(path) = std::env::var_os("MAY_FLYCO_SUPERVISOR_CHILD") {
++            // Child body — bound, parent connects, then it connects to
++            // itself. Every assert lives here; the parent only sees the
++            // exit status.
++            let listener = tokio::net::UnixListener::bind(&path).expect("child binds");
++            let parent_conn = listener.accept().await.expect("accept parent").0;
++            assert!(
++                super::supervisor_of(&parent_conn).is_some(),
++                "the supervising parent's connection must earn the marker"
++            );
++            let own = tokio::net::UnixStream::connect(&path)
++                .await
++                .expect("self connect");
++            let own_conn = listener.accept().await.expect("accept self").0;
++            assert!(
++                super::supervisor_of(&own_conn).is_none(),
++                "the daemon's own connection is not its supervisor"
++            );
++            drop(own);
++            return;
++        }
++        let dir = tempfile::tempdir().expect("tempdir");
++        let path = dir.path().join("may.sock");
++        let mut child = std::process::Command::new(std::env::current_exe().expect("test binary"))
++            .arg("--exact")
++            .arg("serve::tests::flyco_supervisor_marks_only_the_parents_socket")
++            .arg("--nocapture")
++            .env("MAY_FLYCO_SUPERVISOR_CHILD", &path)
++            .spawn()
++            .expect("spawn child");
++        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
++        while !path.exists() {
++            assert!(std::time::Instant::now() < deadline, "child bind timed out");
++            std::thread::sleep(std::time::Duration::from_millis(20));
++        }
++        let _parent_conn = tokio::net::UnixStream::connect(&path)
++            .await
++            .expect("parent connects");
++        let status = tokio::task::spawn_blocking(move || child.wait().expect("wait"))
++            .await
++            .expect("join");
++        assert!(status.success(), "child assertions failed: {status}");
++    }
++
+     #[tokio::test]
+     async fn a_panicking_handler_is_answered_with_a_500_and_the_next_request_is_served() {
+         let router = Route::new(("/boom".at(boom), "/ok".at(ok))).build();
+diff --git a/daemon/src/server.rs b/daemon/src/server.rs
+index 152a7f1..1ca5bbc 100644
+--- a/daemon/src/server.rs
++++ b/daemon/src/server.rs
+@@ -247,6 +247,10 @@ pub async fn start(
+                 let _ = task_bot_wake_tx.try_send(bot_id.to_string());
+             }),
+         );
++    // One budget gate for everything this daemon runs — bots, task
++    // schedules, session work. Starts paused; the supervising process
++    // opens it once its own budget check clears.
++    let (budget, _) = tokio::sync::watch::channel(true);
+     let task_runtime = crate::scheduler::TaskRuntime::load(
+         db_for_archive.clone(),
+         may_dir.clone(),
+@@ -254,6 +258,7 @@ pub async fn start(
+     )
+     .await
+     .context("failed to load task runtime state")?
++    .with_budget(budget.clone())
+     .with_notifier(notification_service.clone())
+     .with_ui_event_bus(ui_event_bus.clone())
+     .with_network_policy(&config.preferences.network_policy)
+@@ -325,27 +330,30 @@ pub async fn start(
+         tool_distribution.clone(),
+         (*bot_model_factory).clone(),
+     );
+-    let bot_service = crate::bot::BotService::new(crate::bot::BotServiceDeps {
+-        db: db_for_archive.clone(),
+-        may_dir: may_dir.clone(),
+-        model_factory: bot_model_factory,
+-        curator_factory: bot_curator_factory,
+-        delegate_runner: bot_delegate_runner,
+-        search_backend: crate::repo_search::RepoSearchCollections::new(
+-            services.repo_search.clone(),
+-        ),
+-        sessions: bot_session_bridge.clone(),
+-        runtime_service: Some(runtime_service.clone()),
+-        notifications: Some(notification_service.clone()),
+-        sleep: Some(sleep_state.clone()),
+-        ui_event_bus: ui_event_bus.clone(),
+-        publish_event: {
+-            let tx = bot_events_tx.clone();
+-            Arc::new(move |event| {
+-                let _ = tx.send(event);
+-            })
++    let bot_service = crate::bot::BotService::with_budget(
++        crate::bot::BotServiceDeps {
++            db: db_for_archive.clone(),
++            may_dir: may_dir.clone(),
++            model_factory: bot_model_factory,
++            curator_factory: bot_curator_factory,
++            delegate_runner: bot_delegate_runner,
++            search_backend: crate::repo_search::RepoSearchCollections::new(
++                services.repo_search.clone(),
++            ),
++            sessions: bot_session_bridge.clone(),
++            runtime_service: Some(runtime_service.clone()),
++            notifications: Some(notification_service.clone()),
++            sleep: Some(sleep_state.clone()),
++            ui_event_bus: ui_event_bus.clone(),
++            publish_event: {
++                let tx = bot_events_tx.clone();
++                Arc::new(move |event| {
++                    let _ = tx.send(event);
++                })
++            },
+         },
+-    });
++        budget.clone(),
++    );
+     services.set_bot_approvals(bot_service.approvals());
+     {
+         let bot_service_wake = bot_service.clone();
+@@ -444,7 +452,9 @@ pub async fn start(
+     state
+         .bot_service
+         .set_messaging(super::chat::agent_messaging(&state));
+-    if let Err(error) = state.bot_service.start_all().await {
++    if !state.bot_service.budget_paused()
++        && let Err(error) = state.bot_service.start_all().await
++    {
+         tracing::warn!(%error, "failed to start persisted May Bots");
+     }
+     let _bot_scheduler = state.bot_service.spawn_scheduler();
+@@ -833,6 +843,7 @@ fn api_routes() -> Route {
+             Route::new((
+                 "/rules/import".post(super::daemon_rules_import::import_rules),
+                 "/flyco/rules".post(super::flyco_rules::handle),
++                "/flyco/budget".put(super::bots::flyco_budget),
+             )),
+             "/tasks".route(Route::new((
+                 "".at(list_tasks),
+diff --git a/db/src/bot.rs b/db/src/bot.rs
+index 8b0622a..4652825 100644
+--- a/db/src/bot.rs
++++ b/db/src/bot.rs
+@@ -1419,32 +1419,43 @@ impl ChatDb {
+         row.map(BotApprovalItem::try_from).transpose()
+     }
+
+-    /// Updates a bot approval's status and note.
++    /// Updates a bot approval's status and note, only while the row
++    /// still holds `expected` status — the compare-and-set that decides
++    /// who wins a race on the same request. `expected` may only be an
++    /// open status; anything else writes nothing.
+     ///
+     /// # Errors
+     /// Returns [`ChatDbError`] on storage failure.
+     pub async fn update_bot_approval_status(
+         &self,
+         request_id: &str,
++        expected: BotApprovalStatus,
+         status: BotApprovalStatus,
+         decision_note: Option<&str>,
+     ) -> Result<Option<BotApprovalItem>, ChatDbError> {
++        if !matches!(
++            expected,
++            BotApprovalStatus::PendingBot | BotApprovalStatus::Escalated
++        ) {
++            return Ok(None);
++        }
+         let resolved_at = matches!(
+             status,
+             BotApprovalStatus::Approved | BotApprovalStatus::Denied
+         )
+         .then(|| jiff::Timestamp::now().to_string());
+-        query!(
++        let row = query!(
+             self.db,
+-            "UPDATE bot_approvals SET status = ?, decision_note = COALESCE(?, decision_note), resolved_at = COALESCE(?, resolved_at) WHERE request_id = ?",
++            "UPDATE bot_approvals SET status = ?, decision_note = COALESCE(?, decision_note), resolved_at = COALESCE(?, resolved_at) WHERE request_id = ? AND status = ? RETURNING request_id, bot_id, requester_kind, requester_id, gate, subject, reason, status, decision_note, created_at, resolved_at",
+             status.as_str(),
+             decision_note,
+             resolved_at.as_deref(),
+-            request_id
++            request_id,
++            expected.as_str()
+         )
+-        .execute()
++        .fetch_optional::<RawBotApprovalRow>()
+         .await?;
+-        self.get_bot_approval(request_id).await
++        row.map(BotApprovalItem::try_from).transpose()
+     }
+
+     /// Lists approvals for `bot_id` (pending/escalated first, newest first).

@@ -36,6 +36,7 @@ import {
   type MayReply,
   type MayUsage,
   type MayWorkSection,
+  type MayBotSelection,
   type MayWorkspaceRequest,
   type MayWorkspaceView,
   type ContextUsage,
@@ -65,6 +66,7 @@ import MayProjectAccess from "./MayProjectAccess";
 import MaySecrets from "./MaySecrets";
 import MayRules from "./MayRules";
 import { MaySleep, MaySchedules } from "./MayAutomation";
+import { MayBots } from "./MayBots";
 import MayWorkspace from "./MayWorkspace";
 import MayQuestions from "./MayQuestions";
 import MayTurns from "./MayTurns";
@@ -455,6 +457,7 @@ export default function MayActions(props: MayActionsProps) {
     | "rules"
     | "sleep"
     | "schedules"
+    | "bots"
     | "queue"
     | "history"
   >("main");
@@ -473,11 +476,15 @@ export default function MayActions(props: MayActionsProps) {
   // another profile re-reads it under that id.
   const [profilesData, setProfilesData] = createSignal<MayProfileView>();
   const [profilesNotice, setProfilesNotice] = createSignal<string>();
-  const [workspace, setWorkspace] = createSignal<Exclude<MayWorkspaceView, { kind: "library" | "file" | "diagnostics" | "access" | "secrets" | "rules" | "sleep" | "schedules" }>>();
+  const [workspace, setWorkspace] = createSignal<Exclude<MayWorkspaceView, { kind: "library" | "file" | "diagnostics" | "access" | "secrets" | "rules" | "sleep" | "schedules" | "bots" }>>();
   const [secrets, setSecrets] = createSignal<Extract<MayWorkspaceView, { kind: "secrets" }>>();
   const [rules, setRules] = createSignal<Extract<MayWorkspaceView, { kind: "rules" }>>();
   const [sleepSheet, setSleepSheet] = createSignal<Extract<MayWorkspaceView, { kind: "sleep" }>>();
   const [scheduleSheet, setScheduleSheet] = createSignal<Extract<MayWorkspaceView, { kind: "schedules" }>>();
+  const [botSheet, setBotSheet] = createSignal<Extract<MayWorkspaceView, { kind: "bots" }>["sheet"]>();
+  // The panel the user last asked for — a `bots` invalidation re-reads
+  // the same selection instead of falling back to the list.
+  let botSelection: MayBotSelection | null = null;
   const [rulesSource, setRulesSource] = createSignal<"claude" | "codex">("claude");
   const [access, setAccess] = createSignal<MayAccess>();
   const [diagnostics, setDiagnostics] = createSignal<MayDiagnostics>();
@@ -490,6 +497,8 @@ export default function MayActions(props: MayActionsProps) {
     setRules(undefined);
     setSleepSheet(undefined);
     setScheduleSheet(undefined);
+    setBotSheet(undefined);
+    botSelection = null;
     setAccess(undefined);
     setDiagnostics(undefined);
     setListing(undefined);
@@ -701,7 +710,9 @@ export default function MayActions(props: MayActionsProps) {
           (r.kind === "history" ||
             r.kind === "queue" ||
             (r.kind === "workspace" &&
-              (r.view.kind === "sleep" || r.view.kind === "schedules"))) &&
+              (r.view.kind === "sleep" ||
+                r.view.kind === "schedules" ||
+                r.view.kind === "bots"))) &&
           atReset !== resetEpoch
         ) {
           if (action.action === "send_turn") {
@@ -812,6 +823,10 @@ export default function MayActions(props: MayActionsProps) {
             else if (r.view.kind === "rules") setRules(r.view);
             else if (r.view.kind === "sleep") setSleepSheet(r.view);
             else if (r.view.kind === "schedules") setScheduleSheet(r.view);
+            else if (r.view.kind === "bots") {
+              botSelection = r.view.sheet.selected ?? null;
+              setBotSheet(r.view.sheet);
+            }
             else if (r.view.kind === "access") setAccess(r.view.access);
             else if (r.view.kind === "diagnostics") setDiagnostics(r.view.snapshot);
             else setWorkspace(r.view);
@@ -852,10 +867,12 @@ export default function MayActions(props: MayActionsProps) {
             setArchived(undefined);
             historyPagedBack = false;
             setQueueData(undefined);
+            botSelection = null;
             setView("queue");
           } else {
             // Another client's rewind — the stale rows go away.
             submittedRewind = undefined;
+            botSelection = null;
             setHistoryData(undefined);
             setHistoryBefore(undefined);
             setHistoryRevision(undefined);
@@ -983,7 +1000,7 @@ export default function MayActions(props: MayActionsProps) {
 
   /** One work view's refresh — the panel's only automatic read. */
   function refreshView(
-    which: "jobs" | "tasks" | "repos" | "swarm" | "queue" | "history" | "profiles",
+    which: "jobs" | "tasks" | "repos" | "swarm" | "queue" | "history" | "profiles" | "bots",
   ) {
     if (which === "profiles") {
       if (view() === "secrets") {
@@ -1004,6 +1021,10 @@ export default function MayActions(props: MayActionsProps) {
         runTool({ kind: "schedules" });
         return;
       }
+      if (view() === "bots") {
+        runTool({ kind: "bots", selected: botSheet()?.selected ?? botSelection });
+        return;
+      }
       if (view() === "access") return runTool({ kind: "access", repo: access()?.repo ?? null });
       if (view() === "diagnostics") return runTool({ kind: "diagnostics" });
       if (view() === "library") {
@@ -1022,6 +1043,10 @@ export default function MayActions(props: MayActionsProps) {
         action: "profiles",
         profile: profilesData()?.selected ?? null,
       });
+    }
+    if (which === "bots") {
+      runTool({ kind: "bots", selected: botSheet()?.selected ?? botSelection });
+      return;
     }
     return run("Refresh", viewAction(which));
   }
@@ -1204,6 +1229,15 @@ export default function MayActions(props: MayActionsProps) {
 
   function runTool(request: MayWorkspaceRequest) {
     setProfilesNotice(undefined);
+    if (request.kind === "bots") {
+      botSelection = request.selected ?? null;
+    }
+    if (
+      request.kind === "change_bot" &&
+      request.change.kind === "remove"
+    ) {
+      botSelection = null;
+    }
     run("Workspace", { action: "workspace", request });
   }
 
@@ -1330,9 +1364,10 @@ export default function MayActions(props: MayActionsProps) {
   /** A `may_work` section → the view it concerns — `all` the open one. */
   function sectionView(
     section: MayWorkSection,
-  ): "jobs" | "tasks" | "repos" | "swarm" | "queue" | "history" | "profiles" | undefined {
+  ): "jobs" | "tasks" | "repos" | "swarm" | "queue" | "history" | "profiles" | "bots" | undefined {
     if (section === "all") {
       const v = view();
+      if (v === "bots") return "bots";
       if (v === "library" || v === "diagnostics" || v === "access" || v === "secrets" || v === "rules" || v === "sleep" || v === "schedules") return "profiles";
       return v === "output"
         ? "jobs"
@@ -1347,7 +1382,12 @@ export default function MayActions(props: MayActionsProps) {
           : undefined;
     }
     if (section === "profiles") {
-      return view() === "profiles" || view() === "access" || view() === "secrets" || view() === "rules" || view() === "sleep" || view() === "schedules" ? "profiles" : undefined;
+      return view() === "profiles" || view() === "access" || view() === "secrets" || view() === "rules" || view() === "sleep" || view() === "schedules" || view() === "bots" ? "profiles" : undefined;
+    }
+    // A bots frame refreshes only the open bots sheet — never the
+    // picker or another tool.
+    if (section === "bots") {
+      return view() === "bots" ? "bots" : undefined;
     }
     const which =
       section === "background"
@@ -1394,10 +1434,13 @@ export default function MayActions(props: MayActionsProps) {
         if (view() === "schedules") {
           setScheduleSheet(undefined);
         }
+        if (view() === "bots") {
+          setBotSheet(undefined);
+        }
         // An automation sheet invalidated mid-flight: bump the epoch
         // so a sleep/schedules/reveal reply is dropped in `run` — a
         // pending request's own refresh still queues instead.
-        if (view() === "schedules" || view() === "sleep") {
+        if (view() === "schedules" || view() === "sleep" || view() === "bots") {
           resetEpoch += 1;
         }
         // Older pages on screen hold the latest read — an event or a
@@ -1440,9 +1483,10 @@ export default function MayActions(props: MayActionsProps) {
         if (view() === "rules") {
           setRules(undefined);
         }
-        if (view() === "sleep" || view() === "schedules") {
+        if (view() === "sleep" || view() === "schedules" || view() === "bots") {
           setSleepSheet(undefined);
           setScheduleSheet(undefined);
+          setBotSheet(undefined);
         }
         setConfirming(undefined);
         setRewindArmed(undefined);
@@ -1487,7 +1531,7 @@ export default function MayActions(props: MayActionsProps) {
     const up = (props.machineUp ?? false) && (props.relayLive ?? true);
     const was = lastUp;
     lastUp = up;
-    if (was === true && !up && workOpen() && (view() === "secrets" || view() === "rules" || view() === "sleep" || view() === "schedules")) {
+    if (was === true && !up && workOpen() && (view() === "secrets" || view() === "rules" || view() === "sleep" || view() === "schedules" || view() === "bots")) {
       // No stale secrets readback after a disconnect: the listing and
       // edits die, and a pending secrets request's reply is refused by
       // generation so it never lands.
@@ -1798,6 +1842,16 @@ export default function MayActions(props: MayActionsProps) {
                 runTool({ kind: "schedules" });
               }}>
               Scheduled tasks
+            </button>
+            <button type="button" class={styles.action} disabled={pending() !== undefined}
+              onClick={() => {
+                clearWorkspace();
+                setView("bots");
+                setWorkOpen(true);
+                autosBlocked = false;
+                runTool({ kind: "bots", selected: null });
+              }}>
+              Bots
             </button>
             <button type="button" class={styles.action} disabled={pending() !== undefined}
               onClick={() => {
@@ -2320,6 +2374,20 @@ export default function MayActions(props: MayActionsProps) {
                   setScheduleSheet({ ...sheet, webhook: null });
                 }
               }}
+              onBack={() => {
+                clearWorkspace();
+                setProfilesNotice(undefined);
+                setView("main");
+                setWorkOpen(false);
+              }}
+            />
+          </Show>
+          <Show when={view() === "bots"}>
+            <MayBots
+              sheet={botSheet()}
+              pending={pending() !== undefined}
+              notice={profilesNotice()}
+              onRequest={runTool}
               onBack={() => {
                 clearWorkspace();
                 setProfilesNotice(undefined);

@@ -59,7 +59,7 @@ impl WorkView {
     }
 
     /// This view's bit in a replay-dirt mask.
-    const fn bit(self) -> u8 {
+    const fn bit(self) -> u16 {
         match self {
             Self::Jobs => sections::BACKGROUND,
             Self::Tasks => sections::TASKS,
@@ -72,18 +72,20 @@ impl WorkView {
 /// The work-surface sections as a bitmask — a replayed event's dirt is
 /// collected in this shape until catch-up ends.
 mod sections {
-    pub const BACKGROUND: u8 = 1;
-    pub const TASKS: u8 = 2;
-    pub const REPOSITORIES: u8 = 4;
-    pub const SWARM: u8 = 8;
-    pub const QUEUE: u8 = 16;
-    pub const HISTORY: u8 = 32;
-    pub const PROFILES: u8 = 64;
-    pub const ALL: u8 = BACKGROUND | TASKS | REPOSITORIES | SWARM | QUEUE | HISTORY | PROFILES;
+    pub const BACKGROUND: u16 = 1;
+    pub const TASKS: u16 = 2;
+    pub const REPOSITORIES: u16 = 4;
+    pub const SWARM: u16 = 8;
+    pub const QUEUE: u16 = 16;
+    pub const HISTORY: u16 = 32;
+    pub const PROFILES: u16 = 64;
+    pub const BOTS: u16 = 128;
+    pub const ALL: u16 =
+        BACKGROUND | TASKS | REPOSITORIES | SWARM | QUEUE | HISTORY | PROFILES | BOTS;
 }
 
 /// A `MayWorkSection` as its bit.
-const fn section_bits(section: MayWorkSection) -> u8 {
+const fn section_bits(section: MayWorkSection) -> u16 {
     match section {
         MayWorkSection::Background => sections::BACKGROUND,
         MayWorkSection::Tasks => sections::TASKS,
@@ -92,6 +94,7 @@ const fn section_bits(section: MayWorkSection) -> u8 {
         MayWorkSection::Queue => sections::QUEUE,
         MayWorkSection::History => sections::HISTORY,
         MayWorkSection::Profiles => sections::PROFILES,
+        MayWorkSection::Bots => sections::BOTS,
         MayWorkSection::All => sections::ALL,
     }
 }
@@ -316,7 +319,7 @@ pub struct MayWorkOverlay {
     pub refresh_blocked: bool,
     /// Section bits replayed events dirty — flushed to at most one
     /// refresh when catch-up ends.
-    pub caught_up_bits: u8,
+    pub caught_up_bits: u16,
     /// Event-driven refreshes end after the first request failure —
     /// the next read is always the user's `r`.
     pub autos_blocked: bool,

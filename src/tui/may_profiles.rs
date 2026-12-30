@@ -226,6 +226,8 @@ impl MayProfilesOverlay {
                     | MayWorkspaceRequest::Schedules
                     | MayWorkspaceRequest::ChangeSchedule { .. }
                     | MayWorkspaceRequest::RevealWebhook { .. }
+                    | MayWorkspaceRequest::Bots { .. }
+                    | MayWorkspaceRequest::ChangeBot { .. }
             )
         });
         self.workspace
@@ -262,6 +264,11 @@ impl MayProfilesOverlay {
             tool.disarm();
         }
         true
+    }
+
+    /// `true` while the open workspace is the bots sheet.
+    pub(super) fn workspace_is_bots(&self) -> bool {
+        self.workspace.as_ref().is_some_and(Workspace::is_bots)
     }
 
     /// A refresh targets the open tool, not its parent picker.

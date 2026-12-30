@@ -24,6 +24,7 @@ use super::library::{LibraryEntry, LibraryPage, LibraryRead};
 use super::{
     MayAcpAgent, MayAcpDraft, MayDetectedAgent, MayMcpServer, MaySecretRequest, MaySettings,
 };
+use crate::may::{MayBotChange, MayBotSelection, MayBotSheet};
 
 /// Private tools opened from the profile picker. Home memory deliberately
 /// has no profile parameter: it is shared across the May home.
@@ -115,6 +116,22 @@ pub enum MayWorkspaceRequest {
         revision: String,
         /// The listing's opaque target for a webhook task.
         target: String,
+    },
+    /// Read this session's resident bots, or one selected bot's panel.
+    Bots {
+        /// A listed bot plus the tab to open — `None` is the list
+        /// alone, never private detail.
+        selected: Option<MayBotSelection>,
+    },
+    /// Mutate the bots sheet reviewed — a change to the list keeps the
+    /// `None` selection; everything else re-reads its tab.
+    ChangeBot {
+        /// The exact bots sheet reviewed.
+        revision: String,
+        /// The selection the reply re-reads.
+        selected: Option<MayBotSelection>,
+        /// The change, bound to the sheet's opaque targets.
+        change: Box<MayBotChange>,
     },
     /// Read this session's project access decision.
     Access {
@@ -326,6 +343,11 @@ pub enum MayWorkspaceView {
         /// How many health reminders the daemon raised.
         reminders: u64,
     },
+    /// The session's resident bots and the selected panel.
+    Bots {
+        /// The session-bound bots sheet.
+        sheet: Box<MayBotSheet>,
+    },
     /// The scheduled tasks this session created, in its own profile.
     Schedules {
         /// Bound to this open, profile and every listed row.
@@ -401,6 +423,28 @@ impl MayWorkspaceRequest {
                     profile: actual, ..
                 },
             ) => profile == actual,
+            (Self::Bots { selected }, MayWorkspaceView::Bots { sheet }) => {
+                sheet.matches_selection(selected.as_ref())
+            }
+            (
+                Self::ChangeBot {
+                    selected, change, ..
+                },
+                MayWorkspaceView::Bots { sheet },
+            ) => match &**change {
+                // A create is only ever asked from the list; a removal
+                // answers with the list again — the removed target gone.
+                MayBotChange::Create { .. } => selected.is_none() && sheet.matches_selection(None),
+                MayBotChange::Remove => {
+                    let target = selected.as_ref().map(|s| s.target.as_str());
+                    selected.is_some()
+                        && sheet.matches_selection(None)
+                        && target.is_some_and(|target| {
+                            !sheet.bots.iter().any(|bot| bot.target == target)
+                        })
+                }
+                _ => selected.is_some() && sheet.matches_selection(selected.as_ref()),
+            },
             (
                 Self::Rules { source }
                 | Self::ImportRules { source, .. }

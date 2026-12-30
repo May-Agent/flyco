@@ -388,25 +388,29 @@ pub enum Frame {
 /// Which sections of the work surface one frame dirtied.
 pub mod sections {
     /// Jobs, subagents or pipelines.
-    pub const BACKGROUND: u8 = 1;
+    pub const BACKGROUND: u16 = 1;
     /// The task list.
-    pub const TASKS: u8 = 2;
+    pub const TASKS: u16 = 2;
     /// Issues, pull requests or clones.
-    pub const REPOSITORIES: u8 = 4;
+    pub const REPOSITORIES: u16 = 4;
     /// The swarm board.
-    pub const SWARM: u8 = 8;
+    pub const SWARM: u16 = 8;
 
     /// The pending-message queue bit.
-    pub const QUEUE: u8 = 16;
+    pub const QUEUE: u16 = 16;
 
     /// The stored-conversation bit.
-    pub const HISTORY: u8 = 32;
+    pub const HISTORY: u16 = 32;
 
     /// The profiles surface bit.
-    pub const PROFILES: u8 = 64;
+    pub const PROFILES: u16 = 64;
+
+    /// The resident-bots surface bit.
+    pub const BOTS: u16 = 128;
 
     /// Every section — a rewind's whole-timeline invalidation.
-    pub const ALL: u8 = BACKGROUND | TASKS | REPOSITORIES | SWARM | QUEUE | HISTORY | PROFILES;
+    pub const ALL: u16 =
+        BACKGROUND | TASKS | REPOSITORIES | SWARM | QUEUE | HISTORY | PROFILES | BOTS;
 }
 
 /// One work-surface event: the sections it dirties and, for a row the
@@ -414,7 +418,7 @@ pub mod sections {
 #[derive(Debug)]
 pub struct WorkEvent {
     /// Section bits (`sections::*`) this frame turns on.
-    pub bits: u8,
+    pub bits: u16,
     /// The row key — `job:{pid}`, `run:{id}`, `pipeline:{launch}`,
     /// `issue:{number}`, `prs` — when the frame names a deduped row.
     pub key: Option<String>,
@@ -425,7 +429,7 @@ pub struct WorkEvent {
 /// The section a dirty mask resolves to — one bit is its section,
 /// several is `All`.
 #[must_use]
-pub const fn work_section(bits: u8) -> MayWorkSection {
+pub const fn work_section(bits: u16) -> MayWorkSection {
     match bits {
         sections::BACKGROUND => MayWorkSection::Background,
         sections::TASKS => MayWorkSection::Tasks,
@@ -434,6 +438,7 @@ pub const fn work_section(bits: u8) -> MayWorkSection {
         sections::QUEUE => MayWorkSection::Queue,
         sections::HISTORY => MayWorkSection::History,
         sections::PROFILES => MayWorkSection::Profiles,
+        sections::BOTS => MayWorkSection::Bots,
         _ => MayWorkSection::All,
     }
 }

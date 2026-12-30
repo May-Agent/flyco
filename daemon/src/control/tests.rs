@@ -237,6 +237,7 @@ impl ControlApi for RecordingApi {
         // The relay never asks: the conversation and the model are resolved
         // once, before the harness is started, by `flycod run` itself.
         core::future::ready(Ok(HarnessSessionView {
+            budget_paused: false,
             harness_session_id: None,
             model: ModelChoice {
                 model: "sonnet".to_owned(),

@@ -558,6 +558,12 @@ pub struct MayConfig {
     /// never prints the key.
     #[serde(skip)]
     pub gateway: Option<MayGateway>,
+    /// The session came up budget-paused — the gateway keeps model
+    /// traffic shut until the control plane raises the budget.
+    ///
+    /// Runtime-only: never parsed from a config file.
+    #[serde(skip)]
+    pub budget_paused: bool,
     /// The `may` binary — the installer's path; a test substitutes a
     /// stub.
     ///
@@ -593,6 +599,9 @@ pub struct MayGateway {
     /// The subscription the session's models bill to — the catalog the
     /// bound account authorizes.
     pub provider: flyco_core::ModelProvider,
+    /// The gateway's budget gate — May flips it on the control plane's
+    /// pause/raise; test fixtures start it low.
+    pub(crate) paused: tokio::sync::watch::Sender<bool>,
 }
 
 impl core::fmt::Debug for MayGateway {

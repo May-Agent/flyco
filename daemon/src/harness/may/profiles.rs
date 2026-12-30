@@ -823,10 +823,22 @@ async fn changed(
 }
 
 pub(super) async fn notify_changed(context: &WorkContext) -> Result<(), MayError> {
+    notify(context, |ack| super::Command::ProfilesChanged { ack }).await
+}
+
+/// A bots write landed — dirties only the `Bots` section.
+pub(super) async fn notify_bots_changed(context: &WorkContext) -> Result<(), MayError> {
+    notify(context, |ack| super::Command::BotsChanged { ack }).await
+}
+
+async fn notify(
+    context: &WorkContext,
+    command: impl FnOnce(tokio::sync::oneshot::Sender<Result<(), MayError>>) -> super::Command,
+) -> Result<(), MayError> {
     let (ack, outcome) = tokio::sync::oneshot::channel();
     context
         .command_tx
-        .send(super::Command::ProfilesChanged { ack })
+        .send(command(ack))
         .await
         .map_err(|_| MayError::Stopped)?;
     outcome.await.map_err(|_| MayError::Stopped)?
