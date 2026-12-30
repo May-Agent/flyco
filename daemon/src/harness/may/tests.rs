@@ -142,6 +142,10 @@ struct MockMay {
     /// When set, the profile/folder PUTs answer 200 but apply nothing —
     /// a write that never lands.
     hold_writes: Mutex<bool>,
+    /// `POST /api/flyco/rules` — per-source sheets the fixture scripts;
+    /// `start` matching the served revision flips `started` and fills
+    /// `imported`, like the native adapter's post-copy response.
+    rules_sheets: Mutex<serde_json::Value>,
     /// `GET /api/peers/swarm/state` — `snake_case` as May sends it.
     swarm: Mutex<serde_json::Value>,
     /// `POST /api/peers/swarm/read`'s canned answer.
@@ -218,6 +222,7 @@ impl MockMay {
             listings: Mutex::new(serde_json::json!({})),
             session_profiles: Mutex::new(std::collections::HashMap::new()),
             hold_writes: Mutex::new(false),
+            rules_sheets: Mutex::new(serde_json::json!({})),
             swarm: Mutex::new(serde_json::json!({
                 "machine": "mock-machine",
                 "sessions": [],
@@ -1432,6 +1437,62 @@ async fn route(
         ("GET", _, Some(_id), "events") => {
             assert!(query.contains("ownsTurn=true"), "the driver owns its turn");
             events_stream(&mock)
+        }
+        ("POST", "/api/flyco/rules", _, _) => {
+            let known = mock.known.lock().expect("known lock").clone();
+            let body = json_body(&body);
+            let parent = body["parent"].as_str().unwrap_or_default();
+            if known.iter().any(|id| id == parent) {
+                let model = mock
+                    .models
+                    .lock()
+                    .expect("models lock")
+                    .get(parent)
+                    .cloned()
+                    .unwrap_or_else(|| "flyco::mock-model".to_owned());
+                let effort = mock
+                    .efforts
+                    .lock()
+                    .expect("efforts lock")
+                    .get(parent)
+                    .cloned()
+                    .flatten();
+                let profile = mock
+                    .session_profiles
+                    .lock()
+                    .expect("profiles lock")
+                    .get(parent)
+                    .cloned();
+                let matched = body["model"].as_str() == Some(model.as_str())
+                    && body["profile"].as_str() == profile.as_deref()
+                    && body["effort"] == serde_json::json!(effort);
+                let source = body["source"].as_str().unwrap_or_default();
+                let start = body["start"].as_str();
+                if let Some(sheet) = mock
+                    .rules_sheets
+                    .lock()
+                    .expect("rules sheets")
+                    .get_mut(source)
+                    && matched
+                    && (start.is_none()
+                        || (start == Some(sheet["revision"].as_str().unwrap_or_default())
+                            && !sheet["active"].as_bool().unwrap_or(false)))
+                {
+                    if start.is_some() {
+                        sheet["imported"] = sheet["skills"].clone();
+                        sheet["skipped"] = serde_json::json!([]);
+                        sheet["started"] = serde_json::json!(true);
+                        // The native revision always moves on a start.
+                        let next = format!("{}-started", start.unwrap_or_default());
+                        sheet["revision"] = serde_json::json!(next);
+                    }
+                    json(sheet.clone())
+                } else {
+                    not_found()
+                }
+            } else {
+                not_found()
+            }
         }
         ("POST", _, Some(_), "") if path.starts_with("/api/interactions/") => {
             json(serde_json::json!({}))
@@ -9017,6 +9078,295 @@ async fn may_workspace_secrets_require_the_attached_session() {
     ] {
         assert!(serde_json::from_value::<WorkspaceRequest>(body).is_err());
     }
+}
+
+/// The rules sheet: a preview posts exactly the parent's validated
+/// profile/model/effort and mutates nothing; a confirmed start binds
+/// the snapshot it signed, and a stale revision never reaches it.
+#[tokio::test]
+async fn may_workspace_rules_imports_only_off_the_signed_snapshot() {
+    let dir = ScratchDir::new();
+    let (mock, mut started, _listener) = started(&dir).await;
+    await_started(&mut started.outputs).await;
+    let actions = started.session.may_actions().expect("May handle");
+    seed_profiles(&mock);
+    // The parent's model is a catalog companion — the mock's default
+    // `flyco::mock-model` is not in the wire catalog.
+    mock.models.lock().expect("models lock").insert(
+        SESSION.to_owned(),
+        format!("flyco::{}", actions.models[0].id),
+    );
+    mock.session_profiles
+        .lock()
+        .expect("session profiles")
+        .insert(SESSION.to_owned(), "prof-1".to_owned());
+    *mock.rules_sheets.lock().expect("rules sheets") = serde_json::json!({
+        "claude": {
+            "revision": "native-1", "has_rules": false, "has_global": false,
+            "skills": ["linting"], "skipped": [], "imported": [],
+            "child": null, "active": false,
+        },
+    });
+    let rules = WorkspaceRequest::Rules {
+        source: flyco_core::may::MayRulesSource::Claude,
+    };
+    let reply = workspace_request(&actions, rules.clone())
+        .await
+        .expect("preview");
+    let MayReply::Workspace {
+        view: MayWorkspaceView::Rules { rules: sheet },
+    } = reply
+    else {
+        panic!("rules view: {reply:?}");
+    };
+    assert!(!sheet.has_rules && sheet.state == flyco_core::may::MayRulesState::Ready);
+    // The preview posted the parent's own profile/model/effort — never
+    // defaults, never a client-supplied id.
+    let posts = mock.requests_to("POST", "/api/flyco/rules");
+    assert_eq!(posts.len(), 1);
+    let body = serde_json::from_slice::<serde_json::Value>(&posts[0].body).expect("body");
+    assert_eq!(body["parent"], SESSION);
+    assert_eq!(body["start"], serde_json::Value::Null);
+    // A stale start is refused before the second POST.
+    let stale = workspace_request(
+        &actions,
+        WorkspaceRequest::ImportRules {
+            source: flyco_core::may::MayRulesSource::Claude,
+            revision: "not-the-signature".to_owned(),
+        },
+    )
+    .await
+    .expect("stale");
+    assert!(matches!(stale, MayReply::Refused { .. }));
+    assert_eq!(mock.requests_to("POST", "/api/flyco/rules").len(), 2);
+    // The signed start runs the import — `start` carries the native
+    // revision the sheet bound, and the report comes back on the view.
+    let confirmed = workspace_request(
+        &actions,
+        WorkspaceRequest::ImportRules {
+            source: flyco_core::may::MayRulesSource::Claude,
+            revision: sheet.revision.clone(),
+        },
+    )
+    .await
+    .expect("confirmed");
+    let MayReply::Workspace {
+        view: MayWorkspaceView::Rules { rules: after },
+    } = confirmed
+    else {
+        panic!("post-start view: {confirmed:?}");
+    };
+    assert_eq!(after.imported, vec!["linting".to_owned()]);
+    // The post-start read is a FRESH sheet — its revision moved.
+    assert_ne!(after.revision, sheet.revision);
+    // Four calls total — preview read, the stale arm's read, the
+    // signed arm's re-read, then the only `start`.
+    let posts = mock.requests_to("POST", "/api/flyco/rules");
+    assert_eq!(posts.len(), 4);
+    for read in &posts[..3] {
+        let body = serde_json::from_slice::<serde_json::Value>(&read.body).expect("body");
+        assert_eq!(body["start"], serde_json::Value::Null);
+    }
+    let start_body = serde_json::from_slice::<serde_json::Value>(&posts[3].body).expect("body");
+    assert_eq!(start_body["start"], "native-1");
+}
+
+/// A live import child answers questions through its own interaction —
+/// the parent's turn never carries the reply.
+#[tokio::test]
+async fn may_workspace_rules_answers_only_the_verified_child() {
+    let dir = ScratchDir::new();
+    let (mock, actions, _listener) = started_rules_child(&dir).await;
+    let _sheet = send_rules_answer(&mock, &actions).await;
+}
+
+/// Read the sheet, submit the bound answer to `ask-1`, assert the
+/// child-only interaction post and the accepted re-read — the sheet
+/// after answering is what callers bind next.
+async fn send_rules_answer(mock: &MockMay, actions: &MayActions) -> Box<flyco_core::may::MayRules> {
+    *mock.runtime.lock().expect("runtime lock") = serde_json::json!({
+        "state": "running",
+        "executionMode": {"mode": "standard"},
+        "yolo": false,
+        "waitingAskUser": {
+            "id": "ask-1",
+            "questions": [
+                {"section": "scope", "question": "install which rules?",
+                 "option": ["global", "profile"], "multiSelect": false}
+            ]
+        },
+        "openQuestions": []
+    });
+    let source = flyco_core::may::MayRulesSource::Claude;
+    let reply = workspace_request(actions, WorkspaceRequest::Rules { source })
+        .await
+        .expect("preview");
+    let MayReply::Workspace {
+        view: MayWorkspaceView::Rules { rules: sheet },
+    } = &reply
+    else {
+        panic!("rules view: {reply:?}");
+    };
+    assert_eq!(sheet.state, flyco_core::may::MayRulesState::Waiting);
+    assert_eq!(sheet.questions.len(), 1);
+    let answered = workspace_request(
+        actions,
+        WorkspaceRequest::AnswerRules {
+            source,
+            revision: sheet.revision.clone(),
+            request: sheet.questions[0].request.clone(),
+            answers: vec![flyco_core::may::MayAnswer::Selected {
+                values: vec!["global".to_owned()],
+            }],
+        },
+    )
+    .await
+    .expect("answered");
+    // The reply is the re-read sheet, not a bare Answered — and the
+    // only write was the child's own interaction.
+    let MayReply::Workspace { view } = &answered else {
+        panic!("re-read sheet: {answered:?}");
+    };
+    assert!(
+        WorkspaceRequest::AnswerRules {
+            source,
+            revision: sheet.revision.clone(),
+            request: sheet.questions[0].request.clone(),
+            answers: vec![flyco_core::may::MayAnswer::Selected {
+                values: vec!["global".to_owned()],
+            }],
+        }
+        .accepts(view)
+    );
+    // The answer went to the child's own wait — `ask-1` — never a turn
+    // on the parent.
+    let interactions = mock.requests_to("POST", "/api/interactions/");
+    assert_eq!(interactions.len(), 1);
+    assert!(interactions[0].path.ends_with("/api/interactions/ask-1"));
+    assert_eq!(
+        mock.requests_to("POST", "/api/sessions/")
+            .iter()
+            .filter(|r| r.path.ends_with("/turns"))
+            .count(),
+        0
+    );
+    match &answered {
+        MayReply::Workspace {
+            view: MayWorkspaceView::Rules { rules },
+        } => rules.clone(),
+        other => panic!("re-read sheet: {other:?}"),
+    }
+}
+
+/// A rules fixture with a live, verified child named `rules-child-1`.
+async fn started_rules_child(
+    dir: &ScratchDir,
+) -> (std::sync::Arc<MockMay>, MayActions, ListenGuard) {
+    let (mock, mut started, listener) = started(dir).await;
+    await_started(&mut started.outputs).await;
+    let actions = started.session.may_actions().expect("May handle");
+    seed_profiles(&mock);
+    let model = format!("flyco::{}", actions.models[0].id);
+    mock.models
+        .lock()
+        .expect("models lock")
+        .insert(SESSION.to_owned(), model.clone());
+    mock.session_profiles
+        .lock()
+        .expect("session profiles")
+        .insert(SESSION.to_owned(), "prof-1".to_owned());
+    mock.known
+        .lock()
+        .expect("known lock")
+        .push("rules-child-1".to_owned());
+    mock.models
+        .lock()
+        .expect("models lock")
+        .insert("rules-child-1".to_owned(), model);
+    mock.session_profiles
+        .lock()
+        .expect("session profiles")
+        .insert("rules-child-1".to_owned(), "prof-1".to_owned());
+    *mock.rules_sheets.lock().expect("rules sheets") = serde_json::json!({
+        "claude": {
+            "revision": "native-1", "has_rules": true, "has_global": false,
+            "skills": [], "skipped": [], "imported": [],
+            "child": "rules-child-1", "active": true,
+        },
+    });
+    (mock, actions, listener)
+}
+
+/// A foreign-profile or yolo child, and a wait that moved under the
+/// read's revision, all refuse without dispatching anything.
+#[tokio::test]
+async fn may_workspace_rules_rejects_unverified_or_moved_child() {
+    let dir = ScratchDir::new();
+    let (mock, actions, _listener) = started_rules_child(&dir).await;
+    let sheet = send_rules_answer(&mock, &actions).await;
+    let source = flyco_core::may::MayRulesSource::Claude;
+    // A child on a foreign profile fails closed — nothing dispatched.
+    mock.session_profiles
+        .lock()
+        .expect("session profiles")
+        .insert("rules-child-1".to_owned(), "foreign".to_owned());
+    let foreign = workspace_request(
+        &actions,
+        WorkspaceRequest::AnswerRules {
+            source,
+            revision: sheet.revision.clone(),
+            request: sheet.questions[0].request.clone(),
+            answers: vec![],
+        },
+    )
+    .await;
+    assert!(
+        foreign.is_err() || matches!(foreign, Ok(MayReply::Refused { .. })),
+        "foreign child: {foreign:?}"
+    );
+    assert_eq!(mock.requests_to("POST", "/api/interactions/").len(), 1);
+    mock.session_profiles
+        .lock()
+        .expect("session profiles")
+        .insert("rules-child-1".to_owned(), "prof-1".to_owned());
+    // A yolo child never carries answers either.
+    let mut runtime = mock.runtime.lock().expect("runtime lock").clone();
+    runtime["yolo"] = serde_json::json!(true);
+    *mock.runtime.lock().expect("runtime lock") = runtime;
+    let yolo = workspace_request(
+        &actions,
+        WorkspaceRequest::AnswerRules {
+            source,
+            revision: sheet.revision.clone(),
+            request: sheet.questions[0].request.clone(),
+            answers: vec![],
+        },
+    )
+    .await;
+    assert!(
+        yolo.is_err() || matches!(yolo, Ok(MayReply::Refused { .. })),
+        "yolo child: {yolo:?}"
+    );
+    assert_eq!(mock.requests_to("POST", "/api/interactions/").len(), 1);
+    // A wait that changed under the read's revision refuses — the
+    // identity binds the wait id.
+    let mut runtime = mock.runtime.lock().expect("runtime lock").clone();
+    runtime["yolo"] = serde_json::json!(false);
+    runtime["waitingAskUser"]["id"] = serde_json::json!("ask-2");
+    *mock.runtime.lock().expect("runtime lock") = runtime;
+    let moved = workspace_request(
+        &actions,
+        WorkspaceRequest::AnswerRules {
+            source,
+            revision: sheet.revision.clone(),
+            request: sheet.questions[0].request.clone(),
+            answers: vec![],
+        },
+    )
+    .await
+    .expect("moved wait");
+    assert!(matches!(moved, MayReply::Refused { .. }));
+    assert_eq!(mock.requests_to("POST", "/api/interactions/").len(), 1);
 }
 
 #[tokio::test]

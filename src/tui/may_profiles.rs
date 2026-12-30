@@ -310,7 +310,12 @@ impl MayProfilesOverlay {
                     .map(str::to_owned);
             }
             MayReply::Workspace { view } => {
-                let mut tool = Workspace::refreshed(view, self.workspace.take());
+                let mut tool = Workspace::refreshed(
+                    view,
+                    self.workspace.take(),
+                    self.session,
+                    self.generation,
+                );
                 if let Some(launch) = self.launch.take() {
                     tool.prefill(launch);
                 }
@@ -1416,6 +1421,98 @@ mod tests {
                 replace: false,
                 ..
             })
+        ));
+    }
+
+    /// The rules sheet: nothing writes until `y` confirms, and the
+    /// request signs the loaded source + revision only.
+    #[test]
+    fn rules_import_never_writes_unconfirmed_and_signs_the_loaded_sheet() {
+        let reply = |state| MayReply::Workspace {
+            view: MayWorkspaceView::Rules {
+                rules: Box::new(flyco_core::may::MayRules {
+                    source: flyco_core::may::MayRulesSource::Claude,
+                    profile: "prof-1".into(),
+                    model: "flyco::mock-model".into(),
+                    effort: None,
+                    revision: "sig-1".into(),
+                    has_rules: true,
+                    has_global: false,
+                    skills: vec!["linting".into()],
+                    skipped: vec![],
+                    imported: vec![],
+                    state,
+                    questions: vec![],
+                    approval: None,
+                }),
+            },
+        };
+        let mut overlay = MayProfilesOverlay::new(id(), 1);
+        overlay.open_tool(
+            MayWorkspaceRequest::Rules {
+                source: flyco_core::may::MayRulesSource::Claude,
+            },
+            "",
+        );
+        overlay.apply(&reply(flyco_core::may::MayRulesState::Ready));
+        // Enter arms; a stray key cancels — no write.
+        assert!(matches!(
+            press(&mut overlay, KeyCode::Enter),
+            ProfilesOutcome::None
+        ));
+        assert!(matches!(
+            press(&mut overlay, KeyCode::Char('x')),
+            ProfilesOutcome::None
+        ));
+        // Arm + confirm → exactly one signed ImportRules.
+        press(&mut overlay, KeyCode::Enter);
+        let ProfilesOutcome::Workspace(MayWorkspaceRequest::ImportRules { source, revision }) =
+            press(&mut overlay, KeyCode::Char('y'))
+        else {
+            panic!("expected signed import");
+        };
+        assert!(matches!(source, flyco_core::may::MayRulesSource::Claude));
+        assert_eq!(revision, "sig-1");
+        // A live child exposes allow/deny/stop — each still bound.
+        overlay.apply(&MayReply::Workspace {
+            view: MayWorkspaceView::Rules {
+                rules: Box::new(flyco_core::may::MayRules {
+                    source: flyco_core::may::MayRulesSource::Claude,
+                    profile: "prof-1".into(),
+                    model: "flyco::mock-model".into(),
+                    effort: None,
+                    revision: "sig-2".into(),
+                    has_rules: true,
+                    has_global: true,
+                    skills: vec![],
+                    skipped: vec![],
+                    imported: vec![],
+                    state: flyco_core::may::MayRulesState::Waiting,
+                    questions: vec![],
+                    approval: Some(flyco_core::may::MayRulesApproval {
+                        kind: "permission".into(),
+                        detail: "bash rm -rf build".into(),
+                        reason: "cleanup".into(),
+                    }),
+                }),
+            },
+        });
+        press(&mut overlay, KeyCode::Char('d'));
+        assert!(matches!(
+            press(&mut overlay, KeyCode::Char('y')),
+            ProfilesOutcome::Workspace(MayWorkspaceRequest::DecideRules {
+                revision,
+                approved: false,
+                ..
+            }) if revision == "sig-2"
+        ));
+        press(&mut overlay, KeyCode::Char('x'));
+        assert!(matches!(
+            press(&mut overlay, KeyCode::Char('y')),
+            ProfilesOutcome::Workspace(MayWorkspaceRequest::StopRules {
+                revision,
+                ..
+            }) if revision == "sig-2"
         ));
     }
 

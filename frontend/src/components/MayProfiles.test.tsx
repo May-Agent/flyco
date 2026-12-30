@@ -1082,3 +1082,188 @@ describe("MayProfiles", () => {
     expect(await findByText(/the profiles changed/)).toBeInTheDocument();
   });
 });
+
+describe("May rules import", () => {
+  const rulesView = (over: Record<string, unknown> = {}) => ({
+    kind: "workspace",
+    view: {
+      kind: "rules",
+      rules: {
+        source: "claude",
+        profile: "prof-1",
+        model: "flyco::mock-model",
+        effort: null,
+        revision: "sig-1",
+        has_rules: true,
+        has_global: false,
+        skills: ["linting"],
+        skipped: [],
+        imported: [],
+        state: "ready",
+        questions: [],
+        approval: null,
+        ...over,
+      },
+    },
+  });
+  const openRules = async (view = rulesView()) => {
+    mockMay((body) =>
+      (body.request as MayWorkspaceRequest)?.kind === "rules" ||
+      (body.request as { kind?: string })?.kind === "import_rules"
+        ? view
+        : { kind: "refused", message: "unexpected" });
+    const mount = render(() => <MayActions sessionId={SESSION} />);
+    fireEvent.click(mount.getByRole("button", { name: "May" }));
+    fireEvent.click(mount.getByRole("button", { name: "Import rules" }));
+    await vi.waitFor(() => expect(mount.getByText(/Global rules found/)).toBeInTheDocument());
+    return mount;
+  };
+
+  it("previews without writing and confirms the exact signed start", async () => {
+    const mount = await openRules();
+    // The preview alone never starts an import.
+    expect(mayCalls()).toEqual([
+      { action: "workspace", request: { kind: "rules", source: "claude" } },
+    ]);
+    fireEvent.click(mount.getByRole("button", { name: "Import rules and skills" }));
+    expect(mayCalls()).toHaveLength(1); // armed, not sent
+    fireEvent.click(mount.getByRole("button", { name: "Cancel" }));
+    fireEvent.click(mount.getByRole("button", { name: "Import rules and skills" }));
+    fireEvent.click(mount.getByRole("button", { name: "Confirm" }));
+    await vi.waitFor(() => expect(mayCalls()).toHaveLength(2));
+    expect(mayCalls().at(-1)).toEqual({
+      action: "workspace",
+      request: { kind: "import_rules", source: "claude", revision: "sig-1" },
+    });
+  });
+
+  it("a source switch drops the sheet and reads the other agent", async () => {
+    let codex = false;
+    mockMay((body) => {
+      const request = body.request as { kind?: string; source?: string };
+      if (request.kind === "rules") {
+        return rulesView(codex
+          ? { source: "codex", revision: "sig-2", skills: ["tracing"] }
+          : {});
+      }
+      return { kind: "refused", message: "unexpected" };
+    });
+    const mount = render(() => <MayActions sessionId={SESSION} />);
+    const click = (name: string | RegExp) =>
+      fireEvent.click(mount.getByRole("button", { name }));
+    click("May");
+    click("Import rules");
+    await vi.waitFor(() => expect(mount.getByText("linting")).toBeInTheDocument());
+    codex = true;
+    click("Codex");
+    await vi.waitFor(() => expect(mount.getByText("tracing")).toBeInTheDocument());
+    expect(mount.queryByText("linting")).toBeNull();
+    expect(mayCalls().at(-1)).toEqual({
+      action: "workspace",
+      request: { kind: "rules", source: "codex" },
+    });
+    // The confirmed import signs the CODEX sheet, not the old claude one.
+    click("Import rules and skills");
+    click("Confirm");
+    await vi.waitFor(() => expect(mayCalls()).toHaveLength(3));
+    expect(mayCalls().at(-1)).toEqual({
+      action: "workspace",
+      request: { kind: "import_rules", source: "codex", revision: "sig-2" },
+    });
+  });
+
+  it("drives a live child: approval decision and stop both sign the loaded revision", async () => {
+    const live = rulesView({
+      state: "waiting",
+      approval: { kind: "permission", detail: "bash rm -rf build", reason: "cleanup" },
+    });
+    const mount = await openRules(live);
+    const click = (name: string | RegExp) =>
+      fireEvent.click(mount.getByRole("button", { name }));
+    expect(mount.getByText("bash rm -rf build")).toBeInTheDocument();
+    click("Allow");
+    click("Confirm");
+    await vi.waitFor(() => expect(mayCalls()).toHaveLength(2));
+    expect(mayCalls().at(-1)).toEqual({
+      action: "workspace",
+      request: { kind: "decide_rules", source: "claude", revision: "sig-1", approved: true },
+    });
+    // The decided refusal clears pending before the next arm can land.
+    await vi.waitFor(() =>
+      expect(mount.getByRole("button", { name: "Stop import" })).toBeEnabled());
+    click("Stop import");
+    click("Cancel");
+    expect(mayCalls()).toHaveLength(2);
+    click("Stop import");
+    click("Confirm");
+    await vi.waitFor(() => expect(mayCalls()).toHaveLength(3));
+    expect(mayCalls().at(-1)).toEqual({
+      action: "workspace",
+      request: { kind: "stop_rules", source: "claude", revision: "sig-1" },
+    });
+  });
+
+  it("a reconnect drops the armed confirm and rebinds to the fresh revision", async () => {
+    const [live, setLive] = createSignal(true);
+    let revision = "first";
+    mockMay((body) =>
+      (body.request as MayWorkspaceRequest)?.kind === "rules"
+        ? rulesView({ revision })
+        : { kind: "refused", message: "unexpected" });
+    const mount = render(() => <MayActions sessionId={SESSION} machineUp relayLive={live()} />);
+    const click = (name: string | RegExp) =>
+      fireEvent.click(mount.getByRole("button", { name }));
+    click("May");
+    click("Import rules");
+    await vi.waitFor(() => expect(mount.getByText(/Global rules found/)).toBeInTheDocument());
+    click("Import rules and skills");
+    expect(mount.getByRole("button", { name: "Confirm" })).toBeInTheDocument();
+
+    // The disconnect blanks the sheet and drops the confirm — nothing
+    // armed can fire while offline or against the old revision.
+    setLive(false);
+    expect(mount.queryByRole("button", { name: "Confirm" })).toBeNull();
+
+    revision = "second";
+    setLive(true);
+    await vi.waitFor(() => expect(mount.getByText(/Global rules found/)).toBeInTheDocument());
+    expect(mayCalls().filter((call) => (call.request as { kind?: string }).kind === "import_rules"))
+      .toHaveLength(0);
+    click("Import rules and skills");
+    click("Confirm");
+    await vi.waitFor(() => expect(mayCalls()).toHaveLength(3));
+    expect(mayCalls().at(-1)).toEqual({
+      action: "workspace",
+      request: { kind: "import_rules", source: "claude", revision: "second" },
+    });
+  });
+
+  it("embedded questions submit the exact answer_rules request for the loaded revision", async () => {
+    const asked = rulesView({
+      state: "waiting",
+      questions: [{
+        request: "ask-1",
+        blocking: true,
+        questions: [{
+          section: "scope", question: "install where?", options: ["global", "profile"],
+          multi_select: false,
+        }],
+      }],
+    });
+    const mount = await openRules(asked);
+    const click = (name: string | RegExp) =>
+      fireEvent.click(mount.getByRole("button", { name }));
+    click(/Questions/);
+    await vi.waitFor(() => expect(mount.getByText("install where?")).toBeInTheDocument());
+    fireEvent.click(mount.getByRole("radio", { name: "global" }));
+    click("Submit answers");
+    await vi.waitFor(() => expect(mayCalls()).toHaveLength(2));
+    expect(mayCalls().at(-1)).toEqual({
+      action: "workspace",
+      request: {
+        kind: "answer_rules", source: "claude", revision: "sig-1", request: "ask-1",
+        answers: [{ kind: "selected", values: ["global"] }],
+      },
+    });
+  });
+});

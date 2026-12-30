@@ -32,3 +32,31 @@ diff --git a/config/src/secrets.rs b/config/src/secrets.rs
 +#[path = "flyco_secrets.rs"]
 +pub mod flyco_secrets;
  use std::collections::BTreeMap;
+diff --git a/daemon/src/lib.rs b/daemon/src/lib.rs
+--- a/daemon/src/lib.rs
++++ b/daemon/src/lib.rs
+@@ -70,7 +70,9 @@
+ /// The `/api/rules/import` route (renamed off `rules_import`, which the
+ /// agent-core re-exports occupy).
+ #[path = "rules_import.rs"]
+ mod daemon_rules_import;
++/// Flyco's private `/api/flyco/rules` rules-import sheet.
++mod flyco_rules;
+ /// The session sleep/wake registry (renamed off `sleep`, which the
+ /// agent-core re-exports occupy).
+ #[path = "sleep.rs"]
+diff --git a/daemon/src/server.rs b/daemon/src/server.rs
+--- a/daemon/src/server.rs
++++ b/daemon/src/server.rs
+@@ -830,5 +830,10 @@
+             ))),
+-            "/rules/import".post(super::daemon_rules_import::import_rules),
++            // Flyco's private routes group with the route they extend —
++            // the tuple above is full.
++            Route::new((
++                "/rules/import".post(super::daemon_rules_import::import_rules),
++                "/flyco/rules".post(super::flyco_rules::handle),
++            )),
+             "/tasks".route(Route::new((
+                 "".at(list_tasks),
+                 "".post(create_task),

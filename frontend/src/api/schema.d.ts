@@ -7329,6 +7329,56 @@ export interface components {
             /** @description The role label. */
             role: string;
         };
+        /** @description The signed rules-import sheet for one source. */
+        MayRules: {
+            approval?: null | components["schemas"]["MayRulesApproval"];
+            /** @description The parent's exact reasoning effort. */
+            effort?: string | null;
+            /** @description May already has a global AGENTS.md. */
+            has_global: boolean;
+            /** @description A global rules file exists at the source. */
+            has_rules: boolean;
+            /** @description Skills the last confirmed start actually copied. */
+            imported: string[];
+            /** @description The parent's exact model — never a default. */
+            model: string;
+            /** @description Profile both the parent and the import child live in. */
+            profile: string;
+            /** @description Open questions from the import child, never the parent. */
+            questions: components["schemas"]["MayQuestionSet"][];
+            /**
+             * @description Opaque signature of everything this sheet reports; every mutation
+             *     must echo it exactly.
+             */
+            revision: string;
+            /** @description Source skills by directory name. */
+            skills: string[];
+            /** @description Source skills already present in May. */
+            skipped: string[];
+            /** @description The agent the import reads from. */
+            source: components["schemas"]["MayRulesSource"];
+            /** @description Import child liveness. */
+            state: components["schemas"]["MayRulesState"];
+        };
+        /** @description A permission or workspace request the import child is blocked on. */
+        MayRulesApproval: {
+            /** @description The exact thing being decided: mode and script, or path. */
+            detail: string;
+            /** @description `permission` or `workspace`. */
+            kind: string;
+            /** @description Why the child says it needs it. */
+            reason: string;
+        };
+        /**
+         * @description The foreign agent whose rules and skills May imports.
+         * @enum {string}
+         */
+        MayRulesSource: "claude" | "codex";
+        /**
+         * @description The import child's liveness as the sheet reports it.
+         * @enum {string}
+         */
+        MayRulesState: "ready" | "running" | "waiting" | "idle" | "other_active";
         /**
          * @description A subagent run a client may cancel: the run's id as decimal text —
          *     a `u64` would round through JavaScript — plus its bound identity.
@@ -7567,6 +7617,45 @@ export interface components {
             target: components["schemas"]["MaySecretRequest"];
         } | {
             /** @enum {string} */
+            kind: "rules";
+            /** @description `claude` or `codex`. */
+            source: components["schemas"]["MayRulesSource"];
+        } | {
+            /** @enum {string} */
+            kind: "import_rules";
+            /** @description The exact sheet revision reviewed. */
+            revision: string;
+            /** @description `claude` or `codex`. */
+            source: components["schemas"]["MayRulesSource"];
+        } | {
+            /** @description Chosen answers. */
+            answers: components["schemas"]["MayAnswer"][];
+            /** @enum {string} */
+            kind: "answer_rules";
+            /** @description The question set being answered. */
+            request: string;
+            /** @description The exact sheet revision reviewed. */
+            revision: string;
+            /** @description `claude` or `codex`. */
+            source: components["schemas"]["MayRulesSource"];
+        } | {
+            /** @description Grant or refuse. */
+            approved: boolean;
+            /** @enum {string} */
+            kind: "decide_rules";
+            /** @description The exact sheet revision reviewed. */
+            revision: string;
+            /** @description `claude` or `codex`. */
+            source: components["schemas"]["MayRulesSource"];
+        } | {
+            /** @enum {string} */
+            kind: "stop_rules";
+            /** @description The exact sheet revision reviewed. */
+            revision: string;
+            /** @description `claude` or `codex`. */
+            source: components["schemas"]["MayRulesSource"];
+        } | {
+            /** @enum {string} */
             kind: "access";
             /** @description Registered checkout name or the launch directory. */
             repo?: string | null;
@@ -7740,6 +7829,11 @@ export interface components {
             revision: string;
             /** @description Installed skills in May's order. */
             skills: components["schemas"]["MaySkill"][];
+        } | {
+            /** @enum {string} */
+            kind: "rules";
+            /** @description Bound to this open, parent session and source world. */
+            rules: components["schemas"]["MayRules"];
         };
         /** @description One page of `GET /v1/catalog/mcp-servers`. */
         McpCatalogPage: {

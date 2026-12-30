@@ -1356,7 +1356,7 @@ pub(super) fn waits(
 
 /// One wait as the public set — questions only, the native id folded
 /// into the opaque request.
-fn to_question_set(
+pub(super) fn to_question_set(
     context: &WorkContext,
     wait: &events::AskUserWait,
     blocking: bool,
@@ -1411,6 +1411,16 @@ async fn answer_questions(
     answers: &[MayAnswer],
 ) -> Result<MayReply, MayError> {
     let _gate = context.write_gate.lock().await;
+    answer_questions_locked(context, request, answers).await
+}
+
+/// The gated body — callers holding the gate (rules import) delegate
+/// without re-locking.
+pub(super) async fn answer_questions_locked(
+    context: &WorkContext,
+    request: &str,
+    answers: &[MayAnswer],
+) -> Result<MayReply, MayError> {
     // The request is re-verified against a live runtime read — a reply's
     // identity is only as fresh as the last snapshot.
     let runtime = context.client.runtime(&context.session).await?;

@@ -88,6 +88,10 @@ pub enum SlashCommand {
     Permission,
     /// Manage May keychain entries without sending a chat turn.
     Secret,
+    /// Import Claude Code's global rules and skills into May (`/import-claude`).
+    ImportClaude,
+    /// Import Codex's global rules and skills into May (`/import-codex`).
+    ImportCodex,
     /// Edit the session's May home preferences.
     Config,
     /// Sign in to a gateway model provider.
@@ -129,7 +133,7 @@ pub struct CommandSpec {
 
 impl SlashCommand {
     /// Ordered table of all TUI slash commands.
-    pub const ALL: [Self; 53] = [
+    pub const ALL: [Self; 55] = [
         Self::Sessions,
         Self::Resume,
         Self::Model,
@@ -171,6 +175,8 @@ impl SlashCommand {
         Self::Bug,
         Self::Permission,
         Self::Secret,
+        Self::ImportClaude,
+        Self::ImportCodex,
         Self::Config,
         Self::Login,
         Self::Mcp,
@@ -238,6 +244,8 @@ impl SlashCommand {
             Self::Bug => ("/bug", "", "Diagnostics, logs, notifications & report"),
             Self::Permission => ("/permission", "", "Project access & repository trust"),
             Self::Secret => ("/secret", "[KEY VALUE]", "May secrets"),
+            Self::ImportClaude => ("/import-claude", "", "Import Claude Code rules & skills"),
+            Self::ImportCodex => ("/import-codex", "", "Import Codex rules & skills"),
             Self::Config => ("/config", "", "May settings & network access"),
             Self::Login => ("/login", "[provider]", "Sign in to a model provider"),
             Self::Mcp => ("/mcp", "", "Mounted MCP servers & reconnect"),
@@ -303,6 +311,8 @@ impl SlashCommand {
                 | Self::Bug
                 | Self::Permission
                 | Self::Secret
+                | Self::ImportClaude
+                | Self::ImportCodex
                 | Self::Config
                 | Self::Login
                 | Self::Mcp
@@ -494,6 +504,8 @@ mod tests {
             ("/bug", SlashCommand::Bug),
             ("/permission", SlashCommand::Permission),
             ("/secret", SlashCommand::Secret),
+            ("/import-claude", SlashCommand::ImportClaude),
+            ("/import-codex", SlashCommand::ImportCodex),
             ("/config", SlashCommand::Config),
             ("/login", SlashCommand::Login),
             ("/mcp", SlashCommand::Mcp),

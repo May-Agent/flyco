@@ -42,9 +42,11 @@ RUN git init . \
 COPY may-access.patch /tmp/may-access.patch
 COPY flyco_access.rs client/src/flyco_access.rs
 COPY flyco_secrets.rs config/src/flyco_secrets.rs
+COPY flyco_rules.rs daemon/src/flyco_rules.rs
 RUN git apply /tmp/may-access.patch \
     && cargo test --locked --release -p may-config --lib secrets::flyco_secrets::tests \
     && cargo test --locked --release -p may-client --lib trust::flyco_access::tests \
+    && cargo test --locked --release -p may-daemon --lib flyco_rules::tests \
     && cargo build --locked --release --bin may --features ui \
     && strip target/release/may \
     && xz -T0 -c target/release/may > "/may-linux-$(uname -m).xz"

@@ -616,6 +616,10 @@ export type MayQuestion = Schemas["MayQuestion"];
 export type MayAnswer = Schemas["MayAnswer"];
 export type MaySecretRequest = Schemas["MaySecretRequest"];
 export type MaySecretScope = Schemas["MaySecretScope"];
+export type MayRules = Schemas["MayRules"];
+export type MayRulesSource = Schemas["MayRulesSource"];
+export type MayRulesState = Schemas["MayRulesState"];
+export type MayRulesApproval = Schemas["MayRulesApproval"];
 export type ContextUsage = Schemas["ContextUsage"];
 
 /**

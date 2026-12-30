@@ -19787,6 +19787,143 @@
           }
         }
       },
+      "MayRules": {
+        "type": "object",
+        "description": "The signed rules-import sheet for one source.",
+        "required": [
+          "source",
+          "profile",
+          "model",
+          "revision",
+          "has_rules",
+          "has_global",
+          "skills",
+          "skipped",
+          "imported",
+          "state",
+          "questions"
+        ],
+        "properties": {
+          "approval": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/MayRulesApproval",
+                "description": "The approval the child is blocked on, if any."
+              }
+            ]
+          },
+          "effort": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The parent's exact reasoning effort."
+          },
+          "has_global": {
+            "type": "boolean",
+            "description": "May already has a global AGENTS.md."
+          },
+          "has_rules": {
+            "type": "boolean",
+            "description": "A global rules file exists at the source."
+          },
+          "imported": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Skills the last confirmed start actually copied."
+          },
+          "model": {
+            "type": "string",
+            "description": "The parent's exact model — never a default."
+          },
+          "profile": {
+            "type": "string",
+            "description": "Profile both the parent and the import child live in."
+          },
+          "questions": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/MayQuestionSet"
+            },
+            "description": "Open questions from the import child, never the parent."
+          },
+          "revision": {
+            "type": "string",
+            "description": "Opaque signature of everything this sheet reports; every mutation\nmust echo it exactly."
+          },
+          "skills": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Source skills by directory name."
+          },
+          "skipped": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Source skills already present in May."
+          },
+          "source": {
+            "$ref": "#/components/schemas/MayRulesSource",
+            "description": "The agent the import reads from."
+          },
+          "state": {
+            "$ref": "#/components/schemas/MayRulesState",
+            "description": "Import child liveness."
+          }
+        },
+        "additionalProperties": false
+      },
+      "MayRulesApproval": {
+        "type": "object",
+        "description": "A permission or workspace request the import child is blocked on.",
+        "required": [
+          "kind",
+          "detail",
+          "reason"
+        ],
+        "properties": {
+          "detail": {
+            "type": "string",
+            "description": "The exact thing being decided: mode and script, or path."
+          },
+          "kind": {
+            "type": "string",
+            "description": "`permission` or `workspace`."
+          },
+          "reason": {
+            "type": "string",
+            "description": "Why the child says it needs it."
+          }
+        },
+        "additionalProperties": false
+      },
+      "MayRulesSource": {
+        "type": "string",
+        "description": "The foreign agent whose rules and skills May imports.",
+        "enum": [
+          "claude",
+          "codex"
+        ]
+      },
+      "MayRulesState": {
+        "type": "string",
+        "description": "The import child's liveness as the sheet reports it.",
+        "enum": [
+          "ready",
+          "running",
+          "waiting",
+          "idle",
+          "other_active"
+        ]
+      },
       "MayRunTarget": {
         "type": "object",
         "description": "A subagent run a client may cancel: the run's id as decimal text —\na `u64` would round through JavaScript — plus its bound identity.",
@@ -20304,6 +20441,144 @@
               "target": {
                 "$ref": "#/components/schemas/MaySecretRequest",
                 "description": "Environment name and scope."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Preview importing one foreign agent's rules and skills.",
+            "required": [
+              "source",
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "rules"
+                ]
+              },
+              "source": {
+                "$ref": "#/components/schemas/MayRulesSource",
+                "description": "`claude` or `codex`."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Start the import signed by the loaded sheet.",
+            "required": [
+              "source",
+              "revision",
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "import_rules"
+                ]
+              },
+              "revision": {
+                "type": "string",
+                "description": "The exact sheet revision reviewed."
+              },
+              "source": {
+                "$ref": "#/components/schemas/MayRulesSource",
+                "description": "`claude` or `codex`."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Answer the import child's current question set.",
+            "required": [
+              "source",
+              "revision",
+              "request",
+              "answers",
+              "kind"
+            ],
+            "properties": {
+              "answers": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/MayAnswer"
+                },
+                "description": "Chosen answers."
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "answer_rules"
+                ]
+              },
+              "request": {
+                "type": "string",
+                "description": "The question set being answered."
+              },
+              "revision": {
+                "type": "string",
+                "description": "The exact sheet revision reviewed."
+              },
+              "source": {
+                "$ref": "#/components/schemas/MayRulesSource",
+                "description": "`claude` or `codex`."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Allow or deny the approval the import child is blocked on.",
+            "required": [
+              "source",
+              "revision",
+              "approved",
+              "kind"
+            ],
+            "properties": {
+              "approved": {
+                "type": "boolean",
+                "description": "Grant or refuse."
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "decide_rules"
+                ]
+              },
+              "revision": {
+                "type": "string",
+                "description": "The exact sheet revision reviewed."
+              },
+              "source": {
+                "$ref": "#/components/schemas/MayRulesSource",
+                "description": "`claude` or `codex`."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Stop the dedicated import child.",
+            "required": [
+              "source",
+              "revision",
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "stop_rules"
+                ]
+              },
+              "revision": {
+                "type": "string",
+                "description": "The exact sheet revision reviewed."
+              },
+              "source": {
+                "$ref": "#/components/schemas/MayRulesSource",
+                "description": "`claude` or `codex`."
               }
             }
           },
@@ -20966,6 +21241,26 @@
                   "$ref": "#/components/schemas/MaySkill"
                 },
                 "description": "Installed skills in May's order."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "The rules-import sheet for one source.",
+            "required": [
+              "rules",
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "rules"
+                ]
+              },
+              "rules": {
+                "$ref": "#/components/schemas/MayRules",
+                "description": "Bound to this open, parent session and source world."
               }
             }
           }

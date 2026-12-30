@@ -13,7 +13,7 @@ use super::connections;
 use super::profiles::{ApiOk, notify_changed, profile_rows};
 use super::settings;
 use super::work::{WorkContext, identity_of};
-use super::{MayActions, MayError, access, diagnostics, library, secrets};
+use super::{MayActions, MayError, access, diagnostics, library, rules, secrets};
 
 #[derive(Deserialize)]
 struct Memory {
@@ -62,6 +62,13 @@ pub(super) async fn perform(
     let view = match request {
         Request::Secrets | Request::SaveSecret { .. } | Request::RemoveSecret { .. } => {
             return secrets::perform(actions, request).await;
+        }
+        Request::Rules { .. }
+        | Request::ImportRules { .. }
+        | Request::AnswerRules { .. }
+        | Request::DecideRules { .. }
+        | Request::StopRules { .. } => {
+            return rules::perform(actions, request).await;
         }
         Request::Access { repo } => {
             return access::sheet(actions, workspace, repo.as_deref(), None).await;
