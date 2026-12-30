@@ -215,14 +215,33 @@ impl MayProfilesOverlay {
         }
     }
 
-    /// An event-driven refresh — coalesced while a request is in
-    /// flight, blocked after a failure until the user asks.
+    /// An automation surface — an open Sleep/Schedules view or a
+    /// pending launch for one.
+    pub(super) fn is_automation(&self) -> bool {
+        let automation_launch = self.launch.as_ref().is_some_and(|launch| {
+            matches!(
+                launch.request,
+                MayWorkspaceRequest::Sleep
+                    | MayWorkspaceRequest::SetSleep { .. }
+                    | MayWorkspaceRequest::Schedules
+                    | MayWorkspaceRequest::ChangeSchedule { .. }
+                    | MayWorkspaceRequest::RevealWebhook { .. }
+            )
+        });
+        self.workspace
+            .as_ref()
+            .is_some_and(Workspace::is_automation)
+            || automation_launch
+    }
+
+    /// A refresh is due — never past a refusal until the user asks.
     pub fn wants_refresh(&mut self) -> bool {
         // Secrets state is volatile — an invalidation drops armed
         // secrets edits before the dirty check; other tools keep their
         // drafts.
         if let Some(tool) = &mut self.workspace {
             tool.invalidate_secrets();
+            tool.invalidate_automation();
         }
         if self.registry.is_some() || self.workspace.as_ref().is_some_and(Workspace::previewing) {
             return false;
@@ -310,6 +329,9 @@ impl MayProfilesOverlay {
                     .map(str::to_owned);
             }
             MayReply::Workspace { view } => {
+                // A reply that landed while a newer refresh was queued
+                // is already stale — its revealed webhook address is
+                // discarded, never presented.
                 let mut tool = Workspace::refreshed(
                     view,
                     self.workspace.take(),
@@ -318,6 +340,9 @@ impl MayProfilesOverlay {
                 );
                 if let Some(launch) = self.launch.take() {
                     tool.prefill(launch);
+                }
+                if self.refresh == Refresh::Queued {
+                    tool.invalidate_automation();
                 }
                 if tool.dirty() {
                     self.refresh = Refresh::Now;
@@ -1219,6 +1244,17 @@ mod tests {
         overlay
     }
 
+    fn press_workspace(
+        workspace: &mut crate::tui::may_workspace::Workspace,
+        code: KeyCode,
+    ) -> ProfilesOutcome {
+        workspace.key(KeyEvent::new(code, KeyModifiers::NONE))
+    }
+
+    fn press_ctrl(overlay: &mut MayProfilesOverlay, code: KeyCode) -> ProfilesOutcome {
+        key(overlay, KeyEvent::new(code, KeyModifiers::CONTROL))
+    }
+
     fn press(overlay: &mut MayProfilesOverlay, code: KeyCode) -> ProfilesOutcome {
         key(overlay, KeyEvent::new(code, KeyModifiers::NONE))
     }
@@ -1514,6 +1550,210 @@ mod tests {
                 ..
             }) if revision == "sig-2"
         ));
+    }
+
+    /// The sleep sheet: Enter arms, `y` sends the signed toggle —
+    /// `/sleep off` arrives pre-armed but still needs the `y`.
+    #[test]
+    fn sleep_toggle_never_writes_unconfirmed() {
+        let reply = |asleep, revision: &str| MayReply::Workspace {
+            view: MayWorkspaceView::Sleep {
+                revision: revision.to_owned(),
+                asleep,
+                here: false,
+                reminders: 0,
+            },
+        };
+        let mut overlay = MayProfilesOverlay::new(id(), 1);
+        overlay.open_tool(MayWorkspaceRequest::Sleep, "");
+        overlay.apply(&reply(false, "sig-1"));
+        // A stray key is not a write.
+        assert!(matches!(
+            press(&mut overlay, KeyCode::Char('x')),
+            ProfilesOutcome::None
+        ));
+        press(&mut overlay, KeyCode::Enter);
+        let ProfilesOutcome::Workspace(MayWorkspaceRequest::SetSleep { revision, asleep }) =
+            press(&mut overlay, KeyCode::Char('y'))
+        else {
+            panic!("expected signed sleep");
+        };
+        assert!(asleep && revision == "sig-1");
+        // `/sleep off` is armed by prefill — it still needs `y`.
+        let mut overlay = MayProfilesOverlay::new(id(), 1);
+        overlay.open_tool(MayWorkspaceRequest::Sleep, "off");
+        overlay.apply(&reply(true, "sig-2"));
+        let ProfilesOutcome::Workspace(MayWorkspaceRequest::SetSleep { revision, asleep }) =
+            press(&mut overlay, KeyCode::Char('y'))
+        else {
+            panic!("expected signed sleep off");
+        };
+        assert!(!asleep && revision == "sig-2");
+    }
+
+    /// The schedules list: a target-bound change signs the loaded
+    /// revision; an unconfirmed list never writes.
+    #[test]
+    fn schedules_changes_sign_the_loaded_revision() {
+        let reply = |approved: bool| MayReply::Workspace {
+            view: MayWorkspaceView::Schedules {
+                revision: "sig-1".to_owned(),
+                profile: "prof-1".to_owned(),
+                tasks: vec![flyco_core::may::MaySchedule {
+                    target: "t-1".to_owned(),
+                    draft: flyco_core::may::MayScheduleDraft {
+                        name: "Nightly".to_owned(),
+                        trigger: flyco_core::may::MayScheduleTrigger::Cron {
+                            expression: "0 3 * * *".to_owned(),
+                        },
+                        script: flyco_core::may::MayScript::Inline {
+                            text: "echo hi".to_owned(),
+                        },
+                        timeout_secs: 300,
+                        needs_network: false,
+                    },
+                    enabled: true,
+                    approved,
+                    last_run_at: None,
+                    last_run_status: None,
+                    last_run_output: None,
+                }],
+                webhook: None,
+            },
+        };
+        let mut overlay = MayProfilesOverlay::new(id(), 1);
+        overlay.open_tool(MayWorkspaceRequest::Schedules, "");
+        overlay.apply(&reply(false));
+        // Enter/'y' on the raw list does nothing — every action arms
+        // first.
+        assert!(matches!(
+            press(&mut overlay, KeyCode::Enter),
+            ProfilesOutcome::None
+        ));
+        press(&mut overlay, KeyCode::Char('a'));
+        let ProfilesOutcome::Workspace(MayWorkspaceRequest::ChangeSchedule { revision, change }) =
+            press(&mut overlay, KeyCode::Char('y'))
+        else {
+            panic!("expected signed approve");
+        };
+        assert_eq!(revision, "sig-1");
+        assert!(
+            matches!(*change, flyco_core::may::MayScheduleChange::Approve { target } if target == "t-1")
+        );
+        // Esc disarms — the following `y` is not a write.
+        press(&mut overlay, KeyCode::Char('d'));
+        press(&mut overlay, KeyCode::Esc);
+        assert!(matches!(
+            press(&mut overlay, KeyCode::Char('y')),
+            ProfilesOutcome::None
+        ));
+    }
+
+    /// Esc on the task listing hands `Close` back — the tool itself
+    /// decides when nothing is armed or edited.
+    #[test]
+    fn esc_on_the_task_listing_closes() {
+        let view = MayWorkspaceView::Schedules {
+            revision: "sig-1".to_owned(),
+            profile: "prof-1".to_owned(),
+            tasks: vec![],
+            webhook: None,
+        };
+        let mut workspace = crate::tui::may_workspace::Workspace::refreshed(&view, None, id(), 0);
+        assert!(matches!(
+            workspace.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
+            ProfilesOutcome::Close
+        ));
+    }
+
+    /// `h` clears the real webhook in the view — pressing it again has
+    /// nothing left to hide, so no client-side copy can redisplay it.
+    #[test]
+    fn hiding_the_webhook_never_redisplays() {
+        let view = MayWorkspaceView::Schedules {
+            revision: "sig-1".to_owned(),
+            profile: "prof-1".to_owned(),
+            tasks: vec![flyco_core::may::MaySchedule {
+                target: "t-1".to_owned(),
+                draft: flyco_core::may::MayScheduleDraft {
+                    name: "Hook".to_owned(),
+                    trigger: flyco_core::may::MayScheduleTrigger::Webhook { signature: None },
+                    script: flyco_core::may::MayScript::Inline {
+                        text: "echo hi".to_owned(),
+                    },
+                    timeout_secs: 300,
+                    needs_network: false,
+                },
+                enabled: true,
+                approved: true,
+                last_run_at: None,
+                last_run_status: None,
+                last_run_output: None,
+            }],
+            webhook: Some(flyco_core::may::MayWebhook {
+                target: "t-1".to_owned(),
+                path: "/api/tasks/webhook/tok-secret".to_owned(),
+                public_url: Some("https://example.dev/api/tasks/webhook/tok-secret".to_owned()),
+            }),
+        };
+        let mut workspace = crate::tui::may_workspace::Workspace::refreshed(&view, None, id(), 0);
+        // The refresh preselects the revealed row — `h` clears the
+        // real view field.
+        press_workspace(&mut workspace, KeyCode::Char('h'));
+        press_workspace(&mut workspace, KeyCode::Char('h'));
+        assert!(
+            matches!(&workspace.view_for_test(), MayWorkspaceView::Schedules { webhook, .. } if webhook.is_none())
+        );
+    }
+
+    /// An approved task's edit freezes on review — a paste during the
+    /// review cannot touch the frozen draft, and the confirmed save
+    /// carries the original multiline script unchanged.
+    #[test]
+    fn an_approved_edits_review_freezes_the_multiline_script() {
+        let script = "echo one\necho two\necho three";
+        let view = MayWorkspaceView::Schedules {
+            revision: "sig-1".to_owned(),
+            profile: "prof-1".to_owned(),
+            tasks: vec![flyco_core::may::MaySchedule {
+                target: "t-1".to_owned(),
+                draft: flyco_core::may::MayScheduleDraft {
+                    name: "Nightly".to_owned(),
+                    trigger: flyco_core::may::MayScheduleTrigger::Cron {
+                        expression: "0 3 * * *".to_owned(),
+                    },
+                    script: flyco_core::may::MayScript::Inline {
+                        text: script.to_owned(),
+                    },
+                    timeout_secs: 300,
+                    needs_network: false,
+                },
+                enabled: true,
+                approved: true,
+                last_run_at: None,
+                last_run_status: None,
+                last_run_output: None,
+            }],
+            webhook: None,
+        };
+        let mut overlay = MayProfilesOverlay::new(id(), 1);
+        overlay.open_tool(MayWorkspaceRequest::Schedules, "");
+        overlay.apply(&MayReply::Workspace { view });
+        press(&mut overlay, KeyCode::Char('e'));
+        // Ctrl+S arms the review instead of writing.
+        press_ctrl(&mut overlay, KeyCode::Char('s'));
+        // A paste during the frozen review cannot touch the draft.
+        overlay.paste("EVIL");
+        let ProfilesOutcome::Workspace(MayWorkspaceRequest::ChangeSchedule { change, revision }) =
+            press(&mut overlay, KeyCode::Char('y'))
+        else {
+            panic!("expected signed edit after review");
+        };
+        assert_eq!(revision, "sig-1");
+        let flyco_core::may::MayScheduleChange::Edit { script: sent, .. } = *change else {
+            panic!("expected edit");
+        };
+        assert!(matches!(sent, flyco_core::may::MayScript::Inline { text } if text == script));
     }
 
     #[test]

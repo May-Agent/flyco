@@ -14,6 +14,7 @@
 use serde::{Deserialize, Serialize};
 
 pub mod access;
+pub mod automation;
 pub mod connections;
 pub mod diagnostics;
 pub mod library;
@@ -24,6 +25,10 @@ pub mod settings;
 pub mod turns;
 pub mod work;
 
+pub use automation::{
+    MayRunStatus, MaySchedule, MayScheduleChange, MayScheduleDraft, MayScheduleTrigger, MayScript,
+    MayWebhook, MayWebhookSignature,
+};
 pub use connections::{
     MayAcpAgent, MayAcpChoice, MayAcpChoiceKind, MayAcpDraft, MayDetectedAgent, MayMcpServer,
     MayMcpStatus,

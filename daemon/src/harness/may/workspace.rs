@@ -13,7 +13,7 @@ use super::connections;
 use super::profiles::{ApiOk, notify_changed, profile_rows};
 use super::settings;
 use super::work::{WorkContext, identity_of};
-use super::{MayActions, MayError, access, diagnostics, library, rules, secrets};
+use super::{MayActions, MayError, access, automation, diagnostics, library, rules, secrets};
 
 #[derive(Deserialize)]
 struct Memory {
@@ -70,6 +70,13 @@ pub(super) async fn perform(
         | Request::StopRules { .. } => {
             return rules::perform(actions, request).await;
         }
+        Request::Sleep
+        | Request::SetSleep { .. }
+        | Request::Schedules
+        | Request::ChangeSchedule { .. }
+        | Request::RevealWebhook { .. } => {
+            return automation::perform(actions, request).await;
+        }
         Request::Access { repo } => {
             return access::sheet(actions, workspace, repo.as_deref(), None).await;
         }
@@ -109,37 +116,7 @@ pub(super) async fn perform(
         }
         Request::HomeMemory => memory(ctx).await?.into_view(ctx),
         Request::SaveHomeMemory { revision, content } => {
-            let _gate = ctx.write_gate.lock().await;
-            if memory(ctx).await?.revision(ctx) != *revision {
-                return Ok(MayReply::refused(
-                    "Home memory changed. Reload before saving.",
-                ));
-            }
-            let ack: ApiOk = ctx
-                .client
-                .call(
-                    "POST",
-                    "/api/memory",
-                    Some(
-                        json!({"content": content, "explicitUserRequest": true})
-                            .to_string()
-                            .into(),
-                    ),
-                    REQUEST_BUDGET,
-                    "save home memory",
-                )
-                .await?;
-            if !ack.ok {
-                return Ok(MayReply::refused("May refused the memory update."));
-            }
-            notify_changed(ctx).await?;
-            let after = memory(ctx).await?;
-            if after.content != *content {
-                return Ok(MayReply::refused(
-                    "Memory did not read back as saved. Reload to check.",
-                ));
-            }
-            after.into_view(ctx)
+            return save_home_memory(ctx, revision, content).await;
         }
         Request::Skills { profile } => skills(ctx, profile).await?.into(),
         Request::InstallSkills {
@@ -154,6 +131,47 @@ pub(super) async fn perform(
         } => edit_skills(ctx, profile, revision, Change::Remove(directory)).await?,
     };
     Ok(MayReply::Workspace { view })
+}
+
+/// `SaveHomeMemory` — the gate spans write + readback.
+async fn save_home_memory(
+    ctx: &WorkContext,
+    revision: &str,
+    content: &str,
+) -> Result<MayReply, MayError> {
+    let _gate = ctx.write_gate.lock().await;
+    if memory(ctx).await?.revision(ctx) != *revision {
+        return Ok(MayReply::refused(
+            "Home memory changed. Reload before saving.",
+        ));
+    }
+    let ack: ApiOk = ctx
+        .client
+        .call(
+            "POST",
+            "/api/memory",
+            Some(
+                json!({"content": content, "explicitUserRequest": true})
+                    .to_string()
+                    .into(),
+            ),
+            REQUEST_BUDGET,
+            "save home memory",
+        )
+        .await?;
+    if !ack.ok {
+        return Ok(MayReply::refused("May refused the memory update."));
+    }
+    notify_changed(ctx).await?;
+    let after = memory(ctx).await?;
+    if after.content != *content {
+        return Ok(MayReply::refused(
+            "Memory did not read back as saved. Reload to check.",
+        ));
+    }
+    Ok(MayReply::Workspace {
+        view: after.into_view(ctx),
+    })
 }
 
 async fn memory(ctx: &WorkContext) -> Result<Memory, MayError> {

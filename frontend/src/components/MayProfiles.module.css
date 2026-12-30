@@ -70,6 +70,8 @@
   background: var(--field, transparent);
   color: inherit;
   font: 13px/1.5 var(--mono, monospace);
+  white-space: pre-wrap;
+  word-break: break-word;
 }
 
 .skill {

@@ -1591,6 +1591,19 @@ fn handle_stream_event(
             {
                 session.apply_item(&item, false);
             }
+            // A dead machine link leaves no automation surface a stale
+            // reply could land on — the sheet and any pending launch
+            // close; the next open re-reads.
+            if is_live
+                && matches!(
+                    item.event(),
+                    Some(ClientEvent::MachineConnection { connected: false })
+                )
+                && matches!(app.overlay.as_ref(), Some(Overlay::MayProfiles(overlay))
+                    if overlay.session == session_id && overlay.is_automation())
+            {
+                app.overlay = None;
+            }
             // The approval it shows decided or rewound under it — the
             // view closes rather than answering the new front.
             if let Some(Overlay::MayApproval(bound, overlay)) = &app.overlay
@@ -1784,6 +1797,11 @@ fn handle_stream_event(
         Err(error) => {
             // Stop the stream cleanly on fatal error or budget exhaustion (AGENTS.md rule #2).
             *active_follow = None;
+            if matches!(app.overlay.as_ref(), Some(Overlay::MayProfiles(overlay))
+                if overlay.session == session_id && overlay.is_automation())
+            {
+                app.overlay = None;
+            }
             if error.is_budget_exhausted() {
                 app.push_error(format!(
                     "control-plane daily quota exhausted (stream stopped): {}",
@@ -2896,6 +2914,8 @@ fn execute_slash(
         | SlashCommand::Secret
         | SlashCommand::ImportClaude
         | SlashCommand::ImportCodex
+        | SlashCommand::Sleep
+        | SlashCommand::Schedules
         | SlashCommand::Mcp
         | SlashCommand::Connect
         | SlashCommand::Config => {
@@ -3968,6 +3988,8 @@ fn open_may_profiles(
             },
             "",
         ),
+        SlashCommand::Sleep => overlay.open_tool(MayWorkspaceRequest::Sleep, args),
+        SlashCommand::Schedules => overlay.open_tool(MayWorkspaceRequest::Schedules, ""),
         SlashCommand::Permission => {
             overlay.open_tool(MayWorkspaceRequest::Access { repo: None }, "");
         }
@@ -7794,6 +7816,71 @@ mod tests {
         assert!(posted.contains("\"rev-1\""), "{posted}");
         assert!(posted.contains("\"prof-1\""), "{posted}");
         assert!(posted.contains("\"rename_profile\""), "{posted}");
+    }
+
+    /// A machine disconnect while an automation sheet is open closes
+    /// the overlay outright — a reply that lands afterwards has
+    /// nowhere to go.
+    #[tokio::test]
+    async fn a_disconnect_drops_the_automation_overlay_for_good() {
+        let (api, _log) = stub_api().await;
+        let mut app = app();
+        let mut follow = None;
+        let (bg_tx, _bg_rx) = mpsc::unbounded_channel();
+        let session = SessionId::generate();
+        app.session = Some(SessionTranscript::new(bound_may_detail()));
+        if let Some(attached) = &mut app.session {
+            attached.id = session;
+        }
+        app.overlay = Some(Overlay::MayProfiles(Box::new(
+            crate::tui::may_profiles::MayProfilesOverlay::new(session, 4),
+        )));
+        let sleep = |revision: &str, asleep: bool| MayReply::Workspace {
+            view: flyco_core::may::MayWorkspaceView::Sleep {
+                revision: revision.to_owned(),
+                asleep,
+                here: true,
+                reminders: 0,
+            },
+        };
+        let Some(Overlay::MayProfiles(overlay)) = &mut app.overlay else {
+            panic!("the overlay is open");
+        };
+        overlay.apply(&sleep("s1", true));
+        assert!(overlay.is_automation());
+
+        handle_stream_event(
+            &api,
+            &mut app,
+            &mut follow,
+            &bg_tx,
+            (
+                session,
+                Ok(crate::follow::Item::Live(flyco_core::wire::SessionEvent {
+                    session,
+                    seq: None,
+                    at_unix: 0,
+                    event: ClientEvent::MachineConnection { connected: false },
+                })),
+            ),
+        );
+        assert!(app.overlay.is_none(), "the automation overlay closed");
+
+        // The stale reply that was already in flight lands nowhere —
+        // the overlay never re-opens from a background result.
+        handle_bg_result(
+            &api,
+            &mut app,
+            &mut follow,
+            &bg_tx,
+            BgResult::MayReply {
+                session,
+                generation: 4,
+                result: Ok(sleep("s2", false)),
+            },
+        )
+        .await;
+        assert!(app.overlay.is_none(), "no surface reopened");
     }
 
     /// A session plus its open profiles surface.

@@ -16,6 +16,7 @@ use unicode_width::UnicodeWidthStr as _;
 
 use super::input::Composer;
 use super::may_access::Access;
+use super::may_automation::Automation;
 use super::may_connections::{Connections, Launch};
 use super::may_diagnostics::Diagnostics;
 use super::may_library::Library;
@@ -42,6 +43,7 @@ pub(super) struct Workspace {
     access: Access,
     secrets: Secrets,
     rules: Option<Rules>,
+    automation: Option<Automation>,
 }
 
 impl fmt::Debug for Workspace {
@@ -77,6 +79,21 @@ impl Workspace {
             } else {
                 None
             },
+            // A fresh sheet never inherits an armed confirm or an
+            // open draft — each refresh re-reads. A revealed webhook
+            // preselects its own row: the address is drawn only while
+            // that row stays selected.
+            automation: if let View::Schedules { tasks, webhook, .. } = view {
+                let mut tool = Automation::new();
+                if let Some(webhook) = webhook
+                    && let Some(index) = tasks.iter().position(|task| task.target == webhook.target)
+                {
+                    tool.select(index);
+                }
+                Some(tool)
+            } else {
+                matches!(view, View::Sleep { .. }).then(Automation::new)
+            },
             diagnostics: previous
                 .filter(|_| matches!(view, View::Diagnostics { .. }))
                 .map_or_else(Diagnostics::default, |old| old.diagnostics.refreshed()),
@@ -89,6 +106,8 @@ impl Workspace {
             View::Rules { rules } => Request::Rules {
                 source: rules.source,
             },
+            View::Sleep { .. } => Request::Sleep,
+            View::Schedules { .. } => Request::Schedules,
             View::Access { access } => Request::Access {
                 repo: access.repo.clone(),
             },
@@ -115,9 +134,24 @@ impl Workspace {
         self.secrets = Secrets::default();
     }
 
+    /// An invalidation drops an armed automation confirm, the open
+    /// draft form and any revealed webhook address.
+    pub(super) fn invalidate_automation(&mut self) {
+        if let Some(tool) = &mut self.automation {
+            tool.disarm();
+        }
+        if let View::Schedules { webhook, .. } = &mut self.view {
+            *webhook = None;
+        }
+    }
+
     pub(super) fn dirty(&self) -> bool {
         match &self.view {
             View::Secrets { .. } => self.secrets.editing(),
+            View::Sleep { .. } | View::Schedules { .. } => self
+                .automation
+                .as_ref()
+                .is_some_and(super::may_automation::Automation::editing),
             View::Rules { .. }
             | View::Access { .. }
             | View::Diagnostics { .. }
@@ -140,6 +174,11 @@ impl Workspace {
                     rules.paste(text);
                 }
             }
+            View::Sleep { .. } | View::Schedules { .. } => {
+                if let Some(tool) = &mut self.automation {
+                    tool.paste(text);
+                }
+            }
             View::Diagnostics { .. } => self.diagnostics.paste(text),
             View::Library { .. } | View::File { .. } => self.library.paste(text),
             View::Settings { .. } => self.settings.paste(text),
@@ -150,6 +189,38 @@ impl Workspace {
             }
             View::Access { .. } | View::Skills { .. } => {}
         }
+    }
+
+    /// Sleep/Schedules keys — `h` releases the revealed address from
+    /// the view itself: no client-side copy can redisplay it.
+    fn automation_key(&mut self, key: KeyEvent) -> Outcome {
+        if let View::Schedules { webhook, .. } = &mut self.view
+            && matches!(
+                key.code,
+                KeyCode::Char('h' | 'n' | 'e') | KeyCode::Up | KeyCode::Down
+            )
+            && key.modifiers.is_empty()
+            && self.automation.as_ref().is_some_and(|tool| !tool.editing())
+        {
+            *webhook = None;
+            if key.code == KeyCode::Char('h') {
+                return Outcome::None;
+            }
+        }
+        self.automation
+            .as_mut()
+            .map_or(Outcome::None, |tool| tool.key(key, &self.view))
+    }
+
+    /// The current view — tests only.
+    #[cfg(test)]
+    pub(super) const fn view_for_test(&self) -> &View {
+        &self.view
+    }
+
+    /// `true` while this workspace is a Sleep or Schedules sheet.
+    pub(super) const fn is_automation(&self) -> bool {
+        matches!(self.view, View::Sleep { .. } | View::Schedules { .. })
     }
 
     pub(super) const fn previewing(&self) -> bool {
@@ -165,6 +236,12 @@ impl Workspace {
     }
 
     pub(super) fn prefill(&mut self, launch: Launch) {
+        if launch.args.trim() == "off"
+            && matches!(self.view, View::Sleep { asleep: true, .. })
+            && let Some(tool) = &mut self.automation
+        {
+            tool.arm_sleep_off();
+        }
         if !launch.args.is_empty() && matches!(self.view, View::Secrets { .. }) {
             self.secrets.prefill(&launch.args);
         }
@@ -183,6 +260,12 @@ impl Workspace {
         self.connections.disarm();
         if let Some(rules) = &mut self.rules {
             rules.disarm();
+        }
+        if let Some(tool) = &mut self.automation {
+            tool.disarm();
+        }
+        if let View::Schedules { webhook, .. } = &mut self.view {
+            *webhook = None;
         }
     }
 
@@ -212,6 +295,7 @@ impl Workspace {
                     .as_mut()
                     .map_or(Outcome::None, |tool| tool.key(key, rules));
             }
+            View::Sleep { .. } | View::Schedules { .. } => return self.automation_key(key),
             View::Access { access } => return self.access.key(key, access),
             View::Diagnostics { snapshot } => return self.diagnostics.key(key, snapshot),
             View::Library { .. } | View::File { .. } => return self.library.key(&self.view, key),
@@ -296,6 +380,8 @@ impl Workspace {
                     flyco_core::may::MayRulesSource::Codex => "Codex",
                 }
             ),
+            View::Sleep { .. } => "Sleep".to_owned(),
+            View::Schedules { .. } => "Scheduled tasks".to_owned(),
             View::Access { .. } => "Project access".to_owned(),
             View::Diagnostics { .. } => "May diagnostics".to_owned(),
             View::Library { .. } | View::File { .. } => "Session library".to_owned(),
@@ -326,6 +412,10 @@ impl Workspace {
             View::Rules { rules } => self.rules.as_ref().map_or_else(
                 || "Ctrl+R refresh  Esc back".to_owned(),
                 |tool| tool.draw(frame, body, rules),
+            ),
+            View::Sleep { .. } | View::Schedules { .. } => self.automation.as_ref().map_or_else(
+                || "Ctrl+R refresh  Esc back".to_owned(),
+                |tool| tool.draw(frame, body, &self.view),
             ),
             View::Access { access } => self.access.draw(frame, body, access).to_owned(),
             View::Diagnostics { snapshot } => {

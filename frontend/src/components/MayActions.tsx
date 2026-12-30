@@ -64,6 +64,7 @@ import MayDiagnosticsPanel from "./MayDiagnosticsPanel";
 import MayProjectAccess from "./MayProjectAccess";
 import MaySecrets from "./MaySecrets";
 import MayRules from "./MayRules";
+import { MaySleep, MaySchedules } from "./MayAutomation";
 import MayWorkspace from "./MayWorkspace";
 import MayQuestions from "./MayQuestions";
 import MayTurns from "./MayTurns";
@@ -452,6 +453,8 @@ export default function MayActions(props: MayActionsProps) {
     | "access"
     | "secrets"
     | "rules"
+    | "sleep"
+    | "schedules"
     | "queue"
     | "history"
   >("main");
@@ -470,9 +473,11 @@ export default function MayActions(props: MayActionsProps) {
   // another profile re-reads it under that id.
   const [profilesData, setProfilesData] = createSignal<MayProfileView>();
   const [profilesNotice, setProfilesNotice] = createSignal<string>();
-  const [workspace, setWorkspace] = createSignal<Exclude<MayWorkspaceView, { kind: "library" | "file" | "diagnostics" | "access" | "secrets" | "rules" }>>();
+  const [workspace, setWorkspace] = createSignal<Exclude<MayWorkspaceView, { kind: "library" | "file" | "diagnostics" | "access" | "secrets" | "rules" | "sleep" | "schedules" }>>();
   const [secrets, setSecrets] = createSignal<Extract<MayWorkspaceView, { kind: "secrets" }>>();
   const [rules, setRules] = createSignal<Extract<MayWorkspaceView, { kind: "rules" }>>();
+  const [sleepSheet, setSleepSheet] = createSignal<Extract<MayWorkspaceView, { kind: "sleep" }>>();
+  const [scheduleSheet, setScheduleSheet] = createSignal<Extract<MayWorkspaceView, { kind: "schedules" }>>();
   const [rulesSource, setRulesSource] = createSignal<"claude" | "codex">("claude");
   const [access, setAccess] = createSignal<MayAccess>();
   const [diagnostics, setDiagnostics] = createSignal<MayDiagnostics>();
@@ -483,6 +488,8 @@ export default function MayActions(props: MayActionsProps) {
   function clearWorkspace() {
     setSecrets(undefined);
     setRules(undefined);
+    setSleepSheet(undefined);
+    setScheduleSheet(undefined);
     setAccess(undefined);
     setDiagnostics(undefined);
     setListing(undefined);
@@ -687,9 +694,14 @@ export default function MayActions(props: MayActionsProps) {
         // A read that was already in flight when a reset landed is
         // stale — the coalesced All refresh re-reads it; a refusal
         // still falls through to its own arm below. A send's own queue
-        // reply is a mutation's acknowledgement — it still lands.
+        // reply is a mutation's acknowledgement — it still lands. An
+        // automation view — sleep, schedules or a revealed webhook —
+        // invalidated mid-flight is dropped the same way.
         if (
-          (r.kind === "history" || r.kind === "queue") &&
+          (r.kind === "history" ||
+            r.kind === "queue" ||
+            (r.kind === "workspace" &&
+              (r.view.kind === "sleep" || r.view.kind === "schedules"))) &&
           atReset !== resetEpoch
         ) {
           if (action.action === "send_turn") {
@@ -798,6 +810,8 @@ export default function MayActions(props: MayActionsProps) {
             if (r.view.kind === "library") setListing(r.view);
             else if (r.view.kind === "secrets") setSecrets(r.view);
             else if (r.view.kind === "rules") setRules(r.view);
+            else if (r.view.kind === "sleep") setSleepSheet(r.view);
+            else if (r.view.kind === "schedules") setScheduleSheet(r.view);
             else if (r.view.kind === "access") setAccess(r.view.access);
             else if (r.view.kind === "diagnostics") setDiagnostics(r.view.snapshot);
             else setWorkspace(r.view);
@@ -980,6 +994,14 @@ export default function MayActions(props: MayActionsProps) {
       }
       if (view() === "rules") {
         runTool({ kind: "rules", source: rulesSource() });
+        return;
+      }
+      if (view() === "sleep") {
+        runTool({ kind: "sleep" });
+        return;
+      }
+      if (view() === "schedules") {
+        runTool({ kind: "schedules" });
         return;
       }
       if (view() === "access") return runTool({ kind: "access", repo: access()?.repo ?? null });
@@ -1311,7 +1333,7 @@ export default function MayActions(props: MayActionsProps) {
   ): "jobs" | "tasks" | "repos" | "swarm" | "queue" | "history" | "profiles" | undefined {
     if (section === "all") {
       const v = view();
-      if (v === "library" || v === "diagnostics" || v === "access" || v === "secrets" || v === "rules") return "profiles";
+      if (v === "library" || v === "diagnostics" || v === "access" || v === "secrets" || v === "rules" || v === "sleep" || v === "schedules") return "profiles";
       return v === "output"
         ? "jobs"
         : v === "jobs" ||
@@ -1325,7 +1347,7 @@ export default function MayActions(props: MayActionsProps) {
           : undefined;
     }
     if (section === "profiles") {
-      return view() === "profiles" || view() === "access" || view() === "secrets" || view() === "rules" ? "profiles" : undefined;
+      return view() === "profiles" || view() === "access" || view() === "secrets" || view() === "rules" || view() === "sleep" || view() === "schedules" ? "profiles" : undefined;
     }
     const which =
       section === "background"
@@ -1363,6 +1385,20 @@ export default function MayActions(props: MayActionsProps) {
         // Rules drafts and armed confirms never rebase onto a refresh.
         if (view() === "rules") {
           setRules(undefined);
+        }
+        // Armed sleep/schedules intent and revealed webhook addresses
+        // die with the invalidation, never rebased onto a new revision.
+        if (view() === "sleep") {
+          setSleepSheet(undefined);
+        }
+        if (view() === "schedules") {
+          setScheduleSheet(undefined);
+        }
+        // An automation sheet invalidated mid-flight: bump the epoch
+        // so a sleep/schedules/reveal reply is dropped in `run` — a
+        // pending request's own refresh still queues instead.
+        if (view() === "schedules" || view() === "sleep") {
+          resetEpoch += 1;
         }
         // Older pages on screen hold the latest read — an event or a
         // queued invalidation waits for an explicit Refresh.
@@ -1403,6 +1439,10 @@ export default function MayActions(props: MayActionsProps) {
         }
         if (view() === "rules") {
           setRules(undefined);
+        }
+        if (view() === "sleep" || view() === "schedules") {
+          setSleepSheet(undefined);
+          setScheduleSheet(undefined);
         }
         setConfirming(undefined);
         setRewindArmed(undefined);
@@ -1447,7 +1487,7 @@ export default function MayActions(props: MayActionsProps) {
     const up = (props.machineUp ?? false) && (props.relayLive ?? true);
     const was = lastUp;
     lastUp = up;
-    if (was === true && !up && workOpen() && (view() === "secrets" || view() === "rules")) {
+    if (was === true && !up && workOpen() && (view() === "secrets" || view() === "rules" || view() === "sleep" || view() === "schedules")) {
       // No stale secrets readback after a disconnect: the listing and
       // edits die, and a pending secrets request's reply is refused by
       // generation so it never lands.
@@ -1738,6 +1778,26 @@ export default function MayActions(props: MayActionsProps) {
                 runTool({ kind: "rules", source: rulesSource() });
               }}>
               Import rules
+            </button>
+            <button type="button" class={styles.action} disabled={pending() !== undefined}
+              onClick={() => {
+                clearWorkspace();
+                setView("sleep");
+                setWorkOpen(true);
+                autosBlocked = false;
+                runTool({ kind: "sleep" });
+              }}>
+              Sleep
+            </button>
+            <button type="button" class={styles.action} disabled={pending() !== undefined}
+              onClick={() => {
+                clearWorkspace();
+                setView("schedules");
+                setWorkOpen(true);
+                autosBlocked = false;
+                runTool({ kind: "schedules" });
+              }}>
+              Scheduled tasks
             </button>
             <button type="button" class={styles.action} disabled={pending() !== undefined}
               onClick={() => {
@@ -2226,6 +2286,40 @@ export default function MayActions(props: MayActionsProps) {
                 runTool({ kind: "rules", source: next });
               }}
               onRequest={runTool}
+              onBack={() => {
+                clearWorkspace();
+                setProfilesNotice(undefined);
+                setView("main");
+                setWorkOpen(false);
+              }}
+            />
+          </Show>
+          <Show when={view() === "sleep"}>
+            <MaySleep
+              sheet={sleepSheet()}
+              pending={pending() !== undefined}
+              notice={profilesNotice()}
+              onRequest={runTool}
+              onBack={() => {
+                clearWorkspace();
+                setProfilesNotice(undefined);
+                setView("main");
+                setWorkOpen(false);
+              }}
+            />
+          </Show>
+          <Show when={view() === "schedules"}>
+            <MaySchedules
+              sheet={scheduleSheet()}
+              pending={pending() !== undefined}
+              notice={profilesNotice()}
+              onRequest={runTool}
+              onHideWebhook={() => {
+                const sheet = scheduleSheet();
+                if (sheet !== undefined) {
+                  setScheduleSheet({ ...sheet, webhook: null });
+                }
+              }}
               onBack={() => {
                 clearWorkspace();
                 setProfilesNotice(undefined);

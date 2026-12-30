@@ -649,17 +649,15 @@ impl MayClient {
         .await
     }
 
-    /// `GET /api/events?topics=swarm` — the daemon's local UI event
-    /// stream, subscribed to swarm boards only. A daemon too old for
-    /// swarm simply closes it — the caller treats its end as "no
-    /// boards", never as session failure.
+    /// Subscribe to swarm and sleep changes on May's local UI stream.
+    /// Its loss leaves both views refreshable on demand.
     ///
     /// # Errors
     ///
     /// Returns [`MayError`] when the daemon refuses the subscribe.
     pub async fn swarm_events(&self) -> Result<super::client::EventStream, MayError> {
         let response = self
-            .request("GET", "/api/events?topics=swarm", None)
+            .request("GET", "/api/events?topics=swarm,sleep", None)
             .await?;
         let response = required(response, "subscribe swarm events")?;
         Ok(eventsource_stream(response))

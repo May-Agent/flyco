@@ -13,6 +13,7 @@ pub mod input;
 pub mod link;
 pub mod may;
 mod may_access;
+mod may_automation;
 mod may_connections;
 mod may_diagnostics;
 mod may_library;
