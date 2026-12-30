@@ -218,6 +218,12 @@ impl MayProfilesOverlay {
     /// An event-driven refresh — coalesced while a request is in
     /// flight, blocked after a failure until the user asks.
     pub fn wants_refresh(&mut self) -> bool {
+        // Secrets state is volatile — an invalidation drops armed
+        // secrets edits before the dirty check; other tools keep their
+        // drafts.
+        if let Some(tool) = &mut self.workspace {
+            tool.invalidate_secrets();
+        }
         if self.registry.is_some() || self.workspace.as_ref().is_some_and(Workspace::previewing) {
             return false;
         }
@@ -1154,7 +1160,7 @@ mod tests {
     use flyco_core::may::library::{LibraryEntry, LibraryPage, LibraryRoot};
     use flyco_core::may::{
         MayAcpAgent, MayAcpChoice, MayAcpChoiceKind, MayFolder, MayMcpServer, MayMcpStatus,
-        MayProfileSession, MaySkill, MayWorkspaceView,
+        MayProfileSession, MaySecretRequest, MaySecretScope, MaySkill, MayWorkspaceView,
     };
     use ratatui::{Terminal, backend::TestBackend};
 
@@ -1331,6 +1337,86 @@ mod tests {
         assert!(
             matches!(body.config, flyco_core::McpServerConfig::Stdio { command,args,.. } if command=="launch" && args==["two words"])
         );
+    }
+
+    #[test]
+    fn secrets_are_masked_and_never_resubmitted_or_removed_across_scopes() {
+        let mut overlay = MayProfilesOverlay::new(id(), 1);
+        let target = MaySecretRequest {
+            scope: MaySecretScope::Global,
+            name: "TOKEN".into(),
+        };
+        let reply = MayReply::Workspace {
+            view: MayWorkspaceView::Secrets {
+                revision: "r1".into(),
+                entries: vec![target.clone()],
+            },
+        };
+        overlay.open_tool(MayWorkspaceRequest::Secrets, "TOKEN private-value");
+        assert!(!format!("{overlay:?}").contains("private-value"));
+        overlay.apply(&reply);
+        // Enter arms the confirm; a profile/All invalidation drops
+        // secrets state — wants_refresh proceeds and the armed `y`
+        // lands nowhere.
+        press(&mut overlay, KeyCode::Enter);
+        assert!(overlay.wants_refresh());
+        assert!(matches!(
+            press(&mut overlay, KeyCode::Char('y')),
+            ProfilesOutcome::None
+        ));
+        // Reopen, prefill, arm again — this save is the one that fires.
+        overlay.open_tool(MayWorkspaceRequest::Secrets, "TOKEN private-value");
+        overlay.apply(&reply);
+        press(&mut overlay, KeyCode::Enter);
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).expect("terminal");
+        terminal
+            .draw(|frame| draw(frame, frame.area(), &overlay, ""))
+            .expect("draw");
+        let screen = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(ratatui::buffer::Cell::symbol)
+            .collect::<String>();
+        assert!(screen.contains("Replace TOKEN in Global?"));
+        assert!(!screen.contains("private-value"));
+        let ProfilesOutcome::Workspace(save) = press(&mut overlay, KeyCode::Char('y')) else {
+            panic!("expected confirmation")
+        };
+        assert!(!format!("{save:?}").contains("private-value"));
+        assert!(
+            matches!(save,MayWorkspaceRequest::SaveSecret {target:ref key,replace:true,revision,value}
+            if key == &target && revision == "r1" && value == "private-value")
+        );
+        overlay.apply(&MayReply::refused("changed"));
+        assert!(matches!(
+            press(&mut overlay, KeyCode::Char('y')),
+            ProfilesOutcome::None
+        ));
+        overlay.apply(&reply);
+        press(&mut overlay, KeyCode::Char('d'));
+        assert!(overlay.wants_refresh());
+        assert!(matches!(
+            press(&mut overlay, KeyCode::Char('y')),
+            ProfilesOutcome::None
+        ));
+        press(&mut overlay, KeyCode::Char('n'));
+        overlay.paste("TOKEN");
+        press(&mut overlay, KeyCode::Enter);
+        overlay.paste("another-value");
+        press(&mut overlay, KeyCode::Enter);
+        assert!(matches!(
+            press(&mut overlay, KeyCode::Char('y')),
+            ProfilesOutcome::Workspace(MayWorkspaceRequest::SaveSecret {
+                target: MaySecretRequest {
+                    scope: MaySecretScope::Session,
+                    ..
+                },
+                replace: false,
+                ..
+            })
+        ));
     }
 
     #[test]

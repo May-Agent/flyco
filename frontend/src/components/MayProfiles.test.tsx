@@ -102,6 +102,115 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
+describe("May secrets", () => {
+  const global = { name: "TOKEN", scope: "global" };
+  const session = { name: "TOKEN", scope: "session" };
+  const listing = (revision: string, entries = [global]) => ({
+    kind: "workspace", view: { kind: "secrets", revision, entries },
+  });
+
+  it("masks drafts, never rebases them across reconnect and drops a refused value", async () => {
+    const [live, setLive] = createSignal(true);
+    let revision = "first";
+    mockMay((body) => (body.request as MayWorkspaceRequest).kind === "secrets"
+      ? listing(revision) : { kind: "refused", message: "Secret changed" });
+    const mount = render(() => <MayActions sessionId={SESSION} machineUp relayLive={live()} />);
+    const click = (name: string) => fireEvent.click(mount.getByRole("button", { name }));
+    click("May");
+    click("Secrets");
+    await vi.waitFor(() => expect(mount.getByText("Replace")).toBeEnabled());
+    click("Replace");
+    expect(mount.getByLabelText("Scope")).toHaveValue("global");
+    const value = mount.getByLabelText("Value");
+    expect(value).toHaveAttribute("type", "password");
+    expect(value).toHaveValue("");
+    fireEvent.input(value, { target: { value: "private-value" } });
+    click("Review");
+
+    // The disconnect drops the whole secrets view — the armed review,
+    // the typed value and the listing are gone; nothing new is asked.
+    setLive(false);
+    expect(mount.queryByLabelText("Value")).toBeNull();
+    expect(mount.queryByRole("button", { name: "Replace Global TOKEN" })).toBeNull();
+    expect(mount.container.textContent).not.toContain("private-value");
+
+    // The reconnect re-reads — the fresh listing carries a new
+    // revision, never the interrupted one's.
+    revision = "second";
+    setLive(true);
+    await vi.waitFor(() => expect(mount.getByText("Replace")).toBeEnabled());
+    click("Replace");
+    const retyped = mount.getByLabelText("Value");
+    expect(retyped).toHaveValue("");
+    fireEvent.input(retyped, { target: { value: "private-value" } });
+    click("Review");
+    click("Replace Global TOKEN");
+    await mount.findByText("Secret changed");
+    expect(mayCalls().at(-1)).toEqual({ action: "workspace", request: {
+      kind: "save_secret", revision: "second", target: global, replace: true, value: "private-value",
+    } });
+    expect(mount.queryByLabelText("Value")).toBeNull();
+    await vi.waitFor(() => expect(mount.getByText("Replace")).toBeEnabled());
+    click("Replace");
+    expect(mount.getByLabelText("Value")).toHaveValue("");
+    click("Cancel");
+    expect(mayCalls()).toHaveLength(3);
+  });
+
+  it("adds a session override, cancels a removal and deletes only the selected scope", async () => {
+    mockMay((body) => {
+      const request = body.request as MayWorkspaceRequest;
+      if (request.kind === "secrets") return listing("one");
+      return request.kind === "save_secret" ? listing("two", [session, global]) : listing("three");
+    });
+    const mount = render(() => <MayActions sessionId={SESSION} />);
+    const click = (name: string) => fireEvent.click(mount.getByRole("button", { name }));
+    click("May");
+    click("Secrets");
+    await vi.waitFor(() => expect(mount.getByText("New secret")).toBeEnabled());
+    click("New secret");
+    fireEvent.input(mount.getByLabelText("Name"), { target: { value: "INVALID NAME" } });
+    fireEvent.input(mount.getByLabelText("Value"), { target: { value: "override" } });
+    expect(mount.getByText("Review")).toBeDisabled();
+    fireEvent.input(mount.getByLabelText("Name"), { target: { value: "TOKEN" } });
+    click("Review");
+    click("Add Session TOKEN");
+    await mount.findByText("Session");
+    expect(mayCalls().at(-1)).toEqual({ action: "workspace", request: {
+      kind: "save_secret", revision: "one", target: session, replace: false, value: "override",
+    } });
+    const remove = () => fireEvent.click(mount.getAllByText("Remove")[0]!);
+    await vi.waitFor(() => expect(mount.getAllByText("Remove")[0]).toBeEnabled());
+    remove();
+    click("Cancel");
+    expect(mayCalls()).toHaveLength(2);
+    remove();
+    click("Remove Session TOKEN");
+    await vi.waitFor(() => expect(mount.queryByText("Session")).toBeNull());
+    expect(mount.getByText("Global")).toBeInTheDocument();
+    expect(mayCalls().at(-1)).toEqual({ action: "workspace", request: {
+      kind: "remove_secret", revision: "two", target: session,
+    } });
+  });
+
+  it("discards an unsaved value when the May panel closes", async () => {
+    mockMay(() => listing("first", []));
+    const mount = render(() => <MayActions sessionId={SESSION} />);
+    const click = (name: string) => fireEvent.click(mount.getByRole("button", { name }));
+    for (let i = 0; i < 2; i++) {
+      click("May");
+      click("Secrets");
+      await vi.waitFor(() => expect(mount.getByText("New secret")).toBeEnabled());
+      click("New secret");
+      expect(mount.getByLabelText("Value")).toHaveValue("");
+      fireEvent.input(mount.getByLabelText("Value"), { target: { value: "unsaved" } });
+      click("May");
+      expect(mount.queryByLabelText("Value")).toBeNull();
+    }
+    expect(mayCalls()).toEqual(Array(2).fill({ action: "workspace", request: { kind: "secrets" } }));
+  });
+});
+
 describe("May project access", () => {
   const launch: MayAccess = {
     profile: "Daily", repo: null, checkouts: ["app"], choices: ["read-only", "read-write"],

@@ -1475,6 +1475,7 @@ function SessionView(props: { id: string }) {
                     }}
                   >
                   <SessionComposer
+                may={session()?.harness === "may"}
                 turnInFlight={status()?.status === "working"}
                 commands={commands()}
                 onSend={onSend}
@@ -1654,4 +1655,3 @@ function NoticeMark(props: { icon: NoticeIcon }) {
   };
   return <Dynamic component={glyph()} class={cx(styles.stateIcon)} size={20} aria-hidden="true" />;
 }
-

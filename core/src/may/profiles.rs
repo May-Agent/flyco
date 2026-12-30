@@ -17,13 +17,36 @@ use serde::{Deserialize, Serialize};
 use super::access::{MayAccess, MayAccessLevel};
 use super::diagnostics::MayDiagnostics;
 use super::library::{LibraryEntry, LibraryPage, LibraryRead};
-use super::{MayAcpAgent, MayAcpDraft, MayDetectedAgent, MayMcpServer, MaySettings};
+use super::{
+    MayAcpAgent, MayAcpDraft, MayDetectedAgent, MayMcpServer, MaySecretRequest, MaySettings,
+};
 
 /// Private tools opened from the profile picker. Home memory deliberately
 /// has no profile parameter: it is shared across the May home.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum MayWorkspaceRequest {
+    /// Names only: global and current-session credentials.
+    Secrets,
+    /// Write a new value to the named May keychain scope.
+    SaveSecret {
+        /// The exact session-bound listing reviewed by the user.
+        revision: String,
+        /// Environment name and scope, never a client-supplied session id.
+        target: MaySecretRequest,
+        /// An explicit replacement, never an implicit upsert.
+        replace: bool,
+        /// Write-only credential. Never echoed by a reply.
+        #[schema(write_only)]
+        value: String,
+    },
+    /// Remove exactly one name in the selected scope.
+    RemoveSecret {
+        /// The exact session-bound listing reviewed by the user.
+        revision: String,
+        /// Environment name and scope.
+        target: MaySecretRequest,
+    },
     /// Read this session's project access decision.
     Access {
         /// Registered checkout name or the launch directory.
@@ -142,6 +165,13 @@ impl std::fmt::Debug for MaySkill {
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum MayWorkspaceView {
+    /// Private credential metadata, never credential values.
+    Secrets {
+        /// Opaque revision for a subsequent change.
+        revision: String,
+        /// Names and scopes visible to the attached session.
+        entries: Vec<MaySecretRequest>,
+    },
     /// The decision in force for the selected target.
     Access {
         /// Current profile and project binding.
@@ -218,6 +248,25 @@ impl MayWorkspaceRequest {
     #[must_use]
     pub fn accepts(&self, view: &MayWorkspaceView) -> bool {
         match (self, view) {
+            (
+                Self::SaveSecret {
+                    target,
+                    revision,
+                    replace,
+                    ..
+                },
+                MayWorkspaceView::Secrets {
+                    entries,
+                    revision: after,
+                },
+            ) => (*replace || revision != after) && entries.contains(target),
+            (
+                Self::RemoveSecret { target, revision },
+                MayWorkspaceView::Secrets {
+                    entries,
+                    revision: after,
+                },
+            ) => revision != after && !entries.contains(target),
             (Self::Access { repo }, MayWorkspaceView::Access { access }) => repo == &access.repo,
             (Self::SaveAccess { repo, level, .. }, MayWorkspaceView::Access { access }) => {
                 repo == &access.repo && access.saved && *level == access.level
@@ -231,7 +280,8 @@ impl MayWorkspaceRequest {
             (Self::ReadFile { target }, MayWorkspaceView::File { target: actual, .. }) => {
                 target == actual
             }
-            (Self::Diagnostics, MayWorkspaceView::Diagnostics { .. })
+            (Self::Secrets, MayWorkspaceView::Secrets { .. })
+            | (Self::Diagnostics, MayWorkspaceView::Diagnostics { .. })
             | (Self::Settings | Self::SaveSettings { .. }, MayWorkspaceView::Settings { .. })
             | (Self::Mcp | Self::ReconnectMcp { .. }, MayWorkspaceView::Mcp { .. })
             | (

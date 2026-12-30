@@ -20,6 +20,7 @@ use super::may_connections::{Connections, Launch};
 use super::may_diagnostics::Diagnostics;
 use super::may_library::Library;
 use super::may_profiles::ProfilesOutcome as Outcome;
+use super::may_secrets::Secrets;
 use super::may_settings::SettingsEditor;
 
 enum SkillMode {
@@ -38,6 +39,7 @@ pub(super) struct Workspace {
     library: Library,
     diagnostics: Diagnostics,
     access: Access,
+    secrets: Secrets,
 }
 
 impl fmt::Debug for Workspace {
@@ -62,6 +64,7 @@ impl Workspace {
             settings: SettingsEditor::default(),
             library: Library::default(),
             access: Access::new(view),
+            secrets: Secrets::default(),
             diagnostics: previous
                 .filter(|_| matches!(view, View::Diagnostics { .. }))
                 .map_or_else(Diagnostics::default, |old| old.diagnostics.refreshed()),
@@ -70,6 +73,7 @@ impl Workspace {
 
     pub(super) fn read(&self) -> Request {
         match &self.view {
+            View::Secrets { .. } => Request::Secrets,
             View::Access { access } => Request::Access {
                 repo: access.repo.clone(),
             },
@@ -90,8 +94,15 @@ impl Workspace {
         }
     }
 
+    /// A profile/All invalidation drops the secrets surface's in-flight
+    /// edits and confirm — other tools' drafts are untouched.
+    pub(super) fn invalidate_secrets(&mut self) {
+        self.secrets = Secrets::default();
+    }
+
     pub(super) fn dirty(&self) -> bool {
         match &self.view {
+            View::Secrets { .. } => self.secrets.editing(),
             View::Access { .. }
             | View::Diagnostics { .. }
             | View::Library { .. }
@@ -107,6 +118,7 @@ impl Workspace {
 
     pub(super) fn paste(&mut self, text: &str) {
         match self.view {
+            View::Secrets { .. } => self.secrets.paste(text),
             View::Diagnostics { .. } => self.diagnostics.paste(text),
             View::Library { .. } | View::File { .. } => self.library.paste(text),
             View::Settings { .. } => self.settings.paste(text),
@@ -132,6 +144,9 @@ impl Workspace {
     }
 
     pub(super) fn prefill(&mut self, launch: Launch) {
+        if !launch.args.is_empty() && matches!(self.view, View::Secrets { .. }) {
+            self.secrets.prefill(&launch.args);
+        }
         if !launch.args.is_empty() && matches!(self.view, View::Acp { .. }) {
             self.connections.edit(launch.args);
         }
@@ -142,6 +157,7 @@ impl Workspace {
     }
 
     pub(super) fn disarm(&mut self) {
+        self.secrets.disarm();
         self.access.disarm();
         self.connections.disarm();
     }
@@ -165,6 +181,7 @@ impl Workspace {
             return Outcome::None;
         }
         match &self.view {
+            View::Secrets { entries, revision } => return self.secrets.key(key, entries, revision),
             View::Access { access } => return self.access.key(key, access),
             View::Diagnostics { snapshot } => return self.diagnostics.key(key, snapshot),
             View::Library { .. } | View::File { .. } => return self.library.key(&self.view, key),
@@ -241,6 +258,7 @@ impl Workspace {
         spinner: Option<&str>,
     ) {
         let title = match &self.view {
+            View::Secrets { .. } => "May secrets".to_owned(),
             View::Access { .. } => "Project access".to_owned(),
             View::Diagnostics { .. } => "May diagnostics".to_owned(),
             View::Library { .. } | View::File { .. } => "Session library".to_owned(),
@@ -267,6 +285,7 @@ impl Workspace {
             frame.render_widget(Paragraph::new(text).yellow(), status);
         }
         let hint = match &self.view {
+            View::Secrets { entries, .. } => self.secrets.draw(frame, body, entries),
             View::Access { access } => self.access.draw(frame, body, access),
             View::Diagnostics { snapshot } => self.diagnostics.draw(frame, body, snapshot),
             View::Library { .. } | View::File { .. } => self.library.draw(frame, body, &self.view),

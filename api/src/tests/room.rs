@@ -1676,6 +1676,50 @@ async fn a_private_may_command_never_rests_its_payload() {
     room.expect_quiet().await;
 }
 
+#[skyzen::test]
+async fn a_private_may_secret_save_only_reaches_the_attached_daemon_once() {
+    let mut room = Room::open().await;
+    room.attach().await;
+    let command = ControlToDaemon::MayAction {
+        id: flyco_core::WorkdirRequestId::generate(),
+        action: flyco_core::may::MayAction::Workspace {
+            request: flyco_core::may::MayWorkspaceRequest::SaveSecret {
+                revision: "private-revision".into(),
+                target: flyco_core::may::MaySecretRequest {
+                    name: "PRIVATE_TOKEN".into(),
+                    scope: flyco_core::may::MaySecretScope::Session,
+                },
+                replace: false,
+                value: "private-value".into(),
+            },
+        },
+    };
+    assert!(!format!("{command:?}").contains("private-value"));
+    let payload = serde_json::to_vec(&command).expect("wire");
+    let response = room
+        .post_streaming("/internal/workdir", Some(payload.clone()))
+        .await;
+    assert_eq!(response.status().as_u16(), 200);
+    let rows: Vec<PrivateMarkerRow> = skyzen::sql!(
+        DurableDb::new(room.db.clone()),
+        "SELECT json FROM daemon_commands"
+    )
+    .fetch_all::<PrivateMarkerRow>()
+    .await
+    .expect("commands");
+    assert_eq!(rows.len(), 1);
+    let marker: serde_json::Value = serde_json::from_str(&rows[0].json).expect("marker");
+    assert_eq!(marker.as_object().expect("object").len(), 2);
+    assert!(marker.get("may_private").is_some() && marker.get("may_epoch").is_some());
+    for private in ["PRIVATE_TOKEN", "private-revision", "private-value"] {
+        assert!(!rows[0].json.contains(private));
+    }
+    room.open_commands().await;
+    let delivered = room.next_command().await;
+    assert!(serde_json::to_vec(&delivered.command).expect("delivered") == payload);
+    assert_eq!(may_command_rows(&room.db).await, [] as [u64; 0]);
+}
+
 /// An `EditProfiles` write is private too — a typed profile name is
 /// content, so the row at rest is the marker alone.
 #[skyzen::test]

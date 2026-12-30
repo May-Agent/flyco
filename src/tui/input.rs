@@ -7,7 +7,7 @@ use unicode_width::{UnicodeWidthChar as _, UnicodeWidthStr as _};
 const MAX_HISTORY: usize = 200;
 
 /// Single-line / pasted-text composer state for the `flyco` TUI.
-#[derive(Debug, Default, Clone)]
+#[derive(Default, Clone)]
 pub struct Composer {
     buffer: String,
     /// Byte offset of the cursor inside [`Self::buffer`] (always on a char boundary).
@@ -15,6 +15,12 @@ pub struct Composer {
     history: Vec<String>,
     history_pos: Option<usize>,
     saved_draft: String,
+}
+
+impl std::fmt::Debug for Composer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Composer(private)")
+    }
 }
 
 impl Composer {

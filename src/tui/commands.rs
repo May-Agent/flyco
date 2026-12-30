@@ -86,6 +86,8 @@ pub enum SlashCommand {
     Bug,
     /// May's project trust and launch directory access.
     Permission,
+    /// Manage May keychain entries without sending a chat turn.
+    Secret,
     /// Edit the session's May home preferences.
     Config,
     /// Sign in to a gateway model provider.
@@ -127,7 +129,7 @@ pub struct CommandSpec {
 
 impl SlashCommand {
     /// Ordered table of all TUI slash commands.
-    pub const ALL: [Self; 52] = [
+    pub const ALL: [Self; 53] = [
         Self::Sessions,
         Self::Resume,
         Self::Model,
@@ -168,6 +170,7 @@ impl SlashCommand {
         Self::Files,
         Self::Bug,
         Self::Permission,
+        Self::Secret,
         Self::Config,
         Self::Login,
         Self::Mcp,
@@ -234,6 +237,7 @@ impl SlashCommand {
             Self::Files => ("/files", "", "Session files, outputs & artifacts"),
             Self::Bug => ("/bug", "", "Diagnostics, logs, notifications & report"),
             Self::Permission => ("/permission", "", "Project access & repository trust"),
+            Self::Secret => ("/secret", "[KEY VALUE]", "May secrets"),
             Self::Config => ("/config", "", "May settings & network access"),
             Self::Login => ("/login", "[provider]", "Sign in to a model provider"),
             Self::Mcp => ("/mcp", "", "Mounted MCP servers & reconnect"),
@@ -298,6 +302,7 @@ impl SlashCommand {
                 | Self::Files
                 | Self::Bug
                 | Self::Permission
+                | Self::Secret
                 | Self::Config
                 | Self::Login
                 | Self::Mcp
@@ -366,6 +371,19 @@ pub fn parse_slash(line: &str) -> Option<(SlashCommand, &str)> {
     };
     let cmd = SlashCommand::from_name(&head.to_ascii_lowercase())?;
     Some((cmd, rest))
+}
+
+/// A queue or steer draft can itself contain a pasted keychain command.
+pub(super) fn contains_secret_command(line: &str) -> bool {
+    let mut rest = line;
+    while let Some((command, args)) = parse_slash(rest) {
+        match command {
+            SlashCommand::Secret => return true,
+            SlashCommand::Queue | SlashCommand::Steer => rest = args,
+            _ => break,
+        }
+    }
+    false
 }
 
 #[cfg(test)]
@@ -475,6 +493,7 @@ mod tests {
             ("/files", SlashCommand::Files),
             ("/bug", SlashCommand::Bug),
             ("/permission", SlashCommand::Permission),
+            ("/secret", SlashCommand::Secret),
             ("/config", SlashCommand::Config),
             ("/login", SlashCommand::Login),
             ("/mcp", SlashCommand::Mcp),

@@ -7,6 +7,8 @@ import { cx } from "../lib/cx";
 import styles from "./Composer.module.css";
 
 export interface ComposerShellProps {
+  /** May's keychain command never belongs in an ordinary prompt. */
+  may?: boolean | undefined;
   /** The prompt text. Controlled by the caller. */
   value: string;
   onInput: (value: string) => void;
@@ -34,6 +36,17 @@ export interface ComposerShellProps {
   ref?: ((element: HTMLTextAreaElement) => void) | undefined;
 }
 
+export function isSecretCommand(value: string): boolean {
+  return /^\s*(?:\/(?:queue|steer)\s+)*\/secret(?:\s|$)/i.test(value);
+}
+
+export function protectMayDraft(field: HTMLTextAreaElement): string {
+  if (isSecretCommand(field.value) && field.value.trim().length > "/secret".length) {
+    field.value = "/secret ";
+  }
+  return field.value;
+}
+
 export default function ComposerShell(props: ComposerShellProps) {
   function onKeyDown(event: KeyboardEvent): void {
     if (props.onKeyDown?.(event) === true) {
@@ -58,7 +71,10 @@ export default function ComposerShell(props: ComposerShellProps) {
           rows="3"
           disabled={props.disabled ?? false}
           ref={props.ref}
-          onInput={(event) => props.onInput(event.currentTarget.value)}
+          onInput={(event) => {
+            const field = event.currentTarget;
+            props.onInput(props.may ? protectMayDraft(field) : field.value);
+          }}
           onKeyDown={onKeyDown}
         />
         <div class={styles.controls}>

@@ -18,7 +18,7 @@
  */
 import { For, type JSX, Show, createEffect, createMemo, createSignal } from "solid-js";
 import { ArrowUp, Clock, Square, TerminalSquare } from "lucide-solid";
-import ComposerShell from "./ComposerShell";
+import ComposerShell, { isSecretCommand } from "./ComposerShell";
 import type { HarnessCommand } from "../api/wire";
 import { cx } from "../lib/cx";
 import { BASH_PREFIX, shellCommandIn } from "../lib/shell";
@@ -161,6 +161,7 @@ export function paletteEntries(
 }
 
 export interface SessionComposerProps {
+  may?: boolean | undefined;
   /** Whether a turn is running, which turns Send into Stop. */
   turnInFlight: boolean;
   /**
@@ -242,7 +243,8 @@ export default function SessionComposer(props: SessionComposerProps) {
   /** A message beginning with `!` is a shell command, not a prompt. */
   const isBash = createMemo(() => text().startsWith(BASH_PREFIX));
 
-  const entries = createMemo(() => paletteEntries(props.commands, props.machineUp));
+  const entries = createMemo(() => paletteEntries(props.commands, props.machineUp)
+    .filter((entry) => !props.may || entry.name.toLowerCase() !== "secret"));
 
   /**
    * Why what is typed cannot be sent right now, or `null` when it can.
@@ -253,6 +255,7 @@ export default function SessionComposer(props: SessionComposerProps) {
    * place the `!` hint says where a command goes.
    */
   const blockedReason = createMemo((): string | null => {
+    if (props.may && isSecretCommand(text())) return "Use May → Secrets for keychain values.";
     if (props.machineUp) {
       return null;
     }
@@ -443,6 +446,7 @@ export default function SessionComposer(props: SessionComposerProps) {
 
   return (
     <ComposerShell
+      may={props.may}
       value={text()}
       onInput={onInput}
       onSubmit={send}

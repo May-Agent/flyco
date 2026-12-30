@@ -20233,6 +20233,82 @@
         "oneOf": [
           {
             "type": "object",
+            "description": "Names only: global and current-session credentials.",
+            "required": [
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "secrets"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Write a new value to the named May keychain scope.",
+            "required": [
+              "revision",
+              "target",
+              "replace",
+              "value",
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "save_secret"
+                ]
+              },
+              "replace": {
+                "type": "boolean",
+                "description": "An explicit replacement, never an implicit upsert."
+              },
+              "revision": {
+                "type": "string",
+                "description": "The exact session-bound listing reviewed by the user."
+              },
+              "target": {
+                "$ref": "#/components/schemas/MaySecretRequest",
+                "description": "Environment name and scope, never a client-supplied session id."
+              },
+              "value": {
+                "type": "string",
+                "description": "Write-only credential. Never echoed by a reply.",
+                "writeOnly": true
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Remove exactly one name in the selected scope.",
+            "required": [
+              "revision",
+              "target",
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "remove_secret"
+                ]
+              },
+              "revision": {
+                "type": "string",
+                "description": "The exact session-bound listing reviewed by the user."
+              },
+              "target": {
+                "$ref": "#/components/schemas/MaySecretRequest",
+                "description": "Environment name and scope."
+              }
+            }
+          },
+          {
+            "type": "object",
             "description": "Read this session's project access decision.",
             "required": [
               "kind"
@@ -20610,6 +20686,34 @@
       },
       "MayWorkspaceView": {
         "oneOf": [
+          {
+            "type": "object",
+            "description": "Private credential metadata, never credential values.",
+            "required": [
+              "revision",
+              "entries",
+              "kind"
+            ],
+            "properties": {
+              "entries": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/MaySecretRequest"
+                },
+                "description": "Names and scopes visible to the attached session."
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "secrets"
+                ]
+              },
+              "revision": {
+                "type": "string",
+                "description": "Opaque revision for a subsequent change."
+              }
+            }
+          },
           {
             "type": "object",
             "description": "The decision in force for the selected target.",

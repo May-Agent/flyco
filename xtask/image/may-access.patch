@@ -11,11 +11,24 @@ diff --git a/client/src/trust.rs b/client/src/trust.rs
 diff --git a/src/bin/may/main.rs b/src/bin/may/main.rs
 --- a/src/bin/may/main.rs
 +++ b/src/bin/may/main.rs
-@@ -160,4 +160,7 @@
+@@ -160,4 +160,10 @@
  fn main() -> anyhow::Result<std::process::ExitCode> {
++    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--flyco-secrets")) {
++        return Ok(may_agent::secrets::flyco_secrets::run());
++    }
 +    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--flyco-project-access")) {
 +        return may_agent::trust::flyco_access::run();
 +    }
      // Under the name `tasks` (the daemon's `~/.may/bin/tasks` link) this
      // executable is the `tasks` command.
      if may_agent::daemon::lifecycle::invoked_as_tasks(std::env::args_os().next().as_deref()) {
+diff --git a/config/src/secrets.rs b/config/src/secrets.rs
+--- a/config/src/secrets.rs
++++ b/config/src/secrets.rs
+@@ -11,2 +11,6 @@
+ use std::borrow::Cow;
++
++/// Flyco's private keychain entry point.
++#[path = "flyco_secrets.rs"]
++pub mod flyco_secrets;
+ use std::collections::BTreeMap;
