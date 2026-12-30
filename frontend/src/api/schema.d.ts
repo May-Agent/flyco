@@ -7380,6 +7380,11 @@ export interface components {
          */
         MayRulesState: "ready" | "running" | "waiting" | "idle" | "other_active";
         /**
+         * @description The outcome of a scheduled task's last run.
+         * @enum {string}
+         */
+        MayRunStatus: "running" | "success" | "failed" | "interrupted";
+        /**
          * @description A subagent run a client may cancel: the run's id as decimal text —
          *     a `u64` would round through JavaScript — plus its bound identity.
          */
@@ -7388,6 +7393,129 @@ export interface components {
             identity: string;
             /** @description The run id within the session, decimal. */
             runId: string;
+        };
+        /**
+         * @description One scheduled task row as the sheet lists it — the opaque target is
+         *     what every change names; the draft echoes what was listed, including
+         *     the full script an approve reviews.
+         */
+        MaySchedule: {
+            /** @description Whether its script was approved. */
+            approved: boolean;
+            /** @description The task's draft — name, trigger, script, budget and network. */
+            draft: components["schemas"]["MayScheduleDraft"];
+            /** @description Whether it is enabled. */
+            enabled: boolean;
+            /** @description When the last run started. */
+            last_run_at?: string | null;
+            /** @description What the last run printed, shown on selection. */
+            last_run_output?: string | null;
+            last_run_status?: null | components["schemas"]["MayRunStatus"];
+            /** @description Opaque identity bound to this open and row. */
+            target: string;
+        };
+        /**
+         * @description A change to the schedules listing — every arm names the opaque
+         *     target the listing issued, never a raw task id.
+         */
+        MayScheduleChange: {
+            /** @description The complete draft. */
+            draft: components["schemas"]["MayScheduleDraft"];
+            /** @enum {string} */
+            kind: "create";
+        } | {
+            /** @enum {string} */
+            kind: "edit";
+            /** @description The new name. */
+            name: string;
+            /** @description The new script — same kind as the listed one. */
+            script: components["schemas"]["MayScript"];
+            /** @description The listing's opaque target. */
+            target: string;
+            /**
+             * @description The trigger's new time field: `runAt` for a `once` trigger,
+             *     `cronExpression` for `cron`; absent for event and webhook.
+             */
+            time?: string | null;
+            /**
+             * Format: int32
+             * @description The new run budget.
+             */
+            timeout_secs: number;
+        } | {
+            /** @description The new enabled state. */
+            enabled: boolean;
+            /** @enum {string} */
+            kind: "enable";
+            /** @description The listing's opaque target. */
+            target: string;
+        } | {
+            /** @enum {string} */
+            kind: "approve";
+            /** @description The listing's opaque target. */
+            target: string;
+        } | {
+            /** @enum {string} */
+            kind: "run";
+            /** @description The listing's opaque target. */
+            target: string;
+        } | {
+            /** @enum {string} */
+            kind: "remove";
+            /** @description The listing's opaque target. */
+            target: string;
+        };
+        /** @description A scheduled task's draft — the fields a create or edit writes. */
+        MayScheduleDraft: {
+            /** @description The task's display name. */
+            name: string;
+            /** @description Whether the run may reach the network. */
+            needs_network: boolean;
+            /** @description What runs. */
+            script: components["schemas"]["MayScript"];
+            /**
+             * Format: int32
+             * @description One run's time budget in seconds.
+             */
+            timeout_secs: number;
+            /** @description What fires it. */
+            trigger: components["schemas"]["MayScheduleTrigger"];
+        };
+        /**
+         * @description How a scheduled task fires: once at a timestamp, on a cron
+         *     expression, on a named daemon event, or through a signed webhook.
+         */
+        MayScheduleTrigger: {
+            /** @description The `runAtUtc` timestamp May accepts. */
+            at: string;
+            /** @enum {string} */
+            kind: "once";
+        } | {
+            /** @description The `cronUtc` expression May accepts. */
+            expression: string;
+            /** @enum {string} */
+            kind: "cron";
+        } | {
+            /** @enum {string} */
+            kind: "event";
+            /** @description The `eventName` May accepts, such as `chat.turn.completed`. */
+            name: string;
+        } | {
+            /** @enum {string} */
+            kind: "webhook";
+            signature?: null | components["schemas"]["MayWebhookSignature"];
+        };
+        /** @description One scheduled task's script: the inline text or the path it runs. */
+        MayScript: {
+            /** @enum {string} */
+            kind: "inline";
+            /** @description The script contents. */
+            text: string;
+        } | {
+            /** @enum {string} */
+            kind: "path";
+            /** @description The path May resolves when the task runs. */
+            path: string;
         };
         /** @description A secret the question asks for — name and scope only. */
         MaySecretRequest: {
@@ -7584,6 +7712,29 @@ export interface components {
             user_wait_ms: number;
         };
         /**
+         * @description The webhook delivery address of one task — returned only by an
+         *     explicit reveal, never cached by the caller.
+         */
+        MayWebhook: {
+            /** @description The local path deliveries post to. */
+            path: string;
+            /** @description The full internet-facing URL while Funnel exposes webhooks. */
+            public_url?: string | null;
+            /** @description The opaque target the reveal signed. */
+            target: string;
+        };
+        /**
+         * @description A webhook signature requirement: the NAME of a stored secret and the
+         *     request header carrying the signature — never a secret value, and
+         *     never a caller-supplied scheme (May reads the header).
+         */
+        MayWebhookSignature: {
+            /** @description The delivery header the signature arrives in. */
+            header: string;
+            /** @description The `/secret` name holding the signature key. */
+            secret: string;
+        };
+        /**
          * @description Which part of a session's work surface changed — the payload of
          *     [`crate::harness::HarnessEvent::MayWorkChanged`]. `All` is the
          *     reconnect sweep: any panel may be stale.
@@ -7654,6 +7805,33 @@ export interface components {
             revision: string;
             /** @description `claude` or `codex`. */
             source: components["schemas"]["MayRulesSource"];
+        } | {
+            /** @enum {string} */
+            kind: "sleep";
+        } | {
+            /** @description Asleep or awake. */
+            asleep: boolean;
+            /** @enum {string} */
+            kind: "set_sleep";
+            /** @description The exact sleep state reviewed. */
+            revision: string;
+        } | {
+            /** @enum {string} */
+            kind: "schedules";
+        } | {
+            /** @description The change, bound to a listed opaque target. */
+            change: components["schemas"]["MayScheduleChange"];
+            /** @enum {string} */
+            kind: "change_schedule";
+            /** @description The exact schedules listing reviewed. */
+            revision: string;
+        } | {
+            /** @enum {string} */
+            kind: "reveal_webhook";
+            /** @description The exact schedules listing reviewed. */
+            revision: string;
+            /** @description The listing's opaque target for a webhook task. */
+            target: string;
         } | {
             /** @enum {string} */
             kind: "access";
@@ -7834,6 +8012,30 @@ export interface components {
             kind: "rules";
             /** @description Bound to this open, parent session and source world. */
             rules: components["schemas"]["MayRules"];
+        } | {
+            /** @description Whether the user is asleep. */
+            asleep: boolean;
+            /** @description Whether this session ran the `/sleep` in force. */
+            here: boolean;
+            /** @enum {string} */
+            kind: "sleep";
+            /**
+             * Format: int64
+             * @description How many health reminders the daemon raised.
+             */
+            reminders: number;
+            /** @description Bound to this open and the read state. */
+            revision: string;
+        } | {
+            /** @enum {string} */
+            kind: "schedules";
+            /** @description The attached session's profile — never a client's choice. */
+            profile: string;
+            /** @description Bound to this open, profile and every listed row. */
+            revision: string;
+            /** @description The session's scheduled tasks, stably ordered. */
+            tasks: components["schemas"]["MaySchedule"][];
+            webhook?: null | components["schemas"]["MayWebhook"];
         };
         /** @description One page of `GET /v1/catalog/mcp-servers`. */
         McpCatalogPage: {

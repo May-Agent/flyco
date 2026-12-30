@@ -11,6 +11,7 @@
 //! that followed a link the agent could have swapped.
 
 mod access;
+mod automation;
 mod checkpoint;
 mod client;
 mod connections;
@@ -343,6 +344,7 @@ impl crate::harness::Harness for MayHarness {
             swarm_stream: None,
             swarm_pending: None,
             swarm_sig: None,
+            sleep_sig: None,
             swarm_attempt: 0,
             swarm_opened_at: None,
             swarm_retry_at: None,
@@ -1123,6 +1125,7 @@ struct Driver {
     /// max seq, and every member's id/address/activity; a replayed
     /// frame is a no-op, a membership or activity shift invalidates.
     swarm_sig: Option<work::WireSwarmBoard>,
+    sleep_sig: Option<(bool, bool, u64)>,
     /// The swarm stream's own reconnect rung — bounded, independent of
     /// the session stream's ladder.
     swarm_attempt: u32,
@@ -2352,8 +2355,37 @@ impl Driver {
     /// this session is a member of decided by the member rows, never by
     /// a name a client supplies. Any change to that board — including
     /// its disappearance — dirties the Swarm section; foreign boards
-    /// pass silently.
+    /// pass silently. A `sleep` frame carries the daemon-wide state —
+    /// the signature speaks `(asleep, here, reminders)`, never the raw
+    /// origin, and any change dirties Profiles like a reconnect does.
     fn swarm_frame(&mut self, event: &client::Event) {
+        if event.kind == "sleep" {
+            #[derive(serde::Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct SleepFrame {
+                asleep: bool,
+                #[serde(default)]
+                origin: Option<String>,
+                #[serde(default)]
+                reminders: u64,
+            }
+            let payload: SleepFrame = match serde_json::from_str(&event.data) {
+                Ok(payload) => payload,
+                Err(_) => return,
+            };
+            let signature = (
+                payload.asleep,
+                payload.origin.as_deref() == Some(self.session.as_str()),
+                payload.reminders,
+            );
+            if Some(signature) != self.sleep_sig {
+                self.sleep_sig = Some(signature);
+                self.work_dirty |= events::sections::PROFILES;
+                self.work_dirty_at
+                    .get_or_insert_with(|| tokio::time::Instant::now() + WORK_DEBOUNCE);
+            }
+            return;
+        }
         if event.kind != "swarm" {
             return;
         }

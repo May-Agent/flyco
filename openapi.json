@@ -19924,6 +19924,16 @@
           "other_active"
         ]
       },
+      "MayRunStatus": {
+        "type": "string",
+        "description": "The outcome of a scheduled task's last run.",
+        "enum": [
+          "running",
+          "success",
+          "failed",
+          "interrupted"
+        ]
+      },
       "MayRunTarget": {
         "type": "object",
         "description": "A subagent run a client may cancel: the run's id as decimal text —\na `u64` would round through JavaScript — plus its bound identity.",
@@ -19942,6 +19952,386 @@
           }
         },
         "additionalProperties": false
+      },
+      "MaySchedule": {
+        "type": "object",
+        "description": "One scheduled task row as the sheet lists it — the opaque target is\nwhat every change names; the draft echoes what was listed, including\nthe full script an approve reviews.",
+        "required": [
+          "target",
+          "draft",
+          "enabled",
+          "approved"
+        ],
+        "properties": {
+          "approved": {
+            "type": "boolean",
+            "description": "Whether its script was approved."
+          },
+          "draft": {
+            "$ref": "#/components/schemas/MayScheduleDraft",
+            "description": "The task's draft — name, trigger, script, budget and network."
+          },
+          "enabled": {
+            "type": "boolean",
+            "description": "Whether it is enabled."
+          },
+          "last_run_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "When the last run started."
+          },
+          "last_run_output": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "What the last run printed, shown on selection."
+          },
+          "last_run_status": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/MayRunStatus",
+                "description": "How the last run ended."
+              }
+            ]
+          },
+          "target": {
+            "type": "string",
+            "description": "Opaque identity bound to this open and row."
+          }
+        },
+        "additionalProperties": false
+      },
+      "MayScheduleChange": {
+        "oneOf": [
+          {
+            "type": "object",
+            "description": "Create a task from a fresh draft — it lands unapproved.",
+            "required": [
+              "draft",
+              "kind"
+            ],
+            "properties": {
+              "draft": {
+                "$ref": "#/components/schemas/MayScheduleDraft",
+                "description": "The complete draft."
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "create"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Edit name, script, timeout or the existing trigger's own time\nfields — never the script kind or trigger kind.",
+            "required": [
+              "target",
+              "name",
+              "script",
+              "timeout_secs",
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "edit"
+                ]
+              },
+              "name": {
+                "type": "string",
+                "description": "The new name."
+              },
+              "script": {
+                "$ref": "#/components/schemas/MayScript",
+                "description": "The new script — same kind as the listed one."
+              },
+              "target": {
+                "type": "string",
+                "description": "The listing's opaque target."
+              },
+              "time": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "The trigger's new time field: `runAt` for a `once` trigger,\n`cronExpression` for `cron`; absent for event and webhook."
+              },
+              "timeout_secs": {
+                "type": "integer",
+                "format": "int32",
+                "description": "The new run budget.",
+                "minimum": 0
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Enable or pause a task.",
+            "required": [
+              "target",
+              "enabled",
+              "kind"
+            ],
+            "properties": {
+              "enabled": {
+                "type": "boolean",
+                "description": "The new enabled state."
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "enable"
+                ]
+              },
+              "target": {
+                "type": "string",
+                "description": "The listing's opaque target."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Approve a task whose listed script was reviewed in full.",
+            "required": [
+              "target",
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "approve"
+                ]
+              },
+              "target": {
+                "type": "string",
+                "description": "The listing's opaque target."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Run a task now — only ever an approved one.",
+            "required": [
+              "target",
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "run"
+                ]
+              },
+              "target": {
+                "type": "string",
+                "description": "The listing's opaque target."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Delete a task.",
+            "required": [
+              "target",
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "remove"
+                ]
+              },
+              "target": {
+                "type": "string",
+                "description": "The listing's opaque target."
+              }
+            }
+          }
+        ],
+        "description": "A change to the schedules listing — every arm names the opaque\ntarget the listing issued, never a raw task id."
+      },
+      "MayScheduleDraft": {
+        "type": "object",
+        "description": "A scheduled task's draft — the fields a create or edit writes.",
+        "required": [
+          "name",
+          "trigger",
+          "script",
+          "timeout_secs",
+          "needs_network"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "The task's display name."
+          },
+          "needs_network": {
+            "type": "boolean",
+            "description": "Whether the run may reach the network."
+          },
+          "script": {
+            "$ref": "#/components/schemas/MayScript",
+            "description": "What runs."
+          },
+          "timeout_secs": {
+            "type": "integer",
+            "format": "int32",
+            "description": "One run's time budget in seconds.",
+            "minimum": 0
+          },
+          "trigger": {
+            "$ref": "#/components/schemas/MayScheduleTrigger",
+            "description": "What fires it."
+          }
+        },
+        "additionalProperties": false
+      },
+      "MayScheduleTrigger": {
+        "oneOf": [
+          {
+            "type": "object",
+            "description": "A single run at a fixed UTC timestamp.",
+            "required": [
+              "at",
+              "kind"
+            ],
+            "properties": {
+              "at": {
+                "type": "string",
+                "description": "The `runAtUtc` timestamp May accepts."
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "once"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "A recurring UTC cron schedule.",
+            "required": [
+              "expression",
+              "kind"
+            ],
+            "properties": {
+              "expression": {
+                "type": "string",
+                "description": "The `cronUtc` expression May accepts."
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "cron"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Fires when the daemon emits the named event.",
+            "required": [
+              "name",
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "event"
+                ]
+              },
+              "name": {
+                "type": "string",
+                "description": "The `eventName` May accepts, such as `chat.turn.completed`."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Fires on an HTTP delivery to the minted webhook path. A webhook\nnever names a scheme: May derives it from the header.",
+            "required": [
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "webhook"
+                ]
+              },
+              "signature": {
+                "oneOf": [
+                  {
+                    "type": "null"
+                  },
+                  {
+                    "$ref": "#/components/schemas/MayWebhookSignature",
+                    "description": "Signed-delivery requirement, when the task has one."
+                  }
+                ]
+              }
+            }
+          }
+        ],
+        "description": "How a scheduled task fires: once at a timestamp, on a cron\nexpression, on a named daemon event, or through a signed webhook."
+      },
+      "MayScript": {
+        "oneOf": [
+          {
+            "type": "object",
+            "description": "The script text, exactly as it runs.",
+            "required": [
+              "text",
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "inline"
+                ]
+              },
+              "text": {
+                "type": "string",
+                "description": "The script contents."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "A script the task runner reads from the machine.",
+            "required": [
+              "path",
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "path"
+                ]
+              },
+              "path": {
+                "type": "string",
+                "description": "The path May resolves when the task runs."
+              }
+            }
+          }
+        ],
+        "description": "One scheduled task's script: the inline text or the path it runs."
       },
       "MaySecretRequest": {
         "type": "object",
@@ -20352,6 +20742,51 @@
           }
         }
       },
+      "MayWebhook": {
+        "type": "object",
+        "description": "The webhook delivery address of one task — returned only by an\nexplicit reveal, never cached by the caller.",
+        "required": [
+          "target",
+          "path"
+        ],
+        "properties": {
+          "path": {
+            "type": "string",
+            "description": "The local path deliveries post to."
+          },
+          "public_url": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The full internet-facing URL while Funnel exposes webhooks."
+          },
+          "target": {
+            "type": "string",
+            "description": "The opaque target the reveal signed."
+          }
+        },
+        "additionalProperties": false
+      },
+      "MayWebhookSignature": {
+        "type": "object",
+        "description": "A webhook signature requirement: the NAME of a stored secret and the\nrequest header carrying the signature — never a secret value, and\nnever a caller-supplied scheme (May reads the header).",
+        "required": [
+          "secret",
+          "header"
+        ],
+        "properties": {
+          "header": {
+            "type": "string",
+            "description": "The delivery header the signature arrives in."
+          },
+          "secret": {
+            "type": "string",
+            "description": "The `/secret` name holding the signature key."
+          }
+        },
+        "additionalProperties": false
+      },
       "MayWorkSection": {
         "type": "string",
         "description": "Which part of a session's work surface changed — the payload of\n[`crate::harness::HarnessEvent::MayWorkChanged`]. `All` is the\nreconnect sweep: any panel may be stale.",
@@ -20579,6 +21014,111 @@
               "source": {
                 "$ref": "#/components/schemas/MayRulesSource",
                 "description": "`claude` or `codex`."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Read the daemon's sleep state — this session's daemon only.",
+            "required": [
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "sleep"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Turn the whole daemon's sleep on or off, signed by the read.",
+            "required": [
+              "revision",
+              "asleep",
+              "kind"
+            ],
+            "properties": {
+              "asleep": {
+                "type": "boolean",
+                "description": "Asleep or awake."
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "set_sleep"
+                ]
+              },
+              "revision": {
+                "type": "string",
+                "description": "The exact sleep state reviewed."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "List the scheduled tasks the attached session created.",
+            "required": [
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "schedules"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Create, edit, enable, approve, run or remove a listed task.",
+            "required": [
+              "revision",
+              "change",
+              "kind"
+            ],
+            "properties": {
+              "change": {
+                "$ref": "#/components/schemas/MayScheduleChange",
+                "description": "The change, bound to a listed opaque target."
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "change_schedule"
+                ]
+              },
+              "revision": {
+                "type": "string",
+                "description": "The exact schedules listing reviewed."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Reveal one webhook task's delivery address — the only reply\nthat carries it, bound to the listing reviewed.",
+            "required": [
+              "revision",
+              "target",
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "reveal_webhook"
+                ]
+              },
+              "revision": {
+                "type": "string",
+                "description": "The exact schedules listing reviewed."
+              },
+              "target": {
+                "type": "string",
+                "description": "The listing's opaque target for a webhook task."
               }
             }
           },
@@ -21261,6 +21801,87 @@
               "rules": {
                 "$ref": "#/components/schemas/MayRules",
                 "description": "Bound to this open, parent session and source world."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "The daemon's sleep state.",
+            "required": [
+              "revision",
+              "asleep",
+              "here",
+              "reminders",
+              "kind"
+            ],
+            "properties": {
+              "asleep": {
+                "type": "boolean",
+                "description": "Whether the user is asleep."
+              },
+              "here": {
+                "type": "boolean",
+                "description": "Whether this session ran the `/sleep` in force."
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "sleep"
+                ]
+              },
+              "reminders": {
+                "type": "integer",
+                "format": "int64",
+                "description": "How many health reminders the daemon raised.",
+                "minimum": 0
+              },
+              "revision": {
+                "type": "string",
+                "description": "Bound to this open and the read state."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "The scheduled tasks this session created, in its own profile.",
+            "required": [
+              "revision",
+              "profile",
+              "tasks",
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "schedules"
+                ]
+              },
+              "profile": {
+                "type": "string",
+                "description": "The attached session's profile — never a client's choice."
+              },
+              "revision": {
+                "type": "string",
+                "description": "Bound to this open, profile and every listed row."
+              },
+              "tasks": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/MaySchedule"
+                },
+                "description": "The session's scheduled tasks, stably ordered."
+              },
+              "webhook": {
+                "oneOf": [
+                  {
+                    "type": "null"
+                  },
+                  {
+                    "$ref": "#/components/schemas/MayWebhook",
+                    "description": "A webhook delivery address revealed by `RevealWebhook`."
+                  }
+                ]
               }
             }
           }

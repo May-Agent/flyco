@@ -14,6 +14,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use super::automation::{MaySchedule, MayScheduleChange, MayWebhook};
 use super::questions::MayAnswer;
 use super::rules::{MayRules, MayRulesSource};
 
@@ -88,6 +89,32 @@ pub enum MayWorkspaceRequest {
         source: MayRulesSource,
         /// The exact sheet revision reviewed.
         revision: String,
+    },
+    /// Read the daemon's sleep state — this session's daemon only.
+    Sleep,
+    /// Turn the whole daemon's sleep on or off, signed by the read.
+    SetSleep {
+        /// The exact sleep state reviewed.
+        revision: String,
+        /// Asleep or awake.
+        asleep: bool,
+    },
+    /// List the scheduled tasks the attached session created.
+    Schedules,
+    /// Create, edit, enable, approve, run or remove a listed task.
+    ChangeSchedule {
+        /// The exact schedules listing reviewed.
+        revision: String,
+        /// The change, bound to a listed opaque target.
+        change: Box<MayScheduleChange>,
+    },
+    /// Reveal one webhook task's delivery address — the only reply
+    /// that carries it, bound to the listing reviewed.
+    RevealWebhook {
+        /// The exact schedules listing reviewed.
+        revision: String,
+        /// The listing's opaque target for a webhook task.
+        target: String,
     },
     /// Read this session's project access decision.
     Access {
@@ -288,6 +315,28 @@ pub enum MayWorkspaceView {
         /// Bound to this open, parent session and source world.
         rules: Box<MayRules>,
     },
+    /// The daemon's sleep state.
+    Sleep {
+        /// Bound to this open and the read state.
+        revision: String,
+        /// Whether the user is asleep.
+        asleep: bool,
+        /// Whether this session ran the `/sleep` in force.
+        here: bool,
+        /// How many health reminders the daemon raised.
+        reminders: u64,
+    },
+    /// The scheduled tasks this session created, in its own profile.
+    Schedules {
+        /// Bound to this open, profile and every listed row.
+        revision: String,
+        /// The attached session's profile — never a client's choice.
+        profile: String,
+        /// The session's scheduled tasks, stably ordered.
+        tasks: Vec<MaySchedule>,
+        /// A webhook delivery address revealed by `RevealWebhook`.
+        webhook: Option<MayWebhook>,
+    },
 }
 
 impl MayWorkspaceRequest {
@@ -338,6 +387,11 @@ impl MayWorkspaceRequest {
             | (
                 Self::HomeMemory | Self::SaveHomeMemory { .. },
                 MayWorkspaceView::HomeMemory { .. },
+            )
+            | (Self::Sleep, MayWorkspaceView::Sleep { .. })
+            | (
+                Self::Schedules | Self::ChangeSchedule { .. },
+                MayWorkspaceView::Schedules { webhook: None, .. },
             ) => true,
             (
                 Self::Skills { profile }
@@ -355,6 +409,17 @@ impl MayWorkspaceRequest {
                 | Self::StopRules { source, .. },
                 MayWorkspaceView::Rules { rules },
             ) => source == &rules.source,
+            (Self::SetSleep { asleep, .. }, MayWorkspaceView::Sleep { asleep: now, .. }) => {
+                asleep == now
+            }
+            (
+                Self::RevealWebhook { revision, target },
+                MayWorkspaceView::Schedules {
+                    revision: current,
+                    webhook: Some(webhook),
+                    ..
+                },
+            ) => revision == current && target == &webhook.target,
             _ => false,
         }
     }

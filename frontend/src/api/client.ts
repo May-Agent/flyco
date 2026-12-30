@@ -620,6 +620,14 @@ export type MayRules = Schemas["MayRules"];
 export type MayRulesSource = Schemas["MayRulesSource"];
 export type MayRulesState = Schemas["MayRulesState"];
 export type MayRulesApproval = Schemas["MayRulesApproval"];
+export type MaySchedule = Schemas["MaySchedule"];
+export type MayScheduleChange = Schemas["MayScheduleChange"];
+export type MayScheduleDraft = Schemas["MayScheduleDraft"];
+export type MayScheduleTrigger = Schemas["MayScheduleTrigger"];
+export type MayScript = Schemas["MayScript"];
+export type MayRunStatus = Schemas["MayRunStatus"];
+export type MayWebhook = Schemas["MayWebhook"];
+export type MayWebhookSignature = Schemas["MayWebhookSignature"];
 export type ContextUsage = Schemas["ContextUsage"];
 
 /**

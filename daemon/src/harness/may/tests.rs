@@ -142,6 +142,13 @@ struct MockMay {
     /// When set, the profile/folder PUTs answer 200 but apply nothing —
     /// a write that never lands.
     hold_writes: Mutex<bool>,
+    /// `GET|POST|DELETE /api/sleep` — the daemon-wide sleep state the
+    /// routes echo after each mutation.
+    sleep: Mutex<serde_json::Value>,
+    /// `GET /api/tasks` — the scheduled-task rows the route lists
+    /// verbatim; mutations append nothing, they are asserted by
+    /// request.
+    schedule_tasks: Mutex<serde_json::Value>,
     /// `POST /api/flyco/rules` — per-source sheets the fixture scripts;
     /// `start` matching the served revision flips `started` and fills
     /// `imported`, like the native adapter's post-copy response.
@@ -222,6 +229,10 @@ impl MockMay {
             listings: Mutex::new(serde_json::json!({})),
             session_profiles: Mutex::new(std::collections::HashMap::new()),
             hold_writes: Mutex::new(false),
+            sleep: Mutex::new(serde_json::json!({
+                "asleep": false, "origin": null, "reminders": 0,
+            })),
+            schedule_tasks: Mutex::new(serde_json::json!([])),
             rules_sheets: Mutex::new(serde_json::json!({})),
             swarm: Mutex::new(serde_json::json!({
                 "machine": "mock-machine",
@@ -1437,6 +1448,167 @@ async fn route(
         ("GET", _, Some(_id), "events") => {
             assert!(query.contains("ownsTurn=true"), "the driver owns its turn");
             events_stream(&mock)
+        }
+        ("GET", "/api/sleep", _, _) => json(mock.sleep.lock().expect("sleep lock").clone()),
+        ("POST", "/api/sleep", _, _) => {
+            let mut sleep = mock.sleep.lock().expect("sleep lock");
+            sleep["asleep"] = serde_json::json!(true);
+            sleep["origin"] = serde_json::from_slice::<serde_json::Value>(&body)
+                .ok()
+                .and_then(|value| value["sessionId"].as_str().map(str::to_owned))
+                .map_or(serde_json::Value::Null, serde_json::Value::String);
+            json(sleep.clone())
+        }
+        ("DELETE", "/api/sleep", _, _) => {
+            let mut sleep = mock.sleep.lock().expect("sleep lock");
+            sleep["asleep"] = serde_json::json!(false);
+            sleep["origin"] = serde_json::Value::Null;
+            json(sleep.clone())
+        }
+        ("GET", "/api/tasks", _, _) => {
+            json(mock.schedule_tasks.lock().expect("schedule tasks").clone())
+        }
+        ("POST", "/api/tasks", _, _) => {
+            let Ok(mut row) = serde_json::from_slice::<serde_json::Value>(&body) else {
+                return Ok(not_found());
+            };
+            let count = {
+                let tasks = mock.schedule_tasks.lock().expect("schedule tasks");
+                tasks.as_array().map_or(0, Vec::len) + 1
+            };
+            row["id"] = serde_json::json!(format!("t-new-{count}"));
+            // May normalizes what it stores — five-field cron gains a
+            // seconds column, event names lowercase — the echo keeps
+            // that shape so a readback sees a persisted row.
+            if let Some(cron) = row["trigger"]["cronUtc"].as_str() {
+                let fields: Vec<&str> = cron.split_whitespace().collect();
+                if fields.len() == 5 {
+                    row["trigger"]["cronUtc"] =
+                        serde_json::json!(format!("0 {}", fields.join(" ")));
+                }
+            }
+            if let Some(event) = row["trigger"]["eventName"].as_str() {
+                row["trigger"]["eventName"] = serde_json::json!(event.trim().to_lowercase());
+            }
+            if let Some(header) = row["trigger"]["signature"]["header"].as_str() {
+                row["trigger"]["signature"]["header"] =
+                    serde_json::json!(header.trim().to_lowercase());
+            }
+            if row["trigger"]["kind"] == "webhook" {
+                // The native response mints these only for a webhook
+                // trigger — the listing rows the fixture seeds carry
+                // them only on webhook rows too.
+                row["trigger"]["token"] = serde_json::json!(format!("tok-{count}"));
+                row["trigger"]["webhookPath"] =
+                    serde_json::json!(format!("/api/tasks/webhook/tok-{count}"));
+            }
+            row["approved"] = serde_json::json!(false);
+            row["enabled"] = serde_json::json!(true);
+            row["lastRunAt"] = serde_json::Value::Null;
+            row["lastRunStatus"] = serde_json::Value::Null;
+            row["lastRunOutput"] = serde_json::Value::Null;
+            row["createdAt"] = serde_json::json!("1");
+            row["updatedAt"] = serde_json::json!("1");
+            // `hold_writes` acknowledges the row without persisting it —
+            // the readback check is what catches it.
+            if !*mock.hold_writes.lock().expect("hold writes lock") {
+                let mut tasks = mock.schedule_tasks.lock().expect("schedule tasks");
+                tasks
+                    .as_array_mut()
+                    .expect("schedule tasks array")
+                    .push(row.clone());
+            }
+            json(row)
+        }
+        ("PUT", path, _, _) if path.starts_with("/api/tasks/") => {
+            let id = path.trim_start_matches("/api/tasks/");
+            let Ok(update) = serde_json::from_slice::<serde_json::Value>(&body) else {
+                return Ok(not_found());
+            };
+            let mut tasks = mock.schedule_tasks.lock().expect("schedule tasks");
+            let Some(row) = tasks
+                .as_array_mut()
+                .expect("schedule tasks array")
+                .iter_mut()
+                .find(|row| row["id"] == id)
+            else {
+                return Ok(not_found());
+            };
+            // `hold_writes` scripts a daemon that accepts but never
+            // applies — the readback check is what catches it.
+            if *mock.hold_writes.lock().expect("hold writes lock") {
+                return Ok(json(row.clone()));
+            }
+            if let Some(name) = update["name"].as_str() {
+                row["name"] = serde_json::json!(name);
+            }
+            if let Some(enabled) = update["enabled"].as_bool() {
+                row["enabled"] = serde_json::json!(enabled);
+            }
+            if let Some(timeout) = update["timeoutSecs"].as_i64() {
+                row["timeoutSecs"] = serde_json::json!(timeout);
+            }
+            if let Some(inline) = update["scriptInline"].as_str() {
+                row["scriptInline"] = serde_json::json!(inline);
+                row["scriptPath"] = serde_json::Value::Null;
+            }
+            if let Some(path) = update["scriptPath"].as_str() {
+                row["scriptPath"] = serde_json::json!(path);
+                row["scriptInline"] = serde_json::Value::Null;
+            }
+            if let Some(at) = update["runAt"].as_str() {
+                row["trigger"]["runAtUtc"] = serde_json::json!(at);
+            }
+            if let Some(cron) = update["cronExpression"].as_str() {
+                row["trigger"]["cronUtc"] = serde_json::json!(cron);
+            }
+            row["updatedAt"] = serde_json::json!("2");
+            let updated = row.clone();
+            drop(tasks);
+            json(updated)
+        }
+        ("DELETE", path, _, _) if path.starts_with("/api/tasks/") => {
+            let id = path.trim_start_matches("/api/tasks/");
+            let removed = {
+                let mut tasks = mock.schedule_tasks.lock().expect("schedule tasks");
+                let before = tasks.as_array().map_or(0, Vec::len);
+                tasks
+                    .as_array_mut()
+                    .expect("schedule tasks array")
+                    .retain(|row| row["id"] != id);
+                tasks.as_array().map_or(0, Vec::len) != before
+            };
+            if !removed {
+                return Ok(not_found());
+            }
+            json(serde_json::json!({"ok": true}))
+        }
+        ("POST", path, _, _) if path.starts_with("/api/tasks/") => {
+            let rest = path.trim_start_matches("/api/tasks/");
+            if let Some(id) = rest.strip_suffix("/approve") {
+                {
+                    let mut tasks = mock.schedule_tasks.lock().expect("schedule tasks");
+                    let Some(row) = tasks
+                        .as_array_mut()
+                        .expect("schedule tasks array")
+                        .iter_mut()
+                        .find(|row| row["id"] == id)
+                    else {
+                        return Ok(not_found());
+                    };
+                    if *mock.hold_writes.lock().expect("hold writes lock") {
+                        return Ok(json(serde_json::json!({"ok": true})));
+                    }
+                    row["approved"] = serde_json::json!(true);
+                    row["updatedAt"] = serde_json::json!("2");
+                    drop(tasks);
+                }
+                json(serde_json::json!({"ok": true}))
+            } else if rest.ends_with("/run") {
+                json(serde_json::json!({"ok": true, "triggered": 1}))
+            } else {
+                not_found()
+            }
         }
         ("POST", "/api/flyco/rules", _, _) => {
             let known = mock.known.lock().expect("known lock").clone();
@@ -8541,6 +8713,99 @@ async fn may_import_a_missing_transcript_never_posts() {
 /// Seeds the profile store the session sits in: two local profiles
 /// (`prof-1` the session's own, `prof-2` another) plus a container
 /// `prof-3`, one folder on `prof-1` and the session in `regular`.
+/// A change request that must refuse — `true` when it does.
+async fn refused_change(
+    actions: &crate::harness::may::MayActions,
+    revision: String,
+    change: flyco_core::may::MayScheduleChange,
+) -> bool {
+    matches!(
+        workspace_request(
+            actions,
+            WorkspaceRequest::ChangeSchedule {
+                revision,
+                change: Box::new(change),
+            },
+        )
+        .await
+        .expect("change"),
+        MayReply::Refused { .. }
+    )
+}
+
+/// A create request's draft, independent of the listing revision.
+fn create_change(
+    name: &str,
+    trigger: flyco_core::may::MayScheduleTrigger,
+    script: &str,
+) -> flyco_core::may::MayScheduleChange {
+    flyco_core::may::MayScheduleChange::Create {
+        draft: flyco_core::may::MayScheduleDraft {
+            name: name.to_owned(),
+            trigger,
+            script: flyco_core::may::MayScript::Inline {
+                text: script.to_owned(),
+            },
+            timeout_secs: 300,
+            needs_network: false,
+        },
+    }
+}
+
+/// The typed schedules sheet — panics unless the reply is the sheet.
+async fn schedules_sheet(
+    actions: &crate::harness::may::MayActions,
+) -> (
+    String,
+    String,
+    Vec<flyco_core::may::MaySchedule>,
+    Option<flyco_core::may::MayWebhook>,
+) {
+    let MayReply::Workspace {
+        view:
+            MayWorkspaceView::Schedules {
+                revision,
+                profile,
+                tasks,
+                webhook,
+            },
+    } = workspace_request(actions, WorkspaceRequest::Schedules)
+        .await
+        .expect("schedules")
+    else {
+        panic!("schedules view");
+    };
+    (revision, profile, tasks, webhook)
+}
+
+/// The session→profile binding every schedule action needs.
+fn seed_schedule_session(mock: &MockMay, profile: &str) {
+    mock.session_profiles
+        .lock()
+        .expect("session profiles")
+        .insert(SESSION.to_owned(), profile.to_owned());
+}
+
+/// One `GET /api/tasks` row — the native `TaskRow` shape.
+fn task_json(
+    id: &str,
+    profile: &str,
+    name: &str,
+    trigger: &serde_json::Value,
+    script: &str,
+    approved: bool,
+) -> serde_json::Value {
+    serde_json::json!({
+        "id": id, "profileId": profile, "sessionId": SESSION,
+        "name": name,
+        "trigger": trigger,
+        "scriptInline": script, "needsNetwork": false, "timeoutSecs": 300,
+        "approved": approved, "enabled": true,
+        "lastRunAt": null, "lastRunStatus": null, "lastRunOutput": null,
+        "createdAt": "1", "updatedAt": "1",
+    })
+}
+
 fn seed_profiles(mock: &MockMay) {
     *mock.profiles.lock().expect("profiles lock") = vec![
         serde_json::json!({
@@ -10437,4 +10702,703 @@ async fn may_profiles_archived_placement_and_foreign_targets() {
     assert!(mock.requests_to("PATCH", "/api/sessions/").is_empty());
 
     session.shutdown().await.expect("shutdown");
+}
+
+/// Sleep reads carry no origin, `SetSleep` signs the loaded sheet and
+/// posts exactly `/api/sleep {sessionId}` or `DELETE` — never a turn.
+#[tokio::test]
+async fn may_sleep_toggles_only_off_the_signed_state() {
+    let dir = ScratchDir::new();
+    let (mock, mut started, _listener) = started(&dir).await;
+    await_started(&mut started.outputs).await;
+    let actions = started.session.may_actions().expect("May handle");
+    seed_profiles(&mock);
+    mock.session_profiles
+        .lock()
+        .expect("session profiles")
+        .insert(SESSION.to_owned(), "prof-1".to_owned());
+
+    let MayReply::Workspace {
+        view:
+            MayWorkspaceView::Sleep {
+                revision,
+                asleep,
+                here,
+                reminders,
+            },
+    } = workspace_request(&actions, WorkspaceRequest::Sleep)
+        .await
+        .expect("sleep read")
+    else {
+        panic!("sleep view");
+    };
+    assert!(!asleep && !here && reminders == 0);
+    assert_eq!(mock.requests_to("GET", "/api/sleep").len(), 1);
+
+    // A stale revision is refused before any write.
+    let stale = workspace_request(
+        &actions,
+        WorkspaceRequest::SetSleep {
+            revision: "not-the-signature".to_owned(),
+            asleep: true,
+        },
+    )
+    .await
+    .expect("stale");
+    assert!(matches!(stale, MayReply::Refused { .. }));
+    assert!(mock.requests_to("POST", "/api/sleep").is_empty());
+    assert!(mock.requests_to("DELETE", "/api/sleep").is_empty());
+
+    // The signed start posts the session's own id — once — and the
+    // reply is the fresh sheet.
+    let on = workspace_request(
+        &actions,
+        WorkspaceRequest::SetSleep {
+            revision: revision.clone(),
+            asleep: true,
+        },
+    )
+    .await
+    .expect("sleep on");
+    let posts = mock.requests_to("POST", "/api/sleep");
+    assert_eq!(posts.len(), 1);
+    let body = serde_json::from_slice::<serde_json::Value>(&posts[0].body).expect("body");
+    assert_eq!(body["sessionId"], SESSION);
+    let MayReply::Workspace {
+        view:
+            MayWorkspaceView::Sleep {
+                revision: after,
+                asleep,
+                here,
+                ..
+            },
+    } = on
+    else {
+        panic!("sleep view after");
+    };
+    assert!(asleep && here && after != revision);
+    // Repeating the same revision refuses: the state already moved.
+    let repeated = workspace_request(
+        &actions,
+        WorkspaceRequest::SetSleep {
+            revision,
+            asleep: true,
+        },
+    )
+    .await
+    .expect("repeated");
+    assert!(matches!(repeated, MayReply::Refused { .. }));
+    assert_eq!(mock.requests_to("POST", "/api/sleep").len(), 1);
+
+    // Off is a DELETE signed by the post-on sheet.
+    let off = workspace_request(
+        &actions,
+        WorkspaceRequest::SetSleep {
+            revision: after,
+            asleep: false,
+        },
+    )
+    .await
+    .expect("sleep off");
+    assert!(matches!(off, MayReply::Workspace { .. }));
+    assert_eq!(mock.requests_to("DELETE", "/api/sleep").len(), 1);
+    assert!(
+        mock.requests_to("POST", &format!("/api/sessions/{SESSION}/turns"))
+            .is_empty()
+    );
+
+    started.session.shutdown().await.expect("shutdown");
+}
+
+/// The schedules listing shows only this session's rows in its own
+/// profile — a foreign row never becomes a target, and a foreign
+/// target never dispatches.
+#[tokio::test]
+async fn may_schedules_list_and_create_are_bound_to_the_listing() {
+    let dir = ScratchDir::new();
+    let (mock, mut started, _listener) = started(&dir).await;
+    await_started(&mut started.outputs).await;
+    let actions = started.session.may_actions().expect("May handle");
+    seed_profiles(&mock);
+    seed_schedule_session(&mock, "prof-1");
+    let mut foreign = task_json(
+        "t-other",
+        "prof-1",
+        "Foreign",
+        &serde_json::json!({"kind": "event", "eventName": "chat.turn.completed"}),
+        "echo foreign",
+        true,
+    );
+    foreign["sessionId"] = serde_json::json!("foreign");
+    let mut elsewhere = task_json(
+        "t-wrong",
+        "prof-2",
+        "Elsewhere",
+        &serde_json::json!({"kind": "event", "eventName": "chat.turn.completed"}),
+        "true",
+        false,
+    );
+    elsewhere["enabled"] = serde_json::json!(false);
+    *mock.schedule_tasks.lock().expect("schedule tasks") = serde_json::json!([
+        task_json(
+            "t-own",
+            "prof-1",
+            "Nightly",
+            &serde_json::json!({"kind": "time", "triggerType": "cron", "cronUtc": "0 3 * * *"}),
+            "echo hi",
+            false,
+        ),
+        foreign,
+        elsewhere,
+    ]);
+
+    let (revision, profile, tasks, webhook) = schedules_sheet(&actions).await;
+    assert_eq!(profile, "prof-1");
+    assert!(webhook.is_none());
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0].draft.name, "Nightly");
+    assert!(matches!(
+        tasks[0].draft.trigger,
+        flyco_core::may::MayScheduleTrigger::Cron { .. }
+    ));
+    assert!(!tasks[0].approved && tasks[0].enabled);
+
+    // A create posts the server-derived profileId/sessionId and the
+    // exact trigger shape — never client-chosen ids or paths.
+    let created = workspace_request(
+        &actions,
+        WorkspaceRequest::ChangeSchedule {
+            revision: revision.clone(),
+            change: Box::new(create_change(
+                "Nightly",
+                flyco_core::may::MayScheduleTrigger::Cron {
+                    expression: "0 4 * * *".to_owned(),
+                },
+                "echo hi",
+            )),
+        },
+    )
+    .await
+    .expect("create");
+    assert!(matches!(created, MayReply::Workspace { .. }));
+    // The create post carries the server-derived profileId/sessionId
+    // and the exact trigger shape — never client-chosen ids or paths.
+    let posts = mock.requests_to("POST", "/api/tasks");
+    assert_eq!(posts.len(), 1);
+    let body = serde_json::from_slice::<serde_json::Value>(&posts[0].body).expect("body");
+    assert_eq!(body["profileId"], "prof-1");
+    assert_eq!(body["sessionId"], SESSION);
+    assert_eq!(
+        body["trigger"],
+        serde_json::json!({"kind": "time", "triggerType": "cron", "cronUtc": "0 4 * * *"})
+    );
+    assert_eq!(body["scriptInline"], "echo hi");
+
+    assert_other_triggers(&actions, &mock).await;
+    let (latest, ..) = schedules_sheet(&actions).await;
+    assert!(
+        refused_change(
+            &actions,
+            latest,
+            flyco_core::may::MayScheduleChange::Approve {
+                target: "t-other".to_owned(),
+            },
+        )
+        .await
+    );
+    assert!(
+        mock.requests_to("POST", "/api/tasks/t-other/approve")
+            .is_empty()
+    );
+    started.session.shutdown().await.expect("shutdown");
+}
+
+async fn assert_other_triggers(actions: &super::MayActions, mock: &MockMay) {
+    // Once, event and signed webhook post their exact trigger
+    // shapes — a signature travels as secret NAME + header only.
+    let created = workspace_request(
+        actions,
+        WorkspaceRequest::ChangeSchedule {
+            revision: schedules_sheet(actions).await.0,
+            change: Box::new(create_change(
+                "Once",
+                flyco_core::may::MayScheduleTrigger::Once {
+                    at: "2026-01-01T00:00:00Z".to_owned(),
+                },
+                "run",
+            )),
+        },
+    )
+    .await
+    .expect("create once");
+    assert!(matches!(created, MayReply::Workspace { .. }));
+    let created = workspace_request(
+        actions,
+        WorkspaceRequest::ChangeSchedule {
+            revision: schedules_sheet(actions).await.0,
+            change: Box::new(create_change(
+                "Event",
+                flyco_core::may::MayScheduleTrigger::Event {
+                    name: "chat.turn.completed".to_owned(),
+                },
+                "run",
+            )),
+        },
+    )
+    .await
+    .expect("create event");
+    assert!(matches!(created, MayReply::Workspace { .. }));
+    let created = workspace_request(
+        actions,
+        WorkspaceRequest::ChangeSchedule {
+            revision: schedules_sheet(actions).await.0,
+            change: Box::new(flyco_core::may::MayScheduleChange::Create {
+                draft: flyco_core::may::MayScheduleDraft {
+                    name: "Hook".to_owned(),
+                    trigger: flyco_core::may::MayScheduleTrigger::Webhook {
+                        signature: Some(flyco_core::may::MayWebhookSignature {
+                            secret: "SIGNING_KEY".to_owned(),
+                            header: "X-Sig".to_owned(),
+                        }),
+                    },
+                    script: flyco_core::may::MayScript::Inline {
+                        text: "deploy".to_owned(),
+                    },
+                    timeout_secs: 60,
+                    needs_network: true,
+                },
+            }),
+        },
+    )
+    .await
+    .expect("create webhook");
+    assert!(matches!(created, MayReply::Workspace { .. }));
+    let posts = mock.requests_to("POST", "/api/tasks");
+    assert_eq!(posts.len(), 4);
+    let bodies: Vec<serde_json::Value> = posts
+        .iter()
+        .map(|post| serde_json::from_slice(&post.body).expect("body"))
+        .collect();
+    assert_eq!(
+        bodies[1]["trigger"],
+        serde_json::json!({"kind": "time", "triggerType": "once", "runAtUtc": "2026-01-01T00:00:00Z"})
+    );
+    assert_eq!(
+        bodies[2]["trigger"],
+        serde_json::json!({"kind": "event", "eventName": "chat.turn.completed"})
+    );
+    assert_eq!(
+        bodies[3]["trigger"],
+        serde_json::json!({"kind": "webhook", "signature": {"secret": "SIGNING_KEY", "header": "X-Sig"}})
+    );
+}
+
+#[tokio::test]
+async fn may_schedules_cron_edit_and_unacknowledged_row_are_read_back() {
+    let dir = ScratchDir::new();
+    let (mock, mut started, _listener) = started(&dir).await;
+    await_started(&mut started.outputs).await;
+    let actions = started.session.may_actions().expect("May handle");
+    seed_profiles(&mock);
+    seed_schedule_session(&mock, "prof-1");
+    *mock.schedule_tasks.lock().expect("schedule tasks") = serde_json::json!([task_json(
+        "t-own",
+        "prof-1",
+        "Nightly",
+        &serde_json::json!({"kind":"time", "triggerType":"cron", "cronUtc":"0 0 3 * * *"}),
+        "echo old",
+        true,
+    )]);
+    let (revision, _, tasks, _) = schedules_sheet(&actions).await;
+    let edit = flyco_core::may::MayScheduleChange::Edit {
+        target: tasks[0].target.clone(),
+        name: "Nightly".to_owned(),
+        script: flyco_core::may::MayScript::Inline {
+            text: "echo new".to_owned(),
+        },
+        time: Some("15 4 * * *".to_owned()),
+        timeout_secs: 60,
+    };
+    let MayReply::Workspace {
+        view: MayWorkspaceView::Schedules {
+            tasks, revision, ..
+        },
+    } = workspace_request(
+        &actions,
+        WorkspaceRequest::ChangeSchedule {
+            revision,
+            change: Box::new(edit),
+        },
+    )
+    .await
+    .expect("edit")
+    else {
+        panic!("expected updated schedules");
+    };
+    assert!(tasks[0].approved);
+    assert_eq!(tasks[0].draft.timeout_secs, 60);
+    assert!(
+        matches!(&tasks[0].draft.trigger, flyco_core::may::MayScheduleTrigger::Cron { expression } if expression == "15 4 * * *")
+    );
+    *mock.hold_writes.lock().expect("hold") = true;
+    let create = create_change("Nightly", tasks[0].draft.trigger.clone(), "echo new");
+    assert!(refused_change(&actions, revision, create).await);
+
+    started.session.shutdown().await.expect("shutdown");
+}
+
+/// Approve binds the listed script — a stale signature refuses before
+/// dispatch; run only fires on an approved row.
+#[tokio::test]
+async fn may_schedules_approve_and_run_are_revision_and_approval_bound() {
+    let dir = ScratchDir::new();
+    let (mock, mut started, _listener) = started(&dir).await;
+    await_started(&mut started.outputs).await;
+    let actions = started.session.may_actions().expect("May handle");
+    seed_profiles(&mock);
+    seed_schedule_session(&mock, "prof-1");
+    let row = |approved: bool| {
+        let mut row = task_json(
+            "t-own",
+            "prof-1",
+            "Deploy",
+            &serde_json::json!({"kind": "time", "triggerType": "once", "runAtUtc": "2026-01-01T00:00:00Z"}),
+            "deploy --all",
+            approved,
+        );
+        row["needsNetwork"] = serde_json::json!(true);
+        row["timeoutSecs"] = serde_json::json!(900);
+        row
+    };
+    *mock.schedule_tasks.lock().expect("schedule tasks") = serde_json::json!([row(false)]);
+
+    let (revision, ..) = schedules_sheet(&actions).await;
+    let tasks = schedules_sheet(&actions).await.2;
+    let target = tasks[0].target.clone();
+
+    // Run before approve refuses — no run POST ever leaves.
+    let run = workspace_request(
+        &actions,
+        WorkspaceRequest::ChangeSchedule {
+            revision: revision.clone(),
+            change: Box::new(flyco_core::may::MayScheduleChange::Run {
+                target: target.clone(),
+            }),
+        },
+    )
+    .await
+    .expect("run unapproved");
+    assert!(matches!(run, MayReply::Refused { .. }));
+    assert!(mock.requests_to("POST", "/api/tasks/t-own/run").is_empty());
+
+    // A stale signature blocks the approval — the script under review
+    // may have changed underneath.
+    let stale = workspace_request(
+        &actions,
+        WorkspaceRequest::ChangeSchedule {
+            revision: "not-the-signature".to_owned(),
+            change: Box::new(flyco_core::may::MayScheduleChange::Approve {
+                target: target.clone(),
+            }),
+        },
+    )
+    .await
+    .expect("stale approve");
+    assert!(matches!(stale, MayReply::Refused { .. }));
+    assert!(
+        mock.requests_to("POST", "/api/tasks/t-own/approve")
+            .is_empty()
+    );
+
+    // The signed approve hits exactly `POST /api/tasks/{id}/approve`.
+    let approved = workspace_request(
+        &actions,
+        WorkspaceRequest::ChangeSchedule {
+            revision,
+            change: Box::new(flyco_core::may::MayScheduleChange::Approve {
+                target: target.clone(),
+            }),
+        },
+    )
+    .await
+    .expect("approve");
+    assert!(matches!(approved, MayReply::Workspace { .. }));
+    assert_eq!(
+        mock.requests_to("POST", "/api/tasks/t-own/approve").len(),
+        1
+    );
+
+    // An approved row runs — the post-approve listing (still approved
+    // in the fixture since the mock echoes rows verbatim) signs it.
+    *mock.schedule_tasks.lock().expect("schedule tasks") = serde_json::json!([row(true)]);
+    let (approved_rev, ..) = schedules_sheet(&actions).await;
+    let approved_tasks = schedules_sheet(&actions).await.2;
+    // The opaque target binds id+open, not the row's mutable fields —
+    // the same target stays addressable across the approval.
+    assert_eq!(approved_tasks[0].target, target);
+    assert!(approved_tasks[0].approved);
+    let run = workspace_request(
+        &actions,
+        WorkspaceRequest::ChangeSchedule {
+            revision: approved_rev,
+            change: Box::new(flyco_core::may::MayScheduleChange::Run {
+                target: target.clone(),
+            }),
+        },
+    )
+    .await
+    .expect("run");
+    assert!(matches!(run, MayReply::Workspace { .. }));
+    assert_eq!(mock.requests_to("POST", "/api/tasks/t-own/run").len(), 1);
+
+    started.session.shutdown().await.expect("shutdown");
+}
+
+/// A sleep frame invalidates Profiles once per state change — the
+/// signature never carries the raw origin, and a replayed frame is a
+/// no-op.
+#[tokio::test]
+async fn may_sleep_frames_invalidate_once_per_state_change() {
+    let dir = ScratchDir::new();
+    let (mock, started, _listener) = started(&dir).await;
+    let _session = started.session;
+    let mut outputs = started.outputs;
+    await_started(&mut outputs).await;
+
+    let frame = |asleep: bool| serde_json::json!({"asleep": asleep, "origin": "other-session", "reminders": 0});
+    mock.push_swarm("sleep", &frame(true));
+    let section = wait_for(&mut outputs, |output| match output {
+        SessionOutput::Event {
+            event: HarnessEvent::MayWorkChanged { section },
+        } => Some(*section),
+        _ => None,
+    })
+    .await;
+    assert_eq!(section, flyco_core::may::MayWorkSection::Profiles);
+
+    // The replayed frame produces nothing — the next invalidation is
+    // the swarm marker's, not a second Profiles.
+    mock.push_swarm("sleep", &frame(true));
+    mock.push_swarm(
+        "swarm",
+        &serde_json::json!({
+            "host_machine": "mock-machine",
+            "boards": [{
+                "group_key": "work",
+                "host_machine": "mock-machine",
+                "board_epoch": 3,
+                "max_seq": 2,
+                "members": [{
+                    "machine": "mock-machine",
+                    "session_id": "mock-session-1",
+                    "address": "lead",
+                    "name": "lead",
+                    "activity": "idle",
+                    "roots": [],
+                }],
+            }],
+        }),
+    );
+    let section = wait_for(&mut outputs, |output| match output {
+        SessionOutput::Event {
+            event: HarnessEvent::MayWorkChanged { section },
+        } => Some(*section),
+        _ => None,
+    })
+    .await;
+    assert_eq!(section, flyco_core::may::MayWorkSection::Swarm);
+
+    // A real change to the same source invalidates again.
+    mock.push_swarm("sleep", &frame(false));
+    let section = wait_for(&mut outputs, |output| match output {
+        SessionOutput::Event {
+            event: HarnessEvent::MayWorkChanged { section },
+        } => Some(*section),
+        _ => None,
+    })
+    .await;
+    assert_eq!(section, flyco_core::may::MayWorkSection::Profiles);
+}
+
+/// A webhook's address is returned only inside the signed reveal — the
+/// target must still be listed and the request stays private.
+#[tokio::test]
+async fn may_schedules_reveal_webhook_is_target_and_revision_bound() {
+    let dir = ScratchDir::new();
+    let (mock, mut started, _listener) = started(&dir).await;
+    await_started(&mut started.outputs).await;
+    let actions = started.session.may_actions().expect("May handle");
+    seed_profiles(&mock);
+    mock.session_profiles
+        .lock()
+        .expect("session profiles")
+        .insert(SESSION.to_owned(), "prof-1".to_owned());
+    *mock.schedule_tasks.lock().expect("schedule tasks") = serde_json::json!([
+        {
+            "id": "t-hook", "profileId": "prof-1", "sessionId": SESSION,
+            "name": "Webhook",
+            "trigger": {
+                "kind": "webhook", "token": "secret-token",
+                "webhookPath": "/api/tasks/webhook/secret-token",
+                "publicUrl": "https://hook.example/api/tasks/webhook/secret-token",
+                "signature": {"secret": "SIGNING_KEY", "header": "x-hub-signature-256"},
+            },
+            "scriptInline": "echo hook", "needsNetwork": false, "timeoutSecs": 300,
+            "approved": true, "enabled": true,
+            "lastRunAt": null, "lastRunStatus": null, "lastRunOutput": null,
+            "createdAt": "1", "updatedAt": "1",
+        },
+    ]);
+
+    let MayReply::Workspace {
+        view:
+            MayWorkspaceView::Schedules {
+                revision,
+                tasks,
+                webhook,
+                ..
+            },
+    } = workspace_request(&actions, WorkspaceRequest::Schedules)
+        .await
+        .expect("schedules")
+    else {
+        panic!("schedules view");
+    };
+    // The listing itself never carries the address — signature names
+    // only.
+    assert!(webhook.is_none());
+    let target = tasks[0].target.clone();
+    assert!(matches!(
+        tasks[0].draft.trigger,
+        flyco_core::may::MayScheduleTrigger::Webhook {
+            signature: Some(flyco_core::may::MayWebhookSignature { .. }),
+        }
+    ));
+
+    // An unknown target refuses — no reveal happens.
+    let wrong = workspace_request(
+        &actions,
+        WorkspaceRequest::RevealWebhook {
+            revision: revision.clone(),
+            target: "not-a-target".to_owned(),
+        },
+    )
+    .await
+    .expect("wrong target");
+    assert!(matches!(wrong, MayReply::Refused { .. }));
+
+    // The signed reveal returns the address on the private reply.
+    let revealed = workspace_request(
+        &actions,
+        WorkspaceRequest::RevealWebhook {
+            revision: revision.clone(),
+            target: target.clone(),
+        },
+    )
+    .await
+    .expect("reveal");
+    let MayReply::Workspace {
+        view:
+            MayWorkspaceView::Schedules {
+                webhook: Some(address),
+                ..
+            },
+    } = revealed
+    else {
+        panic!("reveal view");
+    };
+    assert_eq!(address.target, target);
+    assert_eq!(address.path, "/api/tasks/webhook/secret-token");
+    assert_eq!(
+        address.public_url.as_deref(),
+        Some("https://hook.example/api/tasks/webhook/secret-token")
+    );
+
+    started.session.shutdown().await.expect("shutdown");
+}
+
+/// A mutation the daemon acks but does not apply is refused by the
+/// readback — the reply never reports a change the listing can't show.
+#[tokio::test]
+async fn may_schedules_noop_mutation_is_refused_on_readback() {
+    let dir = ScratchDir::new();
+    let (mock, mut started, _listener) = started(&dir).await;
+    await_started(&mut started.outputs).await;
+    let actions = started.session.may_actions().expect("May handle");
+    seed_profiles(&mock);
+    mock.session_profiles
+        .lock()
+        .expect("session profiles")
+        .insert(SESSION.to_owned(), "prof-1".to_owned());
+    *mock.schedule_tasks.lock().expect("schedule tasks") = serde_json::json!([
+        {
+            "id": "t-own", "profileId": "prof-1", "sessionId": SESSION,
+            "name": "Toggle",
+            "trigger": {"kind": "event", "eventName": "chat.turn.completed"},
+            "scriptInline": "true", "needsNetwork": false, "timeoutSecs": 60,
+            "approved": false, "enabled": true,
+            "lastRunAt": null, "lastRunStatus": null, "lastRunOutput": null,
+            "createdAt": "1", "updatedAt": "1",
+        },
+    ]);
+    let MayReply::Workspace {
+        view: MayWorkspaceView::Schedules {
+            revision, tasks, ..
+        },
+    } = workspace_request(&actions, WorkspaceRequest::Schedules)
+        .await
+        .expect("schedules")
+    else {
+        panic!("schedules view");
+    };
+    // The daemon acks the write but never applies it.
+    *mock.hold_writes.lock().expect("hold") = true;
+    let refused = workspace_request(
+        &actions,
+        WorkspaceRequest::ChangeSchedule {
+            revision: revision.clone(),
+            change: Box::new(flyco_core::may::MayScheduleChange::Enable {
+                target: tasks[0].target.clone(),
+                enabled: false,
+            }),
+        },
+    )
+    .await
+    .expect("toggle");
+    assert!(matches!(refused, MayReply::Refused { .. }));
+    // Approval on a daemon that won't write is likewise refused.
+    let refused = workspace_request(
+        &actions,
+        WorkspaceRequest::ChangeSchedule {
+            revision: revision.clone(),
+            change: Box::new(flyco_core::may::MayScheduleChange::Approve {
+                target: tasks[0].target.clone(),
+            }),
+        },
+    )
+    .await
+    .expect("approve");
+    assert!(matches!(refused, MayReply::Refused { .. }));
+    // An edit keeping the name but changing the script refuses too —
+    // the name readback alone never confirms a write.
+    let refused = workspace_request(
+        &actions,
+        WorkspaceRequest::ChangeSchedule {
+            revision,
+            change: Box::new(flyco_core::may::MayScheduleChange::Edit {
+                target: tasks[0].target.clone(),
+                name: "Toggle".to_owned(),
+                script: flyco_core::may::MayScript::Inline {
+                    text: "false".to_owned(),
+                },
+                timeout_secs: 60,
+                time: None,
+            }),
+        },
+    )
+    .await
+    .expect("edit");
+    assert!(matches!(refused, MayReply::Refused { .. }));
+
+    started.session.shutdown().await.expect("shutdown");
 }

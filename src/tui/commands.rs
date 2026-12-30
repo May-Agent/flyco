@@ -92,6 +92,10 @@ pub enum SlashCommand {
     ImportClaude,
     /// Import Codex's global rules and skills into May (`/import-codex`).
     ImportCodex,
+    /// The daemon-wide sleep state (`/sleep`, `/sleep off`).
+    Sleep,
+    /// Scheduled tasks this session created (`/schedules`).
+    Schedules,
     /// Edit the session's May home preferences.
     Config,
     /// Sign in to a gateway model provider.
@@ -133,7 +137,7 @@ pub struct CommandSpec {
 
 impl SlashCommand {
     /// Ordered table of all TUI slash commands.
-    pub const ALL: [Self; 55] = [
+    pub const ALL: [Self; 57] = [
         Self::Sessions,
         Self::Resume,
         Self::Model,
@@ -177,6 +181,8 @@ impl SlashCommand {
         Self::Secret,
         Self::ImportClaude,
         Self::ImportCodex,
+        Self::Sleep,
+        Self::Schedules,
         Self::Config,
         Self::Login,
         Self::Mcp,
@@ -246,6 +252,8 @@ impl SlashCommand {
             Self::Secret => ("/secret", "[KEY VALUE]", "May secrets"),
             Self::ImportClaude => ("/import-claude", "", "Import Claude Code rules & skills"),
             Self::ImportCodex => ("/import-codex", "", "Import Codex rules & skills"),
+            Self::Sleep => ("/sleep", "[off]", "Daemon sleep state"),
+            Self::Schedules => ("/schedules", "", "Scheduled tasks"),
             Self::Config => ("/config", "", "May settings & network access"),
             Self::Login => ("/login", "[provider]", "Sign in to a model provider"),
             Self::Mcp => ("/mcp", "", "Mounted MCP servers & reconnect"),
@@ -313,6 +321,8 @@ impl SlashCommand {
                 | Self::Secret
                 | Self::ImportClaude
                 | Self::ImportCodex
+                | Self::Sleep
+                | Self::Schedules
                 | Self::Config
                 | Self::Login
                 | Self::Mcp
@@ -506,6 +516,8 @@ mod tests {
             ("/secret", SlashCommand::Secret),
             ("/import-claude", SlashCommand::ImportClaude),
             ("/import-codex", SlashCommand::ImportCodex),
+            ("/sleep", SlashCommand::Sleep),
+            ("/schedules", SlashCommand::Schedules),
             ("/config", SlashCommand::Config),
             ("/login", SlashCommand::Login),
             ("/mcp", SlashCommand::Mcp),
