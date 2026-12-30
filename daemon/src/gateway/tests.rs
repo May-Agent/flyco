@@ -2268,6 +2268,7 @@ async fn a_rendered_may_gateway_session_binds_the_agent_home() {
         config.session,
         "fd_test".to_owned(),
     );
+    config.may.as_mut().expect("may").budget_paused = true;
     let gateway = super::start_for(&mut config, Some(&api))
         .await
         .expect("the gateway launches")
@@ -2279,6 +2280,15 @@ async fn a_rendered_may_gateway_session_binds_the_agent_home() {
     assert_eq!(binding.key, gateway.key());
     assert_eq!(binding.home, std::path::PathBuf::from(flycod::MAY_HOME));
     assert_eq!(config.harness, flyco_core::DriverKind::May);
+    // The session's recorded pause arms the gate before anything connects.
+    assert!(
+        *binding.paused.borrow(),
+        "a budget-paused session's binding carries the shut gate"
+    );
+    assert!(
+        *gateway.paused.borrow(),
+        "the listener itself opened paused"
+    );
     let debug = format!("{config:?}");
     assert!(
         !debug.contains(gateway.key()),
@@ -2862,4 +2872,115 @@ async fn a_managed_chatgpt_session_opens_a_refresh_listener() {
     assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
     let answer: serde_json::Value = serde_json::from_slice(&body).expect("JSON");
     assert_eq!(answer["access_token"], "access-v1");
+}
+
+/// The budget gate is not a polite refusal — a pause drops a connection
+/// already serving, and while it stands nothing new reaches the upstream
+/// or the control plane, even a request carrying a valid key.
+#[tokio::test]
+async fn a_budget_pause_shuts_the_gate_mid_connection() {
+    let (gateway, control, upstream) = start_may(
+        vec![may_model("may-a", &[])],
+        ControlAnswers::single(),
+        |_| sse(COMPLETED),
+    )
+    .await;
+
+    let responses = || {
+        serde_json::json!({
+            "model": "may-a",
+            "stream": false,
+            "input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "go"}]}],
+        })
+        .to_string()
+        .into_bytes()
+    };
+
+    let (status, _, _) = post(&gateway, "/v1/responses", responses()).await;
+    assert_eq!(status, 200);
+    let calls = |fake: &Fake| fake.all().len();
+    let upstream_calls = calls(&upstream);
+    let control_calls = calls(&control);
+
+    let address = gateway.address;
+    let mut held = tokio::net::TcpStream::connect(address)
+        .await
+        .expect("connect");
+    held.write_all(
+        format!(
+            "POST /v1/responses HTTP/1.1\r\nhost: {address}\r\nauthorization: Bearer {}\r\ncontent-type: application/json\r\nexpect: 100-continue\r\ncontent-length: 10000\r\n\r\n",
+            gateway.key()
+        )
+        .as_bytes(),
+    )
+    .await
+    .expect("headers");
+    let mut continued = [0_u8; b"HTTP/1.1 100 Continue\r\n\r\n".len()];
+    tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        held.read_exact(&mut continued),
+    )
+    .await
+    .expect("continue deadline")
+    .expect("continue headers");
+    assert_eq!(&continued, b"HTTP/1.1 100 Continue\r\n\r\n");
+
+    gateway.paused.send_replace(true);
+    assert_closed(&mut held).await;
+
+    let mut refused = tokio::net::TcpStream::connect(address)
+        .await
+        .expect("connect while paused");
+    match refused
+        .write_all(
+            format!(
+                "POST /v1/responses HTTP/1.1\r\nhost: {address}\r\nauthorization: Bearer {}\r\ncontent-type: application/json\r\ncontent-length: 2\r\n\r\n{{}}",
+                gateway.key()
+            )
+            .as_bytes(),
+        )
+        .await
+    {
+        Ok(()) => assert_closed(&mut refused).await,
+        Err(error) => assert!(
+            matches!(
+                error.kind(),
+                std::io::ErrorKind::BrokenPipe
+                    | std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::NotConnected
+            ),
+            "unexpected write failure: {error}"
+        ),
+    }
+    assert_eq!(
+        calls(&upstream),
+        upstream_calls,
+        "no upstream call under the pause"
+    );
+    assert_eq!(
+        calls(&control),
+        control_calls,
+        "no control-plane call under the pause either"
+    );
+
+    gateway.paused.send_replace(false);
+    let (status, _, _) = post(&gateway, "/v1/responses", responses()).await;
+    assert_eq!(status, 200);
+    assert_eq!(
+        calls(&upstream),
+        upstream_calls + 1,
+        "the resumed gateway serves again"
+    );
+}
+
+/// A closed socket — only a clean EOF or a reset is a close; anything
+/// else read is the peer still answering.
+async fn assert_closed(socket: &mut tokio::net::TcpStream) {
+    let mut buf = [0_u8; 64];
+    match tokio::time::timeout(std::time::Duration::from_secs(2), socket.read(&mut buf)).await {
+        Err(elapsed) => panic!("the socket did not close within {elapsed}"),
+        Ok(Err(error)) => assert_eq!(error.kind(), std::io::ErrorKind::ConnectionReset),
+        Ok(Ok(0)) => {}
+        Ok(Ok(n)) => panic!("the closed socket still answers: {n} bytes"),
+    }
 }

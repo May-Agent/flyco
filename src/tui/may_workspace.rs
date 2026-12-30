@@ -17,6 +17,7 @@ use unicode_width::UnicodeWidthStr as _;
 use super::input::Composer;
 use super::may_access::Access;
 use super::may_automation::Automation;
+use super::may_bots::Bots;
 use super::may_connections::{Connections, Launch};
 use super::may_diagnostics::Diagnostics;
 use super::may_library::Library;
@@ -44,6 +45,7 @@ pub(super) struct Workspace {
     secrets: Secrets,
     rules: Option<Rules>,
     automation: Option<Automation>,
+    bots: Option<Bots>,
 }
 
 impl fmt::Debug for Workspace {
@@ -94,6 +96,7 @@ impl Workspace {
             } else {
                 matches!(view, View::Sleep { .. }).then(Automation::new)
             },
+            bots: matches!(view, View::Bots { .. }).then(Bots::new),
             diagnostics: previous
                 .filter(|_| matches!(view, View::Diagnostics { .. }))
                 .map_or_else(Diagnostics::default, |old| old.diagnostics.refreshed()),
@@ -108,6 +111,9 @@ impl Workspace {
             },
             View::Sleep { .. } => Request::Sleep,
             View::Schedules { .. } => Request::Schedules,
+            View::Bots { sheet } => Request::Bots {
+                selected: sheet.selected.clone(),
+            },
             View::Access { access } => Request::Access {
                 repo: access.repo.clone(),
             },
@@ -140,6 +146,9 @@ impl Workspace {
         if let Some(tool) = &mut self.automation {
             tool.disarm();
         }
+        if let Some(bots) = &mut self.bots {
+            bots.disarm();
+        }
         if let View::Schedules { webhook, .. } = &mut self.view {
             *webhook = None;
         }
@@ -152,6 +161,10 @@ impl Workspace {
                 .automation
                 .as_ref()
                 .is_some_and(super::may_automation::Automation::editing),
+            View::Bots { .. } => self
+                .bots
+                .as_ref()
+                .is_some_and(super::may_bots::Bots::editing),
             View::Rules { .. }
             | View::Access { .. }
             | View::Diagnostics { .. }
@@ -176,6 +189,11 @@ impl Workspace {
             }
             View::Sleep { .. } | View::Schedules { .. } => {
                 if let Some(tool) = &mut self.automation {
+                    tool.paste(text);
+                }
+            }
+            View::Bots { .. } => {
+                if let Some(tool) = &mut self.bots {
                     tool.paste(text);
                 }
             }
@@ -218,9 +236,18 @@ impl Workspace {
         &self.view
     }
 
-    /// `true` while this workspace is a Sleep or Schedules sheet.
+    /// `true` while this workspace is the Bots sheet — a `Bots`
+    /// section event refreshes it, a `Profiles` event does not.
+    pub(super) const fn is_bots(&self) -> bool {
+        matches!(self.view, View::Bots { .. })
+    }
+
+    /// `true` while this workspace is a Sleep, Schedules or Bots sheet.
     pub(super) const fn is_automation(&self) -> bool {
-        matches!(self.view, View::Sleep { .. } | View::Schedules { .. })
+        matches!(
+            self.view,
+            View::Sleep { .. } | View::Schedules { .. } | View::Bots { .. }
+        )
     }
 
     pub(super) const fn previewing(&self) -> bool {
@@ -264,6 +291,9 @@ impl Workspace {
         if let Some(tool) = &mut self.automation {
             tool.disarm();
         }
+        if let Some(bots) = &mut self.bots {
+            bots.disarm();
+        }
         if let View::Schedules { webhook, .. } = &mut self.view {
             *webhook = None;
         }
@@ -296,6 +326,12 @@ impl Workspace {
                     .map_or(Outcome::None, |tool| tool.key(key, rules));
             }
             View::Sleep { .. } | View::Schedules { .. } => return self.automation_key(key),
+            View::Bots { .. } => {
+                return self
+                    .bots
+                    .as_mut()
+                    .map_or(Outcome::None, |tool| tool.key(key, &self.view));
+            }
             View::Access { access } => return self.access.key(key, access),
             View::Diagnostics { snapshot } => return self.diagnostics.key(key, snapshot),
             View::Library { .. } | View::File { .. } => return self.library.key(&self.view, key),
@@ -382,6 +418,7 @@ impl Workspace {
             ),
             View::Sleep { .. } => "Sleep".to_owned(),
             View::Schedules { .. } => "Scheduled tasks".to_owned(),
+            View::Bots { .. } => "May bots".to_owned(),
             View::Access { .. } => "Project access".to_owned(),
             View::Diagnostics { .. } => "May diagnostics".to_owned(),
             View::Library { .. } | View::File { .. } => "Session library".to_owned(),
@@ -414,6 +451,10 @@ impl Workspace {
                 |tool| tool.draw(frame, body, rules),
             ),
             View::Sleep { .. } | View::Schedules { .. } => self.automation.as_ref().map_or_else(
+                || "Ctrl+R refresh  Esc back".to_owned(),
+                |tool| tool.draw(frame, body, &self.view),
+            ),
+            View::Bots { .. } => self.bots.as_ref().map_or_else(
                 || "Ctrl+R refresh  Esc back".to_owned(),
                 |tool| tool.draw(frame, body, &self.view),
             ),

@@ -96,6 +96,8 @@ pub enum SlashCommand {
     Sleep,
     /// Scheduled tasks this session created (`/schedules`).
     Schedules,
+    /// Resident bots of this session's profile (`/bot`).
+    Bots,
     /// Edit the session's May home preferences.
     Config,
     /// Sign in to a gateway model provider.
@@ -137,7 +139,7 @@ pub struct CommandSpec {
 
 impl SlashCommand {
     /// Ordered table of all TUI slash commands.
-    pub const ALL: [Self; 57] = [
+    pub const ALL: [Self; 58] = [
         Self::Sessions,
         Self::Resume,
         Self::Model,
@@ -183,6 +185,7 @@ impl SlashCommand {
         Self::ImportCodex,
         Self::Sleep,
         Self::Schedules,
+        Self::Bots,
         Self::Config,
         Self::Login,
         Self::Mcp,
@@ -254,6 +257,7 @@ impl SlashCommand {
             Self::ImportCodex => ("/import-codex", "", "Import Codex rules & skills"),
             Self::Sleep => ("/sleep", "[off]", "Daemon sleep state"),
             Self::Schedules => ("/schedules", "", "Scheduled tasks"),
+            Self::Bots => ("/bot", "", "Resident bots"),
             Self::Config => ("/config", "", "May settings & network access"),
             Self::Login => ("/login", "[provider]", "Sign in to a model provider"),
             Self::Mcp => ("/mcp", "", "Mounted MCP servers & reconnect"),
@@ -323,6 +327,7 @@ impl SlashCommand {
                 | Self::ImportCodex
                 | Self::Sleep
                 | Self::Schedules
+                | Self::Bots
                 | Self::Config
                 | Self::Login
                 | Self::Mcp
@@ -518,6 +523,7 @@ mod tests {
             ("/import-codex", SlashCommand::ImportCodex),
             ("/sleep", SlashCommand::Sleep),
             ("/schedules", SlashCommand::Schedules),
+            ("/bot", SlashCommand::Bots),
             ("/config", SlashCommand::Config),
             ("/login", SlashCommand::Login),
             ("/mcp", SlashCommand::Mcp),

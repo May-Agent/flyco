@@ -1307,6 +1307,7 @@ impl<
         // Before anything else, so a user message that arrives during the
         // flush is refused rather than opening a turn nothing will record.
         self.reclaiming = true;
+        self.pause_may(true).await?;
         if let Some((_, running)) = self.running_shell.take() {
             running.cancel();
         }
@@ -1622,6 +1623,7 @@ impl<
         if let Some((_, running)) = self.running_shell.take() {
             running.cancel();
         }
+        self.pause_may(true).await?;
         if preserve_workdir {
             if let Err(error) = self.session.interrupt().await {
                 tracing::warn!(%error, "the harness did not interrupt before archive snapshot");
@@ -2074,15 +2076,37 @@ impl<
         self.session.decide_approval(answer).await.map_err(harness)
     }
 
+    /// A May session's model gate — flips nothing on other harnesses.
+    /// The native notify travels with the local flip: a pause drops
+    /// the gate first, a raise releases it only after the daemon acks.
+    async fn pause_may(&self, paused: bool) -> Result<(), WireError> {
+        if let Some(actions) = self.session.may_actions() {
+            actions.set_budget_paused(paused).await.map_err(harness)?;
+        }
+        Ok(())
+    }
+
     /// Applies a budget threshold.
     async fn budget(&mut self, signal: BudgetSignal) -> Result<(), WireError> {
         if signal == BudgetSignal::Pause {
             // Enforced, not announced: the turn ends now and nothing new is
             // accepted. Interrupting first means the harness is not mid-tool
-            // when the session stops.
+            // when the session stops. The model gate drops first, so a
+            // May connection in flight dies before the interrupt lands.
             tracing::warn!("budget exhausted: interrupting the turn and pausing the session");
             self.paused = true;
+            self.pause_may(true).await?;
             return self.session.interrupt().await.map_err(harness);
+        }
+
+        if self.paused || self.reclaiming {
+            // A threshold below the pause is noise while the gate is
+            // already shut — no notice into a stopped conversation.
+            tracing::info!(
+                ?signal,
+                "budget threshold ignored while paused or reclaiming"
+            );
+            return Ok(());
         }
 
         let notice = match signal {
@@ -2118,7 +2142,14 @@ impl<
             tracing::info!(%limit, "the budget was raised on a session that is not paused");
             return Ok(());
         }
+        if self.reclaiming {
+            // The machine is already leaving — the gate stays shut; the
+            // replacement opens paused until its own read says otherwise.
+            tracing::info!(%limit, "the budget was raised while reclaiming; the gate stays shut");
+            return Ok(());
+        }
         tracing::info!(%limit, "the budget was raised: lifting the pause");
+        self.pause_may(false).await?;
         self.paused = false;
         let notice = BudgetRaised {
             limit: limit.to_string(),
@@ -2371,6 +2402,12 @@ where
     // time, with a cap on how much of it reaches the transcript.
     let (shell_reports, shell_updates) = mpsc::unbounded_channel();
     let (reply_out, replies) = mpsc::channel(REPLY_DEPTH);
+    // A budget-paused May session comes up with its model gate already
+    // shut — the rest of the paused flow joins it below.
+    let may_paused = relay
+        .session
+        .may_actions()
+        .is_some_and(|actions| actions.budget_paused());
     let mut connection = Connection {
         session: relay.session,
         terminal: relay.terminal,
@@ -2394,7 +2431,7 @@ where
         reclaiming: false,
         harness_session_id: None,
         session_id: relay.session_id,
-        paused: false,
+        paused: may_paused,
         trees: BTreeMap::new(),
         alive: Alive {
             harness: Producing::Yes,

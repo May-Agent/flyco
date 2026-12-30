@@ -340,11 +340,15 @@ fn wire(
         }
         Some(GatewayHarness::May) => {
             let may = config.may.as_mut().expect("validated above");
+            // The session's startup state lands before the session can
+            // connect — a raised budget later flips the same sender.
+            gateway.paused.send_replace(may.budget_paused);
             may.gateway = Some(MayGateway {
                 origin: gateway.origin(),
                 key: gateway.key().to_owned(),
                 home: PathBuf::from(flycod::MAY_HOME),
                 provider: selection.provider,
+                paused: gateway.paused.clone(),
             });
         }
         None => {
