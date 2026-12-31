@@ -98,6 +98,8 @@ pub enum SlashCommand {
     Schedules,
     /// Resident bots of this session's profile (`/bot`).
     Bots,
+    /// Private SSH servers and the profile's attachments (`/ssh`).
+    Ssh,
     /// Edit the session's May home preferences.
     Config,
     /// Sign in to a gateway model provider.
@@ -139,7 +141,7 @@ pub struct CommandSpec {
 
 impl SlashCommand {
     /// Ordered table of all TUI slash commands.
-    pub const ALL: [Self; 58] = [
+    pub const ALL: [Self; 59] = [
         Self::Sessions,
         Self::Resume,
         Self::Model,
@@ -186,6 +188,7 @@ impl SlashCommand {
         Self::Sleep,
         Self::Schedules,
         Self::Bots,
+        Self::Ssh,
         Self::Config,
         Self::Login,
         Self::Mcp,
@@ -258,6 +261,7 @@ impl SlashCommand {
             Self::Sleep => ("/sleep", "[off]", "Daemon sleep state"),
             Self::Schedules => ("/schedules", "", "Scheduled tasks"),
             Self::Bots => ("/bot", "", "Resident bots"),
+            Self::Ssh => ("/ssh", "", "SSH servers & profile attachments"),
             Self::Config => ("/config", "", "May settings & network access"),
             Self::Login => ("/login", "[provider]", "Sign in to a model provider"),
             Self::Mcp => ("/mcp", "", "Mounted MCP servers & reconnect"),
@@ -328,6 +332,7 @@ impl SlashCommand {
                 | Self::Sleep
                 | Self::Schedules
                 | Self::Bots
+                | Self::Ssh
                 | Self::Config
                 | Self::Login
                 | Self::Mcp

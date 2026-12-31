@@ -2571,6 +2571,7 @@ fn handle_main_key(
                             | SlashCommand::Link
                             | SlashCommand::Config
                             | SlashCommand::Connect
+                            | SlashCommand::Ssh
                             | SlashCommand::ResumeMay
                             | SlashCommand::MayResumeCodex
                             | SlashCommand::MayResumeClaude,
@@ -2937,6 +2938,7 @@ fn execute_slash(
         | SlashCommand::Sleep
         | SlashCommand::Schedules
         | SlashCommand::Bots
+        | SlashCommand::Ssh
         | SlashCommand::Mcp
         | SlashCommand::Connect
         | SlashCommand::Config => {
@@ -4012,6 +4014,7 @@ fn open_may_profiles(
         SlashCommand::Sleep => overlay.open_tool(MayWorkspaceRequest::Sleep, args),
         SlashCommand::Schedules => overlay.open_tool(MayWorkspaceRequest::Schedules, ""),
         SlashCommand::Bots => overlay.open_tool(MayWorkspaceRequest::Bots { selected: None }, ""),
+        SlashCommand::Ssh => overlay.open_tool(MayWorkspaceRequest::Ssh, ""),
         SlashCommand::Permission => {
             overlay.open_tool(MayWorkspaceRequest::Access { repo: None }, "");
         }
@@ -5674,6 +5677,19 @@ mod tests {
             !app.composer.text().contains("private question"),
             "the private question was recalled: {}",
             app.composer.text()
+        );
+        app.composer.set_text("/ssh private.example");
+        handle_main_key(
+            &api,
+            &mut app,
+            &mut follow,
+            &bg_tx,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        );
+        app.composer.history_prev();
+        assert!(
+            !app.composer.text().contains("private.example"),
+            "the SSH destination was recalled"
         );
         app.composer.set_text("/connect agent 'private argument'");
         handle_main_key(
@@ -7865,10 +7881,30 @@ mod tests {
                 reminders: 0,
             },
         };
+        let ssh = |revision: &str| MayReply::Workspace {
+            view: flyco_core::may::MayWorkspaceView::Ssh {
+                sheet: Box::new(flyco_core::may::MaySshSheet {
+                    revision: revision.to_owned(),
+                    profile: "prof-1".to_owned(),
+                    servers: vec![flyco_core::may::MaySshServer {
+                        name: "build".to_owned(),
+                        target: "builder.example".to_owned(),
+                        platform: flyco_core::may::MaySshPlatform {
+                            os: "Linux".to_owned(),
+                            arch: "x86_64".to_owned(),
+                        },
+                        attached: false,
+                    }],
+                }),
+            },
+        };
         let Some(Overlay::MayProfiles(overlay)) = &mut app.overlay else {
             panic!("the overlay is open");
         };
         overlay.apply(&sleep("s1", true));
+        assert!(overlay.is_automation());
+        // An open SSH sheet disarms the same way.
+        overlay.apply(&ssh("r1"));
         assert!(overlay.is_automation());
 
         handle_stream_event(
@@ -7903,6 +7939,19 @@ mod tests {
         )
         .await;
         assert!(app.overlay.is_none(), "no surface reopened");
+        handle_bg_result(
+            &api,
+            &mut app,
+            &mut follow,
+            &bg_tx,
+            BgResult::MayReply {
+                session,
+                generation: 4,
+                result: Ok(ssh("r2")),
+            },
+        )
+        .await;
+        assert!(app.overlay.is_none(), "no SSH surface reopened");
     }
 
     /// A session plus its open profiles surface.

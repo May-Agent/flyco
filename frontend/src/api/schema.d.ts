@@ -7821,6 +7821,60 @@ export interface components {
             /** @description Canonical forge binding or origin kind. */
             source: string;
         };
+        /** @description A write against the reviewed sheet. */
+        MaySshChange: {
+            /** @enum {string} */
+            kind: "add";
+            /** @description The server's name. */
+            name: string;
+            /** @description Its SSH target. */
+            target: string;
+        } | {
+            /** @description The desired attachment state. */
+            attached: boolean;
+            /** @enum {string} */
+            kind: "set_attached";
+            /** @description The listed server's name. */
+            name: string;
+        } | {
+            /** @enum {string} */
+            kind: "remove";
+            /** @description The listed server's name. */
+            name: string;
+        };
+        /**
+         * @description The operating system and architecture a server reported, as
+         *     `uname -s` and `uname -m` print them.
+         */
+        MaySshPlatform: {
+            /** @description The machine hardware name (`x86_64`, `arm64`). */
+            arch: string;
+            /** @description The kernel name (`Linux`, `Darwin`). */
+            os: string;
+        };
+        /**
+         * @description One registered SSH server — what it is called, where it reaches,
+         *     the platform it reported and whether the profile attaches it.
+         */
+        MaySshServer: {
+            /** @description Whether the session's profile attaches it. */
+            attached: boolean;
+            /** @description The server's registered name. */
+            name: string;
+            /** @description The platform the server reported on registration. */
+            platform: components["schemas"]["MaySshPlatform"];
+            /** @description SSH target — `user@host[:port]` or `host[:port]`. */
+            target: string;
+        };
+        /** @description The whole SSH sheet — bound to one profile's attachment set. */
+        MaySshSheet: {
+            /** @description The attached session's profile — never a client's choice. */
+            profile: string;
+            /** @description The exact rows and profile read — signs every write. */
+            revision: string;
+            /** @description Every registered server, in May's order. */
+            servers: components["schemas"]["MaySshServer"][];
+        };
         /** @description One pipeline stage's execution state. */
         MayStageStatus: {
             /** @enum {string} */
@@ -8177,6 +8231,18 @@ export interface components {
             revision: string;
         } | {
             /** @enum {string} */
+            kind: "ssh";
+        } | {
+            /** @description The change, bound to the sheet's listed names. */
+            change: components["schemas"]["MaySshChange"];
+            /** @enum {string} */
+            kind: "change_ssh";
+            /** @description The attached session's profile, echoed from the sheet. */
+            profile: string;
+            /** @description The exact SSH sheet reviewed. */
+            revision: string;
+        } | {
+            /** @enum {string} */
             kind: "skills";
             /** @description Profile id from the picker. */
             profile: string;
@@ -8265,6 +8331,11 @@ export interface components {
             kind: "home_memory";
             /** @description Bound to the session open and index contents. */
             revision: string;
+        } | {
+            /** @enum {string} */
+            kind: "ssh";
+            /** @description The session-bound SSH sheet. */
+            sheet: components["schemas"]["MaySshSheet"];
         } | {
             /** @enum {string} */
             kind: "skills";

@@ -228,6 +228,8 @@ impl MayProfilesOverlay {
                     | MayWorkspaceRequest::RevealWebhook { .. }
                     | MayWorkspaceRequest::Bots { .. }
                     | MayWorkspaceRequest::ChangeBot { .. }
+                    | MayWorkspaceRequest::Ssh
+                    | MayWorkspaceRequest::ChangeSsh { .. }
             )
         });
         self.workspace

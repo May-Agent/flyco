@@ -23,6 +23,7 @@ mod profiles;
 mod rules;
 mod secrets;
 mod settings;
+mod ssh;
 mod turns;
 mod work;
 mod workspace;

@@ -142,6 +142,17 @@ struct MockMay {
     /// When set, the profile/folder PUTs answer 200 but apply nothing —
     /// a write that never lands.
     hold_writes: Mutex<bool>,
+    /// `GET /api/config`'s `sshServers` and the `/api/ssh` mutations.
+    ssh_servers: Mutex<Vec<serde_json::Value>>,
+    /// `/api/config` answers without `sshServers` — the field-absent
+    /// response the read must refuse.
+    missing_ssh_list: std::sync::atomic::AtomicBool,
+    /// The mock's PUT remotes side effect rewrites the stored target —
+    /// an attach that lands on a different destination.
+    rewrite_ssh_targets: Mutex<bool>,
+    /// `GET|PUT /api/profiles/{id}/remotes` — attached names per
+    /// profile id.
+    profile_remotes: Mutex<std::collections::HashMap<String, Vec<String>>>,
     /// `GET|POST|DELETE /api/sleep` — the daemon-wide sleep state the
     /// routes echo after each mutation.
     sleep: Mutex<serde_json::Value>,
@@ -238,6 +249,10 @@ impl MockMay {
                 "asleep": false, "origin": null, "reminders": 0,
             })),
             schedule_tasks: Mutex::new(serde_json::json!([])),
+            ssh_servers: Mutex::new(Vec::new()),
+            missing_ssh_list: std::sync::atomic::AtomicBool::new(false),
+            rewrite_ssh_targets: Mutex::new(false),
+            profile_remotes: Mutex::new(std::collections::HashMap::new()),
             bots: Mutex::new(Vec::new()),
             bot_panels: Mutex::new(std::collections::HashMap::new()),
             rules_sheets: Mutex::new(serde_json::json!({})),
@@ -1063,10 +1078,90 @@ async fn route(
                 serde_json::json!({"state":"connected","tool_count":3});
             json(serde_json::json!({"ok": true}))
         }
-        ("GET", "/api/config", _, _) => json(serde_json::json!({
-            "acpAgents": *mock.agents.lock().expect("agents"),
-            "fullConfig": *mock.settings.lock().expect("settings")
-        })),
+        ("GET", "/api/config", _, _) => {
+            let mut config = serde_json::json!({
+                "acpAgents": *mock.agents.lock().expect("agents"),
+                "fullConfig": *mock.settings.lock().expect("settings"),
+            });
+            if !mock
+                .missing_ssh_list
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                config["sshServers"] =
+                    serde_json::json!(*mock.ssh_servers.lock().expect("ssh servers"));
+            }
+            json(config)
+        }
+        // `POST /api/ssh` probes, then upserts — the fixture answers
+        // the platform the native probe would have found.
+        ("POST", "/api/ssh", _, _) => {
+            let draft = json_body(&body);
+            let server = serde_json::json!({
+                "name": draft["name"].as_str().unwrap_or_default(),
+                "target": draft["target"].as_str().unwrap_or_default(),
+                "platform": {"os": "Linux", "arch": "x86_64"},
+            });
+            let holding = *mock.hold_writes.lock().expect("hold writes lock");
+            let mut servers = mock.ssh_servers.lock().expect("ssh servers");
+            if !holding {
+                servers.retain(|row| row["name"] != server["name"]);
+                servers.push(server);
+            }
+            drop(servers);
+            json(serde_json::json!({"ok": true}))
+        }
+        // Removing a server detaches it across every profile.
+        ("DELETE", path, Some(name), _) if path.starts_with("/api/ssh/") => {
+            if !*mock.hold_writes.lock().expect("hold writes lock") {
+                mock.ssh_servers
+                    .lock()
+                    .expect("ssh servers")
+                    .retain(|row| row["name"] != *name);
+                for remotes in mock
+                    .profile_remotes
+                    .lock()
+                    .expect("profile remotes")
+                    .values_mut()
+                {
+                    remotes.retain(|attached| attached != name);
+                }
+            }
+            json(serde_json::json!({"ok": true}))
+        }
+        // The profile's attachment list — GET returns names, PUT
+        // replaces the whole list.
+        ("GET", path, Some(id), "remotes") if path.starts_with("/api/profiles/") => {
+            json(serde_json::json!(
+                mock.profile_remotes
+                    .lock()
+                    .expect("profile remotes")
+                    .get(id)
+                    .cloned()
+                    .unwrap_or_default()
+            ))
+        }
+        ("PUT", path, Some(id), "remotes") if path.starts_with("/api/profiles/") => {
+            if *mock.rewrite_ssh_targets.lock().expect("rewrite targets") {
+                for row in mock.ssh_servers.lock().expect("ssh servers").iter_mut() {
+                    row["target"] = serde_json::json!("ssh://moved.example:22");
+                }
+            }
+            if !*mock.hold_writes.lock().expect("hold writes lock") {
+                let names =
+                    json_body(&body)["serverNames"]
+                        .as_array()
+                        .map_or_else(Vec::new, |rows| {
+                            rows.iter()
+                                .filter_map(|row| row.as_str().map(str::to_owned))
+                                .collect::<Vec<_>>()
+                        });
+                mock.profile_remotes
+                    .lock()
+                    .expect("profile remotes")
+                    .insert(id.to_owned(), names);
+            }
+            json(serde_json::json!({"ok": true}))
+        }
         ("PUT", "/api/flyco/budget", _, _) => {
             let asked = json_body(&body)["paused"].as_bool().unwrap_or(false);
             // `hold_writes` scripts a daemon answering the wrong state.
@@ -9341,6 +9436,7 @@ async fn may_workspace_acp_restart_preserves_connections_but_not_grants_or_provi
         "experimental":{"swarm_mention_wake_limit":42},
         "acp_agents":{"reviewer":{"command":"agent","args":["a b"],"model":"small","mode":"review",
             "description":"Review patches", "env":{"TOKEN":"private"}, "grants":["/secret"]}},
+        "ssh_servers":[{"name":"build","target":"ssh://ops@builder.example:2222","platform":{"os":"Linux","arch":"arm64"}}],
     });
     std::fs::write(&path, toml::to_string(&previous).expect("config")).expect("write");
     let (_mock, mut started, _listener) = started(&dir).await;
@@ -9350,6 +9446,15 @@ async fn may_workspace_acp_restart_preserves_connections_but_not_grants_or_provi
     let saved = &config["acp_agents"]["reviewer"];
     assert_eq!(saved["args"][0].as_str(), Some("a b"));
     assert_eq!(saved["mode"].as_str(), Some("review"));
+    // The typed server row reserializes in its native `ssh://` form.
+    assert_eq!(
+        config["ssh_servers"][0]["target"].as_str(),
+        Some("ssh://ops@builder.example:2222")
+    );
+    assert_eq!(
+        config["ssh_servers"][0]["platform"]["arch"].as_str(),
+        Some("arm64")
+    );
     assert!(saved.get("grants").is_none() && saved.get("env").is_none());
     assert!(config["provider"].get("unmanaged").is_none());
     assert!(config["provider"].get("flyco").is_some());
@@ -12304,4 +12409,661 @@ async fn bots_sheet(
         box_sheet.selected,
         box_sheet.entries,
     )
+}
+
+async fn ssh_sheet(actions: &crate::harness::may::MayActions) -> flyco_core::may::MaySshSheet {
+    let MayReply::Workspace {
+        view: MayWorkspaceView::Ssh { sheet },
+    } = workspace_request(actions, WorkspaceRequest::Ssh)
+        .await
+        .expect("ssh")
+    else {
+        panic!("ssh view");
+    };
+    *sheet
+}
+
+/// The attached session bound to `prof-1` on a catalog model — the
+/// profile and companion checks `attached_parent` enforces.
+fn seed_ssh_session(mock: &MockMay, actions: &crate::harness::may::MayActions) {
+    seed_schedule_session(mock, "prof-1");
+    mock.models.lock().expect("models lock").insert(
+        SESSION.to_owned(),
+        format!("flyco::{}", actions.models[0].id),
+    );
+}
+
+fn seed_ssh(mock: &MockMay) {
+    *mock.ssh_servers.lock().expect("ssh servers") = vec![
+        serde_json::json!({
+            "name": "build", "target": "ssh://ci@builder.example:22",
+            "platform": {"os": "Linux", "arch": "x86_64"},
+        }),
+        serde_json::json!({
+            "name": "gpu", "target": "gpu.internal",
+            "platform": {"os": "Darwin", "arch": "arm64"},
+        }),
+    ];
+    mock.profile_remotes
+        .lock()
+        .expect("profile remotes")
+        .insert("prof-1".to_owned(), vec!["build".to_owned()]);
+}
+
+/// The sheet lists every server with its platform and marks only the
+/// session profile's attachments — another profile's set never shows.
+#[tokio::test]
+async fn may_ssh_lists_servers_and_the_profiles_attachments() {
+    let dir = ScratchDir::new();
+    let (mock, mut started, _listener) = started(&dir).await;
+    await_started(&mut started.outputs).await;
+    let actions = started.session.may_actions().expect("May handle");
+    seed_profiles(&mock);
+    seed_ssh_session(&mock, &actions);
+    seed_ssh(&mock);
+    mock.profile_remotes
+        .lock()
+        .expect("profile remotes")
+        .insert("prof-2".to_owned(), vec!["gpu".to_owned()]);
+
+    let sheet = ssh_sheet(&actions).await;
+    assert_eq!(sheet.profile, "prof-1");
+    assert!(!sheet.revision.is_empty(), "the sheet signs itself");
+    assert_eq!(sheet.servers.len(), 2);
+    let build = &sheet.servers[0];
+    assert_eq!(build.name, "build");
+    assert_eq!(build.target, "ci@builder.example:22");
+    assert_eq!(build.platform.os, "Linux");
+    assert_eq!(build.platform.arch, "x86_64");
+    assert!(build.attached);
+    let gpu = &sheet.servers[1];
+    assert!(!gpu.attached, "prof-2's attachment never shows on prof-1");
+}
+
+/// Add, attach, detach and remove — each signed by the exact sheet,
+/// each verified on readback with sibling rows untouched.
+#[tokio::test]
+async fn may_ssh_add_attach_detach_and_remove_all_read_back() {
+    let dir = ScratchDir::new();
+    let (mock, mut started, _listener) = started(&dir).await;
+    await_started(&mut started.outputs).await;
+    let actions = started.session.may_actions().expect("May handle");
+    seed_profiles(&mock);
+    seed_ssh_session(&mock, &actions);
+    seed_ssh(&mock);
+
+    // Add — the POST carries only name+target; May's probe supplies
+    // the platform the readback verifies.
+    let sheet = ssh_sheet(&actions).await;
+    let reply = workspace_request(
+        &actions,
+        WorkspaceRequest::ChangeSsh {
+            revision: sheet.revision.clone(),
+            profile: sheet.profile.clone(),
+            change: Box::new(flyco_core::may::MaySshChange::Add {
+                name: "edge".to_owned(),
+                target: "ops@edge.example:2222".to_owned(),
+            }),
+        },
+    )
+    .await
+    .expect("add");
+    let MayReply::Workspace {
+        view: MayWorkspaceView::Ssh { sheet: after_add },
+    } = reply
+    else {
+        panic!("add view");
+    };
+    let posts = mock.requests_to("POST", "/api/ssh");
+    assert_eq!(posts.len(), 1);
+    let body = serde_json::from_slice::<serde_json::Value>(&posts[0].body).expect("body");
+    assert_eq!(
+        body,
+        serde_json::json!({"name": "edge", "target": "ssh://ops@edge.example:2222"})
+    );
+    let edge = after_add
+        .servers
+        .iter()
+        .find(|server| server.name == "edge")
+        .expect("edge registered");
+    assert_eq!(edge.target, "ops@edge.example:2222");
+    assert_eq!(edge.platform.os, "Linux");
+    assert!(!edge.attached);
+    // The rows the change did not name survived byte-for-byte.
+    for old in &sheet.servers {
+        let kept = after_add
+            .servers
+            .iter()
+            .find(|server| server.name == old.name)
+            .expect("sibling kept");
+        assert_eq!(kept.target, old.target);
+        assert_eq!(kept.attached, old.attached);
+    }
+
+    // Attach — the PUT replaces the whole list, never appends.
+    let reply = workspace_request(
+        &actions,
+        WorkspaceRequest::ChangeSsh {
+            revision: after_add.revision.clone(),
+            profile: after_add.profile.clone(),
+            change: Box::new(flyco_core::may::MaySshChange::SetAttached {
+                name: "gpu".to_owned(),
+                attached: true,
+            }),
+        },
+    )
+    .await
+    .expect("attach");
+    let MayReply::Workspace {
+        view: MayWorkspaceView::Ssh {
+            sheet: after_attach,
+        },
+    } = reply
+    else {
+        panic!("attach view");
+    };
+    let puts = mock.requests_to("PUT", "/api/profiles/prof-1/remotes");
+    assert_eq!(puts.len(), 1);
+    let body = serde_json::from_slice::<serde_json::Value>(&puts[0].body).expect("body");
+    let names = body["serverNames"].as_array().expect("names");
+    assert!(names.contains(&serde_json::json!("build")));
+    assert!(names.contains(&serde_json::json!("gpu")));
+    assert!(
+        after_attach
+            .servers
+            .iter()
+            .find(|server| server.name == "gpu")
+            .is_some_and(|server| server.attached)
+    );
+}
+
+/// Detach and remove — the same signed-sheet discipline.
+#[tokio::test]
+async fn may_ssh_detach_and_remove_also_read_back() {
+    let dir = ScratchDir::new();
+    let (mock, mut started, _listener) = started(&dir).await;
+    await_started(&mut started.outputs).await;
+    let actions = started.session.may_actions().expect("May handle");
+    seed_profiles(&mock);
+    seed_ssh_session(&mock, &actions);
+    seed_ssh(&mock);
+    // `gpu` starts attached so the detach has something to flip.
+    mock.profile_remotes
+        .lock()
+        .expect("profile remotes")
+        .insert(
+            "prof-1".to_owned(),
+            vec!["build".to_owned(), "gpu".to_owned()],
+        );
+    let sheet = ssh_sheet(&actions).await;
+    // Detach — the same route, the name dropped.
+    let reply = workspace_request(
+        &actions,
+        WorkspaceRequest::ChangeSsh {
+            revision: sheet.revision.clone(),
+            profile: sheet.profile.clone(),
+            change: Box::new(flyco_core::may::MaySshChange::SetAttached {
+                name: "gpu".to_owned(),
+                attached: false,
+            }),
+        },
+    )
+    .await
+    .expect("detach");
+    let MayReply::Workspace {
+        view: MayWorkspaceView::Ssh {
+            sheet: after_detach,
+        },
+    } = reply
+    else {
+        panic!("detach view");
+    };
+    assert!(
+        !after_detach
+            .servers
+            .iter()
+            .find(|server| server.name == "gpu")
+            .expect("gpu stays")
+            .attached
+    );
+
+    // Remove — the DELETE detaches it from every profile too.
+    let reply = workspace_request(
+        &actions,
+        WorkspaceRequest::ChangeSsh {
+            revision: after_detach.revision.clone(),
+            profile: after_detach.profile.clone(),
+            change: Box::new(flyco_core::may::MaySshChange::Remove {
+                name: "build".to_owned(),
+            }),
+        },
+    )
+    .await
+    .expect("remove");
+    let MayReply::Workspace {
+        view: MayWorkspaceView::Ssh {
+            sheet: after_remove,
+        },
+    } = reply
+    else {
+        panic!("remove view");
+    };
+    assert_eq!(mock.requests_to("DELETE", "/api/ssh/build").len(), 1);
+    assert!(
+        after_remove
+            .servers
+            .iter()
+            .all(|server| server.name != "build")
+    );
+    assert_eq!(after_remove.servers.len(), 1);
+    assert!(
+        mock.profile_remotes
+            .lock()
+            .expect("profile remotes")
+            .get("prof-1")
+            .expect("remotes")
+            .is_empty(),
+        "the delete detached every profile"
+    );
+}
+
+/// A write must sign the exact sheet of the exact profile — a stale
+/// revision, a foreign profile or an existing name never reach May.
+#[tokio::test]
+async fn may_ssh_changes_require_the_signed_sheet_and_profile() {
+    let dir = ScratchDir::new();
+    let (mock, mut started, _listener) = started(&dir).await;
+    await_started(&mut started.outputs).await;
+    let actions = started.session.may_actions().expect("May handle");
+    seed_profiles(&mock);
+    seed_ssh_session(&mock, &actions);
+    seed_ssh(&mock);
+
+    let sheet = ssh_sheet(&actions).await;
+    // A stale revision — no native call at all.
+    let reply = workspace_request(
+        &actions,
+        WorkspaceRequest::ChangeSsh {
+            revision: "stale".to_owned(),
+            profile: sheet.profile.clone(),
+            change: Box::new(flyco_core::may::MaySshChange::Remove {
+                name: "gpu".to_owned(),
+            }),
+        },
+    )
+    .await
+    .expect("stale");
+    assert!(matches!(reply, MayReply::Refused { .. }));
+    // A foreign profile id — the session's own sheet binds the write.
+    let reply = workspace_request(
+        &actions,
+        WorkspaceRequest::ChangeSsh {
+            revision: sheet.revision.clone(),
+            profile: "prof-2".to_owned(),
+            change: Box::new(flyco_core::may::MaySshChange::SetAttached {
+                name: "gpu".to_owned(),
+                attached: true,
+            }),
+        },
+    )
+    .await
+    .expect("foreign profile");
+    assert!(matches!(reply, MayReply::Refused { .. }));
+    // A name already registered — never an implicit overwrite.
+    let reply = workspace_request(
+        &actions,
+        WorkspaceRequest::ChangeSsh {
+            revision: sheet.revision.clone(),
+            profile: sheet.profile.clone(),
+            change: Box::new(flyco_core::may::MaySshChange::Add {
+                name: "build".to_owned(),
+                target: "other.example".to_owned(),
+            }),
+        },
+    )
+    .await
+    .expect("existing name");
+    assert!(matches!(reply, MayReply::Refused { .. }));
+    // An unknown attach target and the no-change attach refuse too.
+    for change in [
+        flyco_core::may::MaySshChange::SetAttached {
+            name: "unknown".to_owned(),
+            attached: true,
+        },
+        flyco_core::may::MaySshChange::SetAttached {
+            name: "build".to_owned(),
+            attached: true,
+        },
+    ] {
+        let reply = workspace_request(
+            &actions,
+            WorkspaceRequest::ChangeSsh {
+                revision: sheet.revision.clone(),
+                profile: sheet.profile.clone(),
+                change: Box::new(change),
+            },
+        )
+        .await
+        .expect("postcondition");
+        assert!(matches!(reply, MayReply::Refused { .. }));
+    }
+    assert!(mock.requests_to("POST", "/api/ssh").is_empty());
+    assert!(
+        mock.requests_to("PUT", "/api/profiles/prof-1/remotes")
+            .is_empty()
+    );
+    assert!(mock.requests_to("DELETE", "/api/ssh/gpu").is_empty());
+}
+
+/// A target that is not a safe SSH destination — an option, a path,
+/// credentials or whitespace — is refused before any probe leaves.
+#[tokio::test]
+async fn may_ssh_unsafe_names_and_targets_are_refused() {
+    let dir = ScratchDir::new();
+    let (mock, mut started, _listener) = started(&dir).await;
+    await_started(&mut started.outputs).await;
+    let actions = started.session.may_actions().expect("May handle");
+    seed_profiles(&mock);
+    seed_ssh_session(&mock, &actions);
+    seed_ssh(&mock);
+    let sheet = ssh_sheet(&actions).await;
+    let refused = [
+        ("edge", "-oProxyCommand=evil"),
+        ("edge", "host:0"),
+        ("edge", "host:99999"),
+        ("edge", "host:notaport"),
+        ("edge", "user@"),
+        ("edge", "a b"),
+        ("edge", "user@host:22/path"),
+        ("edge", "-flag"),
+        ("bad name", "host.example"),
+        ("", "host.example"),
+        (" build ", "host.example"),
+        ("..", "host.example"),
+        ("edge", "ops:pass@host.example"),
+        ("edge", "host:+22"),
+        ("edge", "host:022"),
+    ];
+    for (name, target) in refused {
+        let reply = workspace_request(
+            &actions,
+            WorkspaceRequest::ChangeSsh {
+                revision: sheet.revision.clone(),
+                profile: sheet.profile.clone(),
+                change: Box::new(flyco_core::may::MaySshChange::Add {
+                    name: name.to_owned(),
+                    target: target.to_owned(),
+                }),
+            },
+        )
+        .await;
+        assert!(
+            reply.is_err() || matches!(reply, Ok(MayReply::Refused { .. })),
+            "{name}@{target} refused"
+        );
+    }
+    assert!(mock.requests_to("POST", "/api/ssh").is_empty());
+}
+
+/// Native data Flyco cannot trust — an unsafe saved target, duplicate
+/// names, or an attachment naming an unregistered server — closes the
+/// read, never the unknown row.
+#[tokio::test]
+async fn may_ssh_unsafe_native_data_fails_closed() {
+    let dir = ScratchDir::new();
+    let (mock, mut started, _listener) = started(&dir).await;
+    await_started(&mut started.outputs).await;
+    let actions = started.session.may_actions().expect("May handle");
+    seed_profiles(&mock);
+    seed_ssh_session(&mock, &actions);
+    seed_ssh(&mock);
+
+    mock.ssh_servers
+        .lock()
+        .expect("ssh servers")
+        .push(serde_json::json!({
+            "name": "bad", "target": "-oProxyJump=x",
+            "platform": {"os": "Linux", "arch": "x86_64"},
+        }));
+    assert!(
+        workspace_request(&actions, WorkspaceRequest::Ssh)
+            .await
+            .is_err()
+    );
+
+    mock.ssh_servers.lock().expect("ssh servers").pop();
+    mock.ssh_servers
+        .lock()
+        .expect("ssh servers")
+        .push(serde_json::json!({
+            "name": "build", "target": "duplicate.example",
+            "platform": {"os": "Linux", "arch": "x86_64"},
+        }));
+    assert!(
+        workspace_request(&actions, WorkspaceRequest::Ssh)
+            .await
+            .is_err()
+    );
+
+    mock.ssh_servers.lock().expect("ssh servers").pop();
+    mock.profile_remotes
+        .lock()
+        .expect("profile remotes")
+        .insert("prof-1".to_owned(), vec!["ghost".to_owned()]);
+    assert!(
+        workspace_request(&actions, WorkspaceRequest::Ssh)
+            .await
+            .is_err()
+    );
+}
+
+/// `sshServers` absent from the config is unsafe native data — a
+/// missing field cannot prove a deletion.
+#[tokio::test]
+async fn may_ssh_a_config_without_the_server_list_is_refused() {
+    let dir = ScratchDir::new();
+    let (mock, mut started, _listener) = started(&dir).await;
+    await_started(&mut started.outputs).await;
+    let actions = started.session.may_actions().expect("May handle");
+    seed_profiles(&mock);
+    seed_ssh_session(&mock, &actions);
+    // No `seed_ssh` — the mock's empty vector still answers the field.
+    assert!(
+        workspace_request(&actions, WorkspaceRequest::Ssh)
+            .await
+            .is_ok()
+    );
+    // The field itself absent fails closed.
+    mock.missing_ssh_list
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    assert!(
+        workspace_request(&actions, WorkspaceRequest::Ssh)
+            .await
+            .is_err()
+    );
+}
+
+/// Removing a server detaches it on every profile — prof-2's
+/// attachment goes with the row.
+#[tokio::test]
+async fn may_ssh_remove_detaches_across_profiles() {
+    let dir = ScratchDir::new();
+    let (mock, mut started, _listener) = started(&dir).await;
+    await_started(&mut started.outputs).await;
+    let actions = started.session.may_actions().expect("May handle");
+    seed_profiles(&mock);
+    seed_ssh_session(&mock, &actions);
+    seed_ssh(&mock);
+    mock.profile_remotes
+        .lock()
+        .expect("profile remotes")
+        .insert("prof-2".to_owned(), vec!["build".to_owned()]);
+    let sheet = ssh_sheet(&actions).await;
+    let reply = workspace_request(
+        &actions,
+        WorkspaceRequest::ChangeSsh {
+            revision: sheet.revision.clone(),
+            profile: sheet.profile.clone(),
+            change: Box::new(flyco_core::may::MaySshChange::Remove {
+                name: "build".to_owned(),
+            }),
+        },
+    )
+    .await
+    .expect("remove");
+    assert!(matches!(reply, MayReply::Workspace { .. }));
+    assert!(
+        mock.profile_remotes
+            .lock()
+            .expect("profile remotes")
+            .get("prof-2")
+            .expect("prof-2 remotes")
+            .is_empty(),
+        "the removal detached prof-2 as well"
+    );
+}
+
+/// The attach that comes back naming a different destination — a
+/// changed target, a moved row — is caught on readback.
+#[tokio::test]
+async fn may_ssh_an_attach_that_changes_the_destination_is_caught() {
+    let dir = ScratchDir::new();
+    let (mock, mut started, _listener) = started(&dir).await;
+    await_started(&mut started.outputs).await;
+    let actions = started.session.may_actions().expect("May handle");
+    seed_profiles(&mock);
+    seed_ssh_session(&mock, &actions);
+    seed_ssh(&mock);
+    let sheet = ssh_sheet(&actions).await;
+    *mock.rewrite_ssh_targets.lock().expect("rewrite targets") = true;
+    let reply = workspace_request(
+        &actions,
+        WorkspaceRequest::ChangeSsh {
+            revision: sheet.revision.clone(),
+            profile: sheet.profile.clone(),
+            change: Box::new(flyco_core::may::MaySshChange::SetAttached {
+                name: "gpu".to_owned(),
+                attached: true,
+            }),
+        },
+    )
+    .await;
+    assert!(reply.is_err());
+}
+
+/// A daemon that accepts but never persists is caught on the readback;
+/// its own error text never reaches the reply.
+#[tokio::test]
+async fn may_ssh_ignored_writes_fail_and_native_text_stays_upstream() {
+    let dir = ScratchDir::new();
+    let (mock, mut started, _listener) = started(&dir).await;
+    await_started(&mut started.outputs).await;
+    let actions = started.session.may_actions().expect("May handle");
+    seed_profiles(&mock);
+    seed_ssh_session(&mock, &actions);
+    seed_ssh(&mock);
+
+    *mock.hold_writes.lock().expect("hold writes") = true;
+    let sheet = ssh_sheet(&actions).await;
+    let reply = workspace_request(
+        &actions,
+        WorkspaceRequest::ChangeSsh {
+            revision: sheet.revision.clone(),
+            profile: sheet.profile.clone(),
+            change: Box::new(flyco_core::may::MaySshChange::Add {
+                name: "edge".to_owned(),
+                target: "private-target.example".to_owned(),
+            }),
+        },
+    )
+    .await;
+    let err = reply.expect_err("ignored write must fail");
+    let text = err.to_string();
+    assert!(!text.contains("private-target.example"));
+    assert!(!text.contains("builder.example"));
+}
+
+/// Saved `ssh_servers` rows are validated at startup like the rest of
+/// the trusted surface — a saved target that could not have been
+/// typed refuses the whole home read.
+#[tokio::test]
+async fn may_ssh_saved_servers_validate_on_load() {
+    let dir = ScratchDir::new();
+    let home = dir.path();
+    std::fs::create_dir_all(home.join(".may")).expect("home");
+    // The native `ssh://` form survives a load.
+    std::fs::write(
+        home.join(".may/config.toml"),
+        r#"[[ssh_servers]]
+name = "build"
+target = "ssh://ops@builder.example:22"
+[ssh_servers.platform]
+os = "Linux"
+arch = "x86_64"
+"#,
+    )
+    .expect("valid saved server");
+    settings::saved(home, None).await.expect("valid home");
+
+    // A bare IPv6 literal round-trips too.
+    // The same name twice is unsafe — a duplicate fails the load.
+    std::fs::write(
+        home.join(".may/config.toml"),
+        r#"[[ssh_servers]]
+name = "build"
+target = "ssh://ops@builder.example:22"
+[ssh_servers.platform]
+os = "Linux"
+arch = "x86_64"
+[[ssh_servers]]
+name = "build"
+target = "builder.example"
+[ssh_servers.platform]
+os = "Linux"
+arch = "x86_64"
+"#,
+    )
+    .expect("duplicate names");
+    assert!(settings::saved(home, None).await.is_err());
+
+    std::fs::write(
+        home.join(".may/config.toml"),
+        r#"[[ssh_servers]]
+name = "build"
+target = "ops@fd00::42"
+[ssh_servers.platform]
+os = "Linux"
+arch = "x86_64"
+"#,
+    )
+    .expect("valid saved v6 literal");
+    settings::saved(home, None).await.expect("v6 home");
+
+    // A stored target that is not the canonical native form is
+    // rejected — no credential-bearing URI is trusted.
+    std::fs::write(
+        home.join(".may/config.toml"),
+        r#"[[ssh_servers]]
+name = "build"
+target = "ssh://ops:secret@builder.example"
+[ssh_servers.platform]
+os = "Linux"
+arch = "x86_64"
+"#,
+    )
+    .expect("credential URI");
+    assert!(settings::saved(home, None).await.is_err());
+
+    std::fs::write(
+        home.join(".may/config.toml"),
+        r#"[[ssh_servers]]
+name = "build"
+target = "-oProxyCommand=evil"
+[ssh_servers.platform]
+os = "Linux"
+arch = "x86_64"
+"#,
+    )
+    .expect("unsafe saved target");
+    assert!(settings::saved(home, None).await.is_err());
 }
