@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import { fireEvent, render } from "@solidjs/testing-library";
 import { createSignal } from "solid-js";
 import MachineSlider from "./MachineSlider";
+import { entryKey } from "../lib/machines";
 import type { MachineCatalogEntry, MachineDefault, ProviderAccountView } from "../api/client";
 
 const ACCOUNT = "0b4a1f2c-3d5e-4a6b-8c9d-0e1f2a3b4c5d";
@@ -39,8 +40,8 @@ function entry(
 const SMALL = entry("Standard_D4als_v6", 4, 16, 137_000);
 const LARGE = entry("Standard_D8als_v6", 8, 32, 274_000);
 
-const SMALL_KEY = `${ACCOUNT}/eastus/Standard_D4als_v6`;
-const LARGE_KEY = `${ACCOUNT}/eastus/Standard_D8als_v6`;
+const SMALL_KEY = entryKey(SMALL);
+const LARGE_KEY = entryKey(LARGE);
 
 /** A Mac: another OS, another architecture, and a 24-hour floor. */
 const MAC = entry("mac2-m2.metal", 8, 24, 650_000, {
@@ -69,7 +70,7 @@ const CONTAINER = entry("aca-4x8", 4, 8, 210_000, {
   },
 });
 
-const CONTAINER_KEY = `${ACCOUNT}/eastus/aca-4x8`;
+const CONTAINER_KEY = entryKey(CONTAINER);
 
 const GITHUB_ACCOUNT = "8f2e4a1b-6d3c-4e5f-9a8b-7c6d5e4f3a2b";
 
@@ -97,7 +98,7 @@ function codespace(machineType: string, vcpus: number, memoryGib: number): Machi
 
 const CODESPACE = codespace("standardLinux32gb", 4, 16);
 const CODESPACE_LARGE = codespace("premiumLinux", 8, 32);
-const CODESPACE_KEY = `${GITHUB_ACCOUNT}/WestEurope/standardLinux32gb`;
+const CODESPACE_KEY = entryKey(CODESPACE);
 
 const AUTOMATIC: MachineDefault = {
   choice: {
@@ -130,7 +131,7 @@ const HOST: MachineCatalogEntry = {
   pricing: { kind: "user_owned" },
 };
 
-const HOST_KEY = `${HOST_ACCOUNT}/mercury/mercury`;
+const HOST_KEY = entryKey(HOST);
 
 const HOST_AUTOMATIC: MachineDefault = {
   choice: {
@@ -248,7 +249,7 @@ describe("MachineSlider", () => {
     const legacy = entry("Standard_B2s", 2, 4, 41_000);
     // Rows written before the runtime axis carry no field at all.
     delete legacy.runtime;
-    const { getByRole, queryByRole } = mount([legacy], `${ACCOUNT}/eastus/Standard_B2s`);
+    const { getByRole, queryByRole } = mount([legacy], entryKey(legacy));
 
     expect(getByRole("radio", { name: "VM" })).toHaveAttribute("aria-checked", "true");
     expect(queryByRole("radio", { name: "Container" })).toBeNull();
@@ -339,7 +340,7 @@ describe("MachineSlider", () => {
     // what flyco picks on its own, so it is what the slider opens on.
     const { container, getByLabelText, getByText } = mount(
       [SMALL, MAC],
-      `${ACCOUNT}/eastus/mac2-m2.metal`,
+      entryKey(MAC),
     );
 
     fireEvent.change(getByLabelText("Operating system"), { target: { value: "mac_os" } });
@@ -463,7 +464,7 @@ describe("MachineSlider without an Auto segment", () => {
     // Otherwise the reading above the thumb and the machine the caller
     // holds would be two different machines.
     const onChoose = vi.fn();
-    mountFixed([SMALL, LARGE], `${ACCOUNT}/eastus/Standard_D64als_v6`, onChoose);
+    mountFixed([SMALL, LARGE], entryKey({ ...SMALL, machine_type: "Standard_D64als_v6" }), onChoose);
     expect(onChoose).toHaveBeenCalledWith(SMALL_KEY);
   });
 
@@ -481,7 +482,7 @@ describe("MachineSlider without an Auto segment", () => {
   });
 
   it("still warns about a license-bound machine before it is committed to", () => {
-    const { getByLabelText, getByText } = mountFixed([MAC], `${ACCOUNT}/eastus/mac2-m2.metal`);
+    const { getByLabelText, getByText } = mountFixed([MAC], entryKey(MAC));
 
     // The Mac is the only machine its OS offers, so the track opens on it.
     expect(getByLabelText("Machine")).toHaveValue("0");

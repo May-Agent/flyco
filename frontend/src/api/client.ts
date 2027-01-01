@@ -730,6 +730,7 @@ export function getMachineCatalog(filter?: {
   account?: string;
   os?: OsFamily;
   region?: string;
+  runtime?: Runtime;
 }): Promise<JsonResponse<"flyco_api::machines::get_catalog", 200>> {
   return requestJson("GET", "/v1/machines/catalog", {
     query: {
@@ -737,6 +738,7 @@ export function getMachineCatalog(filter?: {
       account: filter?.account,
       os: filter?.os,
       region: filter?.region,
+      runtime: filter?.runtime,
     },
   });
 }

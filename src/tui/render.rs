@@ -83,7 +83,8 @@ pub fn draw(frame: &mut Frame<'_>, app: &AppState) {
             .session
             .as_ref()
             .is_some_and(|s| s.harness == HarnessKind::May);
-        draw_overlay(frame, root, overlay, may, app.spinner_tick);
+        let active_may = matches!(app.active_harness(), HarnessKind::May);
+        draw_overlay(frame, root, overlay, may, active_may, app.spinner_tick);
     }
     if let Some(prompt) = &app.sign_in {
         draw_sign_in(frame, root, prompt, app.spinner_tick);
@@ -824,12 +825,19 @@ fn draw_composer(frame: &mut Frame<'_>, area: Rect, app: &AppState) {
     }
 }
 
-fn draw_overlay(frame: &mut Frame<'_>, root: Rect, overlay: &Overlay, may: bool, tick: usize) {
+fn draw_overlay(
+    frame: &mut Frame<'_>,
+    root: Rect,
+    overlay: &Overlay,
+    may: bool,
+    active_may: bool,
+    tick: usize,
+) {
     match overlay {
         Overlay::Help => {
             let area = centered_rect(82, 74, root);
             frame.render_widget(Clear, area);
-            draw_help_modal(frame, area, may);
+            draw_help_modal(frame, area, may, active_may);
         }
         Overlay::Sessions(picker) | Overlay::Resume(picker) => {
             draw_picker_overlay(frame, root, picker);
@@ -876,6 +884,9 @@ fn draw_overlay(frame: &mut Frame<'_>, root: Rect, overlay: &Overlay, may: bool,
         }
         Overlay::MayTurns(overlay) => {
             crate::tui::may_turns::draw(frame, root, overlay);
+        }
+        Overlay::Cloud(overlay) => {
+            crate::tui::cloud::draw(frame, root, overlay);
         }
     }
 }
@@ -1049,7 +1060,7 @@ fn draw_picker_modal<T>(frame: &mut Frame<'_>, area: Rect, picker: &Picker<T>) {
     frame.render_widget(List::new(items), chunks[1]);
 }
 
-fn draw_help_modal(frame: &mut Frame<'_>, area: Rect, may: bool) {
+fn draw_help_modal(frame: &mut Frame<'_>, area: Rect, may: bool, active_may: bool) {
     let block = Block::default()
         .title(" flyco Help ")
         .title_bottom(
@@ -1071,6 +1082,8 @@ fn draw_help_modal(frame: &mut Frame<'_>, area: Rect, may: bool) {
 
     let cmd_lines: Vec<Line<'_>> = SlashCommand::ALL
         .into_iter()
+        // `/cloud` is the May surface; the other harnesses keep theirs.
+        .filter(|cmd| *cmd != SlashCommand::Cloud || active_may)
         .filter_map(|cmd| cmd.spec_for(may))
         .map(|spec| {
             let left = if spec.args.is_empty() {

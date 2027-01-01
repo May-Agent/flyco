@@ -5871,6 +5871,12 @@ export interface components {
             hourly?: null | components["schemas"]["Usd"];
             /** @description Identifier of the provisioned machine. */
             id: components["schemas"]["Uuid"];
+            /**
+             * @description Owner-linked compute account the machine runs on — an
+             *     identifier, never credentials, and only ever returned on the
+             *     owner-scoped machine route.
+             */
+            provider_account: components["schemas"]["Uuid"];
             /** @description Provider-native region it landed in. */
             region: string;
             /** @description Session it belongs to. A machine serves exactly one. */
@@ -15101,6 +15107,12 @@ export interface operations {
                         hourly?: null | components["schemas"]["Usd"];
                         /** @description Identifier of the provisioned machine. */
                         id: components["schemas"]["Uuid"];
+                        /**
+                         * @description Owner-linked compute account the machine runs on — an
+                         *     identifier, never credentials, and only ever returned on the
+                         *     owner-scoped machine route.
+                         */
+                        provider_account: components["schemas"]["Uuid"];
                         /** @description Provider-native region it landed in. */
                         region: string;
                         /** @description Session it belongs to. A machine serves exactly one. */

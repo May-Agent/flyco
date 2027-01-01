@@ -113,6 +113,7 @@ impl From<MachineRow> for MachineView {
             storage_hourly: row.storage_hourly_micros,
             region: row.region,
             created_at_unix: row.created_at_unix,
+            provider_account: row.provider_account_id,
         }
     }
 }

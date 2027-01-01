@@ -454,6 +454,16 @@ export default function Composer(props: ComposerProps) {
     if (readiness.compute().length === 0) {
       return "Add compute first";
     }
+    if (
+      chosenKey() !== null &&
+      !readiness
+        .compute()
+        .some(
+          (account) => account.id === chosen()?.account && account.kind === chosen()?.provider,
+        )
+    ) {
+      return "Choose an available machine";
+    }
     if (repos().length === 0) {
       return "Pick a repository first";
     }

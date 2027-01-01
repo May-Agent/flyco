@@ -22,9 +22,10 @@ use flyco_core::may::{
 use flyco_core::wire::{ApprovalDecision, ClientEvent};
 use flyco_core::{
     ApprovalId, ApprovalView, CreateSession, DecideApproval, HarnessAccountView, HarnessKind,
-    MachineCatalog, MachineCatalogEntry, MachineChoice, MachineDefault, ModelAccountView,
-    ModelChoice, ModelOption, RepoSelection, RepoSummary, RunShell, SendMessage, SessionDetail,
-    SessionId, SessionState, SessionSummary, UpdateSession, Usd,
+    MachineCatalog, MachineCatalogEntry, MachineChoice, MachineDefault, MachineView,
+    ModelAccountView, ModelChoice, ModelOption, ProviderAccountId, ProviderAccountView,
+    RepoSelection, RepoSummary, RunShell, SendMessage, SessionDetail, SessionId, SessionState,
+    SessionSummary, UpdateSession, Usd,
 };
 use futures_util::StreamExt as _;
 use ratatui::Terminal;
@@ -35,6 +36,7 @@ use crate::cli::SessionSpec;
 use crate::client::Api;
 use crate::follow::{Follow, Item};
 use crate::local_sessions::{self, LocalSession, harness_label};
+use crate::tui::cloud::{self, Cloud};
 use crate::tui::commands::{CommandSpec, SlashCommand, contains_secret_command, parse_slash};
 use crate::tui::input::Composer;
 use crate::tui::link::{self, LinkCapture, LinkTarget, SignIn};
@@ -144,6 +146,9 @@ pub enum Overlay {
     /// A pending May approval's detail view — bound to its approval id
     /// so a replacement front never receives its decision keys.
     MayApproval(ApprovalId, Box<MayOverlay>),
+    /// The `/cloud` surface — linked compute accounts in the lobby,
+    /// the session's machine when attached.
+    Cloud(Box<crate::tui::cloud::Cloud>),
 }
 
 /// The pick a [`Overlay::MayPicker`] entry stands for — translated to its
@@ -218,6 +223,13 @@ pub struct AppState {
     pub scroll_from_bottom: usize,
     /// Inline notices/errors shown in lobby mode.
     pub lobby_log: Vec<Entry>,
+    /// Account labels from the last machine-catalog load — the
+    /// `/machine` picker's chosen label names the account too.
+    picker_account_labels: std::collections::HashMap<ProviderAccountId, String>,
+    /// The account the unlinked machine pick rode — `Some` while a
+    /// launch is refused until the user picks again or hands the
+    /// choice back with Auto.
+    pub unlinked_machine_account: Option<ProviderAccountId>,
     /// Non-empty while a background REST or upload operation is in flight.
     pub busy_label: Option<String>,
     /// The approval the composer's fresh input may decide — bound on
@@ -240,6 +252,9 @@ pub struct AppState {
     /// a failed one named. Shared with the History panel's reads:
     /// they hit the same action route.
     may_timeline_retry_after: Option<std::time::Instant>,
+    /// The control plane's named wait for cloud requests — honored by
+    /// `/cloud` and `/machine` alike, even across a reopen.
+    cloud_cooldown_until: Option<std::time::Instant>,
     /// The generation of a USER-TRIGGERED latest History read
     /// (panel open on History, or Ctrl-R there) — only its reply may
     /// seed a pending splice; older pages, auto-refreshes and stale
@@ -289,6 +304,8 @@ impl AppState {
             follow_tail: true,
             scroll_from_bottom: 0,
             lobby_log: Vec::new(),
+            picker_account_labels: std::collections::HashMap::new(),
+            unlinked_machine_account: None,
             busy_label: None,
             approval_draft: None,
             may_generation: 0,
@@ -296,6 +313,7 @@ impl AppState {
             may_timeline_loading: false,
             may_timeline_abort: None,
             may_timeline_retry_after: None,
+            cloud_cooldown_until: None,
             may_timeline_retry_generation: None,
             spinner_tick: 0,
             should_quit: false,
@@ -343,12 +361,17 @@ impl AppState {
         if !text.starts_with('/') || text.contains(char::is_whitespace) {
             return Vec::new();
         }
-        SlashCommand::filter_for(
+        let mut specs = SlashCommand::filter_for(
             text,
             self.session
                 .as_ref()
                 .is_some_and(|s| s.harness == HarnessKind::May),
-        )
+        );
+        // `/cloud` is the May surface — other harnesses keep their own.
+        if !matches!(self.active_harness(), HarnessKind::May) {
+            specs.retain(|spec| spec.command != SlashCommand::Cloud);
+        }
+        specs
     }
 
     /// Active harness (the attached session's harness, or the lobby's).
@@ -422,7 +445,20 @@ pub(crate) enum BgResult {
         query: String,
         result: Outcome<Vec<RepoSummary>>,
     },
-    MachinesLoaded(Outcome<(MachineCatalog, Option<MachineDefault>)>),
+    MachinesLoaded(
+        Outcome<(
+            MachineCatalog,
+            Option<MachineDefault>,
+            Vec<ProviderAccountView>,
+        )>,
+    ),
+    /// One `/cloud` read or write's reply, bound to the generation and
+    /// the session (`None` is the lobby) that asked for it.
+    CloudReply {
+        session: Option<SessionId>,
+        generation: u64,
+        reply: crate::tui::cloud::Reply,
+    },
     LocalDiscovered {
         harness: HarnessKind,
         may_import: Option<local_sessions::MayImportSource>,
@@ -778,6 +814,8 @@ async fn handle_bg_result<'a>(
                 }
                 app.harness_accounts = accounts;
             }
+            // The default machine is a preview label only — it must
+            // not read as the user's own pick when the session starts.
             if app.lobby.machine.is_none()
                 && let Some(default) = default_machine
             {
@@ -785,7 +823,6 @@ async fn handle_bg_result<'a>(
                     "{} ({}) [default]",
                     default.choice.machine_type, default.choice.region
                 ));
-                app.lobby.machine = Some(default.choice);
             }
             if app.lobby.repo.is_none()
                 && let Some((slug, branch)) = local_repo
@@ -1029,7 +1066,11 @@ async fn handle_bg_result<'a>(
         BgResult::MachinesLoaded(result) => {
             app.busy_label = None;
             match result {
-                Ok((catalog, default)) => {
+                Ok((catalog, default, linked)) => {
+                    app.picker_account_labels = linked
+                        .iter()
+                        .map(|account| (account.id, account.label.clone()))
+                        .collect();
                     let entries = catalog
                         .entries
                         .into_iter()
@@ -1039,10 +1080,23 @@ async fn handle_bg_result<'a>(
                                 entry.account == Some(d.choice.provider_account)
                                     && entry.machine_type == d.choice.machine_type
                                     && entry.region == d.choice.region
+                                    && entry.runtime == d.choice.runtime
                             });
                             let size = entry.capacity.as_ref().map_or_else(
                                 || "-".to_owned(),
                                 |c| format!("{}c/{}GiB", c.vcpus, c.memory_mib / 1024),
+                            );
+                            // The account a machine is chosen on is part of
+                            // what the pick means — name it in the row and
+                            // in the label the choice lands as.
+                            let account_label = entry.account.map_or_else(
+                                || "unlinked".to_owned(),
+                                |account| {
+                                    linked
+                                        .iter()
+                                        .find(|linked| linked.id == account)
+                                        .map_or_else(|| account.to_string(), |a| a.label.clone())
+                                },
                             );
                             PickerEntry {
                                 badge: if is_def {
@@ -1051,9 +1105,12 @@ async fn handle_bg_result<'a>(
                                     format!("{:?}", entry.provider).to_ascii_uppercase()
                                 },
                                 primary: entry.machine_type.clone(),
-                                secondary: format!("{}  {size}", entry.region),
+                                secondary: format!("{}  {size}  {account_label}", entry.region),
                                 trailing: crate::discover::pricing(&entry),
-                                search_extra: format!("{} {}", entry.machine_type, entry.region),
+                                search_extra: format!(
+                                    "{} {} {account_label}",
+                                    entry.machine_type, entry.region
+                                ),
                                 value: entry,
                             }
                         })
@@ -1065,7 +1122,62 @@ async fn handle_bg_result<'a>(
                         "No machines in catalog",
                     )));
                 }
-                Err(error) => app.push_error(error.text),
+                Err(error) => {
+                    let reply = cloud::failure_reply(&error);
+                    remember_cloud_wait(app, &reply);
+                    if let cloud::Reply::Failed { line, .. } = reply {
+                        app.push_error(line);
+                    }
+                }
+            }
+        }
+        BgResult::CloudReply {
+            session,
+            generation,
+            reply,
+        } => {
+            // The reply belongs to this surface only while it answers
+            // the overlay's bound session — still the session the app
+            // shows — and the generation its request carried, under a
+            // May surface. Anything else lands nowhere, busy included.
+            remember_cloud_wait(app, &reply);
+            let bound = matches!(app.active_harness(), HarnessKind::May)
+                && app.session.as_ref().map(|s| s.id) == session;
+            if bound
+                && let Some(Overlay::Cloud(cloud)) = &mut app.overlay
+                && cloud.session() == session
+                && cloud.generation() == generation
+            {
+                let unlinked = match &reply {
+                    cloud::Reply::Unlinked(account) => Some(*account),
+                    _ => None,
+                };
+                let refresh = matches!(reply, cloud::Reply::Unlinked(_) | cloud::Reply::Linked);
+                cloud.apply(reply);
+                // A choice on the unlinked account is cleared, never
+                // silently re-pointed — and the lobby refuses a launch
+                // until the user picks again.
+                if let Some(account) = unlinked
+                    && app
+                        .lobby
+                        .machine
+                        .as_ref()
+                        .is_some_and(|choice| choice.provider_account == account)
+                {
+                    app.lobby.machine = None;
+                    app.lobby.machine_label = None;
+                    app.unlinked_machine_account = Some(account);
+                    app.push_warning("the linked account is gone — pick the machine again");
+                }
+                if refresh {
+                    cloud_dispatch(
+                        app,
+                        bg_tx,
+                        session,
+                        cloud::Pending::Read,
+                        cloud_read(api.clone(), session),
+                    );
+                }
             }
         }
         BgResult::LocalDiscovered {
@@ -1599,9 +1711,14 @@ fn handle_stream_event(
                     item.event(),
                     Some(ClientEvent::MachineConnection { connected: false })
                 )
-                && matches!(app.overlay.as_ref(), Some(Overlay::MayProfiles(overlay))
+                && (matches!(app.overlay.as_ref(), Some(Overlay::MayProfiles(overlay))
                     if overlay.session == session_id && overlay.is_automation())
+                    || matches!(app.overlay.as_ref(), Some(Overlay::Cloud(cloud))
+                        if cloud.session() == Some(session_id)))
             {
+                if let Some(Overlay::Cloud(cloud)) = &mut app.overlay {
+                    cloud.abort_pending();
+                }
                 app.overlay = None;
             }
             // The approval it shows decided or rewound under it — the
@@ -1822,6 +1939,13 @@ fn handle_stream_event(
             {
                 app.overlay = None;
             }
+            // A dead link answers a cloud surface bound to it the same
+            // way a MachineConnection{false} does.
+            if matches!(app.overlay.as_ref(), Some(Overlay::Cloud(overlay))
+                if overlay.session() == Some(session_id))
+            {
+                app.overlay = None;
+            }
             if error.is_budget_exhausted() {
                 app.push_error(format!(
                     "control-plane daily quota exhausted (stream stopped): {}",
@@ -1975,6 +2099,13 @@ fn handle_overlay_key(
     // front first.
     if matches!(app.overlay, Some(Overlay::MayApproval(_, _))) {
         handle_may_approval_key(api, app, bg_tx, key);
+        return;
+    }
+
+    // The `/cloud` surface owns its key table — picks, arms and the
+    // link flow live in `cloud::Cloud::key`.
+    if matches!(app.overlay, Some(Overlay::Cloud(_))) {
+        handle_cloud_key(api, app, bg_tx, key);
         return;
     }
 
@@ -2215,6 +2346,7 @@ fn with_overlay_picker_mut(app: &mut AppState, f: impl FnOnce(&mut dyn PickerCon
             | Overlay::MayProfiles(_)
             | Overlay::MayTurns(_)
             | Overlay::MayApproval(_, _)
+            | Overlay::Cloud(_)
             | Overlay::Help,
         )
         | None => {}
@@ -2284,6 +2416,10 @@ fn confirm_overlay_selection(
         Overlay::MayApproval(id, overlay) => {
             app.overlay = Some(Overlay::MayApproval(id, overlay));
         }
+        // `/cloud` owns its key table — Enter never reaches this
+        // fallback while the overlay is open.
+        Overlay::Cloud(cloud) => app.overlay = Some(Overlay::Cloud(cloud)),
+
         Overlay::Sessions(mut picker) => {
             if let Some(summary) = picker.take_selected() {
                 app.busy_label = Some(format!("attaching to {}…", summary.title));
@@ -2384,12 +2520,20 @@ fn confirm_overlay_selection(
                     spot: entry.pricing.offers_spot() && app.lobby.spot,
                     disk_gib: flyco_core::DEFAULT_DISK_GIB,
                 };
-                app.lobby.machine_label =
-                    Some(format!("{} ({})", choice.machine_type, choice.region));
+                let account_label = app
+                    .picker_account_labels
+                    .get(&account)
+                    .cloned()
+                    .unwrap_or_else(|| account.to_string());
+                app.lobby.machine_label = Some(format!(
+                    "{} ({} on {})",
+                    choice.machine_type, choice.region, account_label
+                ));
                 app.lobby.machine = Some(choice);
+                app.unlinked_machine_account = None;
                 app.push_notice(format!(
-                    "machine -> {} ({})",
-                    entry.machine_type, entry.region
+                    "machine -> {} ({} · {})",
+                    entry.machine_type, entry.region, account_label
                 ));
             }
         }
@@ -2571,6 +2715,7 @@ fn handle_main_key(
                             | SlashCommand::Link
                             | SlashCommand::Config
                             | SlashCommand::Connect
+                            | SlashCommand::Cloud
                             | SlashCommand::Ssh
                             | SlashCommand::ResumeMay
                             | SlashCommand::MayResumeCodex
@@ -2790,6 +2935,17 @@ fn execute_slash(
         }
         SlashCommand::Repo => trigger_repo_picker(api, app, args, bg_tx),
         SlashCommand::Machine => trigger_machine_picker(api, app, bg_tx),
+        // `/cloud` rides the same gate the pickers do — the May lobby
+        // picks its account and machine here, an attached May session
+        // manages the one it is on; other harnesses get their own
+        // surfaces.
+        SlashCommand::Cloud => {
+            if matches!(app.active_harness(), HarnessKind::May) {
+                trigger_cloud(api, app, bg_tx);
+            } else {
+                app.push_warning("/cloud is for May lobbies and sessions");
+            }
+        }
         SlashCommand::Budget => apply_budget(api, app, args, bg_tx),
         SlashCommand::New | SlashCommand::Detach => detach_to_lobby(app, active_follow),
         SlashCommand::Interrupt => {
@@ -3243,15 +3399,323 @@ fn trigger_repo_picker(
     });
 }
 
+fn remember_cloud_wait(app: &mut AppState, reply: &cloud::Reply) {
+    if let cloud::Reply::Failed {
+        wait: Some(wait), ..
+    } = reply
+    {
+        let until = std::time::Instant::now() + *wait;
+        app.cloud_cooldown_until =
+            Some(app.cloud_cooldown_until.map_or(until, |old| old.max(until)));
+    }
+}
+
+/// The control plane's named wait for cloud requests — remaining
+/// seconds, when one is still running. Kept on the app so a reopen
+/// can't retry inside the cooldown.
+fn cloud_cooldown(app: &AppState) -> Option<u64> {
+    let deadline = app.cloud_cooldown_until?;
+    let remaining = deadline.checked_duration_since(std::time::Instant::now())?;
+    Some(remaining.as_secs() + u64::from(remaining.subsec_nanos() != 0))
+}
+
 fn trigger_machine_picker(api: &Api, app: &mut AppState, bg_tx: &mpsc::UnboundedSender<BgResult>) {
+    if let Some(wait) = cloud_cooldown(app) {
+        app.push_notice(format!(
+            "the control plane asked us to wait {wait}s — the machine controls wait"
+        ));
+        return;
+    }
     app.busy_label = Some("loading machine catalog…".to_owned());
     let api = api.clone();
     let tx = bg_tx.clone();
     tokio::spawn(async move {
-        let catalog = api.get::<MachineCatalog>("/v1/machines/catalog").await;
-        let default = api.get::<MachineDefault>("/v1/machines/default").await.ok();
-        let _ = tx.send(BgResult::MachinesLoaded(catalog.map(|c| (c, default))));
+        // The three reads are independent — the catalog, the linked
+        // accounts the rows name, and flyco's default — so they go out
+        // together and a refusal surfaces instead of silently degrading.
+        let (catalog, linked, default) = tokio::join!(
+            api.get::<MachineCatalog>("/v1/machines/catalog"),
+            api.get::<Vec<ProviderAccountView>>("/v1/providers"),
+            api.get::<MachineDefault>("/v1/machines/default"),
+        );
+        // flyco's default is optional — an owner with nothing
+        // deployable still picks by hand; other refusals surface.
+        let default = match default {
+            Ok(default) => Ok(Some(default)),
+            Err(error) => match crate::tui::cloud::problem_type(&error).as_deref() {
+                Some("no-deployable-linux-machine" | "catalog-not-ready") => Ok(None),
+                _ => Err(error),
+            },
+        };
+        let _ = tx.send(BgResult::MachinesLoaded(catalog.and_then(|c| {
+            default.and_then(|d| linked.map(|linked| (c, d, linked)))
+        })));
     });
+}
+
+/// Opens `/cloud` — the lobby's account + machine pick or the attached
+/// session's machine — and asks for its first read.
+fn trigger_cloud(api: &Api, app: &mut AppState, bg_tx: &mpsc::UnboundedSender<BgResult>) {
+    if let Some(wait) = cloud_cooldown(app) {
+        app.push_notice(format!(
+            "the control plane asked us to wait {wait}s — the machine controls wait"
+        ));
+        return;
+    }
+    let session = app.session.as_ref().map(|s| s.id);
+    app.overlay = Some(Overlay::Cloud(Box::new(Cloud::new(session, 0))));
+    cloud_dispatch(
+        app,
+        bg_tx,
+        session,
+        cloud::Pending::Read,
+        cloud_read(api.clone(), session),
+    );
+}
+
+/// Sends one `/cloud` request: bumps the generation so only its reply
+/// can land, records the abort on the overlay, and turns a refusal
+/// into the surface's fixed line.
+fn cloud_dispatch(
+    app: &mut AppState,
+    bg_tx: &mpsc::UnboundedSender<BgResult>,
+    session: Option<SessionId>,
+    pending: cloud::Pending,
+    work: impl std::future::Future<Output = Outcome<cloud::Reply>> + Send + 'static,
+) {
+    app.may_generation += 1;
+    let generation = app.may_generation;
+    if let Some(Overlay::Cloud(cloud)) = &mut app.overlay {
+        cloud.set_generation(generation);
+        // A fresh ask answers the state — yesterday's notice is not it.
+        cloud.clear_notice();
+    }
+    let tx = bg_tx.clone();
+    let handle = tokio::spawn(async move {
+        let reply = match work.await {
+            Ok(reply) => reply,
+            Err(error) => cloud::failure_reply(&error),
+        };
+        let _ = tx.send(BgResult::CloudReply {
+            session,
+            generation,
+            reply,
+        });
+    });
+    if let Some(Overlay::Cloud(cloud)) = &mut app.overlay {
+        cloud.set_pending(pending, handle.abort_handle());
+    }
+}
+
+/// The surface's read — the lobby's accounts + Codespaces catalog, or
+/// the session's machine and the types it may resize into.
+async fn cloud_read(api: Api, session: Option<SessionId>) -> Outcome<cloud::Reply> {
+    match session {
+        None => {
+            let (accounts, catalog) = tokio::join!(
+                api.get::<Vec<ProviderAccountView>>("/v1/providers"),
+                api.get::<MachineCatalog>("/v1/machines/catalog?provider=codespaces"),
+            );
+            Ok(cloud::Reply::Lobby {
+                accounts: accounts?,
+                catalog: catalog?,
+            })
+        }
+        Some(session) => {
+            let path = format!("/v1/sessions/{session}/machine");
+            let view: MachineView = api.get(&path).await?;
+            if view.session != session {
+                return Err(Failure::problem(
+                    Exit::Problem,
+                    "the machine answer was not this session's",
+                ));
+            }
+            // The resize set is the catalog scoped to the machine's own
+            // axes — provider, account, region, runtime — as the resize
+            // route reads it. A failed read is a failure, not an empty
+            // list.
+            let catalog = api
+                .get::<MachineCatalog>(&cloud::catalog_query(&view))
+                .await?;
+            Ok(cloud::Reply::Machine {
+                catalog: cloud::resize_entries(&catalog.entries, &view),
+                view: Box::new(view),
+            })
+        }
+    }
+}
+
+/// Runs the armed machine write: re-read the machine, refuse any
+/// binding or state that moved since the arm, recheck the offered
+/// resize, then POST.
+async fn cloud_act(
+    api: Api,
+    session: SessionId,
+    expected: Box<MachineView>,
+    action: cloud::MachineAction,
+) -> Outcome<cloud::Reply> {
+    let path = format!("/v1/sessions/{session}/machine");
+    let before: MachineView = api.get(&path).await?;
+    if before != *expected {
+        return Ok(cloud::Reply::Failed {
+            line: "the machine moved since the review — re-open /cloud",
+            wait: None,
+        });
+    }
+    if let cloud::MachineAction::Resize(entry) = &action {
+        // The offered entry must still be exactly what the review
+        // named — type, price and billing minimum.
+        let catalog = api
+            .get::<MachineCatalog>(&cloud::catalog_query(&before))
+            .await?;
+        if !cloud::resize_entries(&catalog.entries, &before).contains(entry.as_ref()) {
+            return Ok(cloud::Reply::Failed {
+                line: "that size is no longer offered — re-open /cloud",
+                wait: None,
+            });
+        }
+    }
+    match &action {
+        cloud::MachineAction::Start => {
+            api.post_json_empty(&format!("{path}/start"), &serde_json::json!({}))
+                .await?;
+        }
+        cloud::MachineAction::Stop => {
+            api.post_json_empty(&format!("{path}/stop"), &serde_json::json!({}))
+                .await?;
+        }
+        cloud::MachineAction::Resize(entry) => {
+            api.post_json_empty(
+                &format!("{path}/resize"),
+                &flyco_core::ResizeMachine {
+                    machine_type: entry.machine_type.clone(),
+                },
+            )
+            .await?;
+        }
+    }
+    let after: MachineView = api.get(&path).await?;
+    // The answer must be this session's machine on the same axes — a
+    // foreign view is refused, not shown.
+    if after.session != session
+        || after.id != expected.id
+        || after.provider_account != expected.provider_account
+        || after.spec.provider != expected.spec.provider
+        || after.spec.region != expected.spec.region
+        || after.spec.runtime != expected.spec.runtime
+    {
+        return Ok(cloud::Reply::Failed {
+            line: "the machine answer was not this session's",
+            wait: None,
+        });
+    }
+    Ok(cloud::Reply::Acted(Box::new(after)))
+}
+
+/// The link ask: direct, or — when GitHub's scope is missing — the
+/// Flyco page where the user widens it. The URL is the API's origin, so
+/// dev answers the dev server and never a hardcoded host.
+async fn cloud_link(api: Api) -> Outcome<cloud::Reply> {
+    match api
+        .post::<serde_json::Value, ProviderAccountView>(
+            "/v1/providers/codespaces/link",
+            &serde_json::json!({}),
+        )
+        .await
+    {
+        Ok(_account) => Ok(cloud::Reply::Linked),
+        Err(error) if error.retry_after.is_none() && cloud::is_scope_missing(&error) => {
+            let url = api.base().origin().ascii_serialization();
+            Ok(cloud::Reply::Consent(format!("{url}/connect/compute")))
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// `DELETE /v1/providers/{id}` — the lobby re-reads after it lands.
+async fn cloud_unlink(api: Api, account: ProviderAccountId) -> Outcome<cloud::Reply> {
+    api.delete(&format!("/v1/providers/{account}"))
+        .await
+        .map(|()| cloud::Reply::Unlinked(account))
+}
+
+/// The `/cloud` key table — the overlay decides, the app dispatches.
+fn handle_cloud_key(
+    api: &Api,
+    app: &mut AppState,
+    bg_tx: &mpsc::UnboundedSender<BgResult>,
+    key: KeyEvent,
+) {
+    let Some(Overlay::Cloud(cloud)) = &mut app.overlay else {
+        return;
+    };
+    let outcome = cloud.key(key);
+    let session = cloud.session();
+    match outcome {
+        cloud::Outcome::None => {}
+        cloud::Outcome::Close => app.overlay = None,
+        cloud::Outcome::Refresh => {
+            cloud_dispatch(
+                app,
+                bg_tx,
+                session,
+                cloud::Pending::Read,
+                cloud_read(api.clone(), session),
+            );
+        }
+        cloud::Outcome::Choose(choice, account_label) => {
+            if let Some(mut choice) = choice {
+                // Spot is asked for only where the entry offers it —
+                // and still respects the lobby's own preference.
+                choice.spot = choice.spot && app.lobby.spot;
+                let account_label =
+                    account_label.unwrap_or_else(|| choice.provider_account.to_string());
+                app.lobby.machine_label = Some(format!(
+                    "{} ({} on {})",
+                    choice.machine_type, choice.region, account_label
+                ));
+                let notice = format!("machine -> {} ({})", choice.machine_type, choice.region);
+                app.lobby.machine = Some(*choice);
+                app.push_notice(notice);
+            } else {
+                app.lobby.machine = None;
+                app.lobby.machine_label = None;
+                app.push_notice("machine -> auto");
+            }
+            app.unlinked_machine_account = None;
+            app.overlay = None;
+        }
+        cloud::Outcome::Act { expected, action } => {
+            let Some(session) = session else {
+                return;
+            };
+            cloud_dispatch(
+                app,
+                bg_tx,
+                Some(session),
+                cloud::Pending::Act,
+                cloud_act(api.clone(), session, expected, action),
+            );
+        }
+        cloud::Outcome::Link => {
+            cloud_dispatch(
+                app,
+                bg_tx,
+                session,
+                cloud::Pending::Link,
+                cloud_link(api.clone()),
+            );
+        }
+        cloud::Outcome::Unlink(account) => {
+            cloud_dispatch(
+                app,
+                bg_tx,
+                session,
+                cloud::Pending::Unlink,
+                cloud_unlink(api.clone(), account),
+            );
+        }
+    }
 }
 
 fn trigger_local_resume(
@@ -3304,6 +3768,10 @@ fn trigger_local_resume(
 /// The May lobby gate both local-resume triggers share — pushes the
 /// matching warning when a piece is missing.
 fn may_lobby_ready(app: &mut AppState) -> bool {
+    if app.unlinked_machine_account.is_some() {
+        app.push_warning("pick the machine again — /cloud or /machine");
+        return false;
+    }
     if app.session.is_some() || app.lobby.harness != HarnessKind::May {
         app.push_warning("select the `may` harness first with `/provider may`");
         return false;
@@ -3380,6 +3848,10 @@ fn start_local_native_resume(
     local: LocalSession,
     bg_tx: &mpsc::UnboundedSender<BgResult>,
 ) {
+    if app.unlinked_machine_account.is_some() {
+        app.push_warning("pick the machine again — /cloud or /machine");
+        return;
+    }
     app.busy_label = Some(format!(
         "uploading {} session {}…",
         harness_label(local.harness),
@@ -3464,6 +3936,11 @@ fn create_session_from_lobby(
     prompt: String,
     bg_tx: &mpsc::UnboundedSender<BgResult>,
 ) {
+    if app.unlinked_machine_account.is_some() {
+        app.push_warning("pick the machine again — /cloud or /machine");
+        app.composer.set_text(prompt);
+        return;
+    }
     let Some(repo) = app.lobby.repo.clone() else {
         app.push_warning("select a repository first with `/repo`");
         app.composer.set_text(prompt);
@@ -8251,5 +8728,844 @@ mod tests {
             log.lock().expect("request log").is_empty(),
             "no request left while cooling"
         );
+    }
+    // ── /cloud ─────────────────────────────────────────────────────────
+
+    /// A stub control plane that answers by path — `/cloud`'s reads and
+    /// writes, never a real call.
+    struct CloudStub {
+        account: ProviderAccountId,
+        machine: flyco_core::MachineId,
+        /// The machine's lifecycle state — POSTs move it, GETs read it.
+        state: std::sync::Arc<std::sync::Mutex<String>>,
+        /// The type the machine answer currently names — a test moves
+        /// it behind a review's back.
+        machine_type: std::sync::Arc<std::sync::Mutex<String>>,
+        /// The second catalog offer's price — moved behind an armed
+        /// resize to prove the whole offer is re-checked.
+        resize_hourly: std::sync::Arc<std::sync::Mutex<i64>>,
+        /// Another provider's account `/v1/providers` lists — the
+        /// surface must never act on it.
+        other_account: ProviderAccountId,
+        /// `false` answers the link with `github-scope-missing`.
+        link_ready: bool,
+    }
+
+    async fn cloud_api(stub: CloudStub) -> (Api, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind a stub server");
+        let port = listener.local_addr().expect("a bound port").port();
+        let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let shared = std::sync::Arc::clone(&log);
+        let stub = std::sync::Arc::new(stub);
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let log = std::sync::Arc::clone(&shared);
+                let stub = std::sync::Arc::clone(&stub);
+                tokio::spawn(async move {
+                    let mut request = Vec::new();
+                    let mut chunk = [0_u8; 8192];
+                    let mut expected: Option<usize> = None;
+                    loop {
+                        match socket.read(&mut chunk).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(read) => request.extend_from_slice(&chunk[..read]),
+                        }
+                        let text = String::from_utf8_lossy(&request);
+                        if expected.is_none() {
+                            let Some((head, _)) = text.split_once("\r\n\r\n") else {
+                                continue;
+                            };
+                            let len: usize = head
+                                .lines()
+                                .find_map(|l| l.strip_prefix("content-length: "))
+                                .and_then(|v| v.trim().parse().ok())
+                                .unwrap_or(0);
+                            expected = Some(head.len() + 4 + len);
+                        }
+                        if request.len() >= expected.unwrap_or(usize::MAX) {
+                            break;
+                        }
+                    }
+                    let request_text = String::from_utf8_lossy(&request).to_string();
+                    log.lock().expect("request log").push(request_text.clone());
+                    let line = request_text.lines().next().unwrap_or_default();
+                    let mut parts = line.split(' ');
+                    let verb = parts.next().unwrap_or_default();
+                    let path = parts.next().unwrap_or_default();
+                    let (status, body) = cloud_answer(&stub, verb, path);
+                    let body = body.to_string();
+                    let answer = format!(
+                        "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = socket.write_all(answer.as_bytes()).await;
+                });
+            }
+        });
+        (
+            Api::new(
+                format!("http://127.0.0.1:{port}").parse().expect("a url"),
+                None,
+            ),
+            log,
+        )
+    }
+
+    /// One request's status + answer, chosen by verb + path.
+    fn cloud_answer(stub: &CloudStub, verb: &str, path: &str) -> (u16, serde_json::Value) {
+        let status = |body: serde_json::Value| (200, body);
+        match (verb, path) {
+            ("GET", "/v1/providers") => status(serde_json::json!([
+                {
+                    "id": stub.account,
+                    "kind": "codespaces",
+                    "label": "github-octocat",
+                    "linked_at_unix": 1,
+                    "monthly_limit": null,
+                    "monthly_spent": 0,
+                },
+                {
+                    "id": stub.other_account,
+                    "kind": "aws",
+                    "label": "aws-prod",
+                    "linked_at_unix": 1,
+                    "monthly_limit": null,
+                    "monthly_spent": 0,
+                },
+            ])),
+            ("GET", p) if p.starts_with("/v1/machines/catalog") => status(serde_json::json!({
+                "entries": [
+                    cloud_entry(stub.account),
+                    serde_json::json!({
+                        "provider": "codespaces",
+                        "account": stub.account,
+                        "region": "WestEurope",
+                        "machine_type": "standardLinux64gb",
+                        "runtime": "vm",
+                        "os": "linux",
+                        "capacity": {"vcpus": 8, "memory_mib": 65536},
+                        "lineage": {"architecture": "x86_64", "family": "codespaces", "generation": null},
+                        "pricing": {
+                            "kind": "metered",
+                            "on_demand_hourly": *stub.resize_hourly.lock().expect("resize price"),
+                            "spot_hourly": null,
+                            "minimum": {"hours": 24, "charge": 8_640_000},
+                            "storage": {"kind": "per_gib_hourly", "rate": 100},
+                        },
+                    }),
+                ],
+                "pending_accounts": [],
+            })),
+            ("GET", p) if p.starts_with("/v1/sessions/") && p.ends_with("/machine") => {
+                let session = p
+                    .strip_prefix("/v1/sessions/")
+                    .and_then(|rest| rest.strip_suffix("/machine"))
+                    .unwrap_or_default();
+                status(cloud_machine(stub, session))
+            }
+            ("POST", p) if p.ends_with("/machine/stop") => {
+                *stub.state.lock().expect("state") = "deallocated".to_owned();
+                status(serde_json::json!({}))
+            }
+            ("POST", p) if p.ends_with("/machine/start") => {
+                *stub.state.lock().expect("state") = "running".to_owned();
+                status(serde_json::json!({}))
+            }
+            ("POST", p) if p.ends_with("/machine/resize") => status(serde_json::json!({})),
+            ("POST", "/v1/providers/codespaces/link") => {
+                if stub.link_ready {
+                    status(cloud_account(stub))
+                } else {
+                    (
+                        400,
+                        serde_json::json!({
+                            "type": "https://flyco.dev/problems/github-scope-missing",
+                            "title": "sign in again",
+                        }),
+                    )
+                }
+            }
+            ("DELETE", p) if p.starts_with("/v1/providers/") => status(serde_json::json!({})),
+            _ => status(serde_json::json!({})),
+        }
+    }
+
+    fn cloud_account(stub: &CloudStub) -> serde_json::Value {
+        serde_json::json!({
+            "id": stub.account,
+            "kind": "codespaces",
+            "label": "github-octocat",
+            "linked_at_unix": 1,
+            "monthly_limit": null,
+            "monthly_spent": 0,
+        })
+    }
+
+    fn cloud_entry(account: ProviderAccountId) -> serde_json::Value {
+        serde_json::json!({
+            "provider": "codespaces",
+            "account": account,
+            "region": "WestEurope",
+            "machine_type": "standardLinux32gb",
+            "runtime": "vm",
+            "os": "linux",
+            "capacity": {"vcpus": 4, "memory_mib": 16384},
+            "lineage": {"architecture": "x86_64", "family": "linux", "generation": 1},
+            "pricing": {
+                "kind": "metered",
+                "on_demand_hourly": 180_000,
+                "spot_hourly": null,
+                "minimum": null,
+                "storage": {"kind": "per_gib_hourly", "rate": 100},
+            },
+        })
+    }
+
+    fn cloud_machine(stub: &CloudStub, session: &str) -> serde_json::Value {
+        serde_json::json!({
+            "id": stub.machine,
+            "session": session,
+            "spec": {
+                "provider": "codespaces",
+                "machine_type": *stub.machine_type.lock().expect("type"),
+                "runtime": "vm",
+                "region": "WestEurope",
+                "spot": false,
+                "disk_gib": 64,
+            },
+            "state": *stub.state.lock().expect("state"),
+            "spot": false,
+            "hourly": 180_000,
+            "storage_hourly": 7_040,
+            "region": "WestEurope",
+            "created_at_unix": 1,
+            "provider_account": stub.account,
+        })
+    }
+
+    fn cloud_stub(link_ready: bool) -> CloudStub {
+        CloudStub {
+            account: ProviderAccountId::generate(),
+            machine: flyco_core::MachineId::generate(),
+            state: std::sync::Arc::new(std::sync::Mutex::new("running".to_owned())),
+            machine_type: std::sync::Arc::new(std::sync::Mutex::new(
+                "standardLinux32gb".to_owned(),
+            )),
+            resize_hourly: std::sync::Arc::new(std::sync::Mutex::new(360_000)),
+            other_account: ProviderAccountId::generate(),
+            link_ready,
+        }
+    }
+
+    /// Drive one key through the cloud overlay's table.
+    fn cloud_key(
+        api: &Api,
+        app: &mut AppState,
+        bg_tx: &mpsc::UnboundedSender<BgResult>,
+        code: KeyCode,
+    ) {
+        handle_cloud_key(api, app, bg_tx, KeyEvent::new(code, KeyModifiers::NONE));
+    }
+
+    /// The request paths the stub saw, verb first.
+    fn requests(log: &std::sync::Mutex<Vec<String>>) -> Vec<String> {
+        log.lock()
+            .expect("request log")
+            .iter()
+            .filter_map(|request| request.lines().next().map(str::to_owned))
+            .collect()
+    }
+
+    /// The May lobby surface — opened, its first read answered.
+    async fn cloud_lobby(
+        api: &Api,
+        app: &mut AppState,
+        bg_tx: &mpsc::UnboundedSender<BgResult>,
+        bg_rx: &mut mpsc::UnboundedReceiver<BgResult>,
+    ) {
+        let mut follow: Option<(SessionId, Follow<'_>)> = None;
+        trigger_cloud(api, app, bg_tx);
+        let bg = bg_rx.recv().await.expect("the lobby read lands");
+        handle_bg_result(api, app, &mut follow, bg_tx, bg).await;
+    }
+
+    /// The attached-May surface — opened, its first read answered.
+    async fn cloud_live(
+        api: &Api,
+        app: &mut AppState,
+        bg_tx: &mpsc::UnboundedSender<BgResult>,
+        bg_rx: &mut mpsc::UnboundedReceiver<BgResult>,
+    ) -> SessionId {
+        let mut follow: Option<(SessionId, Follow<'_>)> = None;
+        app.session = Some(SessionTranscript::new(bound_may_detail()));
+        let session = app.session.as_ref().expect("a session").id;
+        trigger_cloud(api, app, bg_tx);
+        let bg = bg_rx.recv().await.expect("the live read lands");
+        handle_bg_result(api, app, &mut follow, bg_tx, bg).await;
+        session
+    }
+
+    #[tokio::test]
+    async fn cloud_home_lobby_lists_accounts_and_picks_a_machine() {
+        let stub = cloud_stub(true);
+        let account = stub.account;
+        let (api, log) = cloud_api(stub).await;
+        let mut app = app();
+        app.lobby.harness = HarnessKind::May;
+        let (bg_tx, mut bg_rx) = mpsc::unbounded_channel();
+
+        cloud_lobby(&api, &mut app, &bg_tx, &mut bg_rx).await;
+        let Some(Overlay::Cloud(_)) = &app.overlay else {
+            panic!("the cloud surface opened");
+        };
+        // The accounts read and the catalog read went out together.
+        let paths = requests(&log);
+        assert!(paths.iter().any(|r| r == "GET /v1/providers HTTP/1.1"));
+        assert!(
+            paths
+                .iter()
+                .any(|r| r.starts_with("GET /v1/machines/catalog?provider=codespaces")),
+            "{paths:?}"
+        );
+
+        // Rows: account, Auto, then the one offered type.
+        cloud_key(&api, &mut app, &bg_tx, KeyCode::Down); // Auto
+        cloud_key(&api, &mut app, &bg_tx, KeyCode::Down); // entry
+        cloud_key(&api, &mut app, &bg_tx, KeyCode::Enter);
+        let choice = app.lobby.machine.as_ref().expect("a machine picked");
+        assert_eq!(choice.provider_account, account);
+        assert_eq!(choice.machine_type, "standardLinux32gb");
+        assert_eq!(choice.runtime, flyco_core::Runtime::Vm);
+        assert!(!choice.spot, "spot is asked only where offered");
+        assert!(app.overlay.is_none(), "the pick closes the surface");
+    }
+
+    #[tokio::test]
+    async fn cloud_home_auto_hands_the_choice_back() {
+        let stub = cloud_stub(true);
+        let (api, _log) = cloud_api(stub).await;
+        let mut app = app();
+        app.lobby.harness = HarnessKind::May;
+        app.lobby.machine = Some(MachineChoice {
+            provider_account: ProviderAccountId::generate(),
+            machine_type: "big".to_owned(),
+            runtime: flyco_core::Runtime::Vm,
+            region: "eastus".to_owned(),
+            spot: true,
+            disk_gib: 64,
+        });
+        app.lobby.machine_label = Some("big".to_owned());
+        let (bg_tx, mut bg_rx) = mpsc::unbounded_channel();
+
+        cloud_lobby(&api, &mut app, &bg_tx, &mut bg_rx).await;
+        cloud_key(&api, &mut app, &bg_tx, KeyCode::Down); // account row 0 → Auto
+        cloud_key(&api, &mut app, &bg_tx, KeyCode::Enter);
+        assert!(app.lobby.machine.is_none());
+        assert!(app.lobby.machine_label.is_none());
+    }
+
+    #[tokio::test]
+    async fn cloud_home_live_stop_reviews_then_posts() {
+        let stub = cloud_stub(true);
+        let (api, log) = cloud_api(stub).await;
+        let mut app = app();
+        let mut follow: Option<(SessionId, Follow<'_>)> = None;
+        let (bg_tx, mut bg_rx) = mpsc::unbounded_channel();
+        let session = cloud_live(&api, &mut app, &bg_tx, &mut bg_rx).await;
+
+        // `x` arms the stop, `y` sends it — the write re-reads first,
+        // then POSTs, then re-reads again.
+        cloud_key(&api, &mut app, &bg_tx, KeyCode::Char('x'));
+        cloud_key(&api, &mut app, &bg_tx, KeyCode::Char('y'));
+        let bg = bg_rx.recv().await.expect("the write lands");
+        handle_bg_result(&api, &mut app, &mut follow, &bg_tx, bg).await;
+
+        let paths = requests(&log);
+        let machine = format!("/v1/sessions/{session}/machine");
+        assert!(
+            paths
+                .iter()
+                .any(|r| r == &format!("POST {machine}/stop HTTP/1.1")),
+            "{paths:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn cloud_home_a_moved_machine_refuses_the_arm() {
+        let stub = cloud_stub(true);
+        let state = std::sync::Arc::clone(&stub.state);
+        let (api, log) = cloud_api(stub).await;
+        let mut app = app();
+        let mut follow: Option<(SessionId, Follow<'_>)> = None;
+        let (bg_tx, mut bg_rx) = mpsc::unbounded_channel();
+        let session = cloud_live(&api, &mut app, &bg_tx, &mut bg_rx).await;
+
+        // Arm the stop on the running machine, then move it behind the
+        // review's back — the pre-write re-read refuses.
+        cloud_key(&api, &mut app, &bg_tx, KeyCode::Char('x'));
+        *state.lock().expect("state") = "deallocated".to_owned();
+        cloud_key(&api, &mut app, &bg_tx, KeyCode::Char('y'));
+        let bg = bg_rx.recv().await.expect("the write check lands");
+        handle_bg_result(&api, &mut app, &mut follow, &bg_tx, bg).await;
+
+        let paths = requests(&log);
+        let machine = format!("/v1/sessions/{session}/machine");
+        assert!(
+            !paths
+                .iter()
+                .any(|r| r == &format!("POST {machine}/stop HTTP/1.1")),
+            "the stopped machine was never told to stop: {paths:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn cloud_home_a_stale_reply_lands_nowhere() {
+        let stub = cloud_stub(true);
+        let (api, _log) = cloud_api(stub).await;
+        let mut app = app();
+        app.lobby.harness = HarnessKind::May;
+        let mut follow: Option<(SessionId, Follow<'_>)> = None;
+        let (bg_tx, mut bg_rx) = mpsc::unbounded_channel();
+
+        // Open the surface, Esc before its read answers — the aborted
+        // spawn never sends, and a reply that did escape lands nowhere.
+        trigger_cloud(&api, &mut app, &bg_tx);
+        cloud_key(&api, &mut app, &bg_tx, KeyCode::Esc);
+        assert!(app.overlay.is_none(), "Esc closed the pending surface");
+        let queued = bg_rx.try_recv();
+        // A reply that raced the abort is bound to a generation whose
+        // surface no longer exists — it must be dropped.
+        let bg = queued.unwrap_or(BgResult::CloudReply {
+            session: None,
+            generation: app.may_generation,
+            reply: cloud::Reply::Lobby {
+                accounts: vec![],
+                catalog: MachineCatalog {
+                    entries: vec![],
+                    pending_accounts: vec![],
+                },
+            },
+        });
+        handle_bg_result(&api, &mut app, &mut follow, &bg_tx, bg).await;
+        assert!(app.overlay.is_none(), "the cancelled read reopened nothing");
+        assert!(app.busy_label.is_none());
+    }
+
+    /// The frame's text, for what the surface actually shows.
+    fn cloud_frame(
+        app: &AppState,
+        terminal: &mut ratatui::Terminal<ratatui::backend::TestBackend>,
+        height: usize,
+    ) -> String {
+        terminal
+            .draw(|frame| render::draw(frame, app))
+            .expect("draw");
+        (0..u16::try_from(height).expect("frame height"))
+            .map(|y| {
+                (0..100u16)
+                    .map(|x| terminal.backend().buffer()[(x, y)].symbol().to_owned())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[tokio::test]
+    async fn cloud_home_a_scope_refusal_shows_the_consent_page() {
+        let stub = cloud_stub(false);
+        let (api, log) = cloud_api(stub).await;
+        let mut app = app();
+        app.lobby.harness = HarnessKind::May;
+        let mut follow: Option<(SessionId, Follow<'_>)> = None;
+        let (bg_tx, mut bg_rx) = mpsc::unbounded_channel();
+        cloud_lobby(&api, &mut app, &bg_tx, &mut bg_rx).await;
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 24)).expect("terminal");
+
+        // `l` arms the link, `y` runs it — GitHub's missing scope shows
+        // the Flyco consent page, never an attempt it can never finish.
+        cloud_key(&api, &mut app, &bg_tx, KeyCode::Char('l'));
+        cloud_key(&api, &mut app, &bg_tx, KeyCode::Char('y'));
+        let bg = bg_rx.recv().await.expect("the link lands");
+        handle_bg_result(&api, &mut app, &mut follow, &bg_tx, bg).await;
+
+        let frame = cloud_frame(&app, &mut terminal, 24);
+        assert!(frame.contains("/connect/compute"), "{frame}");
+        let paths = requests(&log);
+        assert!(
+            paths
+                .iter()
+                .any(|r| r == "POST /v1/providers/codespaces/link HTTP/1.1"),
+            "{paths:?}"
+        );
+        assert!(
+            !paths.iter().any(|r| r.contains("/oauth/")),
+            "no OAuth attempt runs in the TUI: {paths:?}"
+        );
+
+        // Enter asks for the fresh read once — no polling, no attempt.
+        cloud_key(&api, &mut app, &bg_tx, KeyCode::Enter);
+        let bg = bg_rx.recv().await.expect("the re-read lands");
+        handle_bg_result(&api, &mut app, &mut follow, &bg_tx, bg).await;
+        let paths = requests(&log);
+        let providers = paths
+            .iter()
+            .filter(|r| *r == "GET /v1/providers HTTP/1.1")
+            .count();
+        assert_eq!(providers, 2, "the consent Enter re-read: {paths:?}");
+    }
+
+    #[tokio::test]
+    async fn cloud_home_a_ready_link_re_reads_the_lobby() {
+        let stub = cloud_stub(true);
+        let (api, log) = cloud_api(stub).await;
+        let mut app = app();
+        app.lobby.harness = HarnessKind::May;
+        let mut follow: Option<(SessionId, Follow<'_>)> = None;
+        let (bg_tx, mut bg_rx) = mpsc::unbounded_channel();
+        cloud_lobby(&api, &mut app, &bg_tx, &mut bg_rx).await;
+
+        cloud_key(&api, &mut app, &bg_tx, KeyCode::Char('l'));
+        cloud_key(&api, &mut app, &bg_tx, KeyCode::Char('y'));
+        let bg = bg_rx.recv().await.expect("the link lands");
+        handle_bg_result(&api, &mut app, &mut follow, &bg_tx, bg).await;
+        // The landed link re-reads so the new account is a row.
+        let bg = bg_rx.recv().await.expect("the re-read lands");
+        handle_bg_result(&api, &mut app, &mut follow, &bg_tx, bg).await;
+
+        let paths = requests(&log);
+        assert!(
+            paths
+                .iter()
+                .any(|r| r == "POST /v1/providers/codespaces/link HTTP/1.1"),
+            "{paths:?}"
+        );
+        let providers = paths
+            .iter()
+            .filter(|r| *r == "GET /v1/providers HTTP/1.1")
+            .count();
+        assert_eq!(providers, 2, "the landed link re-read: {paths:?}");
+    }
+
+    #[tokio::test]
+    async fn cloud_home_unlink_needs_the_review_and_clears_the_pick() {
+        let stub = cloud_stub(true);
+        let account = stub.account;
+        let (api, log) = cloud_api(stub).await;
+        let mut app = app();
+        app.lobby.harness = HarnessKind::May;
+        app.lobby.machine = Some(MachineChoice {
+            provider_account: account,
+            machine_type: "standardLinux32gb".to_owned(),
+            runtime: flyco_core::Runtime::Vm,
+            region: "WestEurope".to_owned(),
+            spot: false,
+            disk_gib: 64,
+        });
+        let mut follow: Option<(SessionId, Follow<'_>)> = None;
+        let (bg_tx, mut bg_rx) = mpsc::unbounded_channel();
+        cloud_lobby(&api, &mut app, &bg_tx, &mut bg_rx).await;
+
+        // `d` on the account row arms the unlink; Esc walks away first.
+        cloud_key(&api, &mut app, &bg_tx, KeyCode::Char('d'));
+        cloud_key(&api, &mut app, &bg_tx, KeyCode::Esc);
+        cloud_key(&api, &mut app, &bg_tx, KeyCode::Char('d'));
+        cloud_key(&api, &mut app, &bg_tx, KeyCode::Char('y'));
+        // The delete lands, then the surface re-reads.
+        let bg = bg_rx.recv().await.expect("the delete lands");
+        handle_bg_result(&api, &mut app, &mut follow, &bg_tx, bg).await;
+        let bg = bg_rx.recv().await.expect("the re-read lands");
+        handle_bg_result(&api, &mut app, &mut follow, &bg_tx, bg).await;
+
+        let paths = requests(&log);
+        assert!(
+            paths
+                .iter()
+                .any(|r| r == &format!("DELETE /v1/providers/{account} HTTP/1.1")),
+            "{paths:?}"
+        );
+        // The pick that rode the unlinked account is gone — never
+        // silently re-pointed at another.
+        assert!(app.lobby.machine.is_none());
+    }
+
+    #[tokio::test]
+    async fn cloud_home_disconnect_drops_the_live_surface() {
+        let stub = cloud_stub(true);
+        let (api, _log) = cloud_api(stub).await;
+        let mut app = app();
+        let mut follow: Option<(SessionId, Follow<'_>)> = None;
+        let (bg_tx, mut bg_rx) = mpsc::unbounded_channel();
+        let session = cloud_live(&api, &mut app, &bg_tx, &mut bg_rx).await;
+        assert!(matches!(app.overlay, Some(Overlay::Cloud(_))));
+
+        handle_stream_event(
+            &api,
+            &mut app,
+            &mut follow,
+            &bg_tx,
+            (
+                session,
+                Ok(crate::follow::Item::Live(flyco_core::wire::SessionEvent {
+                    session,
+                    seq: None,
+                    at_unix: 0,
+                    event: ClientEvent::MachineConnection { connected: false },
+                })),
+            ),
+        );
+        assert!(app.overlay.is_none(), "the surface closed with the link");
+    }
+
+    #[tokio::test]
+    async fn cloud_home_a_reopen_answers_only_the_second_read() {
+        let stub = cloud_stub(true);
+        let (api, _log) = cloud_api(stub).await;
+        let mut app = app();
+        app.lobby.harness = HarnessKind::May;
+        let mut follow: Option<(SessionId, Follow<'_>)> = None;
+        let (bg_tx, mut bg_rx) = mpsc::unbounded_channel();
+
+        // Open the surface, then reopen it before the first reply —
+        // the first read's real generation is superseded, not reset
+        // to a sentinel.
+        trigger_cloud(&api, &mut app, &bg_tx);
+        let first = bg_rx.recv().await.expect("the first read answered");
+        trigger_cloud(&api, &mut app, &bg_tx);
+        let BgResult::CloudReply {
+            generation: first_generation,
+            ..
+        } = &first
+        else {
+            panic!("the first answer was the lobby read");
+        };
+        assert_eq!(*first_generation, 1);
+        handle_bg_result(&api, &mut app, &mut follow, &bg_tx, first).await;
+        let second = bg_rx.recv().await.expect("the second read answered");
+        handle_bg_result(&api, &mut app, &mut follow, &bg_tx, second).await;
+
+        // Only the second read landed: two entry rows still pick the
+        // stub's single offered type, and nothing warns.
+        cloud_key(&api, &mut app, &bg_tx, KeyCode::Down); // account -> Auto
+        cloud_key(&api, &mut app, &bg_tx, KeyCode::Down); // Auto -> entry
+        cloud_key(&api, &mut app, &bg_tx, KeyCode::Enter);
+        let choice = app.lobby.machine.as_ref().expect("a machine picked");
+        assert_eq!(choice.machine_type, "standardLinux32gb");
+    }
+
+    #[tokio::test]
+    async fn cloud_home_a_moved_type_refuses_the_arm_too() {
+        let stub = cloud_stub(true);
+        let machine_type = std::sync::Arc::clone(&stub.machine_type);
+        let (api, log) = cloud_api(stub).await;
+        let mut app = app();
+        let mut follow: Option<(SessionId, Follow<'_>)> = None;
+        let (bg_tx, mut bg_rx) = mpsc::unbounded_channel();
+        let session = cloud_live(&api, &mut app, &bg_tx, &mut bg_rx).await;
+
+        // Same machine id, same running state — but the type moved
+        // since the review. The pre-write re-read refuses.
+        cloud_key(&api, &mut app, &bg_tx, KeyCode::Char('x'));
+        *machine_type.lock().expect("type") = "standardLinux8gb".to_owned();
+        cloud_key(&api, &mut app, &bg_tx, KeyCode::Char('y'));
+        let bg = bg_rx.recv().await.expect("the write check lands");
+        handle_bg_result(&api, &mut app, &mut follow, &bg_tx, bg).await;
+
+        let paths = requests(&log);
+        let machine = format!("/v1/sessions/{session}/machine");
+        assert!(
+            !paths
+                .iter()
+                .any(|r| r == &format!("POST {machine}/stop HTTP/1.1")),
+            "a moved machine was never written: {paths:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn cloud_home_resize_posts_once_onto_the_named_size() {
+        let stub = cloud_stub(true);
+        let (api, log) = cloud_api(stub).await;
+        let mut app = app();
+        let mut follow: Option<(SessionId, Follow<'_>)> = None;
+        let (bg_tx, mut bg_rx) = mpsc::unbounded_channel();
+        cloud_live(&api, &mut app, &bg_tx, &mut bg_rx).await;
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 24)).expect("terminal");
+
+        // The first row IS the first move target — the current size is
+        // never listed. Enter arms the review that names the size.
+        cloud_key(&api, &mut app, &bg_tx, KeyCode::Enter);
+        let frame = cloud_frame(&app, &mut terminal, 24);
+        assert!(frame.contains("Resize to standardLinux64gb"), "{frame}");
+        // Enter again is not a confirm — only `y` posts.
+        cloud_key(&api, &mut app, &bg_tx, KeyCode::Enter);
+        cloud_key(&api, &mut app, &bg_tx, KeyCode::Char('y'));
+        let bg = bg_rx.recv().await.expect("the resize lands");
+        handle_bg_result(&api, &mut app, &mut follow, &bg_tx, bg).await;
+
+        let posts = log
+            .lock()
+            .expect("request log")
+            .iter()
+            .filter(|request| request.contains("/machine/resize"))
+            .count();
+        assert_eq!(posts, 1, "the resize posted exactly once");
+        let body = log
+            .lock()
+            .expect("request log")
+            .iter()
+            .find(|request| request.contains("/machine/resize"))
+            .cloned()
+            .expect("the resize body");
+        assert!(
+            body.contains("standardLinux64gb"),
+            "the resize named the offered size: {body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn cloud_home_a_stale_offer_refuses_the_resize() {
+        let stub = cloud_stub(true);
+        let price = std::sync::Arc::clone(&stub.resize_hourly);
+        let (api, log) = cloud_api(stub).await;
+        let mut app = app();
+        let mut follow: Option<(SessionId, Follow<'_>)> = None;
+        let (bg_tx, mut bg_rx) = mpsc::unbounded_channel();
+        cloud_live(&api, &mut app, &bg_tx, &mut bg_rx).await;
+
+        // Arm the resize on the offer as shown, then let the price
+        // move — the pre-write re-read compares the whole entry and
+        // refuses.
+        cloud_key(&api, &mut app, &bg_tx, KeyCode::Enter);
+        *price.lock().expect("resize price") = 999_000;
+        cloud_key(&api, &mut app, &bg_tx, KeyCode::Char('y'));
+        let bg = bg_rx.recv().await.expect("the write check lands");
+        handle_bg_result(&api, &mut app, &mut follow, &bg_tx, bg).await;
+
+        let posts = log
+            .lock()
+            .expect("request log")
+            .iter()
+            .filter(|request| request.contains("/machine/resize"))
+            .count();
+        assert_eq!(posts, 0, "a stale offer never posts");
+    }
+
+    #[tokio::test]
+    async fn cloud_home_wait_survives_close_and_expires() {
+        let (api, log) = cloud_api(cloud_stub(true)).await;
+        let mut app = app();
+        app.lobby.harness = HarnessKind::May;
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        cloud_lobby(&api, &mut app, &tx, &mut rx).await;
+        let reply = BgResult::CloudReply {
+            session: None,
+            generation: app.may_generation,
+            reply: cloud::failure_reply(&Failure::refused(
+                Exit::Problem,
+                "private error",
+                Some(core::time::Duration::from_secs(90)),
+            )),
+        };
+        handle_bg_result(&api, &mut app, &mut None, &tx, reply).await;
+        cloud_key(&api, &mut app, &tx, KeyCode::Esc);
+        trigger_cloud(&api, &mut app, &tx);
+        trigger_machine_picker(&api, &mut app, &tx);
+        assert!(app.overlay.is_none() && app.busy_label.is_none());
+        assert_eq!(requests(&log).len(), 2);
+        app.cloud_cooldown_until = Some(
+            std::time::Instant::now()
+                .checked_sub(core::time::Duration::from_secs(1))
+                .expect("a second ago exists"),
+        );
+        cloud_lobby(&api, &mut app, &tx, &mut rx).await;
+        assert_eq!(requests(&log).len(), 4);
+    }
+
+    #[tokio::test]
+    async fn cloud_home_unlink_blocks_the_launch_until_auto() {
+        let stub = cloud_stub(true);
+        let account = stub.account;
+        let (api, _log) = cloud_api(stub).await;
+        let mut app = app();
+        app.lobby.harness = HarnessKind::May;
+        app.lobby.repo = Some("octocat/hello".to_owned());
+        app.lobby.model_account_id = Some(flyco_core::ModelAccountId::generate());
+        app.lobby.machine = Some(MachineChoice {
+            provider_account: account,
+            machine_type: "standardLinux32gb".to_owned(),
+            runtime: flyco_core::Runtime::Vm,
+            region: "WestEurope".to_owned(),
+            spot: false,
+            disk_gib: 64,
+        });
+        let mut follow: Option<(SessionId, Follow<'_>)> = None;
+        let (bg_tx, mut bg_rx) = mpsc::unbounded_channel();
+        cloud_lobby(&api, &mut app, &bg_tx, &mut bg_rx).await;
+
+        // Unlink the account the pick rode, answer the delete, take the
+        // re-read — the launch is refused until the user picks again.
+        cloud_key(&api, &mut app, &bg_tx, KeyCode::Char('d'));
+        cloud_key(&api, &mut app, &bg_tx, KeyCode::Char('y'));
+        let bg = bg_rx.recv().await.expect("the delete lands");
+        handle_bg_result(&api, &mut app, &mut follow, &bg_tx, bg).await;
+        let bg = bg_rx.recv().await.expect("the re-read lands");
+        handle_bg_result(&api, &mut app, &mut follow, &bg_tx, bg).await;
+        assert!(app.unlinked_machine_account.is_some());
+
+        create_session_from_lobby(&api, &mut app, "build it".to_owned(), &bg_tx);
+        assert!(
+            app.busy_label.is_none(),
+            "the session never started while the pick was unlinked"
+        );
+
+        // Picking again — Auto hands the choice back — clears it.
+        cloud_key(&api, &mut app, &bg_tx, KeyCode::Down); // account -> Auto
+        cloud_key(&api, &mut app, &bg_tx, KeyCode::Enter);
+        assert!(app.unlinked_machine_account.is_none());
+        create_session_from_lobby(&api, &mut app, "build it".to_owned(), &bg_tx);
+        assert!(app.busy_label.is_some(), "the launch went out again");
+    }
+
+    #[tokio::test]
+    async fn cloud_home_other_providers_are_never_unlinked_here() {
+        let stub = cloud_stub(true);
+        let other = stub.other_account;
+        let (api, log) = cloud_api(stub).await;
+        let mut app = app();
+        app.lobby.harness = HarnessKind::May;
+        let (bg_tx, mut bg_rx) = mpsc::unbounded_channel();
+        cloud_lobby(&api, &mut app, &bg_tx, &mut bg_rx).await;
+
+        // Walk every row answering `d` — the AWS row the stub listed
+        // is not a row at all, so its DELETE may never go out.
+        for _ in 0..4 {
+            cloud_key(&api, &mut app, &bg_tx, KeyCode::Char('d'));
+            cloud_key(&api, &mut app, &bg_tx, KeyCode::Esc);
+            cloud_key(&api, &mut app, &bg_tx, KeyCode::Down);
+        }
+        let paths = requests(&log);
+        assert!(
+            !paths
+                .iter()
+                .any(|r| r == &format!("DELETE /v1/providers/{other} HTTP/1.1")),
+            "the non-Codespaces account was never told to go: {paths:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn cloud_home_the_other_harnesses_get_a_warning() {
+        let stub = cloud_stub(true);
+        let (api, _log) = cloud_api(stub).await;
+        let mut app = app();
+        let mut follow: Option<(SessionId, Follow<'_>)> = None;
+        let (bg_tx, _bg_rx) = mpsc::unbounded_channel();
+        // A ClaudeCode lobby is not where cloud controls live.
+        execute_slash(&api, &mut app, &mut follow, &bg_tx, SlashCommand::Cloud, "");
+        assert!(app.overlay.is_none());
     }
 }

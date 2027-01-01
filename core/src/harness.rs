@@ -329,7 +329,9 @@ pub const fn availability(harness: HarnessKind, feature: Feature) -> Availabilit
     match (harness, feature) {
         // Pi and May take approvals through the session's own agent —
         // `PermissionMode::Default` is the only mode they spell — so an
-        // auto-approving mode is not a feature they have.
+        // auto-approving mode is not a feature they have. May spells a
+        // yolo mode of its own, but flyco bars unattended approval there,
+        // so for the matrix it is the same answer.
         (
             HarnessKind::Pi | HarnessKind::May,
             Feature::AutoMode | Feature::Advisor | Feature::Monitor,
@@ -348,14 +350,25 @@ pub const fn availability(harness: HarnessKind, feature: Feature) -> Availabilit
         )
         | (_, Feature::BackgroundTasks | Feature::AutoMode)
         // May's own daemon verbs — `/btw`, `/progress`, `/usage`,
-        // `context-report`, `compact` — ride the typed May side channel.
+        // `context-report`, `compact` — ride the typed May side channel,
+        // and `/resume-may` (with the PWA's MayResume picker), its
+        // Fusion/Orchestrator dynamic modes, home memory and skills are
+        // verified native on the pinned May — supported, not planned or
+        // taken over.
         | (
             HarnessKind::May,
             Feature::SideChat
             | Feature::UsageDisplay
             | Feature::ContextWindowDisplay
-            | Feature::Compact,
+            | Feature::Compact
+            | Feature::Resume
+            | Feature::DynamicWorkflows
+            | Feature::Skills
+            | Feature::Memory,
         ) => Availability::Supported,
+        // May's settings are a managed selection flyco writes on the
+        // owner's behalf — not an arbitrary settings passthrough.
+        (HarnessKind::May, Feature::Settings) => Availability::Takeover,
         (
             HarnessKind::Devin | HarnessKind::Antigravity | HarnessKind::Pi | HarnessKind::May,
             Feature::UsageDisplay
@@ -1223,6 +1236,10 @@ mod tests {
                 Availability::Takeover
             );
         }
+    }
+
+    #[test]
+    fn may_capabilities_contrast_the_other_harnesses() {
         // May's side channel makes its daemon's verbs real: the side
         // question, the usage report, the window breakdown and
         // compaction are shipped, not promised.
@@ -1238,6 +1255,48 @@ mod tests {
                 "{feature:?}"
             );
         }
+        // May's own resume, dynamic modes, skills and memory are
+        // verified native — while the same axes stay promised or
+        // owned on the other harnesses.
+        for feature in [
+            Feature::Resume,
+            Feature::DynamicWorkflows,
+            Feature::Skills,
+            Feature::Memory,
+        ] {
+            assert_eq!(
+                availability(HarnessKind::May, feature),
+                Availability::Supported,
+                "{feature:?}"
+            );
+        }
+        for other in [
+            HarnessKind::ClaudeCode,
+            HarnessKind::Codex,
+            HarnessKind::Devin,
+            HarnessKind::Antigravity,
+            HarnessKind::Pi,
+        ] {
+            assert_ne!(
+                availability(other, Feature::Resume),
+                Availability::Supported,
+                "{other:?} resume is not May's"
+            );
+            assert_eq!(
+                availability(other, Feature::DynamicWorkflows),
+                Availability::Planned,
+                "{other:?} workflows stay promised"
+            );
+            assert_eq!(
+                availability(other, Feature::Settings),
+                Availability::Planned,
+                "{other:?} settings stay promised"
+            );
+        }
+        assert_eq!(
+            availability(HarnessKind::May, Feature::Settings),
+            Availability::Takeover
+        );
         assert_eq!(
             availability(HarnessKind::Pi, Feature::Compact),
             Availability::Planned

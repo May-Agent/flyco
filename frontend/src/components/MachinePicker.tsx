@@ -23,8 +23,9 @@ import type {
   MachineDefault,
   MachineView,
   ProviderAccountView,
+  Runtime,
 } from "../api/client";
-import { entryKey, formOf } from "../lib/machines";
+import { entryKey, resizeEntries, runtimeOf } from "../lib/machines";
 import styles from "./MachinePicker.module.css";
 
 export interface MachinePickerProps {
@@ -112,8 +113,13 @@ export default function MachinePicker(props: MachinePickerProps) {
  */
 const RESIZE_FILTERS: readonly MachineFilter[] = ["architecture", "os"];
 
-/** What a resize does to the machine, stated before it is asked for. */
-export const RESIZE_CONFIRMATION = "Restarts the machine; the disk is kept.";
+/** What a resize does to the machine, stated before it is asked for —
+    the disk survives on a VM; a container's is ephemeral by design. */
+export function resizeConfirmation(runtime: Runtime | undefined): string {
+  return runtime === "container"
+    ? "Restarts the machine."
+    : "Restarts the machine; the disk is kept.";
+}
 
 export interface MachineResizeProps {
   catalog: MachineCatalogEntry[];
@@ -151,10 +157,12 @@ export function MachineResize(props: MachineResizeProps) {
    * the catalog here means the form row lists the one form a resize can
    * express, rather than offering detents the route would refuse.
    */
-  const resizable = createMemo(() => {
-    const form = formOf(props.current.spec);
-    return props.catalog.filter((entry) => formOf(entry) === form);
-  });
+  const resizable = createMemo(() =>
+    // The catalog a caller hands in may be unfiltered, so the scope is
+    // repeated here, not trusted — same provider, account, region,
+    // runtime and architecture, the axes `POST …/resize` keeps anyway.
+    resizeEntries(props.current, props.catalog),
+  );
 
   /**
    * The catalog entry the session's machine is, so the detents open on its
@@ -191,6 +199,10 @@ export function MachineResize(props: MachineResizeProps) {
   /** Whether the thumb is back where it started, which is not a resize. */
   const unchanged = createMemo(() => chosen()?.machine_type === props.current.spec.machine_type);
 
+  /** The held pick is gone from the catalog — reset or cancel, never a
+      quiet move onto whatever replaced it. */
+  const stale = createMemo(() => draft() !== null && chosen() === undefined);
+
   /**
    * What the button says, in one memo rather than nested `Show`s: the text
    * changes with the thumb while the button itself never comes or goes, and
@@ -203,12 +215,44 @@ export function MachineResize(props: MachineResizeProps) {
     }
     const entry = chosen();
     if (entry === undefined) {
-      return "Resize";
+      // A previously chosen size that is no longer offered commits to
+      // nothing — the label says so instead of moving to a replacement.
+      return props.catalog.length === 0 ? "Resize" : "Size no longer offered";
     }
     return unchanged() ? `Already on ${entry.machine_type}` : `Resize to ${entry.machine_type}`;
   });
 
   return (
+    <Show
+      when={!stale()}
+      fallback={
+        <div class={styles.actions}>
+          <p class={styles.confirm}>
+            <AlertTriangle size={14} aria-hidden="true" />
+            That size is no longer offered.
+          </p>
+          <button type="button" class={styles.commit} disabled>
+            Size no longer offered
+          </button>
+          <button
+            type="button"
+            class={styles.cancel}
+            disabled={props.saving}
+            onClick={() => setDraft(null)}
+          >
+            Choose another size
+          </button>
+          <button
+            type="button"
+            class={styles.cancel}
+            disabled={props.saving}
+            onClick={() => props.onCancel()}
+          >
+            Cancel
+          </button>
+        </div>
+      }
+    >
     <MachinePicker
       catalog={resizable()}
       accounts={props.accounts}
@@ -222,7 +266,7 @@ export function MachineResize(props: MachineResizeProps) {
     >
       <p class={styles.confirm}>
         <AlertTriangle size={14} aria-hidden="true" />
-        {RESIZE_CONFIRMATION}
+        {resizeConfirmation(runtimeOf(props.current.spec))}
       </p>
       <div class={styles.actions}>
         <button
@@ -243,5 +287,6 @@ export function MachineResize(props: MachineResizeProps) {
         </button>
       </div>
     </MachinePicker>
+    </Show>
   );
 }

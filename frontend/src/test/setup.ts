@@ -282,6 +282,7 @@ function mockFetch(input: string | URL | Request, init?: RequestInit): Promise<R
         spot: true,
         region: "us-east-1",
         hourly: 45_000,
+        provider_account: 'acct-aws',
         created_at_unix: 0,
       }),
     );

@@ -8122,7 +8122,8 @@
                     "state",
                     "spot",
                     "region",
-                    "created_at_unix"
+                    "created_at_unix",
+                    "provider_account"
                   ],
                   "properties": {
                     "created_at_unix": {
@@ -8145,6 +8146,10 @@
                     "id": {
                       "$ref": "#/components/schemas/Uuid",
                       "description": "Identifier of the provisioned machine."
+                    },
+                    "provider_account": {
+                      "$ref": "#/components/schemas/Uuid",
+                      "description": "Owner-linked compute account the machine runs on — an\nidentifier, never credentials, and only ever returned on the\nowner-scoped machine route."
                     },
                     "region": {
                       "type": "string",
@@ -15851,7 +15856,8 @@
           "state",
           "spot",
           "region",
-          "created_at_unix"
+          "created_at_unix",
+          "provider_account"
         ],
         "properties": {
           "created_at_unix": {
@@ -15874,6 +15880,10 @@
           "id": {
             "$ref": "#/components/schemas/Uuid",
             "description": "Identifier of the provisioned machine."
+          },
+          "provider_account": {
+            "$ref": "#/components/schemas/Uuid",
+            "description": "Owner-linked compute account the machine runs on — an\nidentifier, never credentials, and only ever returned on the\nowner-scoped machine route."
           },
           "region": {
             "type": "string",

@@ -116,6 +116,8 @@ pub enum SlashCommand {
     History,
     /// Rewind the May session at a prompt — opens `/history` (`/rewind`).
     Rewind,
+    /// Linked compute accounts and the session's machine (`/cloud`).
+    Cloud,
     /// Print detailed session, machine, budget, and swarm status.
     Status,
     /// Detach from the current session back to the lobby.
@@ -141,7 +143,7 @@ pub struct CommandSpec {
 
 impl SlashCommand {
     /// Ordered table of all TUI slash commands.
-    pub const ALL: [Self; 59] = [
+    pub const ALL: [Self; 60] = [
         Self::Sessions,
         Self::Resume,
         Self::Model,
@@ -199,6 +201,7 @@ impl SlashCommand {
         Self::Rewind,
         Self::Status,
         Self::Detach,
+        Self::Cloud,
         Self::Help,
         Self::Quit,
     ];
@@ -271,6 +274,7 @@ impl SlashCommand {
             Self::History => ("/history", "", "The stored conversation"),
             Self::Rewind => ("/rewind", "", "Rewind at a prompt"),
             Self::Status => ("/status", "", "Session & swarm status"),
+            Self::Cloud => ("/cloud", "", "Compute account and machine controls"),
             Self::Detach => ("/detach", "", "Detach to lobby"),
             Self::Help => ("/help", "", "Commands & keybindings"),
             Self::Quit => ("/quit", "", "Exit flyco"),
