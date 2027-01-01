@@ -68,7 +68,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use flyco_core::wire::{DaemonAttach, DaemonFrames, EventPage, StoredEvent};
+use flyco_core::wire::{DaemonAttach, DaemonFrames, DesktopInputEvent, EventPage, StoredEvent};
 use flyco_core::workdir::WorkdirReply;
 use flyco_core::{
     CheckoutStatus, ClientEvent, ControlToDaemon, DaemonToControl, DesktopInputRequest,
@@ -107,6 +107,11 @@ pub const EVENT_PAGE_LIMIT: u32 = 500;
 
 /// Most queued commands one SSE step reads at a time.
 const COMMAND_BATCH_LIMIT: u64 = 256;
+
+/// The most pending desktop input one activation holds — the relay's
+/// own 1 MiB frame is the largest payload the wire carries, so the
+/// whole book is bounded by it.
+const INPUT_BYTES_MAX: usize = 1024 * 1024;
 
 /// Most frame rows written in one atomic multi-row `INSERT` statement.
 ///
@@ -409,6 +414,113 @@ impl Drop for PendingPrivate {
     }
 }
 
+/// Pending desktop input held in memory only — keystrokes and clicks
+/// are private, so a batch's payload lives here, keyed by a minted
+/// request id, and the persisted queue holds only the marker naming the
+/// watcher and the attach. Never logged, never Debug'd with contents.
+#[derive(Clone, Default)]
+struct DesktopInputs(Arc<Mutex<InputQueue>>);
+
+/// The volatile input book: pending batches, their byte total, and a
+/// generation that retires the whole book on attach or ownership flip.
+#[derive(Default)]
+struct InputQueue {
+    /// Bumped on attach and on a takeover acquire or release by the
+    /// current owner — input reserved under an older owner is dead on
+    /// arrival at the reserved slot's reader.
+    generation: u64,
+    batches: HashMap<WorkdirRequestId, PendingInput>,
+    bytes: usize,
+}
+
+/// One reserved input batch — the payload a `desktop_private` marker
+/// names. `expires` is the watcher lease's own deadline: input older
+/// than it could only reach a screen nobody drives.
+struct PendingInput {
+    watcher: u64,
+    epoch: u64,
+    events: Vec<DesktopInputEvent>,
+    bytes: usize,
+    expires: u64,
+}
+
+impl std::fmt::Debug for DesktopInputs {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let count = self.0.lock().map_or(0, |queue| queue.batches.len());
+        write!(formatter, "DesktopInputs({count} held)")
+    }
+}
+
+impl DesktopInputs {
+    /// The generation a request captured — compared before insert.
+    fn generation(&self) -> u64 {
+        self.0.lock().expect("desktop inputs lock").generation
+    }
+
+    /// An attach or an ownership flip retires everything reserved: the
+    /// bump makes a read still in flight insert nothing, and the clear
+    /// drops what already sat.
+    fn invalidate(&self) {
+        let mut queue = self.0.lock().expect("desktop inputs lock");
+        queue.generation = queue.generation.wrapping_add(1);
+        queue.batches.clear();
+        queue.bytes = 0;
+    }
+
+    /// Drops expired reservations — called before the bound check.
+    fn drop_expired(&self, now: u64) {
+        let mut queue = self.0.lock().expect("desktop inputs lock");
+        let dead: Vec<WorkdirRequestId> = queue
+            .batches
+            .iter()
+            .filter(|(_, pending)| pending.expires <= now)
+            .map(|(id, _)| *id)
+            .collect();
+        for id in dead {
+            if let Some(pending) = queue.batches.remove(&id) {
+                queue.bytes = queue.bytes.saturating_sub(pending.bytes);
+            }
+        }
+    }
+
+    /// Reserves `pending` under `id` iff the captured generation still
+    /// holds and the caps admit it — `None` when the book moved on or
+    /// is full.
+    fn reserve(&self, id: WorkdirRequestId, pending: PendingInput, generation: u64) -> bool {
+        let mut queue = self.0.lock().expect("desktop inputs lock");
+        if queue.generation != generation
+            || queue.batches.len() as u64 >= COMMAND_BATCH_LIMIT
+            || queue.bytes.saturating_add(pending.bytes) > INPUT_BYTES_MAX
+        {
+            return false;
+        }
+        queue.bytes += pending.bytes;
+        queue.batches.insert(id, pending);
+        true
+    }
+
+    /// The watcher and deadline a marker's reader needs before it may
+    /// await — peeking leaves the reservation for the remove that
+    /// accepts it.
+    fn watcher(&self, id: WorkdirRequestId) -> Option<u64> {
+        let queue = self.0.lock().expect("desktop inputs lock");
+        queue.batches.get(&id).map(|pending| pending.watcher)
+    }
+
+    /// Takes a reservation out — the stream that claimed the marker.
+    fn take(&self, id: WorkdirRequestId) -> Option<(u64, PendingInput)> {
+        let mut queue = self.0.lock().expect("desktop inputs lock");
+        let pending = queue.batches.remove(&id)?;
+        queue.bytes = queue.bytes.saturating_sub(pending.bytes);
+        Some((queue.generation, pending))
+    }
+
+    /// Forget a reservation — an enqueueing failure's rollback.
+    fn drop_id(&self, id: WorkdirRequestId) {
+        let _ = self.take(id);
+    }
+}
+
 /// Shared in-memory wakeup signals owned by one [`SessionRoom`] activation.
 ///
 /// Every durable fact still lands in storage first (so eviction is lossless);
@@ -425,6 +537,9 @@ struct RoomSignals {
     /// Private May commands held only in memory — the persisted queue
     /// carries their marker, never their payload.
     private: PrivateCommands,
+    /// Pending desktop input held only in memory — the persisted queue
+    /// carries its marker, never the keystrokes it names.
+    inputs: DesktopInputs,
 }
 
 /// The relay room for one session.
@@ -551,6 +666,9 @@ async fn attach_inner(
         .await
         .map_err(|error| room_failed(&error))?;
 
+    // A fresh attach inherits nobody's input — the watchers it was
+    // reserved under are dead leases now.
+    signals.inputs.invalidate();
     signals.commands.notify();
     tracing::info!(epoch, "a daemon attached to its session room");
     let events = vec![EmittedEvent {
@@ -573,16 +691,9 @@ async fn stream_commands(
     State(signals): State<RoomSignals>,
     db: DurableDb,
 ) -> Outcome<Sse> {
-    open_command_stream(
-        &headers,
-        cursor.epoch,
-        db,
-        &cache,
-        signals.commands,
-        signals.private,
-    )
-    .await
-    .into()
+    open_command_stream(&headers, cursor.epoch, db, &cache, &signals)
+        .await
+        .into()
 }
 
 async fn open_command_stream(
@@ -590,8 +701,7 @@ async fn open_command_stream(
     epoch: u64,
     db: DurableDb,
     cache: &Cache,
-    signal: Signal,
-    private: PrivateCommands,
+    signals: &RoomSignals,
 ) -> Result<Sse, ApiError> {
     internal(headers)?;
     ensure_schema(&db, cache)
@@ -615,8 +725,9 @@ async fn open_command_stream(
     let feed = CommandFeed {
         db,
         cache: cache.clone(),
-        signal,
-        private,
+        signal: signals.commands.clone(),
+        private: signals.private.clone(),
+        inputs: signals.inputs.clone(),
         epoch,
         cursor: 0,
         sent_resize: false,
@@ -747,7 +858,7 @@ async fn command_feed_step(feed: &mut CommandFeed) -> crate::sse::Poll {
     let mut emitted = Vec::new();
     if feed.desktop_fresh {
         feed.desktop_fresh = false;
-        emitted.extend(fresh_desktop_announce(db, &feed.cache, now).await);
+        emitted.extend(fresh_desktop_announce(db, &feed.cache, now, feed.epoch).await);
     }
 
     emitted.extend(
@@ -789,6 +900,7 @@ async fn command_feed_step(feed: &mut CommandFeed) -> crate::sse::Poll {
         tracing::warn!(%error, "a command stream could not debit the row budget");
         return retry_or_emit(&feed.signal, seen, emitted);
     }
+    let page_full = rows.len() as u64 >= COMMAND_BATCH_LIMIT;
     if rows.is_empty() && emitted.is_empty() {
         let refresh_in = PRESENCE_REFRESH_SECONDS
             .saturating_sub(now.saturating_sub(feed.last_touch))
@@ -798,6 +910,10 @@ async fn command_feed_step(feed: &mut CommandFeed) -> crate::sse::Poll {
             after: Some(Duration::from_secs(refresh_in)),
         };
     }
+    // Claims later in the same page can yield to a transfer. Check the
+    // generation once more before handing the ordered page to SSE.
+    let mut inputs = Vec::new();
+    let mut retry = false;
     for row in rows {
         // A May action is claimed — atomically — before it is emitted:
         // the delete is the whole delivery guarantee, so a stream
@@ -814,7 +930,59 @@ async fn command_feed_step(feed: &mut CommandFeed) -> crate::sse::Poll {
         {
             match claim_may_command(db, feed.epoch, row.seq).await {
                 Ok(Some(at_unix)) if tag == feed.epoch && at_unix + MAY_DEADLINE_SECONDS > now => {
-                    if let Some(request) = row.json.get("may_private").and_then(|id| id.as_str()) {
+                    if let Some(request) =
+                        row.json.get("desktop_private").and_then(|id| id.as_str())
+                    {
+                        // A desktop marker's payload lives in the
+                        // volatile book, never the row: claimed, it is
+                        // taken out and delivered once — absent or
+                        // already evicted, the row emits nothing, not
+                        // even a placeholder. The watcher is re-read
+                        // after the peek: the lease may have moved or
+                        // died while the marker waited, and only a
+                        // still-driving watcher may put input on the
+                        // wire.
+                        if let Ok(id) = request.parse::<WorkdirRequestId>()
+                            && let Some(watcher) = feed.inputs.watcher(id)
+                        {
+                            let driving: Option<u8> = match sql!(
+                                db,
+                                "SELECT takeover FROM desktop_watchers \
+                                 WHERE id = {watcher} AND live_until >= {now}"
+                            )
+                            .fetch_scalar_optional()
+                            .await
+                            {
+                                Ok(driving) => driving,
+                                Err(error) => {
+                                    tracing::warn!(
+                                        %error,
+                                        seq = row.seq,
+                                        "a desktop input's watcher could not be read"
+                                    );
+                                    // The reservation dies with the row —
+                                    // an orphan in the book would hold a
+                                    // keystroke nobody can ever claim.
+                                    feed.inputs.drop_id(id);
+                                    retry = true;
+                                    break;
+                                }
+                            };
+                            if let Some((generation, pending)) = feed.inputs.take(id)
+                                && pending.epoch == feed.epoch
+                                && pending.expires > now
+                                && driving == Some(1)
+                                && let Ok(value) = command_value(&ControlToDaemon::DesktopInput {
+                                    events: pending.events,
+                                })
+                            {
+                                inputs.push((emitted.len(), generation, pending.expires));
+                                emitted.push(command_event(Some(row.seq), &value));
+                            }
+                        }
+                    } else if let Some(request) =
+                        row.json.get("may_private").and_then(|id| id.as_str())
+                    {
                         // A private marker's payload lives in the volatile
                         // map, never the row: claimed, it is taken out and
                         // delivered once — absent or already evicted, the
@@ -838,7 +1006,8 @@ async fn command_feed_step(feed: &mut CommandFeed) -> crate::sse::Poll {
                 Ok(_) => {}
                 Err(error) => {
                     tracing::warn!(%error, seq = row.seq, "a May command could not be claimed");
-                    return retry_or_emit(&feed.signal, seen, emitted);
+                    retry = true;
+                    break;
                 }
             }
         } else {
@@ -846,15 +1015,37 @@ async fn command_feed_step(feed: &mut CommandFeed) -> crate::sse::Poll {
         }
         feed.cursor = row.seq;
     }
+    if !inputs.is_empty() {
+        let current = feed.inputs.generation();
+        let at = now_unix();
+        let mut inputs = inputs.into_iter().peekable();
+        let mut index = 0;
+        emitted.retain(|_| {
+            let input = inputs.next_if(|(position, ..)| *position == index);
+            index += 1;
+            input.is_none_or(|(_, generation, expires)| generation == current && expires > at)
+        });
+    }
+    if retry {
+        return retry_or_emit(&feed.signal, seen, emitted);
+    }
     if emitted.is_empty() {
-        // Rows were consumed — claimed-and-dropped May actions — but
-        // nothing is owed to the wire: the feed waits like an idle one.
-        let refresh_in = PRESENCE_REFRESH_SECONDS
-            .saturating_sub(now.saturating_sub(feed.last_touch))
-            .max(1);
+        // Rows were consumed — claimed-and-dropped May actions, stale
+        // markers — but nothing is owed to the wire. A page that was
+        // full means the queue continues past it: poll again at once
+        // rather than sleep on a signal that already fired.
+        let after = if page_full {
+            Duration::ZERO
+        } else {
+            Duration::from_secs(
+                PRESENCE_REFRESH_SECONDS
+                    .saturating_sub(now.saturating_sub(feed.last_touch))
+                    .max(1),
+            )
+        };
         return crate::sse::Poll::Wait {
             signal: Some((feed.signal.clone(), seen)),
-            after: Some(Duration::from_secs(refresh_in)),
+            after: Some(after),
         };
     }
     crate::sse::Poll::Emit(emitted)
@@ -940,7 +1131,7 @@ async fn reconcile_desktop(
 /// is still recorded once, and the poll's own reconcile does not
 /// announce the same state a second time. Rows still queued from the
 /// daemon this attach replaces are stale in its hands and swept.
-async fn fresh_desktop_announce(db: &DurableDb, cache: &Cache, now: u64) -> Vec<Event> {
+async fn fresh_desktop_announce(db: &DurableDb, cache: &Cache, now: u64, epoch: u64) -> Vec<Event> {
     let mut emitted = Vec::new();
     let (watching, takeover) = match desktop_aggregate(db, now).await {
         Ok(aggregate) => aggregate,
@@ -966,7 +1157,7 @@ async fn fresh_desktop_announce(db: &DurableDb, cache: &Cache, now: u64) -> Vec<
     if let Err(error) = note_desktop_state(db, cache, watching, takeover).await {
         tracing::warn!(%error, "a command stream could not note the desktop state");
     }
-    if let Err(error) = sweep_stale_desktop_commands(db).await {
+    if let Err(error) = sweep_stale_desktop_commands(db, epoch).await {
         tracing::warn!(%error, "a command stream could not sweep stale desktop commands");
     }
     emitted
@@ -1004,23 +1195,20 @@ async fn note_desktop_state(
 /// batch is staler still: it was only ever live for the daemon holding
 /// the screen when it was sent, and `survives_a_disconnect` names it
 /// ephemeral. Everything else keeps its place in the queue.
-async fn sweep_stale_desktop_commands(db: &DurableDb) -> Result<(), DurableObjectError> {
-    let rows: Vec<CommandRow> = sql!(db, "SELECT seq, json FROM daemon_commands")
-        .fetch_all()
-        .await?;
-    for row in rows {
-        let Ok(
-            ControlToDaemon::DesktopAudience { .. }
-            | ControlToDaemon::DesktopTakeover { .. }
-            | ControlToDaemon::DesktopInput { .. },
-        ) = serde_json::from_value::<ControlToDaemon>(row.json)
-        else {
-            continue;
-        };
-        sql!(db, "DELETE FROM daemon_commands WHERE seq = {row.seq}")
-            .execute()
-            .await?;
-    }
+async fn sweep_stale_desktop_commands(
+    db: &DurableDb,
+    epoch: u64,
+) -> Result<(), DurableObjectError> {
+    sql!(
+        db,
+        "DELETE FROM daemon_commands \
+         WHERE (json_extract(json, '$.type') IN ('desktop_audience', 'desktop_takeover', 'desktop_input') \
+                OR (json_extract(json, '$.desktop_private') IS NOT NULL \
+                    AND json_extract(json, '$.may_epoch') <> {epoch})) \
+         AND EXISTS (SELECT 1 FROM daemon_presence WHERE id = 0 AND epoch = {epoch})"
+    )
+    .execute()
+    .await?;
     Ok(())
 }
 
@@ -1124,6 +1312,9 @@ struct CommandFeed {
     /// The activation's private commands — a `may_private` marker's
     /// payload lives here, never in the persisted row.
     private: PrivateCommands,
+    /// The activation's pending desktop input — a `desktop_private`
+    /// marker's payload lives here, never in the persisted row.
+    inputs: DesktopInputs,
     /// The attach this stream serves; a newer one ends it.
     epoch: u64,
     /// How far down `daemon_commands` this stream has handed over.
@@ -1608,6 +1799,17 @@ async fn dispatch_command(
                 400,
                 "Bad Request",
                 "superseded is the room's own last word on a superseded stream, not a command it accepts",
+            ))));
+        }
+        // Desktop input never queues through the generic path either:
+        // `drive_desktop_input` keeps keystrokes volatile, and a row
+        // here would rest them in the persisted queue.
+        ControlToDaemon::DesktopInput { .. } => {
+            return Err(ApiError::RoomRefused(Box::new(Problem::of_type(
+                "desktop-input-private",
+                400,
+                "Bad Request",
+                "desktop input rides its own route — the open queue never sees keystrokes",
             ))));
         }
         // A private May action never queues through the generic path:
@@ -2986,7 +3188,7 @@ async fn desktop_takeover(
     State(signals): State<RoomSignals>,
     db: DurableDb,
 ) -> Outcome<Json<Emitted>> {
-    take_desktop(&headers, &request, &db, &cache, &signals.commands)
+    take_desktop(&headers, &request, &db, &cache, &signals)
         .await
         .into()
 }
@@ -2996,7 +3198,7 @@ async fn take_desktop(
     request: &DesktopTakeoverRequest,
     db: &DurableDb,
     cache: &Cache,
-    commands: &Signal,
+    signals: &RoomSignals,
 ) -> Result<Json<Emitted>, ApiError> {
     internal(headers)?;
     ensure_schema(db, cache)
@@ -3004,7 +3206,7 @@ async fn take_desktop(
         .map_err(|error| room_failed(&error))?;
     let now = now_unix();
     let watcher = request.watcher;
-    let live: Option<u8> = sql!(
+    let held: Option<u8> = sql!(
         db,
         "SELECT takeover FROM desktop_watchers \
          WHERE id = {watcher} AND live_until >= {now}"
@@ -3012,30 +3214,37 @@ async fn take_desktop(
     .fetch_scalar_optional()
     .await
     .map_err(|error| room_failed(&error))?;
-    if live.is_none() {
+    if held.is_none() {
         return Err(ApiError::DesktopWatcherGone);
     }
+    // One statement lands the whole flip: the named watcher takes or
+    // hands back and its lease renews, while an acquire also clears
+    // every other driver's flag — a second tab taking over steals the
+    // lease outright, and the tab it displaced learns of it as a
+    // refusal on its next input rather than co-driving silently. The
+    // EXISTS keeps a dead watcher's call a no-op it is told about.
     let active = request.active;
     let live_until = now.saturating_add(WATCHER_TTL_SECONDS);
-    sql!(
+    let flipped = sql!(
         db,
-        "UPDATE desktop_watchers SET takeover = {active}, live_until = {live_until} \
-         WHERE id = {watcher}"
+        "UPDATE desktop_watchers SET \
+         takeover = CASE WHEN id = {watcher} THEN {active} ELSE 0 END, \
+         live_until = CASE WHEN id = {watcher} THEN {live_until} ELSE live_until END \
+         WHERE (id = {watcher} OR ({active} AND takeover != 0)) \
+           AND EXISTS (SELECT 1 FROM desktop_watchers \
+                       WHERE id = {watcher} AND live_until >= {now})"
     )
     .execute()
     .await
     .map_err(|error| room_failed(&error))?;
-    if active {
-        // One screen, one driver: a second tab taking over steals the
-        // lease outright, and the tab it displaced learns of it as a
-        // refusal on its next input rather than co-driving silently.
-        sql!(
-            db,
-            "UPDATE desktop_watchers SET takeover = 0 WHERE id != {watcher}"
-        )
-        .execute()
-        .await
-        .map_err(|error| room_failed(&error))?;
+    if flipped.rows_written == 0 {
+        return Err(ApiError::DesktopWatcherGone);
+    }
+    // An acquire, or a release by the watcher that held the wheel,
+    // retires every input the old owner reserved — a release posted by
+    // a watcher that never drove touches nothing.
+    if active || held != Some(0) {
+        signals.inputs.invalidate();
     }
 
     let taken: u64 = sql!(
@@ -3065,7 +3274,7 @@ async fn take_desktop(
             queue_command(
                 db,
                 &ControlToDaemon::DesktopTakeover { active: takeover },
-                commands,
+                &signals.commands,
             )
             .await
             .map_err(|error| room_failed(&error))?;
@@ -3087,59 +3296,119 @@ async fn desktop_input(
     State(signals): State<RoomSignals>,
     db: DurableDb,
 ) -> Outcome<NoContent> {
-    drive_desktop_input(&headers, &request, &db, &cache, &signals.commands)
+    drive_desktop_input(&headers, request, &db, &cache, &signals)
         .await
         .into()
 }
 
 async fn drive_desktop_input(
     headers: &Headers,
-    request: &DesktopInputRequest,
+    request: DesktopInputRequest,
     db: &DurableDb,
     cache: &Cache,
-    commands: &Signal,
+    signals: &RoomSignals,
 ) -> Result<NoContent, ApiError> {
     internal(headers)?;
+    // The book's generation is captured before the first await: an
+    // attach or a takeover flip landing while this reads its leases
+    // makes the reserve below refuse, so input queued under an owner
+    // the screen already lost can never slip in after it.
+    let generation = signals.inputs.generation();
     ensure_schema(db, cache)
         .await
         .map_err(|error| room_failed(&error))?;
     let now = now_unix();
     let watcher = request.watcher;
-    let held: Option<WatcherRow> = sql!(
-        db,
-        "SELECT takeover, live_until FROM desktop_watchers WHERE id = {watcher}"
-    )
-    .fetch_optional()
-    .await
-    .map_err(|error| room_failed(&error))?;
-    match held {
-        Some(row) if row.live_until >= now && row.takeover != 0 => {}
-        Some(row) if row.live_until >= now => return Err(ApiError::DesktopTakeoverRequired),
-        _ => return Err(ApiError::DesktopWatcherGone),
-    }
-    if !daemon_live(db).await.map_err(|error| room_failed(&error))? {
+    let presence = read_presence(db)
+        .await
+        .map_err(|error| room_failed(&error))?;
+    let Some(presence) = presence.filter(|row| row.live_until >= now) else {
         return Err(ApiError::SessionDaemonOffline);
-    }
+    };
 
-    // The call is contact: an active driver's lease must not lapse
-    // between heartbeats of a stream that is stalled behind it.
+    // The call is contact — but only a live driver earns the lease
+    // extension: the update's own row count is the hold check, so an
+    // input posted by a watcher that just lost takeover extends
+    // nothing and is told so.
     let live_until = now.saturating_add(WATCHER_TTL_SECONDS);
-    sql!(
+    let extended = sql!(
         db,
-        "UPDATE desktop_watchers SET live_until = {live_until} WHERE id = {watcher}"
+        "UPDATE desktop_watchers SET live_until = {live_until} \
+         WHERE id = {watcher} AND takeover != 0 AND live_until >= {now}"
     )
     .execute()
     .await
     .map_err(|error| room_failed(&error))?;
-    queue_command(
-        db,
-        &ControlToDaemon::DesktopInput {
-            events: request.events.clone(),
+    if extended.rows_written == 0 {
+        let held: Option<u8> = sql!(
+            db,
+            "SELECT takeover FROM desktop_watchers \
+             WHERE id = {watcher} AND live_until >= {now}"
+        )
+        .fetch_scalar_optional()
+        .await
+        .map_err(|error| room_failed(&error))?;
+        return Err(match held {
+            Some(_) => ApiError::DesktopTakeoverRequired,
+            None => ApiError::DesktopWatcherGone,
+        });
+    }
+
+    // The generation must not have moved during the reads — an attach
+    // or a flip since the capture retires everything the old owner
+    // reserved.
+    if signals.inputs.generation() != generation {
+        return Err(ApiError::DesktopWatcherGone);
+    }
+    let command = ControlToDaemon::DesktopInput {
+        events: request.events,
+    };
+    let bytes = serde_json::to_string(&command)
+        .map_err(|error| ApiError::Room(error.to_string()))?
+        .len();
+    if bytes > INPUT_BYTES_MAX {
+        return Err(ApiError::RoomRefused(Box::new(Problem::of_type(
+            "desktop-input-too-large",
+            400,
+            "Bad Request",
+            "the input batch is larger than a relay frame",
+        ))));
+    }
+    // The events are moved, not cloned — the reservation IS the
+    // command's payload, serialized once already for the byte check.
+    let ControlToDaemon::DesktopInput { events } = command else {
+        unreachable!("the command just built is a DesktopInput")
+    };
+    let id = WorkdirRequestId::generate();
+    signals.inputs.drop_expired(now);
+    if !signals.inputs.reserve(
+        id,
+        PendingInput {
+            watcher,
+            epoch: presence.epoch,
+            events,
+            bytes,
+            expires: live_until,
         },
-        commands,
-    )
-    .await
-    .map_err(|error| room_failed(&error))?;
+        generation,
+    ) {
+        return Err(ApiError::RoomRefused(Box::new(Problem::of_type(
+            "desktop-input-full",
+            400,
+            "Bad Request",
+            "too much desktop input is queued for the session's daemon",
+        ))));
+    }
+    // The marker is all the queue ever holds — the keystrokes stay in
+    // the activation's volatile book until the daemon claims them.
+    let marker = serde_json::json!({
+        "desktop_private": id.to_string(),
+        "may_epoch": presence.epoch,
+    });
+    if let Err(error) = insert_command_value(db, &marker, &signals.commands).await {
+        signals.inputs.drop_id(id);
+        return Err(room_failed(&error));
+    }
     Ok(NoContent)
 }
 
@@ -3317,13 +3586,6 @@ struct ChunkRow {
     keyframe: u8,
     /// The encoded bytes, base64 — the wire form the room stores verbatim.
     data: String,
-}
-
-/// The columns the `desktop_watchers` table stores.
-#[derive(Debug, skyzen::FromRow)]
-struct WatcherRow {
-    takeover: u8,
-    live_until: u64,
 }
 
 /// Stores one encoded chunk and keeps the tail to one GOP.
