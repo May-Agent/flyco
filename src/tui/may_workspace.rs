@@ -21,6 +21,7 @@ use super::may_bots::Bots;
 use super::may_connections::{Connections, Launch};
 use super::may_diagnostics::Diagnostics;
 use super::may_library::Library;
+use super::may_peers::Peers;
 use super::may_profiles::ProfilesOutcome as Outcome;
 use super::may_rules::Rules;
 use super::may_secrets::Secrets;
@@ -48,6 +49,7 @@ pub(super) struct Workspace {
     automation: Option<Automation>,
     bots: Option<Bots>,
     ssh: Option<Ssh>,
+    peers: Option<Peers>,
 }
 
 impl fmt::Debug for Workspace {
@@ -100,6 +102,7 @@ impl Workspace {
             },
             bots: matches!(view, View::Bots { .. }).then(Bots::new),
             ssh: matches!(view, View::Ssh { .. }).then(Ssh::new),
+            peers: matches!(view, View::Peers { .. } | View::PeerResult { .. }).then(Peers::new),
             diagnostics: previous
                 .filter(|_| matches!(view, View::Diagnostics { .. }))
                 .map_or_else(Diagnostics::default, |old| old.diagnostics.refreshed()),
@@ -132,6 +135,7 @@ impl Workspace {
             View::Acp { .. } => Request::Acp,
             View::HomeMemory { .. } => Request::HomeMemory,
             View::Ssh { .. } => Request::Ssh,
+            View::Peers { .. } | View::PeerResult { .. } => Request::Peers,
             View::Skills { profile, .. } => Request::Skills {
                 profile: profile.clone(),
             },
@@ -156,8 +160,16 @@ impl Workspace {
         if let Some(ssh) = &mut self.ssh {
             ssh.disarm();
         }
+        if let Some(peers) = &mut self.peers {
+            peers.disarm();
+        }
         if let View::Schedules { webhook, .. } = &mut self.view {
             *webhook = None;
+        }
+        // A landed peer answer never survives an invalidation — the
+        // surface goes back to an empty listing, never a stale answer.
+        if matches!(self.view, View::PeerResult { .. }) {
+            self.view = View::Peers { peers: vec![] };
         }
     }
 
@@ -173,11 +185,16 @@ impl Workspace {
                 .as_ref()
                 .is_some_and(super::may_bots::Bots::editing),
             View::Ssh { .. } => self.ssh.as_ref().is_some_and(super::may_ssh::Ssh::editing),
+            View::Peers { .. } => self
+                .peers
+                .as_ref()
+                .is_some_and(super::may_peers::Peers::editing),
             View::Rules { .. }
             | View::Access { .. }
             | View::Diagnostics { .. }
             | View::Library { .. }
-            | View::File { .. } => false,
+            | View::File { .. }
+            | View::PeerResult { .. } => false,
             View::Settings { settings, .. } => self.settings.dirty(settings),
             View::Mcp { .. } | View::Acp { .. } => self.connections.editing(),
             View::HomeMemory { content, .. } => self.editor.text() != content,
@@ -210,6 +227,11 @@ impl Workspace {
                     tool.paste(text);
                 }
             }
+            View::Peers { .. } => {
+                if let Some(tool) = &mut self.peers {
+                    tool.paste(text);
+                }
+            }
             View::Diagnostics { .. } => self.diagnostics.paste(text),
             View::Library { .. } | View::File { .. } => self.library.paste(text),
             View::Settings { .. } => self.settings.paste(text),
@@ -218,7 +240,7 @@ impl Workspace {
             View::Skills { .. } if matches!(self.mode, SkillMode::Install) => {
                 self.editor.insert_str(text);
             }
-            View::Access { .. } | View::Skills { .. } => {}
+            View::Access { .. } | View::Skills { .. } | View::PeerResult { .. } => {}
         }
     }
 
@@ -259,7 +281,12 @@ impl Workspace {
     pub(super) const fn is_automation(&self) -> bool {
         matches!(
             self.view,
-            View::Sleep { .. } | View::Schedules { .. } | View::Bots { .. } | View::Ssh { .. }
+            View::Sleep { .. }
+                | View::Schedules { .. }
+                | View::Bots { .. }
+                | View::Ssh { .. }
+                | View::Peers { .. }
+                | View::PeerResult { .. }
         )
     }
 
@@ -310,6 +337,9 @@ impl Workspace {
         if let Some(ssh) = &mut self.ssh {
             ssh.disarm();
         }
+        if let Some(peers) = &mut self.peers {
+            peers.disarm();
+        }
         if let View::Schedules { webhook, .. } = &mut self.view {
             *webhook = None;
         }
@@ -353,6 +383,12 @@ impl Workspace {
                     .ssh
                     .as_mut()
                     .map_or(Outcome::None, |tool| tool.key(key, sheet));
+            }
+            View::Peers { .. } | View::PeerResult { .. } => {
+                return self
+                    .peers
+                    .as_mut()
+                    .map_or(Outcome::None, |tool| tool.key(key, &self.view));
             }
             View::Access { access } => return self.access.key(key, access),
             View::Diagnostics { snapshot } => return self.diagnostics.key(key, snapshot),
@@ -437,6 +473,15 @@ impl Workspace {
         Outcome::None
     }
 
+    /// The peers surface's draw — the listing, the draft's isolated
+    /// editor, the frozen review, or the result.
+    fn peers_hint(&self, frame: &mut Frame, body: Rect) -> String {
+        self.peers.as_ref().map_or_else(
+            || "Ctrl+R refresh  Esc back".to_owned(),
+            |tool| tool.draw(frame, body, &self.view).to_owned(),
+        )
+    }
+
     pub(super) fn draw(
         &self,
         frame: &mut Frame,
@@ -457,6 +502,7 @@ impl Workspace {
             View::Schedules { .. } => "Scheduled tasks".to_owned(),
             View::Bots { .. } => "May bots".to_owned(),
             View::Ssh { .. } => "SSH servers".to_owned(),
+            View::Peers { .. } | View::PeerResult { .. } => "May session peers".to_owned(),
             View::Access { .. } => "Project access".to_owned(),
             View::Diagnostics { .. } => "May diagnostics".to_owned(),
             View::Library { .. } | View::File { .. } => "Session library".to_owned(),
@@ -500,6 +546,7 @@ impl Workspace {
                 || "Ctrl+R refresh  Esc back".to_owned(),
                 |tool| tool.draw(frame, body, sheet).to_owned(),
             ),
+            View::Peers { .. } | View::PeerResult { .. } => self.peers_hint(frame, body),
             View::Access { access } => self.access.draw(frame, body, access).to_owned(),
             View::Diagnostics { snapshot } => {
                 self.diagnostics.draw(frame, body, snapshot).to_owned()

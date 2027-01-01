@@ -24,7 +24,9 @@ use super::library::{LibraryEntry, LibraryPage, LibraryRead};
 use super::{
     MayAcpAgent, MayAcpDraft, MayDetectedAgent, MayMcpServer, MaySecretRequest, MaySettings,
 };
-use crate::may::{MayBotChange, MayBotSelection, MayBotSheet, MaySshChange, MaySshSheet};
+use crate::may::{
+    MayBotChange, MayBotSelection, MayBotSheet, MayPeer, MayPeerMode, MaySshChange, MaySshSheet,
+};
 
 /// Private tools opened from the profile picker. Home memory deliberately
 /// has no profile parameter: it is shared across the May home.
@@ -195,6 +197,36 @@ pub enum MayWorkspaceRequest {
     },
     /// Read the home's memory index.
     HomeMemory,
+    /// The owner's other live May sessions — the control plane lists
+    /// them itself, nothing is relayed.
+    Peers,
+    /// Contact one listed peer — the exact peer row reviewed, the
+    /// channel, and the user's private text. The control plane verifies
+    /// the peer is still offered and re-addresses it internally;
+    /// a client never supplies the internal receive frame itself.
+    ContactPeer {
+        /// The peer row as the listing showed it.
+        peer: Box<MayPeer>,
+        /// Queue message or confined side question.
+        mode: MayPeerMode,
+        /// The private text — never chat, never another client.
+        text: String,
+    },
+    /// INTERNAL: the frame the control plane hands the receiving
+    /// session's daemon. A public client sending this is refused before
+    /// anything is relayed — the sender, peer and text are the control
+    /// plane's re-address of a verified `ContactPeer`.
+    ReceivePeer {
+        /// The session the control plane verified as the sender.
+        sender: crate::SessionId,
+        /// The receiving session — echoed back so the result stays
+        /// bound to the target the contact named.
+        peer: crate::SessionId,
+        /// Queue message or confined side question.
+        mode: MayPeerMode,
+        /// The private text, already bound to its sender.
+        text: String,
+    },
     /// An explicit user save, including clearing the entire index.
     SaveHomeMemory {
         /// Revision of the loaded index.
@@ -333,6 +365,24 @@ pub enum MayWorkspaceView {
         /// The session-bound SSH sheet.
         sheet: Box<MaySshSheet>,
     },
+    /// The owner's other live May sessions.
+    Peers {
+        /// Every eligible session, newest activity first.
+        peers: Vec<MayPeer>,
+    },
+    /// The result of a contact — a queued message, or the confined
+    /// side question's private answer. Never an echo to chat.
+    PeerResult {
+        /// The channel the contact took.
+        mode: MayPeerMode,
+        /// The verified session the contact came from — its echo
+        /// binds the reply to the request.
+        sender: crate::SessionId,
+        /// The session that answered — the peer the contact named.
+        peer: crate::SessionId,
+        /// `Btw` carries the peer's answer; `Message` never does.
+        answer: Option<String>,
+    },
     /// Skills scoped to the profile selected in the picker.
     Skills {
         /// Bound to this open, profile and listing.
@@ -432,7 +482,8 @@ impl MayWorkspaceRequest {
             | (
                 Self::Schedules | Self::ChangeSchedule { .. },
                 MayWorkspaceView::Schedules { webhook: None, .. },
-            ) => true,
+            )
+            | (Self::Peers, MayWorkspaceView::Peers { .. }) => true,
             (
                 Self::Skills { profile }
                 | Self::InstallSkills { profile, .. }
@@ -471,15 +522,58 @@ impl MayWorkspaceRequest {
             }
             (
                 Self::RevealWebhook { revision, target },
-                MayWorkspaceView::Schedules {
-                    revision: current,
-                    webhook: Some(webhook),
-                    ..
-                },
-            ) => revision == current && target == &webhook.target,
+                view @ MayWorkspaceView::Schedules { .. },
+            ) => accepts_reveal(revision, target, view),
+            (
+                Self::ContactPeer { .. } | Self::ReceivePeer { .. },
+                MayWorkspaceView::PeerResult { .. },
+            ) => self.accepts_peer_result(view),
             _ => false,
         }
     }
+
+    /// A `PeerResult` binds to the verified sender, the receiving peer
+    /// and the channel — the exact triple a `ContactPeer` named, or the
+    /// one the control plane injected into `ReceivePeer`. A message
+    /// never returns an answer; a question always does.
+    fn accepts_peer_result(&self, view: &MayWorkspaceView) -> bool {
+        let MayWorkspaceView::PeerResult {
+            mode: actual,
+            sender,
+            peer: answered,
+            answer,
+        } = view
+        else {
+            return false;
+        };
+        let shape = |mode: &MayPeerMode| {
+            mode == actual && answer.is_some() == matches!(mode, MayPeerMode::Btw)
+        };
+        match self {
+            Self::ContactPeer { peer, mode, .. } => *answered == peer.id && shape(mode),
+            Self::ReceivePeer {
+                sender: named,
+                peer,
+                mode,
+                ..
+            } => sender == named && *answered == *peer && shape(mode),
+            _ => false,
+        }
+    }
+}
+
+/// A revealed webhook only answers the arm that named its revision
+/// and target — a stale sheet's reveal never lands.
+fn accepts_reveal(revision: &str, target: &str, view: &MayWorkspaceView) -> bool {
+    let MayWorkspaceView::Schedules {
+        revision: current,
+        webhook: Some(webhook),
+        ..
+    } = view
+    else {
+        return false;
+    };
+    revision == current && target == webhook.target
 }
 
 /// A `ChangeBot` reply — a create is only ever asked from the list; a
@@ -700,5 +794,116 @@ impl std::fmt::Debug for MayProfileChange {
         f.debug_struct("MayProfileChange")
             .field("kind", &kind)
             .finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{MachineId, SessionId, SessionState};
+
+    fn peer(title: &str) -> crate::may::MayPeer {
+        crate::may::MayPeer {
+            id: SessionId::generate(),
+            title: title.to_owned(),
+            state: SessionState::Active,
+            activity: crate::SessionActivity::Idle,
+            machine: Some(MachineId::generate()),
+            region: Some("us-east-1".to_owned()),
+            machine_type: Some("m7i.xlarge".to_owned()),
+        }
+    }
+
+    #[test]
+    fn contact_accepts_only_its_peer_mode_and_answer_shape() {
+        let target = peer("build");
+        let source = SessionId::generate();
+        let request = MayWorkspaceRequest::ContactPeer {
+            peer: Box::new(target.clone()),
+            mode: crate::may::MayPeerMode::Btw,
+            text: "where is it?".to_owned(),
+        };
+        // mode + peer + answer all match
+        assert!(request.accepts(&MayWorkspaceView::PeerResult {
+            mode: crate::may::MayPeerMode::Btw,
+            sender: source,
+            peer: target.id,
+            answer: Some("conf/settings.toml".to_owned()),
+        }));
+        // a message-mode reply never binds to a question
+        assert!(!request.accepts(&MayWorkspaceView::PeerResult {
+            mode: crate::may::MayPeerMode::Message,
+            sender: source,
+            peer: target.id,
+            answer: None,
+        }));
+        // an answer for a different peer never binds
+        assert!(!request.accepts(&MayWorkspaceView::PeerResult {
+            mode: crate::may::MayPeerMode::Btw,
+            sender: source,
+            peer: SessionId::generate(),
+            answer: Some("x".to_owned()),
+        }));
+        // a question's result must carry the answer
+        assert!(!request.accepts(&MayWorkspaceView::PeerResult {
+            mode: crate::may::MayPeerMode::Btw,
+            sender: source,
+            peer: target.id,
+            answer: None,
+        }));
+        // a message's result never echoes an answer
+        let message = MayWorkspaceRequest::ContactPeer {
+            peer: Box::new(target.clone()),
+            mode: crate::may::MayPeerMode::Message,
+            text: "done".to_owned(),
+        };
+        assert!(!message.accepts(&MayWorkspaceView::PeerResult {
+            mode: crate::may::MayPeerMode::Message,
+            sender: source,
+            peer: target.id,
+            answer: Some("leak".to_owned()),
+        }));
+        // a listing view never answers a contact
+        assert!(!request.accepts(&MayWorkspaceView::Peers { peers: vec![] }));
+    }
+
+    #[test]
+    fn receive_accepts_exactly_its_sender_peer_and_shape() {
+        let sender = SessionId::generate();
+        let target = SessionId::generate();
+        let request = MayWorkspaceRequest::ReceivePeer {
+            sender,
+            peer: target,
+            mode: crate::may::MayPeerMode::Message,
+            text: "private".to_owned(),
+        };
+        assert!(request.accepts(&MayWorkspaceView::PeerResult {
+            mode: crate::may::MayPeerMode::Message,
+            sender,
+            peer: target,
+            answer: None,
+        }));
+        assert!(!request.accepts(&MayWorkspaceView::PeerResult {
+            mode: crate::may::MayPeerMode::Message,
+            sender: SessionId::generate(),
+            peer: target,
+            answer: None,
+        }));
+        assert!(!request.accepts(&MayWorkspaceView::PeerResult {
+            mode: crate::may::MayPeerMode::Btw,
+            sender,
+            peer: target,
+            answer: Some("x".to_owned()),
+        }));
+        // Unknown wire fields are rejected outright.
+        let forged = serde_json::json!({
+            "kind": "receive_peer",
+            "sender": sender,
+            "peer": target,
+            "mode": "message",
+            "text": "hi",
+            "extra": true,
+        });
+        assert!(serde_json::from_value::<MayWorkspaceRequest>(forged).is_err());
     }
 }

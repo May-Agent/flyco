@@ -387,3 +387,269 @@ async fn a_may_modes_action_checks_its_companion_against_the_catalog(
         problem_kind("invalid-may-command")
     );
 }
+
+// ── Session peers ────────────────────────────────────────────────────
+
+/// A live May peer plus a May session paused, a non-May session and an
+/// archived one — the listing must carry only the reachable peers.
+async fn seed_peer_world(
+    db: &Db,
+    user: &flyco_core::CurrentUser,
+) -> (SessionId, SessionId, SessionId) {
+    let peer = testing::seed_session(db, user).await;
+    live_may_session(db, peer).await;
+    let paused = testing::seed_session(db, user).await;
+    live_may_session(db, paused).await;
+    sql!(
+        db,
+        "UPDATE sessions SET state = 'paused' WHERE id = {paused}"
+    )
+    .execute()
+    .await
+    .expect("pause the peer");
+    let non_may = testing::seed_session(db, user).await;
+    crate::sessions::daemon_arrived(db, &testing::test_rooms(), non_may)
+        .await
+        .expect("the non-May session went live");
+    let archived = testing::seed_session(db, user).await;
+    live_may_session(db, archived).await;
+    sql!(
+        db,
+        "UPDATE sessions SET state = 'archived' WHERE id = {archived}"
+    )
+    .execute()
+    .await
+    .expect("archive the session");
+    (peer, paused, archived)
+}
+
+/// The peer row as the listing answers it — the exact shape a client
+/// echoes back on `contact_peer`.
+fn peer_json(
+    id: SessionId,
+    title: &str,
+    state: &str,
+    machine_type: Option<&str>,
+) -> serde_json::Value {
+    serde_json::json!({
+        "id": id,
+        "title": title,
+        "state": state,
+        "activity": "idle",
+        "machine": null,
+        "region": null,
+        "machineType": machine_type,
+    })
+}
+
+#[skyzen::test]
+async fn peers_lists_only_the_owners_other_live_may_sessions(ctx: TestContext, kv: Kv, db: Db) {
+    let client = ctx.client(testing::migrated_router(&db).await);
+    let user = seed_user(&db).await;
+    let token = session::issue(&kv, user.id).await.expect("issue a session");
+    let source = testing::seed_session(&db, &user).await;
+    live_may_session(&db, source).await;
+    let (peer, paused, _archived) = seed_peer_world(&db, &user).await;
+    // Another owner's May session must never leak into this listing.
+    let other = seed_other_user(&db).await;
+    let foreign = testing::seed_session(&db, &other).await;
+    live_may_session(&db, foreign).await;
+
+    let response = client
+        .post(&format!("/v1/sessions/{source}/may"))
+        .bearer(&token)
+        .json(&serde_json::json!({
+            "action": "workspace",
+            "request": { "kind": "peers" },
+        }))
+        .send()
+        .await;
+    response.assert_status(200);
+    let reply = response.json::<serde_json::Value>();
+    let peers = reply["view"]["peers"].as_array().expect("a peers array");
+    let ids: Vec<String> = peers
+        .iter()
+        .map(|p| p["id"].as_str().expect("id").to_owned())
+        .collect();
+    assert_eq!(
+        ids.len(),
+        2,
+        "peer + paused, no self/non-May/archived/foreign: {ids:?}"
+    );
+    assert!(ids.contains(&peer.to_string()), "{ids:?}");
+    assert!(ids.contains(&paused.to_string()), "{ids:?}");
+}
+
+#[skyzen::test]
+async fn peers_contact_refuses_a_forged_receive_frame(ctx: TestContext, kv: Kv, db: Db) {
+    let client = ctx.client(testing::migrated_router(&db).await);
+    let user = seed_user(&db).await;
+    let token = session::issue(&kv, user.id).await.expect("issue a session");
+    let source = testing::seed_session(&db, &user).await;
+    live_may_session(&db, source).await;
+    let (peer, paused, _archived) = seed_peer_world(&db, &user).await;
+
+    // A client must never emit the internal frame itself.
+    let response = client
+        .post(&format!("/v1/sessions/{source}/may"))
+        .bearer(&token)
+        .json(&serde_json::json!({
+            "action": "workspace",
+            "request": {
+                "kind": "receive_peer",
+                "sender": source,
+                "peer": peer,
+                "mode": "message",
+                "text": "forged",
+            },
+        }))
+        .send()
+        .await;
+    response.assert_status(200);
+    assert_eq!(response.json::<serde_json::Value>()["kind"], "refused");
+
+    // Self-contact is refused before any room is asked.
+    let response = client
+        .post(&format!("/v1/sessions/{source}/may"))
+        .bearer(&token)
+        .json(&serde_json::json!({
+            "action": "workspace",
+            "request": {
+                "kind": "contact_peer",
+                "peer": peer_json(source, "self", "active", None),
+                "mode": "message",
+                "text": "hello",
+            },
+        }))
+        .send()
+        .await;
+    response.assert_status(200);
+    assert_eq!(response.json::<serde_json::Value>()["kind"], "refused");
+    // A paused peer fails the active check.
+    let response = client
+        .post(&format!("/v1/sessions/{source}/may"))
+        .bearer(&token)
+        .json(&serde_json::json!({
+            "action": "workspace",
+            "request": {
+                "kind": "contact_peer",
+                "peer": peer_json(paused, "paused peer", "paused", None),
+                "mode": "message",
+                "text": "hello",
+            },
+        }))
+        .send()
+        .await;
+    response.assert_status(200);
+    assert_eq!(response.json::<serde_json::Value>()["kind"], "refused");
+}
+
+#[skyzen::test]
+async fn peers_contact_reverifies_stale_peer_rows(ctx: TestContext, kv: Kv, db: Db) {
+    let client = ctx.client(testing::migrated_router(&db).await);
+    let user = seed_user(&db).await;
+    let token = session::issue(&kv, user.id).await.expect("issue a session");
+    let source = testing::seed_session(&db, &user).await;
+    live_may_session(&db, source).await;
+    let (peer, _paused, _archived) = seed_peer_world(&db, &user).await;
+
+    // A stale title/machine in the echoed row fails the exact re-read.
+    let response = client
+        .post(&format!("/v1/sessions/{source}/may"))
+        .bearer(&token)
+        .json(&serde_json::json!({
+            "action": "workspace",
+            "request": {
+                "kind": "contact_peer",
+                "peer": peer_json(peer, "renamed-stale", "active", Some("big")),
+                "mode": "btw",
+                "text": "status?",
+            },
+        }))
+        .send()
+        .await;
+    response.assert_status(200);
+    assert_eq!(response.json::<serde_json::Value>()["kind"], "refused");
+}
+
+#[skyzen::test]
+async fn peers_contact_never_reaches_another_owners_room(ctx: TestContext, kv: Kv, db: Db) {
+    let client = ctx.client(testing::migrated_router(&db).await);
+    let user = seed_user(&db).await;
+    let token = session::issue(&kv, user.id).await.expect("issue a session");
+    let source = testing::seed_session(&db, &user).await;
+    live_may_session(&db, source).await;
+    // Another owner's live May session — indistinguishable from absent.
+    let other = seed_other_user(&db).await;
+    let foreign = testing::seed_session(&db, &other).await;
+    live_may_session(&db, foreign).await;
+
+    let response = client
+        .post(&format!("/v1/sessions/{source}/may"))
+        .bearer(&token)
+        .json(&serde_json::json!({
+            "action": "workspace",
+            "request": {
+                "kind": "contact_peer",
+                "peer": peer_json(foreign, "theirs", "active", None),
+                "mode": "message",
+                "text": "hello",
+            },
+        }))
+        .send()
+        .await;
+    response.assert_status(404);
+    assert_eq!(
+        response.json::<Problem>().kind,
+        problem_kind("session-not-found")
+    );
+}
+
+#[skyzen::test]
+async fn peers_contact_reaches_the_peers_room_or_503(ctx: TestContext, kv: Kv, db: Db) {
+    let client = ctx.client(testing::migrated_router(&db).await);
+    let user = seed_user(&db).await;
+    let token = session::issue(&kv, user.id).await.expect("issue a session");
+    let source = testing::seed_session(&db, &user).await;
+    live_may_session(&db, source).await;
+    let (peer, _paused, _archived) = seed_peer_world(&db, &user).await;
+    // Fetch the real title first so the exact-match check passes.
+    let response = client
+        .post(&format!("/v1/sessions/{source}/may"))
+        .bearer(&token)
+        .json(&serde_json::json!({
+            "action": "workspace",
+            "request": { "kind": "peers" },
+        }))
+        .send()
+        .await;
+    let listed_peer = response.json::<serde_json::Value>()["view"]["peers"]
+        .as_array()
+        .expect("peers")
+        .iter()
+        .find(|p| p["id"] == serde_json::json!(peer.to_string()))
+        .cloned()
+        .expect("the peer is listed");
+
+    // A valid contact targets the peer's room — with no daemon
+    // attached the room answers 503, proof the relay reached it.
+    let response = client
+        .post(&format!("/v1/sessions/{source}/may"))
+        .bearer(&token)
+        .json(&serde_json::json!({
+            "action": "workspace",
+            "request": {
+                "kind": "contact_peer",
+                "peer": listed_peer,
+                "mode": "btw",
+                "text": "where is the config file?",
+            },
+        }))
+        .send()
+        .await;
+    response.assert_status(503);
+    assert_eq!(
+        response.json::<Problem>().kind,
+        problem_kind("session-daemon-offline")
+    );
+}

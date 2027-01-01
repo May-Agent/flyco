@@ -1,6 +1,6 @@
 //! Router assembly and the handlers that are not part of the OAuth flow.
 
-use flyco_core::may::{MayAction, MayReply};
+use flyco_core::may::{MayAction, MayReply, MayWorkspaceRequest, MayWorkspaceView};
 use flyco_core::workdir::{
     DirectoryListing, FileContent, WorkdirDiff, WorkdirReply, WorkdirRequest,
 };
@@ -1986,6 +1986,38 @@ async fn run_may_action(
 ) -> Result<MayReply, ApiError> {
     let id = path_id::<SessionId>(params, "id")?;
     let provider = sessions::require_active_may(db, user.id, id).await?;
+    // Peers read from the control plane itself — one extra D1 listing
+    // read and no room ask at all; a contact costs two reads
+    // (require_active_may plus the exact may_peers re-read) and one
+    // private ask on the recipient's room — never a fan-out.
+    if matches!(
+        &action,
+        MayAction::Workspace {
+            request: MayWorkspaceRequest::Peers
+        }
+    ) {
+        return Ok(MayReply::Workspace {
+            view: MayWorkspaceView::Peers {
+                peers: sessions::may_peers(db, user.id, id, None).await?,
+            },
+        });
+    }
+    // The receive frame is internal — the control plane builds it from
+    // a verified ContactPeer; a client sending one is refused outright.
+    if let MayAction::Workspace {
+        request: MayWorkspaceRequest::ReceivePeer { .. },
+    } = &action
+    {
+        return Ok(MayReply::Refused {
+            message: "peers are reached through a verified contact, never directly".to_owned(),
+        });
+    }
+    if let MayAction::Workspace {
+        request: MayWorkspaceRequest::ContactPeer { peer, mode, text },
+    } = &action
+    {
+        return may_contact_peer(user, id, peer, *mode, text, rooms, db).await;
+    }
     if let MayAction::Btw { question } = &action
         && question.trim().is_empty()
     {
@@ -2027,6 +2059,64 @@ async fn run_may_action(
     if !may_reply_matches(&command, &reply) {
         return Err(ApiError::Room(
             "the session's daemon answered a different May action than asked".to_owned(),
+        ));
+    }
+    Ok(reply)
+}
+
+/// The private message or side question for one of the owner's other
+/// May sessions: re-verify the peer is still offered (a listing can go
+/// stale between read and send), then route the internal receive frame
+/// to the peer's room only. Two extra reads (the peer's active row and
+/// the fresh listing) plus the one private room ask — no fan-out.
+async fn may_contact_peer(
+    user: &CurrentUser,
+    source: SessionId,
+    peer: &flyco_core::may::MayPeer,
+    mode: flyco_core::may::MayPeerMode,
+    text: &str,
+    rooms: &Rooms,
+    db: &Db,
+) -> Result<MayReply, ApiError> {
+    // Self and a stale row are the caller's own mistakes — refused
+    // replies it can show, never transport errors.
+    if peer.id == source {
+        return Ok(MayReply::refused("a session cannot be its own peer"));
+    }
+    let text = text.trim();
+    if text.is_empty() || text.len() > 16 * 1024 {
+        return Err(ApiError::InvalidMayQuestion);
+    }
+    if peer.state != flyco_core::SessionState::Active {
+        return Ok(MayReply::refused("that session is not reachable"));
+    }
+    sessions::require_active_may(db, user.id, peer.id).await?;
+    if !sessions::may_peers(db, user.id, source, Some(peer.id))
+        .await?
+        .contains(peer)
+    {
+        return Ok(MayReply::refused(
+            "the session moved since the listing — read it again",
+        ));
+    }
+    let request_id = flyco_core::WorkdirRequestId::generate();
+    let command = ControlToDaemon::MayAction {
+        id: request_id,
+        action: MayAction::Workspace {
+            request: MayWorkspaceRequest::ReceivePeer {
+                sender: source,
+                peer: peer.id,
+                mode,
+                text: text.to_owned(),
+            },
+        },
+    };
+    let reply = rooms
+        .ask::<MayReply>(peer.id, request_id, command.clone())
+        .await?;
+    if !may_reply_matches(&command, &reply) {
+        return Err(ApiError::Room(
+            "the peer answered another request".to_owned(),
         ));
     }
     Ok(reply)

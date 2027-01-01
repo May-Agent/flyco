@@ -901,6 +901,50 @@ pub async fn require_active_may(
     Ok(row.provider)
 }
 
+/// The owner's other live May sessions — the list `MayWorkspaceRequest
+/// ::Peers` answers and `ContactPeer` re-verifies against. One D1 read;
+/// `peer` names a single row for the re-read, `None` the whole listing.
+/// The machine join names the session's box when it has one.
+pub(crate) async fn may_peers(
+    db: &Db,
+    user: UserId,
+    source: SessionId,
+    peer: Option<SessionId>,
+) -> Result<Vec<flyco_core::may::MayPeer>, ApiError> {
+    #[derive(skyzen::FromRow)]
+    struct PeerRow {
+        id: SessionId,
+        title: String,
+        state: SessionState,
+        activity: flyco_core::SessionActivity,
+        machine: Option<flyco_core::MachineId>,
+        region: Option<String>,
+        machine_type: Option<String>,
+    }
+    let rows: Vec<PeerRow> = sql!(
+        db,
+        "SELECT s.id, s.title, s.state, s.activity, m.id AS machine, m.region, m.machine_type \
+         FROM sessions s LEFT JOIN machines m ON m.session_id = s.id \
+         WHERE s.user_id = {user} AND s.id <> {source} AND s.harness = 'may' \
+         AND s.state <> 'archived' AND ({peer} IS NULL OR s.id = {peer}) \
+         ORDER BY s.last_active_unix DESC, s.id DESC"
+    )
+    .fetch_all()
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|row| flyco_core::may::MayPeer {
+            id: row.id,
+            title: row.title,
+            state: row.state,
+            activity: row.activity,
+            machine: row.machine,
+            region: row.region,
+            machine_type: row.machine_type,
+        })
+        .collect())
+}
+
 async fn load(db: &Db, user: UserId, id: SessionId) -> Result<SessionRow, ApiError> {
     let statement = format!(
         "SELECT s.id, s.title, s.harness, {REPOS_JSON}, s.state, s.activity, \

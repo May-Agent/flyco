@@ -19,6 +19,7 @@ mod may_bots;
 mod may_connections;
 mod may_diagnostics;
 mod may_library;
+mod may_peers;
 pub mod may_profiles;
 pub mod may_questions;
 mod may_rules;

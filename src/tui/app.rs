@@ -2717,6 +2717,7 @@ fn handle_main_key(
                             | SlashCommand::Connect
                             | SlashCommand::Cloud
                             | SlashCommand::Ssh
+                            | SlashCommand::Peers
                             | SlashCommand::ResumeMay
                             | SlashCommand::MayResumeCodex
                             | SlashCommand::MayResumeClaude,
@@ -3095,6 +3096,7 @@ fn execute_slash(
         | SlashCommand::Schedules
         | SlashCommand::Bots
         | SlashCommand::Ssh
+        | SlashCommand::Peers
         | SlashCommand::Mcp
         | SlashCommand::Connect
         | SlashCommand::Config => {
@@ -4492,6 +4494,7 @@ fn open_may_profiles(
         SlashCommand::Schedules => overlay.open_tool(MayWorkspaceRequest::Schedules, ""),
         SlashCommand::Bots => overlay.open_tool(MayWorkspaceRequest::Bots { selected: None }, ""),
         SlashCommand::Ssh => overlay.open_tool(MayWorkspaceRequest::Ssh, ""),
+        SlashCommand::Peers => overlay.open_tool(MayWorkspaceRequest::Peers, ""),
         SlashCommand::Permission => {
             overlay.open_tool(MayWorkspaceRequest::Access { repo: None }, "");
         }

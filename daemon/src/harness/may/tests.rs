@@ -150,6 +150,10 @@ struct MockMay {
     /// The mock's PUT remotes side effect rewrites the stored target —
     /// an attach that lands on a different destination.
     rewrite_ssh_targets: Mutex<bool>,
+    /// `POST /api/peers/agents/{id}/messages|/btw` — recorded bodies
+    /// and a scripted reply override.
+    peer_bodies: Mutex<Vec<serde_json::Value>>,
+    peer_reply: Mutex<Option<serde_json::Value>>,
     /// `GET|PUT /api/profiles/{id}/remotes` — attached names per
     /// profile id.
     profile_remotes: Mutex<std::collections::HashMap<String, Vec<String>>>,
@@ -250,6 +254,8 @@ impl MockMay {
             })),
             schedule_tasks: Mutex::new(serde_json::json!([])),
             ssh_servers: Mutex::new(Vec::new()),
+            peer_bodies: Mutex::new(Vec::new()),
+            peer_reply: Mutex::new(None),
             missing_ssh_list: std::sync::atomic::AtomicBool::new(false),
             rewrite_ssh_targets: Mutex::new(false),
             profile_remotes: Mutex::new(std::collections::HashMap::new()),
@@ -1072,6 +1078,35 @@ async fn route(
         }
         ("GET", "/api/mcp", _, _) => {
             json(serde_json::json!(*mock.servers.lock().expect("servers")))
+        }
+        ("POST", p, _, _) if p.starts_with("/api/peers/agents/") && p.ends_with("/messages") => {
+            mock.peer_bodies
+                .lock()
+                .expect("peer bodies")
+                .push(serde_json::from_slice::<serde_json::Value>(&body).unwrap_or_default());
+            let scripted = mock.peer_reply.lock().expect("peer reply").clone();
+            if let Some(reply) = scripted {
+                return Ok(json(reply));
+            }
+            json(serde_json::json!({ "recipient_name": "peer-agent" }))
+        }
+        ("POST", p, _, _) if p.starts_with("/api/peers/agents/") && p.ends_with("/btw") => {
+            mock.peer_bodies
+                .lock()
+                .expect("peer bodies")
+                .push(serde_json::from_slice::<serde_json::Value>(&body).unwrap_or_default());
+            let scripted = mock.peer_reply.lock().expect("peer reply").clone();
+            if let Some(reply) = scripted {
+                return Ok(json(reply));
+            }
+            let target = p
+                .trim_start_matches("/api/peers/agents/")
+                .trim_end_matches("/btw");
+            json(serde_json::json!({
+                "recipient": "peer-agent",
+                "session_id": target,
+                "answer": "the config lives in conf/settings.toml",
+            }))
         }
         ("POST", "/api/mcp/flyco/reconnect", _, _) => {
             mock.servers.lock().expect("servers")[0]["status"] =
@@ -13066,4 +13101,305 @@ arch = "x86_64"
     )
     .expect("unsafe saved target");
     assert!(settings::saved(home, None).await.is_err());
+}
+
+// ── Session peers ────────────────────────────────────────────
+
+/// A `ReceivePeer` posts to the session's own native id with a
+/// daemon-minted sender identity; the reply echoes the verified
+/// sender and the receiving peer.
+#[tokio::test]
+async fn may_peers_receive_posts_to_the_own_session() {
+    let dir = ScratchDir::new();
+    let (mock, mut started, _listener) = started(&dir).await;
+    await_started(&mut started.outputs).await;
+    let actions = started.session.may_actions().expect("May handle");
+    seed_profiles(&mock);
+    seed_ssh_session(&mock, &actions);
+    let own = started.session.daemon_session_id().to_owned();
+    let sender = flyco_core::SessionId::generate();
+    let peer = flyco_core::SessionId::generate();
+
+    let reply = workspace_request(
+        &actions,
+        WorkspaceRequest::ReceivePeer {
+            sender,
+            peer,
+            mode: flyco_core::may::MayPeerMode::Message,
+            text: "the export finished — pick it up".to_owned(),
+        },
+    )
+    .await
+    .expect("the peer message ran");
+    let bodies = mock.peer_bodies.lock().expect("peer bodies").clone();
+    assert_eq!(bodies.len(), 1, "one peer post");
+    let paths: Vec<String> = mock
+        .requests
+        .lock()
+        .expect("requests")
+        .iter()
+        .filter(|r| r.path.starts_with("/api/peers/"))
+        .map(|r| format!("{} {}", r.method, r.path))
+        .collect();
+    assert_eq!(
+        paths,
+        vec![format!("POST /api/peers/agents/{own}/messages")],
+        "the post went to the session's own native id: {paths:?}"
+    );
+    assert_eq!(
+        bodies[0]["sender_name"],
+        serde_json::json!(format!("Flyco session {sender}"))
+    );
+    assert_eq!(
+        bodies[0]["sender_address"],
+        serde_json::json!(format!("flyco:{sender}"))
+    );
+    assert_eq!(
+        bodies[0]["body"],
+        serde_json::json!("the export finished — pick it up")
+    );
+    assert!(bodies[0].get("question").is_none());
+    let MayReply::Workspace {
+        view:
+            MayWorkspaceView::PeerResult {
+                mode,
+                sender: echoed,
+                peer: answered,
+                answer,
+            },
+    } = reply
+    else {
+        panic!("a delivered message answers PeerResult: {reply:?}");
+    };
+    assert_eq!(mode, flyco_core::may::MayPeerMode::Message);
+    assert_eq!(echoed, sender);
+    assert_eq!(answered, peer);
+    assert!(answer.is_none(), "a message never returns an answer");
+}
+
+/// A `ReceivePeer` btw rides the confined `/btw` fork and returns the
+/// private answer only.
+#[tokio::test]
+async fn may_peers_receive_btw_returns_the_confined_answer() {
+    let dir = ScratchDir::new();
+    let (mock, mut started, _listener) = started(&dir).await;
+    await_started(&mut started.outputs).await;
+    let actions = started.session.may_actions().expect("May handle");
+    seed_profiles(&mock);
+    seed_ssh_session(&mock, &actions);
+    let own = started.session.daemon_session_id().to_owned();
+    let sender = flyco_core::SessionId::generate();
+    let peer = flyco_core::SessionId::generate();
+
+    let reply = workspace_request(
+        &actions,
+        WorkspaceRequest::ReceivePeer {
+            sender,
+            peer,
+            mode: flyco_core::may::MayPeerMode::Btw,
+            text: "where does the build config live?".to_owned(),
+        },
+    )
+    .await
+    .expect("the peer question ran");
+    let bodies = mock.peer_bodies.lock().expect("peer bodies").clone();
+    assert_eq!(bodies.len(), 1);
+    let paths: Vec<String> = mock
+        .requests
+        .lock()
+        .expect("requests")
+        .iter()
+        .filter(|r| r.path.starts_with("/api/peers/"))
+        .map(|r| format!("{} {}", r.method, r.path))
+        .collect();
+    assert_eq!(
+        paths,
+        vec![format!("POST /api/peers/agents/{own}/btw")],
+        "{paths:?}"
+    );
+    assert_eq!(
+        bodies[0]["question"],
+        serde_json::json!("where does the build config live?")
+    );
+    assert!(bodies[0].get("body").is_none());
+    let MayReply::Workspace {
+        view: MayWorkspaceView::PeerResult { answer, .. },
+    } = reply
+    else {
+        panic!("a btw answers PeerResult: {reply:?}");
+    };
+    assert_eq!(
+        answer.as_deref(),
+        Some("the config lives in conf/settings.toml"),
+    );
+}
+
+/// A reply naming another native session is refused — the answer is
+/// never bound to a foreign session.
+#[tokio::test]
+async fn may_peers_rejects_a_reply_for_another_session() {
+    let dir = ScratchDir::new();
+    let (mock, mut started, _listener) = started(&dir).await;
+    await_started(&mut started.outputs).await;
+    let actions = started.session.may_actions().expect("May handle");
+    seed_profiles(&mock);
+    seed_ssh_session(&mock, &actions);
+    *mock.peer_reply.lock().expect("peer reply") = Some(serde_json::json!({
+        "recipient": "other-agent",
+        "session_id": "s-foreign",
+        "answer": "leaked",
+    }));
+
+    let result = workspace_request(
+        &actions,
+        WorkspaceRequest::ReceivePeer {
+            sender: flyco_core::SessionId::generate(),
+            peer: flyco_core::SessionId::generate(),
+            mode: flyco_core::may::MayPeerMode::Btw,
+            text: "status?".to_owned(),
+        },
+    )
+    .await;
+    assert!(
+        result.is_err() || matches!(result, Ok(MayReply::Refused { .. })),
+        "a foreign-session reply never lands: {result:?}"
+    );
+}
+
+/// The listing and contact verbs are client-facing — a daemon that
+/// receives them refuses; it owns no directory.
+#[tokio::test]
+async fn may_peers_refuses_client_facing_verbs() {
+    let dir = ScratchDir::new();
+    let (mock, mut started, _listener) = started(&dir).await;
+    await_started(&mut started.outputs).await;
+    let actions = started.session.may_actions().expect("May handle");
+    seed_profiles(&mock);
+    seed_ssh_session(&mock, &actions);
+    let peer_id = flyco_core::SessionId::generate();
+    let peer = flyco_core::may::MayPeer {
+        id: peer_id,
+        title: "other".to_owned(),
+        state: flyco_core::SessionState::Active,
+        activity: flyco_core::SessionActivity::Idle,
+        machine: None,
+        region: None,
+        machine_type: None,
+    };
+
+    let listed = workspace_request(&actions, WorkspaceRequest::Peers).await;
+    assert!(
+        listed.is_err() || matches!(listed, Ok(MayReply::Refused { .. })),
+        "a daemon never lists the directory: {listed:?}"
+    );
+    let contacted = workspace_request(
+        &actions,
+        WorkspaceRequest::ContactPeer {
+            peer: Box::new(peer),
+            mode: flyco_core::may::MayPeerMode::Message,
+            text: "hi".to_owned(),
+        },
+    )
+    .await;
+    assert!(
+        contacted.is_err() || matches!(contacted, Ok(MayReply::Refused { .. })),
+        "a daemon never re-addresses a contact: {contacted:?}"
+    );
+    assert!(
+        mock.peer_bodies.lock().expect("peer bodies").is_empty(),
+        "no peer call left the daemon"
+    );
+}
+
+/// A blank recipient means the message did not land — refused, not
+/// reported delivered.
+#[tokio::test]
+async fn may_peers_rejects_an_undelivered_reply() {
+    let dir = ScratchDir::new();
+    let (mock, mut started, _listener) = started(&dir).await;
+    await_started(&mut started.outputs).await;
+    let actions = started.session.may_actions().expect("May handle");
+    seed_profiles(&mock);
+    seed_ssh_session(&mock, &actions);
+    *mock.peer_reply.lock().expect("peer reply") = Some(serde_json::json!({
+        "recipient_name": "",
+    }));
+
+    let result = workspace_request(
+        &actions,
+        WorkspaceRequest::ReceivePeer {
+            sender: flyco_core::SessionId::generate(),
+            peer: flyco_core::SessionId::generate(),
+            mode: flyco_core::may::MayPeerMode::Message,
+            text: "hi".to_owned(),
+        },
+    )
+    .await;
+    assert!(
+        result.is_err() || matches!(result, Ok(MayReply::Refused { .. })),
+        "a blank recipient is not a delivery: {result:?}"
+    );
+}
+
+/// A pause landing between the dispatch-time gate and the post still
+/// stops the call — the peers verb re-checks the gate after its
+/// profile reads, and a budget-paused session never reaches the peer.
+#[tokio::test]
+async fn may_peers_recheck_the_budget_before_posting() {
+    let dir = ScratchDir::new();
+    let (mock, mut started, _listener) = started(&dir).await;
+    await_started(&mut started.outputs).await;
+    let actions = started.session.may_actions().expect("May handle");
+    seed_profiles(&mock);
+    seed_ssh_session(&mock, &actions);
+    actions.set_budget_paused(true).await.expect("pause acked");
+
+    let reply = workspace_request(
+        &actions,
+        WorkspaceRequest::ReceivePeer {
+            sender: flyco_core::SessionId::generate(),
+            peer: flyco_core::SessionId::generate(),
+            mode: flyco_core::may::MayPeerMode::Message,
+            text: "hi".to_owned(),
+        },
+    )
+    .await
+    .expect("paused reply");
+    assert!(matches!(reply, MayReply::Refused { .. }));
+    assert!(
+        mock.requests_to("POST", "/api/peers/agents").is_empty()
+            && mock.peer_bodies.lock().expect("peer bodies").is_empty(),
+        "no peer call left a paused session"
+    );
+}
+
+/// An empty answer is not an answer — refused rather than surfaced.
+#[tokio::test]
+async fn may_peers_rejects_an_empty_answer() {
+    let dir = ScratchDir::new();
+    let (mock, mut started, _listener) = started(&dir).await;
+    await_started(&mut started.outputs).await;
+    let actions = started.session.may_actions().expect("May handle");
+    seed_profiles(&mock);
+    seed_ssh_session(&mock, &actions);
+    *mock.peer_reply.lock().expect("peer reply") = Some(serde_json::json!({
+        "recipient": "peer-agent",
+        "session_id": started.session.daemon_session_id(),
+        "answer": "  ",
+    }));
+
+    let result = workspace_request(
+        &actions,
+        WorkspaceRequest::ReceivePeer {
+            sender: flyco_core::SessionId::generate(),
+            peer: flyco_core::SessionId::generate(),
+            mode: flyco_core::may::MayPeerMode::Btw,
+            text: "status?".to_owned(),
+        },
+    )
+    .await;
+    assert!(
+        result.is_err() || matches!(result, Ok(MayReply::Refused { .. })),
+        "an empty answer is refused: {result:?}"
+    );
 }
