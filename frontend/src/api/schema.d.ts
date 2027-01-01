@@ -7286,9 +7286,11 @@ export interface components {
         MayPrOutcome: "submitted" | "merged" | "closed";
         /**
          * @description The review handle a `Repositories` reply offers on a row the owner
-         *     may act on — an opaque identity bound to the exact row at read, and
-         *     the verified head commit the decision applies to. `head` absent is
-         *     close-only: a merge never names a branch, never a client-supplied
+         *     may act on.
+         *
+         *     The identity is opaque and bound to the exact row at read, and the
+         *     head is the verified commit the decision applies to. `head` absent
+         *     is close-only: a merge never names a branch, never a client-supplied
          *     sha.
          */
         MayPrReview: {

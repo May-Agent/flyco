@@ -19691,7 +19691,7 @@
       },
       "MayPrReview": {
         "type": "object",
-        "description": "The review handle a `Repositories` reply offers on a row the owner\nmay act on — an opaque identity bound to the exact row at read, and\nthe verified head commit the decision applies to. `head` absent is\nclose-only: a merge never names a branch, never a client-supplied\nsha.",
+        "description": "The review handle a `Repositories` reply offers on a row the owner\nmay act on.\n\nThe identity is opaque and bound to the exact row at read, and the\nhead is the verified commit the decision applies to. `head` absent\nis close-only: a merge never names a branch, never a client-supplied\nsha.",
         "required": [
           "identity"
         ],
