@@ -2757,3 +2757,273 @@ async fn swarm_updated_frames_are_recorded_forwarded_and_replayed() {
         }
     );
 }
+
+/// The at-rest check for desktop input: `SELECT json FROM
+/// daemon_commands` shows only the marker — never a keystroke.
+async fn desktop_marker_rows(room: &Room) -> Vec<String> {
+    let db = DurableDb::new(room.db.clone());
+    skyzen::sql!(db, "SELECT json FROM daemon_commands")
+        .fetch_all::<PrivateMarkerRow>()
+        .await
+        .expect("the command table reads")
+        .into_iter()
+        .map(|row| row.json)
+        .collect()
+}
+
+/// A driving watcher posts a batch; assert 204.
+async fn post_input(room: &Room, watcher: u64, events: Vec<flyco_core::DesktopInputEvent>) -> u16 {
+    let (status, _body) = room
+        .call(
+            Method::POST,
+            "/internal/desktop/input",
+            Some(
+                serde_json::to_vec(&flyco_core::DesktopInputRequest { watcher, events })
+                    .expect("serialize"),
+            ),
+        )
+        .await;
+    status
+}
+
+async fn takeover(room: &Room, watcher: u64, active: bool) -> u16 {
+    let (status, _body) = room
+        .call(
+            Method::POST,
+            "/internal/desktop/takeover",
+            Some(
+                serde_json::to_vec(&flyco_core::DesktopTakeoverRequest { watcher, active })
+                    .expect("serialize"),
+            ),
+        )
+        .await;
+    status
+}
+
+/// A key batch with a sentinel keystroke is accepted, rests only as a
+/// marker, redacts in Debug, and reaches the exact attach once.
+#[skyzen::test]
+async fn desktop_input_rests_nothing_and_reaches_the_attach_once() {
+    let mut room = Room::open().await;
+    room.greet().await;
+    let (_stream, hello) = watch(&room).await;
+    let watcher = hello["watcher"].as_u64().expect("a watcher id");
+    assert_eq!(takeover(&room, watcher, true).await, 200);
+    next_command_matching(
+        &mut room,
+        &ControlToDaemon::DesktopTakeover { active: true },
+    )
+    .await;
+
+    let sentinel = "hunter2-sentinel-keystroke";
+    let key = flyco_core::DesktopInputEvent::Key {
+        code: "KeyZ".to_owned(),
+        key: sentinel.to_owned(),
+        pressed: true,
+    };
+    assert_eq!(post_input(&room, watcher, vec![key.clone()]).await, 204);
+
+    // At rest the queue holds only the marker — no event, no key, no
+    // code, and no raw input JSON of any shape.
+    let rows = desktop_marker_rows(&room).await;
+    assert!(
+        rows.iter()
+            .all(|row| !row.contains(sentinel) && !row.contains("KeyZ")),
+        "no keystroke at rest: {rows:?}"
+    );
+    let markers: Vec<&String> = rows
+        .iter()
+        .filter(|row| row.contains("desktop_private"))
+        .collect();
+    assert_eq!(markers.len(), 1, "one marker row: {rows:?}");
+    let stored: serde_json::Value = serde_json::from_str(markers[0]).expect("the marker is JSON");
+    assert!(stored.get("desktop_private").is_some(), "{rows:?}");
+
+    // Debug of an enclosing command never reveals the keystroke either.
+    let debugged = format!(
+        "{:?}",
+        ControlToDaemon::DesktopInput {
+            events: vec![key.clone()]
+        }
+    );
+    assert!(!debugged.contains(sentinel), "{debugged}");
+    assert!(!debugged.contains("KeyZ"), "{debugged}");
+
+    // And the live daemon still receives the real command, once.
+    next_command_matching(
+        &mut room,
+        &ControlToDaemon::DesktopInput { events: vec![key] },
+    )
+    .await;
+}
+
+/// A takeover moving the wheel retires everything the old driver
+/// queued: the new driver's input alone lands, and the old watcher's
+/// next post is refused.
+#[skyzen::test]
+async fn a_takeover_transfer_retires_pending_input() {
+    let mut room = Room::open().await;
+    // The daemon is attached but its stream is not open — nothing
+    // polls the marker rows, so input stays reserved in the book.
+    room.attach().await;
+    let (_stream_a, hello_a) = watch(&room).await;
+    let watcher_a = hello_a["watcher"].as_u64().expect("watcher a");
+    assert_eq!(takeover(&room, watcher_a, true).await, 200);
+
+    // A's batch sits reserved — the daemon has not polled yet.
+    let old_key = flyco_core::DesktopInputEvent::Key {
+        code: "KeyA".to_owned(),
+        key: "a".to_owned(),
+        pressed: true,
+    };
+    assert_eq!(
+        post_input(&room, watcher_a, vec![old_key.clone()]).await,
+        204
+    );
+
+    // B takes the screen — A's reservation dies with the ownership flip.
+    let (_stream_b, hello_b) = watch(&room).await;
+    let watcher_b = hello_b["watcher"].as_u64().expect("watcher b");
+    assert_eq!(takeover(&room, watcher_b, true).await, 200);
+
+    let new_move = flyco_core::DesktopInputEvent::Move { x: 7, y: 7 };
+    assert_eq!(
+        post_input(&room, watcher_b, vec![new_move.clone()]).await,
+        204
+    );
+
+    // Only now does the daemon open its stream: everything it sees is
+    // read in order — A's keystroke never lands; the only input batch
+    // is B's. A releasing the screen it no longer holds touches
+    // nothing, and B can still queue against it.
+    assert_eq!(takeover(&room, watcher_a, false).await, 200);
+    let last = flyco_core::DesktopInputEvent::Move { x: 23, y: 41 };
+    assert_eq!(post_input(&room, watcher_b, vec![last.clone()]).await, 204);
+    room.open_commands().await;
+    assert_eq!(
+        room.next_command().await.command,
+        ControlToDaemon::DesktopAudience { watching: true }
+    );
+    assert_eq!(
+        room.next_command().await.command,
+        ControlToDaemon::DesktopTakeover { active: true }
+    );
+    assert_eq!(
+        room.next_command().await.command,
+        ControlToDaemon::DesktopInput {
+            events: vec![new_move]
+        },
+        "only B's input reached the daemon"
+    );
+    assert_eq!(
+        room.next_command().await.command,
+        ControlToDaemon::DesktopInput { events: vec![last] },
+        "queued under the same owner, the second batch follows"
+    );
+    room.expect_quiet().await;
+
+    // A's next post is refused — the wheel is gone.
+    assert_eq!(post_input(&room, watcher_a, vec![old_key]).await, 409);
+}
+
+/// Releasing the wheel retires queued input; a daemon reattach drops
+/// whatever still sat; the generic command route never takes input.
+#[skyzen::test]
+async fn desktop_release_and_reattach_drop_the_input_backlog() {
+    let mut room = Room::open().await;
+    room.greet().await;
+    let (_stream, hello) = watch(&room).await;
+    let watcher = hello["watcher"].as_u64().expect("a watcher id");
+    assert_eq!(takeover(&room, watcher, true).await, 200);
+    next_command_matching(
+        &mut room,
+        &ControlToDaemon::DesktopTakeover { active: true },
+    )
+    .await;
+
+    let queued = flyco_core::DesktopInputEvent::Key {
+        code: "KeyQ".to_owned(),
+        key: "q".to_owned(),
+        pressed: true,
+    };
+    assert_eq!(post_input(&room, watcher, vec![queued.clone()]).await, 204);
+
+    // Release, then reacquire the same watcher: the queued batch dies
+    // on release — the next command read directly, nothing skipped,
+    // is the hand-back itself, never a leaked keystroke.
+    assert_eq!(takeover(&room, watcher, false).await, 200);
+    let released = room.next_command().await;
+    assert_eq!(
+        released.command,
+        ControlToDaemon::DesktopTakeover { active: false },
+        "the release lands clean — {:?}",
+        released.command
+    );
+    assert_eq!(takeover(&room, watcher, true).await, 200);
+    next_command_matching(
+        &mut room,
+        &ControlToDaemon::DesktopTakeover { active: true },
+    )
+    .await;
+    let held = flyco_core::DesktopInputEvent::Key {
+        code: "KeyR".to_owned(),
+        key: "r".to_owned(),
+        pressed: true,
+    };
+    assert_eq!(post_input(&room, watcher, vec![held.clone()]).await, 204);
+
+    // A daemon reattach drops the backlog wholesale — no reservation
+    // survives it, and the stale sweep on the new stream's first step
+    // clears the marker rows.
+    room.greet().await;
+    // The re-attach replay may legitimately re-announce state; what it
+    // can never emit is a keystroke queued before it.
+    assert_eq!(
+        room.next_command().await.command,
+        ControlToDaemon::DesktopAudience { watching: true }
+    );
+    assert_eq!(
+        room.next_command().await.command,
+        ControlToDaemon::DesktopTakeover { active: true }
+    );
+    room.expect_quiet().await;
+    let rows = desktop_marker_rows(&room).await;
+    assert!(
+        !rows.iter().any(|row| row.contains("desktop_private")),
+        "the reattach swept the input markers: {rows:?}"
+    );
+
+    // The live attach still takes input — under its own epoch.
+    assert_eq!(post_input(&room, watcher, vec![held.clone()]).await, 204);
+    next_command_matching(
+        &mut room,
+        &ControlToDaemon::DesktopInput { events: vec![held] },
+    )
+    .await;
+
+    // The generic command route refuses input outright — the private
+    // route is the only door.
+    let (status, body) = room
+        .call(
+            Method::POST,
+            "/internal/command",
+            Some(
+                serde_json::to_vec(&ControlToDaemon::DesktopInput {
+                    events: vec![queued],
+                })
+                .expect("serialize"),
+            ),
+        )
+        .await;
+    assert_eq!(
+        status,
+        400,
+        "generic dispatch refuses input: {}",
+        String::from_utf8_lossy(&body)
+    );
+    let problem: flyco_core::Problem = serde_json::from_slice(&body).expect("a problem");
+    assert_eq!(
+        problem.kind,
+        "https://flyco.dev/problems/desktop-input-private"
+    );
+}

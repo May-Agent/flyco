@@ -738,7 +738,7 @@ pub enum DesktopButton {
 /// Tagged on `kind` rather than `type`, because it nests inside
 /// [`ControlToDaemon::DesktopInput`], which is already tagged on `type` —
 /// the same convention [`ShellOutcome`] follows inside a `shell_exited`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum DesktopInputEvent {
@@ -790,6 +790,15 @@ pub enum DesktopInputEvent {
         /// Whether it is now held.
         pressed: bool,
     },
+}
+
+impl std::fmt::Debug for DesktopInputEvent {
+    // Every variant is user input — a pointer trail is metadata for
+    // the same log the keystroke was kept out of — so Debug says
+    // nothing at all.
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("DesktopInputEvent(private)")
+    }
 }
 
 /// Messages from the control plane to the daemon.

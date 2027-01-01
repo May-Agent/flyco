@@ -52,15 +52,36 @@ interface DesktopGeometry {
 }
 
 export default function ScreenPanelImpl(props: ScreenPanelImplProps) {
+  // Keyed on the session: switching sessions unmounts this whole panel
+  // (releasing a held lease against the old session) and builds one
+  // fresh feed for the new one — nothing carries over.
+  return (
+    <Show when={props.sessionId} keyed>
+      {(id) => (
+        <SessionScreen sessionId={id} relay={props.relay} onError={props.onError} />
+      )}
+    </Show>
+  );
+}
+
+function SessionScreen(props: ScreenPanelImplProps) {
   let canvas: HTMLCanvasElement | undefined;
   let stage: HTMLDivElement | undefined;
+  // The session this mount talks to — the keyed wrapper guarantees it
+  // never changes while this component lives.
+  const session = props.sessionId;
 
   // Whether this browser can decode the stream at all; `null` is "checking".
   const [supported, setSupported] = createSignal<boolean | null>(null);
   // The decoder's last-known frame size — input events scale against it.
   const [geometry, setGeometry] = createSignal<DesktopGeometry | null>(null);
-  // Whether *this watcher* currently holds the wheel.
-  const [driving, setDriving] = createSignal(false);
+  // The lease identity this panel drives under — session plus watcher,
+  // captured at the takeover's POST. `drive` is compared by identity,
+  // so a release-then-reacquire of the same watcher id can never let
+  // the old lease's effects land on the new one.
+  type Drive = { session: string; watcher: number };
+  const [drive, setDrive] = createSignal<Drive>();
+  const driving = () => drive() !== undefined;
   // Whether the stream has delivered at least one frame since the last
   // reset — until then the canvas shows a status line, not a black box.
   const [painted, setPainted] = createSignal(false);
@@ -93,7 +114,9 @@ export default function ScreenPanelImpl(props: ScreenPanelImplProps) {
       } else if (event.type === "desktop_takeover") {
         setHeld(event.active);
         if (!event.active) {
-          setDriving(false);
+          // The room says nobody drives — whatever this lease believed,
+          // it is not behind the wheel anymore.
+          loseControl();
         }
       }
     }
@@ -132,6 +155,22 @@ export default function ScreenPanelImpl(props: ScreenPanelImplProps) {
   const [feed, setFeed] = createSignal<DesktopFeed | null>(null);
   let unmounted = false;
 
+  // The watcher the stream reports, or a feed failure, decides whether
+  // this panel may still drive — a null/changed watcher or a dead feed
+  // drops the drive immediately (not on the next key press).
+  createEffect(() => {
+    const f = feed();
+    if (f === null) {
+      return;
+    }
+    const watcher = f.watcher();
+    const failed = f.failure() !== null && f.failure() !== undefined;
+    const held = drive();
+    if (failed || (held !== undefined && watcher !== held.watcher)) {
+      loseControl();
+    }
+  });
+
   onMount(() => {
     void desktopDecodeSupported().then((ok) => {
       if (unmounted) {
@@ -142,14 +181,15 @@ export default function ScreenPanelImpl(props: ScreenPanelImplProps) {
         return;
       }
       setFeed(
-        createDesktopFeed(props.sessionId, {
+        createDesktopFeed(session, {
           listener: {
             hello(hello) {
               // A reconnect minted a new watcher — the old lease's takeover died
               // with it, and the decoder restarts at the next keyframe anyway.
               // The hello's takeover flag is also the room's freshest word on
               // whether anyone drives, ahead of the relay's fold catching up.
-              setDriving(false);
+              loseControl();
+              if (!Number.isFinite(inputCooldownUntil)) inputCooldownUntil = 0;
               setHeld(hello.takeover);
               decoder.reset();
               setPainted(false);
@@ -179,19 +219,16 @@ export default function ScreenPanelImpl(props: ScreenPanelImplProps) {
     // the watcher lapses anyway, but asking first keeps the screen honest
     // rather than waiting out the lease — and it has to happen before
     // `dispose`, which forgets the watcher id this request names.
-    if (driving() && currentFeed !== null) {
+    const heldDrive = drive();
+    if (heldDrive !== undefined && currentFeed !== null) {
       const watcher = currentFeed.watcher();
-      if (watcher !== null) {
-        void desktopTakeover(props.sessionId, { watcher, active: false }).catch(
+      if (watcher !== null && watcher === heldDrive.watcher) {
+        void desktopTakeover(heldDrive.session, { watcher, active: false }).catch(
           () => {},
         );
       }
     }
-    if (flushTimer !== undefined) {
-      clearTimeout(flushTimer);
-      flushTimer = undefined;
-    }
-    pending.length = 0;
+    loseControl();
     currentFeed?.dispose();
     decoder.dispose();
   });
@@ -200,40 +237,112 @@ export default function ScreenPanelImpl(props: ScreenPanelImplProps) {
 
   const pending: DesktopInputEvent[] = [];
   let flushTimer: ReturnType<typeof setTimeout> | undefined;
-  let inputInFlight = false;
+  // Monotonic ticket: every takeover/release/loseControl bumps it, so
+  // a promise resolving late knows its lease is already dead.
+  let ticket = 0;
+  // The flight's identity: a settled promise's late callbacks only act
+  // while the token they closed over is still the flight — a release
+  // and reacquire inside one wait never lets the old lease's effects
+  // land on the new one.
+  // while the token they closed over is still the flight — a release
+  // and reacquire inside one wait never lets the old lease's effects
+  // land on the new one.
+  let inputFlight: { drive: Drive } | undefined;
+  // A 429's Retry-After deadline — while it runs, no input leaves and
+  // the backlog is already gone.
+  let inputCooldownUntil = 0;
+
+  /** Drops every queued, timed and in-flight piece of input state —
+   *  the flight token is replaced so a late `.finally` finds nothing
+   *  to act on. */
+  function retireInput(): void {
+    if (flushTimer !== undefined) {
+      clearTimeout(flushTimer);
+      flushTimer = undefined;
+    }
+    pending.length = 0;
+    inputFlight = undefined;
+  }
+
+  /** The lease is gone: the buffered, timed and in-flight input with
+   *  it. */
+  function loseControl(): void {
+    ticket += 1;
+    setTakeoverBusy(false);
+    retireInput();
+    setDrive(undefined);
+  }
 
   function flushInput(): void {
     if (flushTimer !== undefined) {
       clearTimeout(flushTimer);
       flushTimer = undefined;
     }
-    if (inputInFlight || pending.length === 0 || unmounted) {
+    // Never during a takeover or release, never inside a cooldown,
+    // never twice in flight.
+    if (
+      inputFlight !== undefined ||
+      pending.length === 0 ||
+      unmounted ||
+      takeoverBusy() ||
+      Date.now() < inputCooldownUntil
+    ) {
       return;
     }
-    const watcher = feed()?.watcher() ?? null;
-    if (watcher === null) {
+    const held = drive();
+    // The lease must still exist — and it must still be this watcher's
+    // on this stream.
+    if (held === undefined) {
       pending.length = 0;
       return;
     }
-    inputInFlight = true;
+    if (feed()?.watcher() !== held.watcher) {
+      loseControl();
+      return;
+    }
+    const flight = { drive: held };
+    inputFlight = flight;
     const events = pending.splice(0, pending.length);
-    void desktopInput(props.sessionId, { watcher, events })
+    void desktopInput(held.session, { watcher: held.watcher, events })
       .catch((error: unknown) => {
         if (unmounted) {
+          return;
+        }
+        if (error instanceof ApiProblem && error.status === 429) {
+          // A wait, not a transport error — honored even if this flight
+          // already lost the lease: the backlog is dead (it names a
+          // screen state the wait moved past) and nothing sends until
+          // Retry-After passes. No header means block until the next
+          // reconnect or a real failure clears it.
+          retireInput();
+          inputCooldownUntil =
+            error.retryAfterMs !== undefined
+              ? Math.max(inputCooldownUntil, Date.now() + error.retryAfterMs)
+              : Number.POSITIVE_INFINITY;
+          props.onError(error);
+          return;
+        }
+        if (inputFlight !== flight || drive() !== held) {
           return;
         }
         if (error instanceof ApiProblem && (error.status === 409 || error.status === 410)) {
           // 409: another watcher drives — the wheel moved. 410: our lease
           // died — a reconnect is already minting a new one. Either way
           // this watcher is no longer driving.
-          setDriving(false);
+          loseControl();
           return;
         }
+        // Any other failure: the backlog aimed at a screen state that
+        // is gone — drop it rather than replay stale gestures.
+        retireInput();
         props.onError(error);
       })
       .finally(() => {
-        inputInFlight = false;
-        if (unmounted || pending.length === 0) {
+        if (inputFlight !== flight) {
+          return;
+        }
+        inputFlight = undefined;
+        if (unmounted || pending.length === 0 || drive() !== held) {
           return;
         }
         if (pending.some((event) => event.kind !== "move")) {
@@ -245,6 +354,18 @@ export default function ScreenPanelImpl(props: ScreenPanelImplProps) {
   }
 
   function pushInput(event: DesktopInputEvent): void {
+    const held = drive();
+    if (
+      held === undefined ||
+      takeoverBusy() ||
+      Date.now() < inputCooldownUntil
+    ) {
+      return;
+    }
+    if (feed()?.watcher() !== held.watcher) {
+      loseControl();
+      return;
+    }
     // A move is only worth its latest value — collapse a backlog of them.
     if (event.kind === "move") {
       for (let i = pending.length - 1; i >= 0; i -= 1) {
@@ -254,7 +375,7 @@ export default function ScreenPanelImpl(props: ScreenPanelImplProps) {
       }
     }
     pending.push(event);
-    if (!inputInFlight && flushTimer === undefined) {
+    if (inputFlight === undefined && flushTimer === undefined) {
       flushTimer = setTimeout(flushInput, INPUT_FLUSH_MS);
     }
   }
@@ -339,26 +460,34 @@ export default function ScreenPanelImpl(props: ScreenPanelImplProps) {
     if (watcher === null || takeoverBusy()) {
       return;
     }
+    // Nothing flies while the flip is being asked — buffered or held
+    // input under the old (non)driver dies.
+    const mine = ++ticket;
+    retireInput();
     setTakeoverBusy(true);
     try {
-      await desktopTakeover(props.sessionId, { watcher, active: true });
-      if (unmounted || feed()?.watcher() !== watcher) {
+      await desktopTakeover(session, { watcher, active: true });
+      // A late resolve must not arm a lease the stream already dropped,
+      // a watcher a reconnect already replaced, or a call that was
+      // superseded while it waited.
+      if (unmounted || mine !== ticket || feed()?.watcher() !== watcher) {
         return;
       }
-      setDriving(true);
+      setDrive({ session, watcher });
       stage?.focus();
     } catch (error) {
-      if (!unmounted) {
-        if (error instanceof ApiProblem && error.status === 410) {
-          props.onError(
-            "the screen connection dropped just as takeover was requested — try again once it reconnects",
-          );
-        } else {
-          props.onError(error);
-        }
+      if (unmounted || mine !== ticket) {
+        return;
+      }
+      if (error instanceof ApiProblem && error.status === 410) {
+        props.onError(
+          "the screen connection dropped just as takeover was requested — try again once it reconnects",
+        );
+      } else {
+        props.onError(error);
       }
     } finally {
-      if (!unmounted) {
+      if (!unmounted && mine === ticket) {
         setTakeoverBusy(false);
       }
     }
@@ -368,29 +497,36 @@ export default function ScreenPanelImpl(props: ScreenPanelImplProps) {
     if (takeoverBusy()) {
       return;
     }
-    const watcher = feed()?.watcher() ?? null;
-    if (watcher === null) {
-      setDriving(false);
+    const held = drive();
+    if (held === undefined || feed()?.watcher() !== held.watcher) {
+      loseControl();
       return;
     }
+    // The wheel is handed back BEFORE the POST lands: nothing queued or
+    // captured under the old lease may send once release is underway.
+    const mine = ++ticket;
+    retireInput();
+    setDrive(undefined);
     setTakeoverBusy(true);
     try {
-      await desktopTakeover(props.sessionId, { watcher, active: false });
-      if (unmounted || feed()?.watcher() !== watcher) {
+      await desktopTakeover(held.session, { watcher: held.watcher, active: false });
+    } catch (error) {
+      if (unmounted || mine !== ticket) {
         return;
       }
-      setDriving(false);
-    } catch (error) {
-      if (!unmounted) {
+      if (error instanceof ApiProblem && error.status === 410) {
         // Releasing a lease that already lapsed is the success case.
-        if (error instanceof ApiProblem && error.status === 410) {
-          setDriving(false);
-        } else {
-          props.onError(error);
+      } else {
+        // The room still believes this watcher drives — restoring the
+        // drive keeps a real Release on screen to retry with rather
+        // than silently abandoning a held lease.
+        if (drive() === undefined && feed()?.watcher() === held.watcher) {
+          setDrive(held);
         }
+        props.onError(error);
       }
     } finally {
-      if (!unmounted) {
+      if (!unmounted && mine === ticket) {
         setTakeoverBusy(false);
       }
     }
