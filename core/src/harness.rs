@@ -327,15 +327,14 @@ pub struct HarnessFeature {
 #[must_use]
 pub const fn availability(harness: HarnessKind, feature: Feature) -> Availability {
     match (harness, feature) {
-        // Pi and May take approvals through the session's own agent —
-        // `PermissionMode::Default` is the only mode they spell — so an
-        // auto-approving mode is not a feature they have. May spells a
-        // yolo mode of its own, but flyco bars unattended approval there,
-        // so for the matrix it is the same answer.
+        // May has unattended approvals, but Flyco policy refuses
+        // enabling them.
+        (HarnessKind::May, Feature::AutoMode) => Availability::Disabled,
         (
-            HarnessKind::Pi | HarnessKind::May,
+            HarnessKind::Pi,
             Feature::AutoMode | Feature::Advisor | Feature::Monitor,
         )
+        | (HarnessKind::May, Feature::Advisor)
         | (
             HarnessKind::Codex | HarnessKind::Devin | HarnessKind::Antigravity,
             Feature::Advisor | Feature::Monitor,
@@ -354,7 +353,8 @@ pub const fn availability(harness: HarnessKind, feature: Feature) -> Availabilit
         // and `/resume-may` (with the PWA's MayResume picker), its
         // Fusion/Orchestrator dynamic modes, home memory and skills are
         // verified native on the pinned May — supported, not planned or
-        // taken over.
+        // taken over. The monitor registers as a native tool of the
+        // pinned May's shell toolkit, so it rides the same native set.
         | (
             HarnessKind::May,
             Feature::SideChat
@@ -364,7 +364,8 @@ pub const fn availability(harness: HarnessKind, feature: Feature) -> Availabilit
             | Feature::Resume
             | Feature::DynamicWorkflows
             | Feature::Skills
-            | Feature::Memory,
+            | Feature::Memory
+            | Feature::Monitor,
         ) => Availability::Supported,
         // May's settings are a managed selection flyco writes on the
         // owner's behalf — not an arbitrary settings passthrough.
@@ -1225,12 +1226,18 @@ mod tests {
             availability(HarnessKind::ClaudeCode, Feature::SideChat),
             Availability::HarnessLimitation
         );
+        // Pi has no auto-approving mode to spell; May spells one and
+        // flyco policy keeps it off — two different answers.
+        assert_eq!(
+            availability(HarnessKind::Pi, Feature::AutoMode),
+            Availability::NotApplicable
+        );
+        assert_eq!(
+            availability(HarnessKind::May, Feature::AutoMode),
+            Availability::Disabled
+        );
         // The gateway harnesses promise only what flyco owns itself.
         for gateway_harness in [HarnessKind::Pi, HarnessKind::May] {
-            assert_eq!(
-                availability(gateway_harness, Feature::AutoMode),
-                Availability::NotApplicable
-            );
             assert_eq!(
                 availability(gateway_harness, Feature::Mcp),
                 Availability::Takeover
@@ -1295,6 +1302,14 @@ mod tests {
         }
         assert_eq!(
             availability(HarnessKind::May, Feature::Settings),
+            Availability::Takeover
+        );
+        assert_eq!(
+            availability(HarnessKind::May, Feature::Monitor),
+            Availability::Supported
+        );
+        assert_eq!(
+            availability(HarnessKind::May, Feature::ComputerControl),
             Availability::Takeover
         );
         assert_eq!(
