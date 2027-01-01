@@ -157,6 +157,8 @@ struct MockMay {
     /// `POST /api/flyco/peers` — the private native-peer surface,
     /// recorded bodies and a scripted reply override.
     flyco_peer_reply: Mutex<Option<serde_json::Value>>,
+    pr_review_bodies: Mutex<Vec<serde_json::Value>>,
+    flyco_pr_review_reply: Mutex<Option<serde_json::Value>>,
     /// `GET|PUT /api/profiles/{id}/remotes` — attached names per
     /// profile id.
     profile_remotes: Mutex<std::collections::HashMap<String, Vec<String>>>,
@@ -259,6 +261,8 @@ impl MockMay {
             ssh_servers: Mutex::new(Vec::new()),
             peer_bodies: Mutex::new(Vec::new()),
             flyco_peer_reply: Mutex::new(None),
+            pr_review_bodies: Mutex::new(Vec::new()),
+            flyco_pr_review_reply: Mutex::new(None),
             peer_reply: Mutex::new(None),
             missing_ssh_list: std::sync::atomic::AtomicBool::new(false),
             rewrite_ssh_targets: Mutex::new(false),
@@ -1200,6 +1204,27 @@ async fn route(
                     .insert(id.to_owned(), names);
             }
             json(serde_json::json!({"ok": true}))
+        }
+        ("POST", "/api/flyco/pr-review", _, _) => {
+            mock.pr_review_bodies
+                .lock()
+                .expect("pr review bodies")
+                .push(serde_json::from_slice::<serde_json::Value>(&body).unwrap_or_default());
+            let override_reply = mock
+                .flyco_pr_review_reply
+                .lock()
+                .expect("flyco pr review reply")
+                .clone();
+            if let Some(reply) = override_reply {
+                return Ok(json(reply));
+            }
+            let posted = serde_json::from_slice::<serde_json::Value>(&body).unwrap_or_default();
+            json(serde_json::json!({
+                "sessionId": posted["sessionId"].clone(),
+                "id": posted["id"].clone(),
+                "decision": posted["decision"].clone(),
+                "outcome": "merged",
+            }))
         }
         ("POST", "/api/flyco/peers", _, _) => {
             mock.peer_bodies
@@ -6455,11 +6480,17 @@ async fn may_repositories_verify_the_session_and_strip_credentials() {
     });
     *mock.prs.lock().expect("prs lock") = serde_json::json!([
         {
+            "id": 4,
             "number": 77,
             "repoKey": "lexoliu/flyco",
             "title": "the patch",
             "state": "open",
             "backend": "github",
+            "requireReview": true,
+            "orphaned": false,
+            "headSha": "0123456789abcdef0123456789abcdef01234567",
+            "baseSha": "abcdef0123456789abcdef0123456789abcdef01",
+            "updatedAt": "2026-03-01T02:00:00Z",
             "checks": {"pending": 1, "passed": 2, "failed": 0, "items": []},
             "events": [
                 {"kind": "opened", "actor": "flyco", "detail": "", "createdAt": "2026-03-01T00:00:00Z"},
@@ -6467,11 +6498,17 @@ async fn may_repositories_verify_the_session_and_strip_credentials() {
             ],
         },
         {
+            "id": 5,
             "number": 78,
             "repoKey": "user:token@evil.example.com/steal",
             "title": "the leak",
             "state": "open",
             "backend": "github",
+            "requireReview": false,
+            "orphaned": false,
+            "headSha": null,
+            "baseSha": "abcdef0123456789abcdef0123456789abcdef01",
+            "updatedAt": "2026-03-01T02:00:00Z",
             "checks": null,
             "events": [],
         },
@@ -6523,6 +6560,322 @@ async fn may_repositories_verify_the_session_and_strip_credentials() {
         .await
         .expect_err("a foreign issues frame refuses");
     assert!(matches!(error, MayError::Protocol(_)));
+}
+
+/// The review handle rides the row it was read under — a merge posts
+/// the verified row to the session's own daemon and echoes the
+/// outcome.
+#[tokio::test]
+async fn may_pr_review_posts_the_verified_row() {
+    let dir = ScratchDir::new();
+    let (mock, started, _listener) = started(&dir).await;
+    let own = started.session.daemon_session_id().to_owned();
+    let session = started.session;
+    let mut outputs = started.outputs;
+    await_started(&mut outputs).await;
+    let actions = session.may_actions().expect("a May session offers actions");
+    seed_reviewable_prs(&mock);
+    *mock.clones.lock().expect("clones lock") = serde_json::json!([]);
+
+    let MayReply::Repositories { prs, .. } = actions
+        .perform(&MayAction::Repositories)
+        .await
+        .expect("repositories answer")
+    else {
+        panic!("repositories answered");
+    };
+    let review = prs[0]
+        .review
+        .as_ref()
+        .expect("a reviewable row offers a handle");
+    assert_eq!(
+        review.head.as_deref(),
+        Some("0123456789abcdef0123456789abcdef01234567")
+    );
+    // The credential-shaped row earns no handle.
+    assert!(prs[1].review.is_none());
+
+    let reply = actions
+        .perform(&MayAction::ReviewPr {
+            identity: review.identity.clone(),
+            decision: flyco_core::may::MayPrDecision::Merge,
+        })
+        .await
+        .expect("the review answered");
+    let MayReply::PrReviewed {
+        identity,
+        decision,
+        outcome,
+    } = reply
+    else {
+        panic!("the review answered a result: {reply:?}");
+    };
+    assert_eq!(identity, review.identity);
+    assert_eq!(decision, flyco_core::may::MayPrDecision::Merge);
+    assert_eq!(outcome, flyco_core::may::MayPrOutcome::Merged);
+
+    let bodies = mock
+        .pr_review_bodies
+        .lock()
+        .expect("pr review bodies")
+        .clone();
+    assert_eq!(bodies.len(), 1);
+    let body = &bodies[0];
+    assert_eq!(body["sessionId"], serde_json::json!(own));
+    assert_eq!(body["id"], 4);
+    assert_eq!(body["repoKey"], "lexoliu/flyco");
+    assert_eq!(body["decision"], "merge");
+    assert_eq!(body["headSha"], "0123456789abcdef0123456789abcdef01234567");
+    assert_eq!(body["state"], "open");
+
+    // A close on the same headed row carries the head too — the pinned
+    // side revalidates every pinned field under either decision. The
+    // mock's fixed `merged` echo is no ack a close may take — an
+    // incompatible outcome refuses rather than lands.
+    let reply = actions
+        .perform(&MayAction::ReviewPr {
+            identity: review.identity.clone(),
+            decision: flyco_core::may::MayPrDecision::Close,
+        })
+        .await;
+    assert!(matches!(reply, Err(MayError::Protocol(_))));
+    let bodies = mock
+        .pr_review_bodies
+        .lock()
+        .expect("pr review bodies")
+        .clone();
+    assert_eq!(bodies.len(), 2);
+    assert_eq!(bodies[1]["decision"], "close");
+    assert_eq!(
+        bodies[1]["headSha"], "0123456789abcdef0123456789abcdef01234567",
+        "a close carries the pinned head"
+    );
+}
+
+/// A stale or foreign identity resolves nothing — no call ever leaves.
+#[tokio::test]
+async fn may_pr_review_refuses_a_stale_identity() {
+    let dir = ScratchDir::new();
+    let (mock, started, _listener) = started(&dir).await;
+    let session = started.session;
+    let mut outputs = started.outputs;
+    await_started(&mut outputs).await;
+    let actions = session.may_actions().expect("a May session offers actions");
+    seed_reviewable_prs(&mock);
+
+    let error = actions
+        .perform(&MayAction::ReviewPr {
+            identity: "a forged handle".to_owned(),
+            decision: flyco_core::may::MayPrDecision::Merge,
+        })
+        .await
+        .expect_err("a stale identity never resolves");
+    assert!(matches!(error, MayError::Protocol(_)));
+    assert!(
+        mock.pr_review_bodies
+            .lock()
+            .expect("pr review bodies")
+            .is_empty(),
+        "no call left the session"
+    );
+}
+
+/// A row moved under the handle — renamed, re-stated or re-owned —
+/// refuses before the post.
+#[tokio::test]
+async fn may_pr_review_refuses_a_moved_row() {
+    let dir = ScratchDir::new();
+    let (mock, started, _listener) = started(&dir).await;
+    let session = started.session;
+    let mut outputs = started.outputs;
+    await_started(&mut outputs).await;
+    let actions = session.may_actions().expect("a May session offers actions");
+    seed_reviewable_prs(&mock);
+
+    let MayReply::Repositories { prs, .. } = actions
+        .perform(&MayAction::Repositories)
+        .await
+        .expect("repositories answer")
+    else {
+        panic!("repositories answered");
+    };
+    let identity = prs[0].review.as_ref().expect("a handle").identity.clone();
+
+    // The row merged under the client — the same identity mints nothing.
+    let mut moved = mock.prs.lock().expect("prs lock").clone();
+    moved[0]["state"] = serde_json::json!("merged");
+    *mock.prs.lock().expect("prs lock") = moved;
+    let error = actions
+        .perform(&MayAction::ReviewPr {
+            identity: identity.clone(),
+            decision: flyco_core::may::MayPrDecision::Merge,
+        })
+        .await
+        .expect_err("a moved row never resolves");
+    assert!(matches!(error, MayError::Protocol(_)));
+    assert!(
+        mock.pr_review_bodies
+            .lock()
+            .expect("pr review bodies")
+            .is_empty()
+    );
+
+    // A head-less row still closes — never merges.
+    let mut headless = mock.prs.lock().expect("prs lock").clone();
+    headless[0]["state"] = serde_json::json!("open");
+    headless[0]["headSha"] = serde_json::Value::Null;
+    *mock.prs.lock().expect("prs lock") = headless;
+    let MayReply::Repositories { prs, .. } = actions
+        .perform(&MayAction::Repositories)
+        .await
+        .expect("repositories answer")
+    else {
+        panic!("repositories answered");
+    };
+    let review = prs[0].review.as_ref().expect("close-only still offers");
+    assert!(review.head.is_none());
+    let error = actions
+        .perform(&MayAction::ReviewPr {
+            identity: review.identity.clone(),
+            decision: flyco_core::may::MayPrDecision::Merge,
+        })
+        .await
+        .expect_err("no head, no merge");
+    assert!(matches!(error, MayError::Protocol(_)));
+    assert!(
+        mock.pr_review_bodies
+            .lock()
+            .expect("pr review bodies")
+            .is_empty()
+    );
+}
+
+/// Two rows sharing one id is an ambiguity, never a target — the call
+/// refuses without a POST even though the identity resolves one row.
+#[tokio::test]
+async fn may_pr_review_refuses_a_duplicated_pr_id() {
+    let dir = ScratchDir::new();
+    let (mock, started, _listener) = started(&dir).await;
+    let session = started.session;
+    let mut outputs = started.outputs;
+    await_started(&mut outputs).await;
+    let actions = session.may_actions().expect("a May session offers actions");
+    seed_reviewable_prs(&mock);
+    *mock.clones.lock().expect("clones lock") = serde_json::json!([]);
+
+    let MayReply::Repositories { prs, .. } = actions
+        .perform(&MayAction::Repositories)
+        .await
+        .expect("repositories answer")
+    else {
+        panic!("repositories answered");
+    };
+    let identity = prs[0]
+        .review
+        .as_ref()
+        .expect("a reviewable row offers a handle")
+        .identity
+        .clone();
+
+    // A second row lands wearing the first's id under another title.
+    let mut doubled = mock.prs.lock().expect("prs lock").clone();
+    let twin = {
+        let mut twin = doubled[0].clone();
+        twin["title"] = serde_json::json!("a different patch entirely");
+        twin
+    };
+    doubled.as_array_mut().expect("a pr array").push(twin);
+    *mock.prs.lock().expect("prs lock") = doubled;
+
+    let error = actions
+        .perform(&MayAction::ReviewPr {
+            identity,
+            decision: flyco_core::may::MayPrDecision::Merge,
+        })
+        .await
+        .expect_err("a duplicated id refuses");
+    assert!(matches!(error, MayError::Protocol(_)));
+    assert!(
+        mock.pr_review_bodies
+            .lock()
+            .expect("pr review bodies")
+            .is_empty()
+    );
+}
+
+/// An ack bound to another call is a protocol fault, never the answer.
+#[tokio::test]
+async fn may_pr_review_refuses_a_foreign_ack() {
+    let dir = ScratchDir::new();
+    let (mock, started, _listener) = started(&dir).await;
+    let session = started.session;
+    let mut outputs = started.outputs;
+    await_started(&mut outputs).await;
+    let actions = session.may_actions().expect("a May session offers actions");
+    seed_reviewable_prs(&mock);
+
+    let MayReply::Repositories { prs, .. } = actions
+        .perform(&MayAction::Repositories)
+        .await
+        .expect("repositories answer")
+    else {
+        panic!("repositories answered");
+    };
+    let identity = prs[0].review.as_ref().expect("a handle").identity.clone();
+    *mock
+        .flyco_pr_review_reply
+        .lock()
+        .expect("flyco pr review reply") = Some(serde_json::json!({
+        "sessionId": "another-session",
+        "id": 4,
+        "decision": "merge",
+        "outcome": "merged",
+    }));
+    let error = actions
+        .perform(&MayAction::ReviewPr {
+            identity,
+            decision: flyco_core::may::MayPrDecision::Merge,
+        })
+        .await
+        .expect_err("a foreign ack refuses");
+    assert!(matches!(error, MayError::Protocol(_)));
+}
+
+/// The PR rows the review tests share: one reviewable session-owned
+/// row, one credential-shaped key earning no handle.
+fn seed_reviewable_prs(mock: &MockMay) {
+    *mock.prs.lock().expect("prs lock") = serde_json::json!([
+        {
+            "id": 4,
+            "number": 77,
+            "repoKey": "lexoliu/flyco",
+            "title": "the patch",
+            "state": "open",
+            "backend": "github",
+            "requireReview": true,
+            "orphaned": false,
+            "headSha": "0123456789abcdef0123456789abcdef01234567",
+            "baseSha": "abcdef0123456789abcdef0123456789abcdef01",
+            "updatedAt": "2026-03-01T02:00:00Z",
+            "checks": null,
+            "events": [],
+        },
+        {
+            "id": 5,
+            "number": 78,
+            "repoKey": "user:token@evil.example.com/steal",
+            "title": "the leak",
+            "state": "open",
+            "backend": "github",
+            "requireReview": true,
+            "orphaned": false,
+            "headSha": "0123456789abcdef0123456789abcdef01234567",
+            "baseSha": "abcdef0123456789abcdef0123456789abcdef01",
+            "updatedAt": "2026-03-01T02:00:00Z",
+            "checks": null,
+            "events": [],
+        },
+    ]);
 }
 
 #[expect(

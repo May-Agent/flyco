@@ -14,7 +14,8 @@ use base64::Engine as _;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use flyco_core::may::{
     MayAction, MayBackground, MayBoard, MayClone, MayIssue, MayJob, MayJobStatus, MayJobTarget,
-    MayOutputTarget, MayPipeline, MayPr, MayReply, MayRunTarget, MayStageStatus, MaySubagent,
+    MayOutputTarget, MayPipeline, MayPr, MayPrDecision, MayPrOutcome, MayReply, MayRunTarget,
+    MayStageStatus, MaySubagent,
 };
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
@@ -264,6 +265,19 @@ pub enum ConfirmStop {
         /// The target as listed.
         target: MayRunTarget,
     },
+    /// `MayAction::ReviewPr` — the frozen row and call.
+    Pr {
+        /// The repo, number and call the confirm names.
+        label: String,
+        /// The row's title.
+        title: String,
+        /// The full verified head — absent on a close-only row.
+        head: Option<String>,
+        /// The review handle the listing carried.
+        identity: String,
+        /// Merge or close.
+        decision: MayPrDecision,
+    },
 }
 
 /// The work overlay — a private panel, session- and generation-bound
@@ -305,8 +319,14 @@ pub struct MayWorkOverlay {
     pub view_rows: Cell<usize>,
     /// The output read, when one is open.
     pub output: Option<OutputPager>,
-    /// The armed stop/cancel, when one is.
+    /// The armed stop/cancel/review, when one is.
     pub confirming: Option<ConfirmStop>,
+    /// The reviewable PR row `Tab` picked — its handle, never an index.
+    pub review_selected: Option<String>,
+    /// The call in flight — its reply must name these, or it is noise.
+    pub reviewing: Option<(String, MayPrDecision)>,
+    /// The last review's word — Submitted, Merged, Closed.
+    pub notice: Option<String>,
     /// Whether the task editor is open.
     pub editing: bool,
     /// The task draft — the composer's private buffer.
@@ -348,6 +368,9 @@ impl MayWorkOverlay {
             view_rows: Cell::new(0),
             output: None,
             confirming: None,
+            review_selected: None,
+            reviewing: None,
+            notice: None,
             editing: false,
             editor: Composer::default(),
             refresh_queued: false,
@@ -420,6 +443,82 @@ impl MayWorkOverlay {
         self.selected = Some(rows[next_index].identity());
     }
 
+    /// Tab/BackTab — the next/previous reviewable PR row in the
+    /// repositories view; a call on nothing selected picks the first.
+    pub fn select_review(&mut self, next: bool) {
+        let Some(data) = &self.repositories else {
+            return;
+        };
+        let handles: Vec<String> = data
+            .prs
+            .iter()
+            .filter_map(|pr| pr.review.as_ref().map(|r| r.identity.clone()))
+            .collect();
+        if handles.is_empty() {
+            self.review_selected = None;
+            return;
+        }
+        self.review_selected = Some(self.review_selected.as_ref().map_or_else(
+            || handles[0].clone(),
+            |current| {
+                let index = handles.iter().position(|h| h == current);
+                let next_index = match (index, next) {
+                    (Some(i), true) => (i + 1) % handles.len(),
+                    (Some(i), false) => i.checked_sub(1).unwrap_or(handles.len() - 1),
+                    (None, true) => 0,
+                    (None, false) => handles.len() - 1,
+                };
+                handles[next_index].clone()
+            },
+        ));
+        // The row scrolls into view — the marker is the line under the
+        // "Pull requests" header that sits after the issues block.
+        if let (Some(data), Some(selected)) = (&self.repositories, &self.review_selected)
+            && let Some(index) = data
+                .prs
+                .iter()
+                .position(|pr| pr.review.as_ref().is_some_and(|r| r.identity == *selected))
+        {
+            let line = 2 + data.issues.len() + index;
+            let view = self.view_rows.get().max(1);
+            if line >= self.scroll + view {
+                self.scroll = (line + 1).saturating_sub(view);
+            } else if line < self.scroll {
+                self.scroll = line;
+            }
+        }
+    }
+
+    /// The row `m`/`x` may act on — the selected handle's PR, when it
+    /// still offers the call: a merge needs its verified head, a close
+    /// needs nothing more.
+    fn reviewable_arm(
+        &self,
+        decision: MayPrDecision,
+    ) -> Option<(String, MayPrDecision, String, String, Option<String>)> {
+        let selected = self.review_selected.as_ref()?;
+        let data = self.repositories.as_ref()?;
+        let pr = data
+            .prs
+            .iter()
+            .find(|pr| pr.review.as_ref().is_some_and(|r| r.identity == *selected))?;
+        let review = pr.review.as_ref()?;
+        if decision == MayPrDecision::Merge && review.head.is_none() {
+            return None;
+        }
+        let verb = match decision {
+            MayPrDecision::Merge => "Merge",
+            MayPrDecision::Close => "Close",
+        };
+        Some((
+            review.identity.clone(),
+            decision,
+            format!("{verb} {} #{}", pr.repo, pr.number),
+            pr.title.clone(),
+            review.head.clone(),
+        ))
+    }
+
     /// The furthest the top row may sit.
     fn scroll_max(&self) -> usize {
         self.wrap_rows
@@ -429,11 +528,15 @@ impl MayWorkOverlay {
 
     /// `Down`/`PageDown` — toward the end, stopping at it.
     pub fn scroll_down(&mut self, rows: usize) {
+        // A manual scroll retires the selection — the user leaves the
+        // marked row on purpose, never on accident.
+        self.review_selected = None;
         self.scroll = (self.scroll + rows).min(self.scroll_max());
     }
 
     /// `Up`/`PageUp` — toward the top, stopping at it.
-    pub const fn scroll_up(&mut self, rows: usize) {
+    pub fn scroll_up(&mut self, rows: usize) {
+        self.review_selected = None;
         self.scroll = self.scroll.saturating_sub(rows);
     }
 
@@ -457,6 +560,9 @@ impl MayWorkOverlay {
             retry_after.map(|wait| std::time::Instant::now() + wait.max(MIN_COOLDOWN));
         self.refresh_blocked = false;
         self.refresh_queued = false;
+        self.confirming = None;
+        self.reviewing = None;
+        self.notice = None;
         self.failure = Some(message.to_owned());
     }
 
@@ -537,6 +643,61 @@ impl MayWorkOverlay {
                     prs: prs.clone(),
                     clones: clones.clone(),
                 });
+                // The selection survives only while its row still mints
+                // the same handle — a moved, restated or de-owned row
+                // drops it, and an armed confirm goes with it.
+                let still_there = |identity: &String| {
+                    self.repositories.as_ref().is_some_and(|data| {
+                        data.prs
+                            .iter()
+                            .any(|pr| pr.review.as_ref().is_some_and(|r| r.identity == *identity))
+                    })
+                };
+                if self
+                    .review_selected
+                    .as_ref()
+                    .is_some_and(|selected| !still_there(selected))
+                {
+                    self.review_selected = None;
+                }
+                if matches!(&self.confirming, Some(ConfirmStop::Pr { identity, .. })
+                    if !still_there(identity))
+                {
+                    self.confirming = None;
+                }
+            }
+            MayReply::PrReviewed {
+                identity,
+                decision,
+                outcome,
+            } => {
+                // The ack binds to the call in flight — identity,
+                // decision, and an outcome that decision admits. A late
+                // or foreign word never becomes this panel's result.
+                let honest =
+                    self.reviewing
+                        .as_ref()
+                        .is_some_and(|(asked_identity, asked_decision)| {
+                            asked_identity == identity
+                                && asked_decision == decision
+                                && (matches!(outcome, MayPrOutcome::Submitted)
+                                    || (*outcome == MayPrOutcome::Merged
+                                        && *decision == MayPrDecision::Merge)
+                                    || (*outcome == MayPrOutcome::Closed
+                                        && *decision == MayPrDecision::Close))
+                        });
+                self.reviewing = None;
+                if honest {
+                    // Submitted is not merged — the refresh this
+                    // triggers carries the terminal row.
+                    self.notice = Some(match outcome {
+                        MayPrOutcome::Submitted => "Submitted".to_owned(),
+                        MayPrOutcome::Merged => "Merged".to_owned(),
+                        MayPrOutcome::Closed => "Closed".to_owned(),
+                    });
+                } else {
+                    self.failure = Some("the review answer did not match the request".to_owned());
+                }
             }
             MayReply::Swarm { boards } => {
                 self.boards.clone_from(boards);
@@ -607,9 +768,20 @@ impl MayWorkOverlay {
         if self.autos_blocked || self.cooling_down() {
             return false;
         }
-        if self.editing || self.confirming.is_some() {
+        if self.editing {
             self.refresh_blocked = true;
             return false;
+        }
+        if self.confirming.is_some() {
+            // A stopped-job arm still freezes the list; a review arm
+            // dies with the change that made its row stale.
+            if matches!(self.confirming, Some(ConfirmStop::Pr { .. })) {
+                self.confirming = None;
+                self.review_selected = None;
+            } else {
+                self.refresh_blocked = true;
+                return false;
+            }
         }
         if self.loading {
             self.refresh_queued = true;
@@ -777,10 +949,27 @@ fn view_lines(overlay: &MayWorkOverlay) -> Vec<String> {
                 }
                 lines.push(format!("Pull requests ({})", data.prs.len()));
                 for pr in &data.prs {
+                    let selected = overlay
+                        .review_selected
+                        .as_ref()
+                        .is_some_and(|s| pr.review.as_ref().is_some_and(|r| r.identity == *s));
+                    let marker = if selected { "▸" } else { " " };
                     let mut row = format!(
-                        "  #{:<5} {:<9} {:<15} {}",
-                        pr.number, pr.state, pr.backend, pr.title
+                        "{} #{:<5} {:<9} {:<15} {}",
+                        marker, pr.number, pr.state, pr.backend, pr.title
                     );
+                    if selected && let Some(review) = &pr.review {
+                        use std::fmt::Write as _;
+                        let _ = write!(
+                            row,
+                            "   {}{}",
+                            pr.repo,
+                            review.head.as_deref().map_or_else(
+                                || "  no head — close only".to_owned(),
+                                |head| format!("  head {}", &head[..head.len().min(12)])
+                            )
+                        );
+                    }
                     if let Some(checks) = &pr.checks {
                         use std::fmt::Write as _;
                         let _ = write!(
@@ -860,7 +1049,10 @@ const fn hints(overlay: &MayWorkOverlay) -> &'static str {
         match overlay.view {
             WorkView::Jobs => " ↑/↓ select   Enter read   x stop   r refresh   Esc close ",
             WorkView::Tasks => " Enter edit   r refresh   Esc close ",
-            WorkView::Repositories | WorkView::Swarm => " ↑/↓ scroll   r refresh   Esc close ",
+            WorkView::Repositories => {
+                " ↑/↓ scroll   Tab select   m merge   x close   r refresh   Esc close "
+            }
+            WorkView::Swarm => " ↑/↓ scroll   r refresh   Esc close ",
         }
     }
 }
@@ -908,21 +1100,70 @@ pub fn draw(frame: &mut Frame<'_>, root: Rect, overlay: &MayWorkOverlay, spinner
             Style::default().fg(Color::DarkGray),
         )));
     }
-    if let Some(confirming) = &overlay.confirming {
-        let label = match confirming {
-            ConfirmStop::Job { label, .. } => format!("Stop {label}?"),
-            ConfirmStop::Run { label, .. } => format!("Cancel {label}?"),
-        };
+    if let Some(notice) = &overlay.notice {
         foot.push(Line::from(Span::styled(
-            label,
-            Style::default()
-                .fg(Color::Yellow)
-                .add_modifier(Modifier::BOLD),
+            notice.clone(),
+            Style::default().fg(Color::DarkGray),
         )));
     }
+    if let Some(confirming) = &overlay.confirming {
+        match confirming {
+            ConfirmStop::Job { label, .. } => {
+                foot.push(Line::from(Span::styled(
+                    format!("Stop {label}?"),
+                    Style::default()
+                        .fg(Color::Yellow)
+                        .add_modifier(Modifier::BOLD),
+                )));
+            }
+            ConfirmStop::Run { label, .. } => {
+                foot.push(Line::from(Span::styled(
+                    format!("Cancel {label}?"),
+                    Style::default()
+                        .fg(Color::Yellow)
+                        .add_modifier(Modifier::BOLD),
+                )));
+            }
+            // The frozen call reads whole on its own lines — repo,
+            // number, title and the full verified head never clip.
+            ConfirmStop::Pr {
+                label,
+                head,
+                title,
+                decision,
+                ..
+            } => {
+                foot.push(Line::from(Span::styled(
+                    format!("{label}?"),
+                    Style::default()
+                        .fg(Color::Yellow)
+                        .add_modifier(Modifier::BOLD),
+                )));
+                foot.push(Line::from(title.clone()));
+                if let Some(head) = head {
+                    foot.push(Line::from(Span::styled(
+                        format!("head {head}"),
+                        Style::default().fg(Color::DarkGray),
+                    )));
+                }
+                foot.push(Line::from(Span::styled(
+                    match decision {
+                        MayPrDecision::Merge => "Enter merge   Esc cancel",
+                        MayPrDecision::Close => "Enter close   Esc cancel",
+                    },
+                    Style::default().fg(Color::DarkGray),
+                )));
+            }
+        }
+    }
+    // The foot wraps to its own height — a frozen review's full head
+    // line takes the width it needs, the hint stays beside it.
+    let foot_height = Paragraph::new(foot.clone())
+        .wrap(Wrap { trim: false })
+        .line_count(inner.width.max(1));
     let [body_area, foot_area] = Layout::vertical([
         Constraint::Min(1),
-        Constraint::Length(u16::try_from(foot.len()).unwrap_or(0)),
+        Constraint::Length(u16::try_from(foot_height).unwrap_or(0)),
     ])
     .areas(inner);
 
@@ -977,7 +1218,15 @@ pub fn draw(frame: &mut Frame<'_>, root: Rect, overlay: &MayWorkOverlay, spinner
                 }
             }
         } else {
-            selected_index = None;
+            // A repositories marker is a line — its wrapped row, not a
+            // raw index, scrolls into view.
+            selected_index = if overlay.view == WorkView::Repositories {
+                body.iter()
+                    .position(|line| line.starts_with('▸'))
+                    .map(|i| i + lines.len())
+            } else {
+                None
+            };
             for text in body {
                 lines.push(Line::from(text));
             }
@@ -1088,7 +1337,7 @@ pub fn draw(frame: &mut Frame<'_>, root: Rect, overlay: &MayWorkOverlay, spinner
     }
 
     if !foot.is_empty() {
-        frame.render_widget(Paragraph::new(foot), foot_area);
+        frame.render_widget(Paragraph::new(foot).wrap(Wrap { trim: false }), foot_area);
     }
 }
 
@@ -1160,6 +1409,12 @@ pub fn key(overlay: &mut MayWorkOverlay, key: KeyEvent) -> WorkKeyOutcome {
                 return WorkKeyOutcome::Action(match confirming {
                     ConfirmStop::Job { target, .. } => MayAction::KillJob { target },
                     ConfirmStop::Run { target, .. } => MayAction::CancelSubagent { target },
+                    ConfirmStop::Pr {
+                        identity, decision, ..
+                    } => {
+                        overlay.reviewing = Some((identity.clone(), decision));
+                        MayAction::ReviewPr { identity, decision }
+                    }
                 });
             }
             KeyCode::Esc => {
@@ -1196,6 +1451,37 @@ pub fn key(overlay: &mut MayWorkOverlay, key: KeyEvent) -> WorkKeyOutcome {
             _ => {}
         }
         return WorkKeyOutcome::None;
+    }
+
+    // The repositories view's review keys — Tab cycles the rows that
+    // offer a handle, `m`/`x` freeze a call on it.
+    if overlay.view == WorkView::Repositories {
+        match key.code {
+            KeyCode::Tab | KeyCode::BackTab => {
+                overlay.select_review(!matches!(key.code, KeyCode::BackTab));
+                return WorkKeyOutcome::None;
+            }
+            KeyCode::Char('m' | 'x') => {
+                let Some((identity, decision, label, title, head)) =
+                    overlay.reviewable_arm(if key.code == KeyCode::Char('m') {
+                        MayPrDecision::Merge
+                    } else {
+                        MayPrDecision::Close
+                    })
+                else {
+                    return WorkKeyOutcome::None;
+                };
+                overlay.confirming = Some(ConfirmStop::Pr {
+                    label,
+                    title,
+                    head,
+                    identity,
+                    decision,
+                });
+                return WorkKeyOutcome::None;
+            }
+            _ => {}
+        }
     }
 
     match key.code {
@@ -1307,6 +1593,8 @@ const MIN_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(1);
 
 #[cfg(test)]
 mod tests {
+    use flyco_core::may::MayPrReview;
+
     use super::*;
 
     fn job() -> MayJob {
@@ -1674,6 +1962,78 @@ mod tests {
         assert!(shown.contains("Stop job 223?"), "the pinned foot:\n{shown}");
     }
 
+    /// A 64-column panel: the selected marker scrolls its row into
+    /// view, and the frozen confirm shows the whole verified head.
+    #[test]
+    fn a_narrow_panel_shows_the_full_review_and_brings_the_row_in_view() {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        let mut overlay = overlay(WorkView::Repositories);
+        let head = "0123456789abcdef0123456789abcdef01234567";
+        overlay.apply(&MayReply::Repositories {
+            issues: (1..=10)
+                .map(|n| MayIssue {
+                    number: n,
+                    title: Some(format!("issue {n}")),
+                    closed: false,
+                })
+                .collect(),
+            prs: vec![reviewable_pr(77, Some(head))],
+            clones: vec![],
+        });
+        // The first row sits under a tall issues block — Tab must draw
+        // its marker.
+        key(&mut overlay, press(KeyCode::Tab));
+        let backend = TestBackend::new(64, 14);
+        let mut terminal = Terminal::new(backend).expect("the terminal");
+        terminal
+            .draw(|frame| draw(frame, frame.area(), &overlay, "⠋"))
+            .expect("the draw");
+        let shown = (0..14)
+            .map(|y| {
+                (0..64)
+                    .map(|x| terminal.backend().buffer()[(x, y)].symbol().to_owned())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(shown.contains('▸'), "the marked row is drawn:\n{shown}");
+
+        // Arm the merge — the foot takes wrapped rows, the head whole.
+        key(&mut overlay, press(KeyCode::Char('m')));
+        terminal
+            .draw(|frame| draw(frame, frame.area(), &overlay, "⠋"))
+            .expect("the draw");
+        let lines = (0..14)
+            .map(|y| {
+                (0..64)
+                    .map(|x| terminal.backend().buffer()[(x, y)].symbol().to_owned())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>();
+        let squashed = lines
+            .iter()
+            .map(|l| l.trim_end())
+            .collect::<Vec<_>>()
+            .join("");
+        assert!(
+            squashed.contains(&format!("head {head}")),
+            "the whole head is drawn:\n{}",
+            lines.join("\n")
+        );
+        assert!(
+            squashed.contains("Merge lexoliu/flyco #77?"),
+            "the frozen call:\n{}",
+            lines.join("\n")
+        );
+
+        // A manual scroll is the user leaving the row — the selection
+        // retires, never follows.
+        overlay.scroll_down(3);
+        assert!(overlay.review_selected.is_none());
+    }
+
     /// One long line wraps to many rows — `PageDown` scrolls it, and a
     /// draft's conflict pins its own notice under the list.
     #[test]
@@ -1762,5 +2122,170 @@ mod tests {
             shown.contains("- [ ] one"),
             "the draft's rows stay:\n{shown}"
         );
+    }
+    fn reviewable_pr(number: i64, head: Option<&str>) -> MayPr {
+        MayPr {
+            number,
+            repo: "lexoliu/flyco".to_owned(),
+            title: format!("patch {number}"),
+            state: "open".to_owned(),
+            backend: "may".to_owned(),
+            checks: None,
+            transition: None,
+            review: Some(MayPrReview {
+                identity: format!("handle-{number}"),
+                head: head.map(str::to_owned),
+            }),
+        }
+    }
+
+    fn plain_pr(number: i64) -> MayPr {
+        MayPr {
+            number,
+            repo: "lexoliu/flyco".to_owned(),
+            title: format!("patch {number}"),
+            state: "open".to_owned(),
+            backend: "may".to_owned(),
+            checks: None,
+            transition: None,
+            review: None,
+        }
+    }
+
+    #[test]
+    fn tab_arms_review_and_enter_fires_the_frozen_call() {
+        let mut overlay = overlay(WorkView::Repositories);
+        overlay.apply(&MayReply::Repositories {
+            issues: vec![],
+            prs: vec![
+                plain_pr(1),
+                reviewable_pr(2, Some("0123456789abcdef0123456789abcdef01234567")),
+                reviewable_pr(3, None),
+            ],
+            clones: vec![],
+        });
+        // No target until Tab picks one.
+        let outcome = key(&mut overlay, press(KeyCode::Char('m')));
+        assert!(matches!(outcome, WorkKeyOutcome::None));
+        assert!(overlay.confirming.is_none());
+        // Tab lands on the first reviewable row, skipping plain ones.
+        key(&mut overlay, press(KeyCode::Tab));
+        assert_eq!(overlay.review_selected.as_deref(), Some("handle-2"));
+        key(&mut overlay, press(KeyCode::Tab));
+        assert_eq!(overlay.review_selected.as_deref(), Some("handle-3"));
+        // BackTab wraps the other way.
+        key(&mut overlay, press(KeyCode::BackTab));
+        assert_eq!(overlay.review_selected.as_deref(), Some("handle-2"));
+        // `m` freezes merge on the head-bearing row; Enter fires it.
+        let outcome = key(&mut overlay, press(KeyCode::Char('m')));
+        assert!(matches!(outcome, WorkKeyOutcome::None));
+        assert!(matches!(
+            &overlay.confirming,
+            Some(ConfirmStop::Pr {
+                decision: MayPrDecision::Merge,
+                ..
+            })
+        ));
+        let outcome = key(&mut overlay, press(KeyCode::Enter));
+        assert!(matches!(
+            outcome,
+            WorkKeyOutcome::Action(MayAction::ReviewPr {
+                ref identity,
+                decision: MayPrDecision::Merge,
+            }) if identity == "handle-2"
+        ));
+        // A head-less row never merges — `m` is dead, `x` arms close.
+        key(&mut overlay, press(KeyCode::Tab));
+        assert_eq!(overlay.review_selected.as_deref(), Some("handle-3"));
+        key(&mut overlay, press(KeyCode::Char('m')));
+        assert!(overlay.confirming.is_none());
+        key(&mut overlay, press(KeyCode::Char('x')));
+        assert!(matches!(
+            &overlay.confirming,
+            Some(ConfirmStop::Pr {
+                decision: MayPrDecision::Close,
+                ..
+            })
+        ));
+        // Esc cancels the arm, then the second Esc closes the panel.
+        let outcome = key(&mut overlay, press(KeyCode::Esc));
+        assert!(matches!(outcome, WorkKeyOutcome::None));
+        assert!(overlay.confirming.is_none());
+        let outcome = key(&mut overlay, press(KeyCode::Esc));
+        assert!(matches!(outcome, WorkKeyOutcome::Close));
+    }
+
+    #[test]
+    fn a_refreshed_listing_retires_the_arm_and_the_selection() {
+        let mut overlay = overlay(WorkView::Repositories);
+        overlay.apply(&MayReply::Repositories {
+            issues: vec![],
+            prs: vec![reviewable_pr(
+                2,
+                Some("0123456789abcdef0123456789abcdef01234567"),
+            )],
+            clones: vec![],
+        });
+        key(&mut overlay, press(KeyCode::Tab));
+        key(&mut overlay, press(KeyCode::Char('x')));
+        assert!(overlay.confirming.is_some());
+        // The same handle under a moved row is gone — the arm dies.
+        overlay.apply(&MayReply::Repositories {
+            issues: vec![],
+            prs: vec![{
+                let mut pr = reviewable_pr(2, Some("0123456789abcdef0123456789abcdef01234567"));
+                pr.review.as_mut().expect("handle").identity = "moved".to_owned();
+                pr
+            }],
+            clones: vec![],
+        });
+        assert!(overlay.confirming.is_none());
+        assert!(overlay.review_selected.is_none());
+        // A refusal retires an arm too.
+        overlay.apply(&MayReply::Repositories {
+            issues: vec![],
+            prs: vec![reviewable_pr(
+                2,
+                Some("0123456789abcdef0123456789abcdef01234567"),
+            )],
+            clones: vec![],
+        });
+        key(&mut overlay, press(KeyCode::Tab));
+        key(&mut overlay, press(KeyCode::Char('x')));
+        assert!(overlay.confirming.is_some());
+        overlay.apply(&MayReply::Refused {
+            message: "the session is paused".to_owned(),
+        });
+        assert!(overlay.confirming.is_none());
+    }
+
+    #[test]
+    fn a_submitted_review_is_not_a_terminal_word() {
+        let mut overlay = overlay(WorkView::Repositories);
+        overlay.reviewing = Some(("handle-2".to_owned(), MayPrDecision::Merge));
+        overlay.apply(&MayReply::PrReviewed {
+            identity: "handle-2".to_owned(),
+            decision: MayPrDecision::Merge,
+            outcome: MayPrOutcome::Submitted,
+        });
+        assert_eq!(overlay.notice.as_deref(), Some("Submitted"));
+        // A reply naming nothing asked is a fixed failure, not a notice.
+        overlay.apply(&MayReply::PrReviewed {
+            identity: "handle-3".to_owned(),
+            decision: MayPrDecision::Close,
+            outcome: MayPrOutcome::Closed,
+        });
+        assert_eq!(
+            overlay.failure.as_deref(),
+            Some("the review answer did not match the request")
+        );
+        overlay.failure = None;
+        overlay.reviewing = Some(("handle-3".to_owned(), MayPrDecision::Close));
+        overlay.apply(&MayReply::PrReviewed {
+            identity: "handle-3".to_owned(),
+            decision: MayPrDecision::Close,
+            outcome: MayPrOutcome::Closed,
+        });
+        assert_eq!(overlay.notice.as_deref(), Some("Closed"));
     }
 }

@@ -3674,3 +3674,865 @@ index 8b0622a..4652825 100644
      let cache_dir = crate::session::MayHomePaths::new(may_dir.to_path_buf()).browser_cache_dir();
      if !cache_dir.exists() {
          return None;
+--- a/daemon/src/prs.rs
++++ b/daemon/src/prs.rs
+@@ -2,6 +2,7 @@
+
+ use std::collections::HashSet;
+ use std::sync::Arc;
++use std::time::Duration;
+
+ use serde::{Deserialize, Serialize};
+ use skyzen::extract::Query;
+@@ -362,16 +363,220 @@
+         }
+     };
+     SkyError::msg(message).set_status(status)
++}
++
++/// The decision the session's owner may take on a reviewable PR.
++#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, skyzen::ToSchema)]
++#[serde(rename_all = "snake_case")]
++pub enum FlycoPrDecision {
++    /// Merge it.
++    Merge,
++    /// Close it unmerged.
++    Close,
++}
++
++/// `POST /api/flyco/pr-review` call — the row the session's own listing
++/// verified plus the owner's decision. Every row field is compared
++/// against the freshly loaded record before any mutation; the call
++/// names no mode, policy or URL of its own.
++#[derive(Debug, Deserialize, Serialize, skyzen::ToSchema)]
++#[serde(rename_all = "camelCase", deny_unknown_fields)]
++pub struct FlycoPrReviewCall {
++    /// The local session reviewing — must exist, live and unarchived.
++    pub session_id: String,
++    /// The PR's surrogate id.
++    pub id: i64,
++    /// Its repository key.
++    pub repo_key: String,
++    /// Its number.
++    pub number: i64,
++    /// Its backend.
++    pub backend: String,
++    /// The head commit the row was read under.
++    pub head_sha: Option<String>,
++    /// Its base commit.
++    pub base_sha: String,
++    /// Its last-update stamp.
++    pub updated_at: String,
++    /// Its title.
++    pub title: String,
++    /// Its state as read.
++    pub state: String,
++    /// Merge or close.
++    pub decision: FlycoPrDecision,
+ }
+
++/// What the host reported for the submitted decision — `Submitted`
++/// when the operation outlived the answer window and its terminal
++/// state arrives on the next PR read.
++#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, skyzen::ToSchema)]
++#[serde(rename_all = "snake_case")]
++pub enum FlycoPrOutcome {
++    /// The operation is still running on the host.
++    Submitted,
++    /// It merged.
++    Merged,
++    /// It closed.
++    Closed,
++}
++
++/// `POST /api/flyco/pr-review` reply — echoes the session and id it
++/// acted on, never forge internals.
++#[derive(Debug, Serialize, skyzen::ToSchema)]
++#[serde(rename_all = "camelCase")]
++pub struct FlycoPrReviewReply {
++    /// The session the review ran for.
++    pub session_id: String,
++    /// The PR id.
++    pub id: i64,
++    /// The decision taken.
++    pub decision: FlycoPrDecision,
++    /// What the host reported.
++    pub outcome: FlycoPrOutcome,
++}
++
++/// The dedup entry's scope — the in-flight set is cleared on every
++/// exit path, cancellation included.
++struct ReviewGuard {
++    state: Arc<DaemonState>,
++    pr_id: i64,
++}
++
++impl Drop for ReviewGuard {
++    fn drop(&mut self) {
++        self.state
++            .flyco_reviews
++            .lock()
++            .expect("flyco reviews lock")
++            .remove(&self.pr_id);
++    }
++}
++
++/// `POST /api/flyco/pr-review` — one session-owned, `require_review`
++/// PR merge or close. The handler runs the verified check and the host
++/// operation on the runtime: a forge merge can watch checks for far
++/// longer than a request should hold, so a slow answer reports
++/// `Submitted` — never an optimistic terminal — while the work and its
++/// session-event refresh continue.
++pub(crate) async fn flyco_pr_review(
++    _supervisor: super::serve::FlycoSupervisor,
++    State(state): State<Arc<DaemonState>>,
++    Json(call): Json<FlycoPrReviewCall>,
++) -> SkyResult<Json<FlycoPrReviewReply>> {
++    // The source session the review rides for must exist locally, be
++    // live, and the shared budget gate must be open.
++    let row = state
++        .db()
++        .get_session(&call.session_id)
++        .await
++        .map_err(|_| SkyError::msg("the source session could not be read"))?;
++    let Some(row) = row else {
++        return Err(bad_request_error("the source session is not listed"));
++    };
++    if row.archived {
++        return Err(bad_request_error("the source session is archived"));
++    }
++    if state.bot_service.budget_paused() {
++        return Err(bad_request_error("the session budget is paused"));
++    }
++    // One review per PR in flight — a second click answers the first's
++    // name, never double-spends the forge call.
++    if !state
++        .flyco_reviews
++        .lock()
++        .expect("flyco reviews lock")
++        .insert(call.id)
++    {
++        return Err(bad_request_error("that PR already has a review running"));
++    }
++    let guard = ReviewGuard {
++        state: state.clone(),
++        pr_id: call.id,
++    };
++    let expected = crate::pr::FlycoPrReview {
++        session_id: call.session_id.clone(),
++        id: call.id,
++        repo_key: call.repo_key.clone(),
++        number: call.number,
++        backend: call.backend.clone(),
++        head_sha: call.head_sha.clone(),
++        base_sha: call.base_sha.clone(),
++        updated_at: call.updated_at.clone(),
++        title: call.title.clone(),
++        state: call.state.clone(),
++    };
++    let merge = matches!(call.decision, FlycoPrDecision::Merge);
++    let context = host_pr_context(&state).await;
++    let review_state = state.clone();
++    let session_id = call.session_id.clone();
++    let mut task = state.tokio_handle.spawn(async move {
++        // The dedup entry dies with the task — a cancelled await never
++        // wedges the PR.
++        let _guard = guard;
++        // The budget can land mid-review — a paused daemon spends
++        // nothing, even an already-open forge call is stopped at the
++        // gate before any mutation runs.
++        if review_state.bot_service.budget_paused() {
++            return Err(PrError::State("the session budget is paused".to_string()));
++        }
++        let result = crate::pr::flyco_review_pr(&context, &expected, merge).await;
++        // The next PR read recomputes the row — success or failure, the
++        // session's event stream refreshes so no answer stays stale.
++        review_state.publish_session_change(&session_id, super::session_events::SessionChange::Prs);
++        result
++    });
++    let finished = super::peers::with_timeout(Duration::from_secs(8), &mut task).await;
++    let outcome = match finished {
++        // The forge call outlived the answer window — the work is
++        // still running and its row arrives on the next read.
++        Err(()) => FlycoPrOutcome::Submitted,
++        Ok(joined) => {
++            let result = joined.map_err(|_| SkyError::msg("the review task failed"))?;
++            match result {
++                Ok(row) if row.id == call.id && row.session_id == call.session_id => {
++                    match (call.decision, row.state) {
++                        (FlycoPrDecision::Merge, crate::db::PrState::Merged) => {
++                            FlycoPrOutcome::Merged
++                        }
++                        (FlycoPrDecision::Close, crate::db::PrState::Closed) => {
++                            FlycoPrOutcome::Closed
++                        }
++                        _ => return Err(SkyError::msg("the review outcome did not match")),
++                    }
++                }
++                Ok(_) => return Err(SkyError::msg("the review target changed")),
++                Err(error) => {
++                    // Fixed refusals only — a forge body or a driver
++                    // string never reaches the client.
++                    return Err(match &error {
++                        PrError::Ownership(_) | PrError::State(_) => bad_request_error(
++                            "the PR changed since the review — refresh and review it again",
++                        ),
++                        _ => SkyError::msg("the review could not complete — refresh and try again"),
++                    });
++                }
++            }
++        }
++    };
++    Ok(Json(FlycoPrReviewReply {
++        session_id: call.session_id,
++        id: call.id,
++        decision: call.decision,
++        outcome,
++    }))
++}
++
+ #[cfg(test)]
+ mod tests {
+     use std::sync::Arc;
+
+     use http_body_util::BodyExt as _;
+     use skyzen::{Request, StatusCode};
++
++    use skyzen::utils::{Json, State};
+
+     use super::super::auth::SocketOwner;
++    use super::super::serve::FlycoSupervisor;
+     use super::super::server::{DaemonMode, build_router};
+     use super::super::state::DaemonState;
+     use super::super::types::ApiPr;
+@@ -558,6 +763,207 @@
+                 .events
+                 .iter()
+                 .any(|e| e.actor == "user" && e.kind == "closed")
++        );
++    }
++
++    /// A review call for the fixture's `may`-backend row.
++    fn review_call(
++        session: &str,
++        pr: &crate::db::PrRow,
++        repo_key: &str,
++    ) -> super::FlycoPrReviewCall {
++        super::FlycoPrReviewCall {
++            session_id: session.to_owned(),
++            id: pr.id,
++            repo_key: repo_key.to_owned(),
++            number: pr.number,
++            backend: pr.backend.clone(),
++            head_sha: pr.head_sha.clone(),
++            base_sha: pr.base_sha.clone(),
++            updated_at: pr.updated_at.clone(),
++            title: pr.title.clone(),
++            state: pr.state.as_str().to_owned(),
++            decision: super::FlycoPrDecision::Merge,
++        }
++    }
++
++    #[tokio::test]
++    async fn flyco_pr_review_refuses_missing_archived_or_paused_sources() {
++        let host = Host::new().await;
++        let db = host.state.db();
++        db.create_session("s1", Some("S1"), None).await.unwrap();
++        let pr = db
++            .create_pr(
++                "/tmp/r/.git",
++                "s1",
++                "t",
++                "",
++                "b",
++                "sha",
++                "may",
++                false,
++                None,
++                None,
++            )
++            .await
++            .unwrap();
++        // No session by the name — refused before anything runs.
++        assert!(
++            super::flyco_pr_review(
++                FlycoSupervisor,
++                State(host.state.clone()),
++                Json(review_call("ghost", &pr, "/tmp/r/.git")),
++            )
++            .await
++            .is_err()
++        );
++        // Archived — same.
++        db.archive_session("s1").await.unwrap();
++        assert!(
++            super::flyco_pr_review(
++                FlycoSupervisor,
++                State(host.state.clone()),
++                Json(review_call("s1", &pr, "/tmp/r/.git")),
++            )
++            .await
++            .is_err()
++        );
++        db.unarchive_session("s1").await.unwrap();
++        // A denied body is refused at the door — serde drops forged keys.
++        let mut forged = serde_json::to_value(review_call("s1", &pr, "/tmp/r/.git")).unwrap();
++        forged["endpoint"] = serde_json::json!("http://evil.example.com");
++        forged["mode"] = serde_json::json!("auto");
++        assert!(serde_json::from_value::<super::FlycoPrReviewCall>(forged).is_err());
++    }
++
++    #[tokio::test]
++    async fn flyco_pr_review_rejects_a_duplicate_in_flight() {
++        let host = Host::new().await;
++        let db = host.state.db();
++        db.create_session("s1", Some("S1"), None).await.unwrap();
++        let pr = db
++            .create_pr(
++                "/tmp/r/.git",
++                "s1",
++                "t",
++                "",
++                "b",
++                "sha",
++                "may",
++                false,
++                None,
++                None,
++            )
++            .await
++            .unwrap();
++        // A review already running on this PR answers the duplicate
++        // with the fixed refusal, never a second forge call.
++        host.state
++            .flyco_reviews
++            .lock()
++            .expect("flyco reviews lock")
++            .insert(pr.id);
++        let error = super::flyco_pr_review(
++            FlycoSupervisor,
++            State(host.state.clone()),
++            Json(review_call("s1", &pr, "/tmp/r/.git")),
++        )
++        .await
++        .expect_err("a duplicate is refused");
++        assert_eq!(error.to_string(), "that PR already has a review running");
++        // And the dedup entry is untouched — the running task's guard
++        // owns it.
++        assert!(
++            host.state
++                .flyco_reviews
++                .lock()
++                .expect("flyco reviews lock")
++                .contains(&pr.id)
+         );
+     }
++
++    #[tokio::test]
++    async fn flyco_pr_review_guard_clears_a_dropped_future() {
++        let host = Host::new().await;
++        // A review task cancelled before its first poll still releases
++        // the PR — the entry lives in the guard, never in the task's
++        // body.
++        host.state
++            .flyco_reviews
++            .lock()
++            .expect("flyco reviews lock")
++            .insert(42);
++        let guard = super::ReviewGuard {
++            state: host.state.clone(),
++            pr_id: 42,
++        };
++        let pending = async move {
++            let _guard = guard;
++            std::future::pending::<()>().await;
++        };
++        drop(pending);
++        assert!(
++            !host
++                .state
++                .flyco_reviews
++                .lock()
++                .expect("flyco reviews lock")
++                .contains(&42)
++        );
++    }
++
++    #[tokio::test]
++    async fn flyco_pr_review_refuses_a_row_without_review_gate_and_leaves_it() {
++        let host = Host::new().await;
++        let db = host.state.db();
++        db.create_session("s1", Some("S1"), None).await.unwrap();
++        let pr = db
++            .create_pr(
++                "/tmp/r/.git",
++                "s1",
++                "t",
++                "",
++                "b",
++                "sha",
++                "may",
++                false,
++                None,
++                None,
++            )
++            .await
++            .unwrap();
++        // No `require_review` in the workspace — the session's own PR
++        // is not reviewable here; the refusal names nothing internal
++        // and the row stands untouched.
++        let error = super::flyco_pr_review(
++            FlycoSupervisor,
++            State(host.state.clone()),
++            Json(review_call("s1", &pr, "/tmp/r/.git")),
++        )
++        .await
++        .expect_err("a non-review row is refused");
++        let message = error.to_string();
++        assert!(
++            message.contains("changed since the review"),
++            "the fixed refusal, never the row's details: {message}"
++        );
++        let still = db.get_pr_by_id(pr.id).await.unwrap().unwrap();
++        assert_eq!(still.state, PrState::Open);
++        assert!(
++            db.pr_events(pr.id)
++                .await
++                .unwrap()
++                .iter()
++                .all(|e| e.agent_id != "user"),
++            "a refused review records no host write"
++        );
++        // The dedup entry died with the task — a retry is free to try.
++        assert!(
++            host.state
++                .flyco_reviews
++                .lock()
++                .expect("flyco reviews lock")
++                .is_empty()
++        );
++    }
+ }
+--- a/daemon/src/server.rs
++++ b/daemon/src/server.rs
+@@ -432,6 +432,7 @@
+         recap_schedules: super::chat::RecapSchedules::default(),
+         session_background: super::chat::SessionBackgrounds::default(),
+         pr_checks: super::pr_checks::PrChecksCache::default(),
++        flyco_reviews: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
+         tunnels: Arc::new(super::tunnel::TunnelRegistry::new()),
+         connectivity,
+         session_events_epoch: std::time::SystemTime::now()
+@@ -845,6 +846,7 @@
+                 "/flyco/rules".post(super::flyco_rules::handle),
+                 "/flyco/budget".put(super::bots::flyco_budget),
+                 "/flyco/peers".post(super::peers::flyco_peers),
++                "/flyco/pr-review".post(super::prs::flyco_pr_review),
+             )),
+             "/tasks".route(Route::new((
+                 "".at(list_tasks),
+--- a/daemon/src/state.rs
++++ b/daemon/src/state.rs
+@@ -579,6 +579,9 @@
+     /// The live checks of every in-flight GitHub PR, as the poller last read
+     /// them.
+     pub pr_checks: super::pr_checks::PrChecksCache,
++    /// PR ids with a flyco review in flight — the dedup rejects a second
++    /// call until the task's guard drops.
++    pub flyco_reviews: Arc<std::sync::Mutex<std::collections::HashSet<i64>>>,
+     pub tunnels: Arc<super::tunnel::TunnelRegistry>,
+     /// The machine's reachability and sleep/wake state: the one source every
+     /// agent and terminal the daemon builds watches, and the turn runner
+@@ -1905,6 +1908,9 @@
+             recap_schedules: super::chat::RecapSchedules::default(),
+             session_background: super::chat::SessionBackgrounds::default(),
+             pr_checks: super::pr_checks::PrChecksCache::default(),
++            flyco_reviews: std::sync::Arc::new(std::sync::Mutex::new(
++                std::collections::HashSet::new(),
++            )),
+             tunnels: std::sync::Arc::new(super::tunnel::TunnelRegistry::new()),
+             connectivity,
+             session_events_epoch: std::time::SystemTime::now()
+--- a/agent-core/src/pr.rs
++++ b/agent-core/src/pr.rs
+@@ -2221,6 +2221,102 @@
+                 )
+         })
+         .is_some_and(|project| project.pr.require_review == Some(true))
++}
++
++/// The flyco-reviewed expectation one session posts through
++/// `/api/flyco/pr-review`. Every field is compared against the freshly
++/// loaded [`crate::db::PrRow`] before any mutation — a stale, foreign or
++/// re-pinned row is rejected, never trusted.
++#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
++#[serde(rename_all = "camelCase", deny_unknown_fields)]
++pub struct FlycoPrReview {
++    /// The local session the review runs for — verified against the row.
++    pub session_id: String,
++    /// The PR's surrogate id.
++    pub id: i64,
++    /// Its repository key.
++    pub repo_key: String,
++    /// Its number.
++    pub number: i64,
++    /// Its backend (`may`, `github`, `gitlab`).
++    pub backend: String,
++    /// The head commit the row was read under.
++    pub head_sha: Option<String>,
++    /// Its base commit.
++    pub base_sha: String,
++    /// Its last-update stamp.
++    pub updated_at: String,
++    /// Its title.
++    pub title: String,
++    /// Its state as stored (`open`, `failed`, `rejected`, …).
++    pub state: String,
++}
++
++/// A merge or a close, verified against `expected` — the reviewed row the
++/// session's own listing showed. Only the exact, still-actionable row may
++/// run: a stale expectation, another session's row, an orphaned PR or one
++/// not awaiting user review is rejected before any write.
++///
++/// # Errors
++/// Fails on the same paths as [`user_merge_pr`]/[`user_close_pr`], plus
++/// when `expected` does not name the loaded row exactly.
++pub async fn flyco_review_pr(
++    context: &PrContext,
++    expected: &FlycoPrReview,
++    merge: bool,
++) -> Result<crate::db::PrRow, PrError> {
++    if merge {
++        merge_pr_expected(context, expected.id, Some(expected)).await
++    } else {
++        close_pr_expected(context, expected.id, Some(expected)).await
++    }
++}
++
++/// The reviewed expectation must name the row exactly — session, id,
++/// repo, shas, stamp, title, backend, number and state — and the row must
++/// still be reviewable: session-owned, `require_review`, non-orphaned and
++/// in an actionable state. Checked before any mutation.
++fn verify_review_expectation(
++    pr: &crate::db::PrRow,
++    repo_key: &str,
++    orphaned: bool,
++    expected: Option<&FlycoPrReview>,
++) -> Result<(), PrError> {
++    let Some(expected) = expected else {
++        return Ok(());
++    };
++    if orphaned {
++        return Err(PrError::Ownership(format!(
++            "PR #{} has no owning session to review for",
++            pr.number
++        )));
++    }
++    if expected.session_id != pr.session_id
++        || expected.id != pr.id
++        || expected.repo_key != repo_key
++        || expected.number != pr.number
++        || expected.backend != pr.backend
++        || expected.head_sha != pr.head_sha
++        || expected.base_sha != pr.base_sha
++        || expected.updated_at != pr.updated_at
++        || expected.title != pr.title
++        || expected.state != pr.state.as_str()
++    {
++        return Err(PrError::State(format!(
++            "PR #{} changed since the review — read it again",
++            pr.number
++        )));
++    }
++    if !matches!(
++        pr.state,
++        PrState::Open | PrState::Failed | PrState::Rejected
++    ) {
++        return Err(PrError::State(format!(
++            "PR #{} is {} — not reviewable",
++            pr.number, pr.state
++        )));
++    }
++    Ok(())
+ }
+
+ /// Merge an orphaned PR (or one awaiting user review) directly on the host,
+@@ -2231,6 +2327,16 @@
+ /// active session that does not require review, is already terminal, or the
+ /// land/GitHub merge fails.
+ pub async fn user_merge_pr(context: &PrContext, pr_id: i64) -> Result<crate::db::PrRow, PrError> {
++    merge_pr_expected(context, pr_id, None).await
++}
++
++/// `user_merge_pr` with the reviewed expectation checked against the
++/// loaded row before any mutation.
++async fn merge_pr_expected(
++    context: &PrContext,
++    pr_id: i64,
++    expected: Option<&FlycoPrReview>,
++) -> Result<crate::db::PrRow, PrError> {
+     let db = context
+         .db
+         .as_ref()
+@@ -2257,6 +2363,7 @@
+             pr.number, pr.state
+         )));
+     }
++    verify_review_expectation(&pr, &repo_key, orphaned, expected)?;
+     let head_sha = pr.head_sha.clone().ok_or_else(|| {
+         PrError::State(format!("PR #{} has no pinned commit to merge", pr.number))
+     })?;
+@@ -2314,6 +2421,16 @@
+ /// active session that does not require review, is already terminal, or
+ /// GitHub rejects the close.
+ pub async fn user_close_pr(context: &PrContext, pr_id: i64) -> Result<crate::db::PrRow, PrError> {
++    close_pr_expected(context, pr_id, None).await
++}
++
++/// `user_close_pr` with the reviewed expectation checked against the
++/// loaded row before any mutation.
++async fn close_pr_expected(
++    context: &PrContext,
++    pr_id: i64,
++    expected: Option<&FlycoPrReview>,
++) -> Result<crate::db::PrRow, PrError> {
+     let db = context
+         .db
+         .as_ref()
+@@ -2340,6 +2457,7 @@
+             pr.number, pr.state
+         )));
+     }
++    verify_review_expectation(&pr, &repo_key, orphaned, expected)?;
+     match pr.backend.as_str() {
+         "github" => {
+             let owner_repo = github_owner_repo(&repo_key)
+@@ -3605,8 +3723,8 @@
+ #[cfg(test)]
+ mod tests {
+     use super::{
+-        BranchState, GitHubRest, LandLocks, PrContext, PrStore, PrTokenSource, git,
+-        github_owner_repo, host_git, push_pinned, remote_branch,
++        BranchState, FlycoPrReview, GitHubRest, LandLocks, PrContext, PrStore, PrTokenSource,
++        flyco_review_pr, git, github_owner_repo, host_git, push_pinned, remote_branch,
+     };
+     use crate::commit_signing::test_user::TestUser;
+     use crate::db::{PrFilter, PrState};
+@@ -6272,10 +6390,216 @@
+             evs2.iter()
+                 .any(|e| e.agent_id == "user" && e.kind == "closed"),
+             "{evs2:?}"
++        );
++    }
++
++    /// A `require_review` row for session `id`, built the way the host
++    /// sees it — the checkout carries `refs/may/pr/{n}` pinned at the
++    /// PR's head and the db row names it, all through plain host git
++    /// and the history db: no session sandbox, no forge.
++    async fn review_row(fx: &Fixture, session: &str, number: i64) -> crate::db::PrRow {
++        fx.db.create_session(session, None, None).await.unwrap();
++        let branch = format!("review-{number}");
++        git(Some(&fx.checkout), &["checkout", "-q", "-b", &branch]).unwrap();
++        commit_file(&fx.checkout, &format!("feature{number}.txt"));
++        let head = git(Some(&fx.checkout), &["rev-parse", "HEAD"]).unwrap();
++        git(Some(&fx.checkout), &["checkout", "-q", "main"]).unwrap();
++        let base = git(Some(&fx.checkout), &["rev-parse", "HEAD"]).unwrap();
++        git(
++            Some(&fx.checkout),
++            &["update-ref", &format!("refs/may/pr/{number}"), &head],
++        )
++        .unwrap();
++        let pr = fx
++            .db
++            .create_pr(
++                &fx.repo_key.to_string_lossy(),
++                session,
++                &format!("PR {number}"),
++                "",
++                &format!("refs/may/pr/{number}"),
++                &base,
++                "may",
++                false,
++                None,
++                Some(number),
++            )
++            .await
++            .unwrap();
++        fx.db
++            .update_pr(pr.id, PrState::Open, Some(&head), None, None)
++            .await
++            .unwrap()
++    }
++
++    /// The parts of `require_review_blocks_agent_merge…` a review test
++    /// needs: session `s1` with `require_review`, its own clone, an
++    /// opened PR row and the host context the daemon builds.
++    async fn review_fixture() -> (Fixture, WorkspaceConfig, crate::db::PrRow, PathBuf) {
++        let fx = Fixture::new().await;
++        let workspace = WorkspaceConfig {
++            workdirs: Vec::new(),
++            projects: vec![ProjectConfig {
++                path: Some(fx.checkout.clone()),
++                repository: None,
++                issues: ProjectIssues::default(),
++                checks: None,
++                pr: ProjectPr {
++                    auto_merge: Some(false),
++                    require_review: Some(true),
++                    ..ProjectPr::default()
++                },
++            }],
++        };
++        let repo_key = fx.repo_key.clone();
++        let pr = review_row(&fx, "s1", 1).await;
++        (fx, workspace, pr, repo_key)
++    }
++
++    /// The host context `host_pr_context` builds — no session identity.
++    fn review_host_ctx(fx: &Fixture, workspace: WorkspaceConfig) -> PrContext {
++        PrContext {
++            db: Some(fx.db.clone()),
++            session_id: String::new(),
++            session_root: fx.session_root("s1"),
++            scratch_root: fx.scratch_root(),
++            cwd: fx.checkout.clone(),
++            workspace_config: workspace,
++            review: None,
++            signing: fx.user.signing(&fx.tmp.path().join("may"), "user"),
++            github_api: PrContext::default_github_api(crate::forge::LiveForgeAuth::default()),
++            gitlab_api: None,
++            forge_auth: crate::forge::LiveForgeAuth::default(),
++            land_locks: LandLocks::default(),
++            checkouts: None,
++            task_events: None,
++            ci: None,
++            publish: None,
++            ui_events: None,
++        }
++    }
++
++    /// The expectation minted from the exact loaded row — the CAS the
++    /// flyco path verifies.
++    fn expectation(pr: &crate::db::PrRow, repo_key: &Path) -> FlycoPrReview {
++        FlycoPrReview {
++            session_id: pr.session_id.clone(),
++            id: pr.id,
++            repo_key: repo_key.to_string_lossy().into_owned(),
++            number: pr.number,
++            backend: pr.backend.clone(),
++            head_sha: pr.head_sha.clone(),
++            base_sha: pr.base_sha.clone(),
++            updated_at: pr.updated_at.clone(),
++            title: pr.title.clone(),
++            state: pr.state.as_str().to_owned(),
++        }
++    }
++
++    #[tokio::test(flavor = "multi_thread")]
++    async fn flyco_pr_review_merges_and_closes_only_the_exact_row() {
++        let (fx, workspace, pr1, repo_key) = review_fixture().await;
++        let host_ctx = review_host_ctx(&fx, workspace.clone());
++        let merged = flyco_review_pr(&host_ctx, &expectation(&pr1, &repo_key), true)
++            .await
++            .unwrap();
++        assert_eq!(merged.state, PrState::Merged);
++        let events = fx.db.pr_events(pr1.id).await.unwrap();
++        assert!(
++            events
++                .iter()
++                .any(|e| e.agent_id == "user" && e.kind == "merged"),
++            "{events:?}"
+         );
++
++        // A second row closes the same way — close needs no head.
++        let pr2 = review_row(&fx, "s2", 2).await;
++        let closed = flyco_review_pr(&host_ctx, &expectation(&pr2, &repo_key), false)
++            .await
++            .unwrap();
++        assert_eq!(closed.state, PrState::Closed);
+     }
+
+     #[tokio::test(flavor = "multi_thread")]
++    async fn flyco_pr_review_refuses_stale_orphaned_or_terminal_rows() {
++        let (fx, workspace, pr1, repo_key) = review_fixture().await;
++        let host_ctx = review_host_ctx(&fx, workspace.clone());
++        let expected = expectation(&pr1, &repo_key);
++
++        // Any field drift — head, session, repo — refuses before a
++        // write, and the row stands untouched.
++        for tamper in [
++            |e: &mut FlycoPrReview| e.head_sha = Some("deadbeef".repeat(5)),
++            |e: &mut FlycoPrReview| e.session_id = "another".to_owned(),
++            |e: &mut FlycoPrReview| e.repo_key = "/elsewhere/.git".to_owned(),
++            |e: &mut FlycoPrReview| e.number += 99,
++            |e: &mut FlycoPrReview| e.state = "closed".to_owned(),
++            |e: &mut FlycoPrReview| e.title = "renamed".to_owned(),
++        ] {
++            let mut forged = expected.clone();
++            tamper(&mut forged);
++            assert!(
++                flyco_review_pr(&host_ctx, &forged, true).await.is_err(),
++                "a tampered expectation refuses: {forged:?}"
++            );
++        }
++        let still = fx.db.get_pr_by_id(pr1.id).await.unwrap().unwrap();
++        assert_eq!(still.state, PrState::Open);
++        assert!(
++            fx.db
++                .pr_events(pr1.id)
++                .await
++                .unwrap()
++                .iter()
++                .all(|e| e.agent_id != "user" || e.kind != "merged"),
++            "a refused review records no merge"
++        );
++
++        // An orphaned PR is never reviewable, even with an exact row.
++        fx.db.delete_session("s1").await.unwrap();
++        assert!(flyco_review_pr(&host_ctx, &expected, true).await.is_err());
++        let still = fx.db.get_pr_by_id(pr1.id).await.unwrap().unwrap();
++        assert_eq!(still.state, PrState::Open);
++
++        // A terminal row refuses too.
++        fx.db
++            .update_pr(pr1.id, PrState::Closed, pr1.head_sha.as_deref(), None, None)
++            .await
++            .unwrap();
++        let mut terminal = expectation(&pr1, &repo_key);
++        terminal.state = "closed".to_owned();
++        terminal.updated_at = still.updated_at.clone();
++        assert!(flyco_review_pr(&host_ctx, &terminal, false).await.is_err());
++    }
++
++    #[tokio::test(flavor = "multi_thread")]
++    async fn flyco_pr_review_refuses_without_require_review() {
++        let fx = Fixture::new().await;
++        // No require_review — the session owns its own PRs outright.
++        let workspace = WorkspaceConfig {
++            workdirs: Vec::new(),
++            projects: vec![ProjectConfig {
++                path: Some(fx.checkout.clone()),
++                repository: None,
++                issues: ProjectIssues::default(),
++                checks: None,
++                pr: ProjectPr::default(),
++            }],
++        };
++        let pr = review_row(&fx, "s1", 1).await;
++        let host_ctx = review_host_ctx(&fx, workspace);
++        let expected = expectation(&pr, &fx.repo_key);
++        assert!(
++            flyco_review_pr(&host_ctx, &expected, true).await.is_err(),
++            "no review gate, no flyco review"
++        );
++        assert_eq!(
++            fx.db.get_pr_by_id(pr.id).await.unwrap().unwrap().state,
++            PrState::Open
++        );
++    }
++
++    #[tokio::test(flavor = "multi_thread")]
+     async fn merging_pr_with_linked_may_issue_records_landed_by_and_closes_issue() {
+         let fx = Fixture::new().await;
+         fx.db.create_session("s1", None, None).await.unwrap();

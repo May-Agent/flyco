@@ -113,6 +113,11 @@ impl MayOverlay {
 pub fn reply_lines(reply: &MayReply) -> Vec<String> {
     match reply {
         MayReply::Btw { answer } => answer.lines().map(str::to_owned).collect(),
+        MayReply::PrReviewed { outcome, .. } => vec![match outcome {
+            flyco_core::may::MayPrOutcome::Submitted => "Review submitted — refreshing".to_owned(),
+            flyco_core::may::MayPrOutcome::Merged => "Merged".to_owned(),
+            flyco_core::may::MayPrOutcome::Closed => "Closed".to_owned(),
+        }],
         MayReply::Workspace { .. } => vec!["Private workspace".to_owned()],
         MayReply::AcpChoice { .. } => vec!["ACP choice required".to_owned()],
         MayReply::Profiles { view } => vec![format!(

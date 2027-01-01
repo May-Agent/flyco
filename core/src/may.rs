@@ -60,8 +60,9 @@ pub use turns::{
 };
 pub use work::{
     MayBackground, MayBoard, MayClone, MayIssue, MayJob, MayJobStatus, MayJobTarget,
-    MayOutputTarget, MayPipeline, MayPipelineStage, MayPr, MayPrChecks, MayPrTransition,
-    MayRunTarget, MayStageStatus, MaySubagent, MaySwarmMember, MaySwarmMessage, MayWorkSection,
+    MayOutputTarget, MayPipeline, MayPipelineStage, MayPr, MayPrChecks, MayPrDecision,
+    MayPrOutcome, MayPrReview, MayPrTransition, MayRunTarget, MayStageStatus, MaySubagent,
+    MaySwarmMember, MaySwarmMessage, MayWorkSection,
 };
 
 use crate::harness::{ContextUsage, ModelChoice, ModelChoiceError, ModelOption};
@@ -339,6 +340,17 @@ pub enum MayAction {
         /// The opaque History view revision the read carried.
         revision: String,
     },
+    /// Merge or close one reviewable pull request — `identity` is the
+    /// opaque handle a `Repositories` reply minted on the row, never a
+    /// forge id, repo or ref the client could name. The session's own
+    /// daemon re-verifies the row before it acts; the pinned image
+    /// owns the policy. Private: the payload rides the volatile map.
+    ReviewPr {
+        /// The review handle the listing carried.
+        identity: String,
+        /// The owner's decision.
+        decision: MayPrDecision,
+    },
 }
 
 impl MayAction {
@@ -353,6 +365,7 @@ impl MayAction {
                 | Self::SendTurn { .. }
                 | Self::EditProfiles { .. }
                 | Self::Workspace { .. }
+                | Self::ReviewPr { .. }
         )
     }
 }
@@ -478,6 +491,19 @@ pub enum MayReply {
         prs: Vec<MayPr>,
         /// Clones in the session's registry.
         clones: Vec<MayClone>,
+    },
+    /// A pull request decision landed — the answer to
+    /// [`MayAction::ReviewPr`]. It echoes the handle and the call it
+    /// answered; `Submitted` means May took the work and the terminal
+    /// state arrives on the next repositories read, `Merged`/`Closed`
+    /// the verified terminal row.
+    PrReviewed {
+        /// The review handle the action named.
+        identity: String,
+        /// The decision answered.
+        decision: MayPrDecision,
+        /// What May reported.
+        outcome: MayPrOutcome,
     },
     /// The session's swarm board — the answer to [`MayAction::Swarm`].
     /// Empty when no board claims this session.

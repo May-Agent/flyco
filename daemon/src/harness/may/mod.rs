@@ -508,6 +508,7 @@ impl MayActions {
             instance: self.instance.clone(),
             write_gate: std::sync::Arc::clone(&self.write_gate),
             command_tx: self.command_tx.clone(),
+            budget: self.budget.clone(),
         }
     }
 }
@@ -691,6 +692,7 @@ impl MayActions {
             | MayAction::Tasks
             | MayAction::SaveTasks { .. }
             | MayAction::Repositories
+            | MayAction::ReviewPr { .. }
             | MayAction::Swarm
             | MayAction::Questions
             | MayAction::AnswerQuestions { .. } => work::perform(&self.work(), action).await?,

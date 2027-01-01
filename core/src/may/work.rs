@@ -223,6 +223,45 @@ pub struct MayPrTransition {
     pub time: String,
 }
 
+/// The owner's call on a reviewable pull request — merge or close.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum MayPrDecision {
+    /// Merge it.
+    Merge,
+    /// Close it unmerged.
+    Close,
+}
+
+/// The review handle a `Repositories` reply offers on a row the owner
+/// may act on.
+///
+/// The identity is opaque and bound to the exact row at read, and the
+/// head is the verified commit the decision applies to. `head` absent
+/// is close-only: a merge never names a branch, never a client-supplied
+/// sha.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct MayPrReview {
+    /// Opaque identity the action echoes back.
+    pub identity: String,
+    /// The head sha the row was read under, when mergeable.
+    pub head: Option<String>,
+}
+
+/// What the session's daemon reported for a submitted decision.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum MayPrOutcome {
+    /// May took the operation; its terminal state is still pending —
+    /// the next repositories read carries the truth.
+    Submitted,
+    /// It merged.
+    Merged,
+    /// It closed.
+    Closed,
+}
+
 /// A pull request the session touched.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct MayPr {
@@ -240,6 +279,9 @@ pub struct MayPr {
     pub checks: Option<MayPrChecks>,
     /// The newest transition, when the ledger has one.
     pub transition: Option<MayPrTransition>,
+    /// The review handle — present only when the owner may merge or
+    /// close this exact row.
+    pub review: Option<MayPrReview>,
 }
 
 /// A repository clone in the session's registry.
