@@ -38,6 +38,11 @@ pub fn draw(frame: &mut Frame<'_>, app: &AppState) {
         crate::tui::screen::draw(frame, root, screen);
         return;
     }
+    // The private browser owns the whole frame the same way.
+    if let Some(Overlay::Browser(browser)) = &app.overlay {
+        crate::tui::browser::draw(frame, root, browser);
+        return;
+    }
     let approval_height = if app.pending_approval().is_some() {
         4
     } else {
@@ -894,9 +899,10 @@ fn draw_overlay(
         Overlay::Cloud(overlay) => {
             crate::tui::cloud::draw(frame, root, overlay);
         }
-        // Painted early and alone —  returns before this arm for a
-        // live screen; this keeps the match total for unreachable state.
-        Overlay::Screen(_) => {}
+        // Painted early and alone — draw returns before this arm for a
+        // live screen or browser; this keeps the match total for
+        // unreachable state.
+        Overlay::Screen(_) | Overlay::Browser(_) => {}
     }
 }
 

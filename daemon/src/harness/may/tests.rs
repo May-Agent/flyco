@@ -22,7 +22,7 @@ use hyper::service::service_fn;
 use hyper::{Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
 use tokio::net::UnixListener;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot, watch};
 
 use super::checkpoint;
 use super::*;
@@ -13402,4 +13402,1395 @@ async fn may_peers_rejects_an_empty_answer() {
         result.is_err() || matches!(result, Ok(MayReply::Refused { .. })),
         "an empty answer is refused: {result:?}"
     );
+}
+
+// ── The private May-browser relay ─────────────────────────────────────
+
+/// A unix-socket stub of the session daemon's `/api/browser/*` surface:
+/// scripted status, recorded calls, and a watch feed the test writes
+/// frames into. Every route the relay may touch is here — anything else
+/// is a 404, so an unexpected call is a loud failure, not a guess.
+struct BrowserStub {
+    /// The `(method, path, body)` the relay sent, in order.
+    requests: Mutex<Vec<Recorded>>,
+    /// What `GET /api/browser/status` answers.
+    status: Mutex<serde_json::Value>,
+    /// The watch subscribers — each a sender of SSE `picture` payloads.
+    watchers: Mutex<Vec<mpsc::Sender<Option<String>>>>,
+    /// What `PUT /api/daemon/local-listener` binds.
+    listener_port: Mutex<u16>,
+    /// The ack `/api/browser/takeover/start` answers — `None` answers
+    /// `{ok:true, sessionId}` for the asked session.
+    takeover_ack: Mutex<Option<serde_json::Value>>,
+    /// A response that stays held until the test's `oneshot` fires —
+    /// deterministic interleaving for stale-epoch and shutdown tests.
+    hold_takeover: Mutex<Option<oneshot::Receiver<serde_json::Value>>>,
+    /// The same for `POST /api/tunnels`.
+    hold_tunnels: Mutex<Option<oneshot::Receiver<serde_json::Value>>>,
+    /// The `local_url` `POST /api/tunnels` returns — `None` answers the
+    /// honest one computed from the request.
+    tunnel_local_url: Mutex<Option<String>>,
+}
+
+impl BrowserStub {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            requests: Mutex::new(Vec::new()),
+            status: Mutex::new(serde_json::json!({
+                "enabled": true,
+                "running": false,
+                "cdpEndpoint": null,
+                "ownerSessionId": null,
+                "takeoverSessionId": null,
+            })),
+            watchers: Mutex::new(Vec::new()),
+            listener_port: Mutex::new(8977),
+            takeover_ack: Mutex::new(None),
+            hold_takeover: Mutex::new(None),
+            hold_tunnels: Mutex::new(None),
+            tunnel_local_url: Mutex::new(None),
+        })
+    }
+
+    /// Scripts `GET /api/browser/status`.
+    fn set_status(&self, running: bool, owner: Option<&str>, takeover: Option<&str>) {
+        *self.status.lock().expect("status") = serde_json::json!({
+            "enabled": true,
+            "running": running,
+            "cdpEndpoint": if running { serde_json::json!("ws://127.0.0.1:39222/") } else { serde_json::Value::Null },
+            "ownerSessionId": owner,
+            "takeoverSessionId": takeover,
+        });
+    }
+
+    fn running(&self, session: &str) {
+        self.set_status(true, Some(session), None);
+    }
+
+    fn taken(&self, session: &str) {
+        self.set_status(true, Some(session), Some(session));
+    }
+
+    /// A `picture` frame every open feed receives.
+    fn push_picture(&self, jpeg: &str) {
+        let watchers = self.watchers.lock().expect("watchers");
+        for watcher in watchers.iter() {
+            let _ = watcher.try_send(Some(jpeg.to_owned()));
+        }
+    }
+
+    /// Arms a hold on the next `POST /api/browser/takeover/start` —
+    /// the returned sender's value is the JSON the route then answers.
+    fn arm_takeover_hold(&self) -> oneshot::Sender<serde_json::Value> {
+        let (tx, rx) = oneshot::channel();
+        *self.hold_takeover.lock().expect("hold takeover") = Some(rx);
+        tx
+    }
+
+    /// The same hold for `POST /api/tunnels`.
+    fn arm_tunnels_hold(&self) -> oneshot::Sender<serde_json::Value> {
+        let (tx, rx) = oneshot::channel();
+        *self.hold_tunnels.lock().expect("hold tunnels") = Some(rx);
+        tx
+    }
+
+    /// Ends the feed at `index` only — the death a superseded feed
+    /// reports to the lane must not take the live one with it.
+    fn close_feed_at(&self, index: usize) {
+        let watchers = self.watchers.lock().expect("watchers");
+        if let Some(watcher) = watchers.get(index) {
+            let _ = watcher.try_send(None);
+        }
+    }
+
+    /// Ends every open feed — the browser stopping, as the room sees it.
+    fn close_feeds(&self) {
+        for watcher in self.watchers.lock().expect("watchers").iter() {
+            let _ = watcher.try_send(None);
+        }
+    }
+
+    fn calls_to(&self, method: &str, path: &str) -> Vec<Recorded> {
+        self.requests
+            .lock()
+            .expect("requests")
+            .iter()
+            .filter(|row| row.method == method && row.path == path)
+            .cloned()
+            .collect()
+    }
+
+    /// The calls after a beat — a relay-side effect that trails the
+    /// report it follows is awaited, not raced.
+    async fn calls_until(&self, method: &str, path: &str, count: usize) -> Vec<Recorded> {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let calls = self.calls_to(method, path);
+            if calls.len() >= count {
+                return calls;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "{method} {path} never reached {count} calls"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    fn listen(self: &Arc<Self>, path: &Path) -> ListenGuard {
+        let listener = std::os::unix::net::UnixListener::bind(path).unwrap_or_else(|error| {
+            panic!("bind the browser stub socket {path:?}: {error}");
+        });
+        listener.set_nonblocking(true).expect("nonblocking socket");
+        let listener = UnixListener::from_std(listener).expect("tokio listener");
+        let stub = Arc::clone(self);
+        let task = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let stub = Arc::clone(&stub);
+                tokio::spawn(async move {
+                    let io = TokioIo::new(stream);
+                    let service = hyper::service::service_fn(move |request| {
+                        browser_route(Arc::clone(&stub), request)
+                    });
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(io, service)
+                        .await;
+                });
+            }
+        });
+        ListenGuard {
+            task,
+            path: path.to_owned(),
+        }
+    }
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "the stub's route table reads as one table — like `route` above it"
+)]
+async fn browser_route(
+    stub: Arc<BrowserStub>,
+    request: Request<Incoming>,
+) -> Result<Response<UnsyncBoxBody<Bytes, std::io::Error>>, Infallible> {
+    let method = request.method().as_str().to_owned();
+    let path = request.uri().path().to_owned();
+    let body = request
+        .into_body()
+        .collect()
+        .await
+        .map_or_else(|_| Vec::new(), |collected| collected.to_bytes().to_vec());
+    stub.requests.lock().expect("requests").push(Recorded {
+        method: method.clone(),
+        path: path.clone(),
+        content_type: None,
+        body: body.clone(),
+    });
+    let json = |value: serde_json::Value| -> Response<UnsyncBoxBody<Bytes, std::io::Error>> {
+        Response::new(
+            http_body_util::Full::new(Bytes::from(value.to_string()))
+                .map_err(|never: Infallible| match never {})
+                .boxed_unsync(),
+        )
+    };
+    let response = match (method.as_str(), path.as_str()) {
+        ("GET", "/api/browser/status") => json(stub.status.lock().expect("status").clone()),
+        ("POST", "/api/browser/start") => {
+            let session = json_body(&body)["sessionId"]
+                .as_str()
+                .unwrap_or("")
+                .to_owned();
+            stub.set_status(
+                true,
+                if session.is_empty() {
+                    None
+                } else {
+                    Some(session.as_str())
+                },
+                None,
+            );
+            json(stub.status.lock().expect("status").clone())
+        }
+        ("POST", "/api/browser/stop") => {
+            stub.set_status(false, None, None);
+            stub.close_feeds();
+            json(stub.status.lock().expect("status").clone())
+        }
+        ("POST", "/api/browser/takeover/start") => {
+            let session = json_body(&body)["sessionId"]
+                .as_str()
+                .unwrap_or("")
+                .to_owned();
+            let ack = stub.takeover_ack.lock().expect("takeover ack").clone();
+            if let Some(ack) = ack {
+                return Ok(json(ack));
+            }
+            let held = stub.hold_takeover.lock().expect("hold takeover").take();
+            if let Some(held) = held {
+                let answer = held
+                    .await
+                    .unwrap_or_else(|_| serde_json::json!({"ok": false, "sessionId": ""}));
+                return Ok(json(answer));
+            }
+            stub.taken(session.as_str());
+            json(serde_json::json!({"ok": true, "sessionId": session}))
+        }
+        ("POST", "/api/browser/takeover/stop") => {
+            let session = json_body(&body)["sessionId"]
+                .as_str()
+                .unwrap_or("")
+                .to_owned();
+            stub.running(session.as_str());
+            json(serde_json::json!({"ok": true, "sessionId": session}))
+        }
+        ("POST", "/api/browser/flyco-input") => {
+            json(serde_json::json!({"ok": true, "sessionId": json_body(&body)["sessionId"]}))
+        }
+        ("POST", "/api/browser/flyco-watch") => {
+            let (tx, mut rx) = mpsc::channel::<Option<String>>(8);
+            stub.watchers.lock().expect("watchers").push(tx);
+            let frames = futures_util::stream::poll_fn(move |context| rx.poll_recv(context))
+                .take_while(|picture| std::future::ready(picture.is_some()))
+                .filter_map(|picture| {
+                    std::future::ready(picture.map(|jpeg| {
+                        Ok::<_, std::io::Error>(HyperFrame::data(Bytes::from(format!(
+                            "event: picture\ndata: {jpeg}\n\n"
+                        ))))
+                    }))
+                });
+            Response::builder()
+                .header("content-type", "text/event-stream")
+                .body(StreamBody::new(frames).boxed_unsync())
+                .expect("sse response builds")
+        }
+        ("POST", "/api/browser/viewport") => json(serde_json::json!({"ok": true})),
+        ("PUT", "/api/daemon/local-listener") => {
+            let port = *stub.listener_port.lock().expect("listener port");
+            json(serde_json::json!({"port": port}))
+        }
+        ("POST", "/api/tunnels") => {
+            let payload = json_body(&body);
+            let session = payload["session_id"].as_str().unwrap_or("");
+            let url = payload["url"].as_str().unwrap_or("");
+            let held = stub.hold_tunnels.lock().expect("hold tunnels").take();
+            if let Some(held) = held {
+                let answer = held.await.unwrap_or_else(
+                    |_| serde_json::json!({"id": "", "url": "", "path": "", "local_url": ""}),
+                );
+                return Ok(json(answer));
+            }
+            let listener = *stub.listener_port.lock().expect("listener port");
+            let path = format!("/tunnel/{session}/7/");
+            let local_url = stub
+                .tunnel_local_url
+                .lock()
+                .expect("tunnel url")
+                .clone()
+                .unwrap_or_else(|| format!("http://127.0.0.1:{listener}{path}"));
+            json(serde_json::json!({
+                "id": "7",
+                "url": url,
+                "path": path,
+                "local_url": local_url,
+            }))
+        }
+        _ => not_found(),
+    };
+    Ok(response)
+}
+
+/// A `MayActions` wired at a `BrowserStub`'s socket — the relay's only
+/// collaborator worth faking.
+fn test_actions(socket: &Path, session: &str) -> super::MayActions {
+    let (command_tx, _commands) = mpsc::channel(1);
+    let (restored, _restored_rx) = watch::channel(Vec::new());
+    let (budget, _budget_rx) = watch::channel(false);
+    super::MayActions {
+        client: super::client::MayClient::new(socket.to_owned()),
+        mounted: super::connections::Mounted::new(&Mount::new(
+            FlycoServer::of_socket(Path::new("/unused/broker.sock")).expect("mount"),
+            Vec::new(),
+            false,
+        )),
+        provider: flyco_core::ModelProvider::OpenAi,
+        session: session.to_owned(),
+        models: Vec::new(),
+        instance: "test-instance".to_owned(),
+        secret_binding: super::secrets::Binding::new(),
+        write_gate: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+        command_tx,
+        home: PathBuf::new(),
+        agent: None,
+        restored,
+        budget,
+        gateway_port: Some(7979),
+    }
+}
+
+fn browser_socket(dir: &ScratchDir) -> PathBuf {
+    dir.path().join("browser.sock")
+}
+
+/// Waits for the relay's next report — a missing one is a failure, not
+/// a wait.
+async fn browser_report(
+    relay: &mut super::browser::BrowserRelay,
+) -> flyco_core::may::BrowserReport {
+    tokio::time::timeout(Duration::from_secs(5), relay.next())
+        .await
+        .expect("the report arrives")
+        .expect("the relay is still alive")
+}
+
+async fn browser_phase(
+    relay: &mut super::browser::BrowserRelay,
+    phase: flyco_core::may::BrowserPhase,
+) -> flyco_core::WorkdirRequestId {
+    match browser_report(relay).await {
+        flyco_core::may::BrowserReport::State {
+            revision,
+            phase: seen,
+        } if seen == phase => revision,
+        flyco_core::may::BrowserReport::State { phase: seen, .. } => {
+            panic!("expected {phase:?}, saw {seen:?}")
+        }
+        flyco_core::may::BrowserReport::Picture { .. } => {
+            panic!("expected {phase:?}, saw a picture")
+        }
+    }
+}
+
+fn sync_command(
+    revision: flyco_core::WorkdirRequestId,
+    watching: bool,
+    driving: bool,
+) -> flyco_core::may::BrowserCommand {
+    flyco_core::may::BrowserCommand::Sync {
+        revision,
+        watching,
+        driving,
+    }
+}
+
+fn action_command(
+    revision: flyco_core::WorkdirRequestId,
+    action: flyco_core::may::BrowserAction,
+) -> flyco_core::may::BrowserCommand {
+    flyco_core::may::BrowserCommand::Action { revision, action }
+}
+
+/// First `Sync` on a running browser queries once, reports `Watching`,
+/// and the watch feed carries the pushed picture back to the room.
+#[tokio::test]
+async fn browser_relay_sync_reports_watching_and_feeds_pictures() {
+    let dir = ScratchDir::new();
+    let stub = BrowserStub::new();
+    stub.running("session-1");
+    let _listener = stub.listen(&browser_socket(&dir));
+
+    let mut relay =
+        super::browser::BrowserRelay::launch(test_actions(&browser_socket(&dir), "session-1"));
+    let revision = flyco_core::WorkdirRequestId::generate();
+    relay.submit(sync_command(revision, true, false));
+    assert_eq!(
+        browser_phase(&mut relay, flyco_core::may::BrowserPhase::Watching).await,
+        revision
+    );
+    assert_eq!(stub.calls_to("GET", "/api/browser/status").len(), 1);
+    assert_eq!(
+        stub.calls_until("POST", "/api/browser/flyco-watch", 1)
+            .await
+            .len(),
+        1
+    );
+
+    stub.push_picture("aGVsbG8=");
+    match browser_report(&mut relay).await {
+        flyco_core::may::BrowserReport::Picture {
+            revision: seen,
+            jpeg,
+        } => {
+            assert_eq!(seen, revision);
+            assert_eq!(jpeg, "aGVsbG8=");
+        }
+        flyco_core::may::BrowserReport::State { .. } => panic!("expected a picture, saw a state"),
+    }
+    relay.shutdown().await;
+}
+
+/// `Sync` against a stopped daemon reports `Off` and opens nothing.
+#[tokio::test]
+async fn browser_relay_sync_reports_off_when_not_running() {
+    let dir = ScratchDir::new();
+    let stub = BrowserStub::new();
+    let _listener = stub.listen(&browser_socket(&dir));
+
+    let mut relay =
+        super::browser::BrowserRelay::launch(test_actions(&browser_socket(&dir), "session-1"));
+    let revision = flyco_core::WorkdirRequestId::generate();
+    relay.submit(sync_command(revision, true, false));
+    assert_eq!(
+        browser_phase(&mut relay, flyco_core::may::BrowserPhase::Off).await,
+        revision
+    );
+    assert!(stub.calls_to("POST", "/api/browser/flyco-watch").is_empty());
+    relay.shutdown().await;
+}
+
+/// A foreign browser owner is refused — the relay never posts a command.
+#[tokio::test]
+async fn browser_relay_foreign_owner_is_refused() {
+    let dir = ScratchDir::new();
+    let stub = BrowserStub::new();
+    stub.set_status(true, Some("someone-else"), None);
+    let _listener = stub.listen(&browser_socket(&dir));
+
+    let mut relay =
+        super::browser::BrowserRelay::launch(test_actions(&browser_socket(&dir), "session-1"));
+    let revision = flyco_core::WorkdirRequestId::generate();
+    relay.submit(sync_command(revision, true, false));
+    assert_eq!(
+        browser_phase(&mut relay, flyco_core::may::BrowserPhase::Failed).await,
+        revision
+    );
+    // The foreign owner is refused at status — nothing else is ever posted.
+    assert!(stub.calls_to("POST", "/api/browser/flyco-watch").is_empty());
+    assert!(
+        stub.calls_to("POST", "/api/browser/takeover/start")
+            .is_empty()
+    );
+    relay.shutdown().await;
+}
+
+/// Start → Watching, Take → Driving, and a re-Take keeps the takeover
+/// it already owns — no second `takeover/start` for a transfer.
+#[tokio::test]
+async fn browser_relay_takeover_transfer_and_release() {
+    let dir = ScratchDir::new();
+    let stub = BrowserStub::new();
+    let _listener = stub.listen(&browser_socket(&dir));
+
+    let mut relay =
+        super::browser::BrowserRelay::launch(test_actions(&browser_socket(&dir), "session-1"));
+    let revision = flyco_core::WorkdirRequestId::generate();
+    relay.submit(action_command(
+        revision,
+        flyco_core::may::BrowserAction::Start,
+    ));
+    assert_eq!(
+        browser_phase(&mut relay, flyco_core::may::BrowserPhase::Watching).await,
+        revision
+    );
+    assert_eq!(stub.calls_to("POST", "/api/browser/start").len(), 1);
+
+    let take = flyco_core::WorkdirRequestId::generate();
+    relay.submit(action_command(take, flyco_core::may::BrowserAction::Take));
+    assert_eq!(
+        browser_phase(&mut relay, flyco_core::may::BrowserPhase::Driving).await,
+        take
+    );
+    assert_eq!(
+        stub.calls_to("POST", "/api/browser/takeover/start").len(),
+        1
+    );
+
+    // A second watcher takes the drive — the takeover is already ours,
+    // so the daemon sees no second start.
+    let transfer = flyco_core::WorkdirRequestId::generate();
+    relay.submit(action_command(
+        transfer,
+        flyco_core::may::BrowserAction::Take,
+    ));
+    assert_eq!(
+        browser_phase(&mut relay, flyco_core::may::BrowserPhase::Driving).await,
+        transfer
+    );
+    assert_eq!(
+        stub.calls_to("POST", "/api/browser/takeover/start").len(),
+        1
+    );
+
+    let release = flyco_core::WorkdirRequestId::generate();
+    relay.submit(action_command(
+        release,
+        flyco_core::may::BrowserAction::Release,
+    ));
+    assert_eq!(
+        browser_phase(&mut relay, flyco_core::may::BrowserPhase::Watching).await,
+        release
+    );
+    assert_eq!(stub.calls_to("POST", "/api/browser/takeover/stop").len(), 1);
+    relay.shutdown().await;
+}
+
+/// Input under a stale revision — or a live one — is the whole batch or
+/// nothing.
+#[tokio::test]
+async fn browser_relay_input_serializes_events_and_drops_stale_ones() {
+    let dir = ScratchDir::new();
+    let stub = BrowserStub::new();
+    stub.running("session-1");
+    let _listener = stub.listen(&browser_socket(&dir));
+
+    let mut relay =
+        super::browser::BrowserRelay::launch(test_actions(&browser_socket(&dir), "session-1"));
+    // Drive first: a `Sync` under the running browser, then the take.
+    let revision = flyco_core::WorkdirRequestId::generate();
+    relay.submit(sync_command(revision, true, false));
+    assert_eq!(
+        browser_phase(&mut relay, flyco_core::may::BrowserPhase::Watching).await,
+        revision
+    );
+    let take = flyco_core::WorkdirRequestId::generate();
+    relay.submit(action_command(take, flyco_core::may::BrowserAction::Take));
+    assert_eq!(
+        browser_phase(&mut relay, flyco_core::may::BrowserPhase::Driving).await,
+        take
+    );
+
+    // Input under the drive's own revision lands as `DataChannel` JSON.
+    relay.submit(action_command(
+        take,
+        flyco_core::may::BrowserAction::Input {
+            events: vec![
+                flyco_core::wire::DesktopInputEvent::Move { x: 10, y: 20 },
+                flyco_core::wire::DesktopInputEvent::Key {
+                    code: "ShiftLeft".to_owned(),
+                    key: "Shift".to_owned(),
+                    pressed: true,
+                },
+                flyco_core::wire::DesktopInputEvent::Key {
+                    code: "KeyA".to_owned(),
+                    key: "A".to_owned(),
+                    pressed: true,
+                },
+            ],
+        },
+    ));
+    let posts = stub
+        .calls_until("POST", "/api/browser/flyco-input", 1)
+        .await;
+    assert_eq!(posts.len(), 1, "the batch is one call");
+    let body = json_body(&posts[0].body);
+    let events = body["events"].as_array().expect("events");
+    let mapped: Vec<serde_json::Value> = events
+        .iter()
+        .map(|event| serde_json::from_str(event.as_str().expect("a message")).expect("json"))
+        .collect();
+    assert_eq!(mapped[0]["type"], "mouse");
+    assert_eq!(mapped[0]["eventType"], "mouseMoved");
+    assert_eq!(mapped[0]["x"], 10);
+    assert_eq!(mapped[1]["type"], "keyboard");
+    assert_eq!(mapped[1]["eventType"], "keyDown");
+    assert_eq!(mapped[1]["code"], "ShiftLeft");
+    assert_eq!(mapped[1]["modifiers"], 8);
+    assert_eq!(mapped[2]["eventType"], "keyDown");
+    assert_eq!(mapped[2]["text"], "A");
+    assert_eq!(mapped[2]["modifiers"], 8);
+
+    // A stale revision's input never leaves the lane.
+    relay.submit(action_command(
+        revision,
+        flyco_core::may::BrowserAction::Input {
+            events: vec![flyco_core::wire::DesktopInputEvent::Move { x: 1, y: 1 }],
+        },
+    ));
+    // Nothing new lands: the lane's own drain is the only time it could
+    // have posted, and a report-less beat is the observable boundary.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(stub.calls_to("POST", "/api/browser/flyco-input").len(), 1);
+    relay.shutdown().await;
+}
+
+/// The tunnel flow: the listener binds, the target is the asked
+/// loopback service, and only the verified `local_url` is navigated.
+#[tokio::test]
+async fn browser_relay_tunnel_navigates_only_the_verified_url() {
+    let dir = ScratchDir::new();
+    let stub = BrowserStub::new();
+    stub.running("session-1");
+    let _listener = stub.listen(&browser_socket(&dir));
+
+    let mut relay =
+        super::browser::BrowserRelay::launch(test_actions(&browser_socket(&dir), "session-1"));
+    let revision = flyco_core::WorkdirRequestId::generate();
+    relay.submit(sync_command(revision, true, false));
+    assert_eq!(
+        browser_phase(&mut relay, flyco_core::may::BrowserPhase::Watching).await,
+        revision
+    );
+    let take = flyco_core::WorkdirRequestId::generate();
+    relay.submit(action_command(take, flyco_core::may::BrowserAction::Take));
+    assert_eq!(
+        browser_phase(&mut relay, flyco_core::may::BrowserPhase::Driving).await,
+        take
+    );
+
+    relay.submit(action_command(
+        take,
+        flyco_core::may::BrowserAction::Tunnel { port: 3000 },
+    ));
+    assert_eq!(
+        stub.calls_until("PUT", "/api/daemon/local-listener", 1)
+            .await
+            .len(),
+        1
+    );
+    let tunnels = stub.calls_until("POST", "/api/tunnels", 1).await;
+    assert_eq!(tunnels.len(), 1);
+    let body = json_body(&tunnels[0].body);
+    assert_eq!(body["url"], "http://127.0.0.1:3000/");
+    assert_eq!(body["session_id"], "session-1");
+    let inputs = stub.calls_to("POST", "/api/browser/flyco-input");
+    let last = inputs.last().expect("the navigate call");
+    let events = json_body(&last.body)["events"]
+        .as_array()
+        .expect("events")
+        .clone();
+    let navigate: serde_json::Value = serde_json::from_str(
+        events
+            .last()
+            .expect("one event")
+            .as_str()
+            .expect("a message"),
+    )
+    .expect("json");
+    assert_eq!(navigate["type"], "navigate");
+    assert_eq!(navigate["url"], "http://127.0.0.1:8977/tunnel/session-1/7/");
+    relay.shutdown().await;
+}
+
+/// A tunnel answer that is not on the listener is never navigated to.
+#[tokio::test]
+async fn browser_relay_tunnel_rejects_a_foreign_local_url() {
+    let dir = ScratchDir::new();
+    let stub = BrowserStub::new();
+    stub.running("session-1");
+    *stub.tunnel_local_url.lock().expect("tunnel url") =
+        Some("http://10.0.0.9:1234/tunnel/session-1/7/".to_owned());
+    let _listener = stub.listen(&browser_socket(&dir));
+
+    let mut relay =
+        super::browser::BrowserRelay::launch(test_actions(&browser_socket(&dir), "session-1"));
+    let revision = flyco_core::WorkdirRequestId::generate();
+    relay.submit(sync_command(revision, true, false));
+    assert_eq!(
+        browser_phase(&mut relay, flyco_core::may::BrowserPhase::Watching).await,
+        revision
+    );
+    let take = flyco_core::WorkdirRequestId::generate();
+    relay.submit(action_command(take, flyco_core::may::BrowserAction::Take));
+    assert_eq!(
+        browser_phase(&mut relay, flyco_core::may::BrowserPhase::Driving).await,
+        take
+    );
+
+    relay.submit(action_command(
+        take,
+        flyco_core::may::BrowserAction::Tunnel { port: 3000 },
+    ));
+    assert_eq!(
+        browser_phase(&mut relay, flyco_core::may::BrowserPhase::Failed).await,
+        take
+    );
+    // The bogus answer is never navigated: no flyco-input with it.
+    for call in stub.calls_to("POST", "/api/browser/flyco-input") {
+        let body = String::from_utf8_lossy(&call.body);
+        assert!(!body.contains("10.0.0.9"), "a foreign url is never driven");
+    }
+    relay.shutdown().await;
+}
+
+/// The feed dying mid-drive reports `Failed` and hands the takeover back.
+#[tokio::test]
+async fn browser_relay_lost_stream_reports_failed_and_releases() {
+    let dir = ScratchDir::new();
+    let stub = BrowserStub::new();
+    let _listener = stub.listen(&browser_socket(&dir));
+
+    let mut relay =
+        super::browser::BrowserRelay::launch(test_actions(&browser_socket(&dir), "session-1"));
+    let revision = flyco_core::WorkdirRequestId::generate();
+    relay.submit(action_command(
+        revision,
+        flyco_core::may::BrowserAction::Start,
+    ));
+    assert_eq!(
+        browser_phase(&mut relay, flyco_core::may::BrowserPhase::Watching).await,
+        revision
+    );
+    let take = flyco_core::WorkdirRequestId::generate();
+    relay.submit(action_command(take, flyco_core::may::BrowserAction::Take));
+    assert_eq!(
+        browser_phase(&mut relay, flyco_core::may::BrowserPhase::Driving).await,
+        take
+    );
+    // The takeover's feed must be open before it can be lost.
+    assert_eq!(
+        stub.calls_until("POST", "/api/browser/flyco-watch", 2)
+            .await
+            .len(),
+        2
+    );
+
+    stub.close_feeds();
+    assert_eq!(
+        browser_phase(&mut relay, flyco_core::may::BrowserPhase::Failed).await,
+        take
+    );
+    assert_eq!(stub.calls_to("POST", "/api/browser/takeover/stop").len(), 1);
+    relay.shutdown().await;
+}
+
+/// `shutdown` hands back a takeover the relay was still holding.
+#[tokio::test]
+async fn browser_relay_shutdown_releases_the_takeover() {
+    let dir = ScratchDir::new();
+    let stub = BrowserStub::new();
+    stub.running("session-1");
+    let _listener = stub.listen(&browser_socket(&dir));
+
+    let mut relay =
+        super::browser::BrowserRelay::launch(test_actions(&browser_socket(&dir), "session-1"));
+    let revision = flyco_core::WorkdirRequestId::generate();
+    relay.submit(sync_command(revision, true, false));
+    assert_eq!(
+        browser_phase(&mut relay, flyco_core::may::BrowserPhase::Watching).await,
+        revision
+    );
+    let take = flyco_core::WorkdirRequestId::generate();
+    relay.submit(action_command(take, flyco_core::may::BrowserAction::Take));
+    assert_eq!(
+        browser_phase(&mut relay, flyco_core::may::BrowserPhase::Driving).await,
+        take
+    );
+    relay.shutdown().await;
+    let stops = stub.calls_to("POST", "/api/browser/takeover/stop").len();
+    assert_eq!(
+        stops,
+        1,
+        "recorded: {:?}",
+        stub.requests
+            .lock()
+            .expect("requests")
+            .iter()
+            .map(|row| format!("{} {}", row.method, row.path))
+            .collect::<Vec<_>>()
+    );
+}
+
+/// A `Start` under a closed budget gate fails without a single call.
+#[tokio::test]
+async fn browser_relay_paused_gate_fails_without_calls() {
+    let dir = ScratchDir::new();
+    let stub = BrowserStub::new();
+    let _listener = stub.listen(&browser_socket(&dir));
+
+    let actions = test_actions(&browser_socket(&dir), "session-1");
+    actions.budget.send_replace(true);
+    let mut relay = super::browser::BrowserRelay::launch(actions);
+    let revision = flyco_core::WorkdirRequestId::generate();
+    relay.submit(action_command(
+        revision,
+        flyco_core::may::BrowserAction::Start,
+    ));
+    assert_eq!(
+        browser_phase(&mut relay, flyco_core::may::BrowserPhase::Failed).await,
+        revision
+    );
+    assert!(stub.calls_to("POST", "/api/browser/start").is_empty());
+    relay.shutdown().await;
+}
+
+/// Frames the feed delivers after a Take and a Release carry the edge
+/// they were opened under — a picture's revision is the feed's, not the
+/// lane's first.
+#[tokio::test]
+async fn browser_relay_frames_follow_the_opening_revision() {
+    let dir = ScratchDir::new();
+    let stub = BrowserStub::new();
+    let _listener = stub.listen(&browser_socket(&dir));
+
+    let mut relay =
+        super::browser::BrowserRelay::launch(test_actions(&browser_socket(&dir), "session-1"));
+    let revision = flyco_core::WorkdirRequestId::generate();
+    relay.submit(action_command(
+        revision,
+        flyco_core::may::BrowserAction::Start,
+    ));
+    assert_eq!(
+        browser_phase(&mut relay, flyco_core::may::BrowserPhase::Watching).await,
+        revision
+    );
+    let take = flyco_core::WorkdirRequestId::generate();
+    relay.submit(action_command(take, flyco_core::may::BrowserAction::Take));
+    assert_eq!(
+        browser_phase(&mut relay, flyco_core::may::BrowserPhase::Driving).await,
+        take
+    );
+    assert_eq!(
+        stub.calls_until("POST", "/api/browser/flyco-watch", 2)
+            .await
+            .len(),
+        2
+    );
+
+    stub.push_picture("Zmlyc3Q=");
+    match browser_report(&mut relay).await {
+        flyco_core::may::BrowserReport::Picture {
+            revision: seen,
+            jpeg,
+        } => {
+            assert_eq!(seen, take, "the frame is under the takeover's revision");
+            assert_eq!(jpeg, "Zmlyc3Q=");
+        }
+        flyco_core::may::BrowserReport::State { .. } => panic!("expected a picture, saw a state"),
+    }
+
+    let release = flyco_core::WorkdirRequestId::generate();
+    relay.submit(action_command(
+        release,
+        flyco_core::may::BrowserAction::Release,
+    ));
+    assert_eq!(
+        browser_phase(&mut relay, flyco_core::may::BrowserPhase::Watching).await,
+        release
+    );
+    assert_eq!(
+        stub.calls_until("POST", "/api/browser/flyco-watch", 3)
+            .await
+            .len(),
+        3
+    );
+    stub.push_picture("c2Vjb25k");
+    match browser_report(&mut relay).await {
+        flyco_core::may::BrowserReport::Picture {
+            revision: seen,
+            jpeg,
+        } => {
+            assert_eq!(seen, release, "the frame is under the release's revision");
+            assert_eq!(jpeg, "c2Vjb25k");
+        }
+        flyco_core::may::BrowserReport::State { .. } => panic!("expected a picture, saw a state"),
+    }
+    relay.shutdown().await;
+}
+
+/// A superseded feed's death is ignored — only the live feed's end is
+/// terminal for the drive.
+#[tokio::test]
+async fn browser_relay_stale_feed_death_is_ignored() {
+    let dir = ScratchDir::new();
+    let stub = BrowserStub::new();
+    let _listener = stub.listen(&browser_socket(&dir));
+
+    let mut relay =
+        super::browser::BrowserRelay::launch(test_actions(&browser_socket(&dir), "session-1"));
+    let revision = flyco_core::WorkdirRequestId::generate();
+    relay.submit(action_command(
+        revision,
+        flyco_core::may::BrowserAction::Start,
+    ));
+    assert_eq!(
+        browser_phase(&mut relay, flyco_core::may::BrowserPhase::Watching).await,
+        revision
+    );
+    let take = flyco_core::WorkdirRequestId::generate();
+    relay.submit(action_command(take, flyco_core::may::BrowserAction::Take));
+    assert_eq!(
+        browser_phase(&mut relay, flyco_core::may::BrowserPhase::Driving).await,
+        take
+    );
+    assert_eq!(
+        stub.calls_until("POST", "/api/browser/flyco-watch", 2)
+            .await
+            .len(),
+        2
+    );
+
+    // Kill only the feed the Take superseded — the lane owes it nothing.
+    stub.close_feed_at(0);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        stub.calls_to("POST", "/api/browser/takeover/stop")
+            .is_empty()
+    );
+
+    // The live feed still carries — no `Failed`, no release.
+    stub.push_picture("bGl2ZQ==");
+    match browser_report(&mut relay).await {
+        flyco_core::may::BrowserReport::Picture {
+            revision: seen,
+            jpeg,
+        } => {
+            assert_eq!(seen, take);
+            assert_eq!(jpeg, "bGl2ZQ==");
+        }
+        flyco_core::may::BrowserReport::State { .. } => panic!("expected a picture, saw a state"),
+    }
+    relay.shutdown().await;
+}
+
+/// A takeover the daemon will not grant is `Failed` — and the lane
+/// never reports `Driving` on a refused ack.
+#[tokio::test]
+async fn browser_relay_refused_takeover_is_failed() {
+    let dir = ScratchDir::new();
+    let stub = BrowserStub::new();
+    stub.running("session-1");
+    *stub.takeover_ack.lock().expect("takeover ack") =
+        Some(serde_json::json!({"ok": false, "sessionId": "session-1"}));
+    let _listener = stub.listen(&browser_socket(&dir));
+
+    let mut relay =
+        super::browser::BrowserRelay::launch(test_actions(&browser_socket(&dir), "session-1"));
+    let revision = flyco_core::WorkdirRequestId::generate();
+    relay.submit(sync_command(revision, true, false));
+    assert_eq!(
+        browser_phase(&mut relay, flyco_core::may::BrowserPhase::Watching).await,
+        revision
+    );
+    let take = flyco_core::WorkdirRequestId::generate();
+    relay.submit(action_command(take, flyco_core::may::BrowserAction::Take));
+    assert_eq!(
+        browser_phase(&mut relay, flyco_core::may::BrowserPhase::Failed).await,
+        take
+    );
+    relay.shutdown().await;
+}
+
+/// An ack for another session's takeover is refused — `ok` means
+/// nothing when the id is wrong.
+#[tokio::test]
+async fn browser_relay_foreign_takeover_ack_is_failed() {
+    let dir = ScratchDir::new();
+    let stub = BrowserStub::new();
+    stub.running("session-1");
+    *stub.takeover_ack.lock().expect("takeover ack") =
+        Some(serde_json::json!({"ok": true, "sessionId": "not-us"}));
+    let _listener = stub.listen(&browser_socket(&dir));
+
+    let mut relay =
+        super::browser::BrowserRelay::launch(test_actions(&browser_socket(&dir), "session-1"));
+    let revision = flyco_core::WorkdirRequestId::generate();
+    relay.submit(sync_command(revision, true, false));
+    assert_eq!(
+        browser_phase(&mut relay, flyco_core::may::BrowserPhase::Watching).await,
+        revision
+    );
+    let take = flyco_core::WorkdirRequestId::generate();
+    relay.submit(action_command(take, flyco_core::may::BrowserAction::Take));
+    assert_eq!(
+        browser_phase(&mut relay, flyco_core::may::BrowserPhase::Failed).await,
+        take
+    );
+    relay.shutdown().await;
+}
+
+/// A tunnel ask at a port the daemon's own machinery serves — the
+/// model gateway, the browser's CDP port, the local listener — is
+/// refused, and `/api/tunnels` is never reached.
+#[tokio::test]
+async fn browser_relay_tunnel_rejects_internal_ports() {
+    let dir = ScratchDir::new();
+    let stub = BrowserStub::new();
+    stub.running("session-1");
+    let _listener = stub.listen(&browser_socket(&dir));
+
+    let mut relay =
+        super::browser::BrowserRelay::launch(test_actions(&browser_socket(&dir), "session-1"));
+    let revision = flyco_core::WorkdirRequestId::generate();
+    relay.submit(sync_command(revision, true, false));
+    assert_eq!(
+        browser_phase(&mut relay, flyco_core::may::BrowserPhase::Watching).await,
+        revision
+    );
+    let take = flyco_core::WorkdirRequestId::generate();
+    relay.submit(action_command(take, flyco_core::may::BrowserAction::Take));
+    assert_eq!(
+        browser_phase(&mut relay, flyco_core::may::BrowserPhase::Driving).await,
+        take
+    );
+
+    // The gateway port — reserved from `MayActions` itself.
+    relay.submit(action_command(
+        take,
+        flyco_core::may::BrowserAction::Tunnel { port: 7979 },
+    ));
+    assert_eq!(
+        browser_phase(&mut relay, flyco_core::may::BrowserPhase::Failed).await,
+        take
+    );
+    relay.shutdown().await;
+    assert!(stub.calls_to("POST", "/api/tunnels").is_empty());
+
+    // The CDP port — reserved from the daemon's typed status.
+    let mut relay =
+        super::browser::BrowserRelay::launch(test_actions(&browser_socket(&dir), "session-1"));
+    let sync_rev = flyco_core::WorkdirRequestId::generate();
+    relay.submit(sync_command(sync_rev, true, false));
+    assert_eq!(
+        browser_phase(&mut relay, flyco_core::may::BrowserPhase::Watching).await,
+        sync_rev
+    );
+    let take = flyco_core::WorkdirRequestId::generate();
+    relay.submit(action_command(take, flyco_core::may::BrowserAction::Take));
+    assert_eq!(
+        browser_phase(&mut relay, flyco_core::may::BrowserPhase::Driving).await,
+        take
+    );
+    relay.submit(action_command(
+        take,
+        flyco_core::may::BrowserAction::Tunnel { port: 39222 },
+    ));
+    assert_eq!(
+        browser_phase(&mut relay, flyco_core::may::BrowserPhase::Failed).await,
+        take
+    );
+    relay.shutdown().await;
+    assert!(stub.calls_to("POST", "/api/tunnels").is_empty());
+}
+
+/// Navigate refuses loopback and `localhost` addresses — 127/8,
+/// IPv4-mapped IPv6, the `localhost` suffix — in every case the browser
+/// is never told to load it; local addresses are `Tunnel`'s job.
+#[tokio::test]
+async fn browser_relay_navigate_rejects_local_addresses() {
+    let dir = ScratchDir::new();
+    let stub = BrowserStub::new();
+    stub.running("session-1");
+    let _listener = stub.listen(&browser_socket(&dir));
+
+    let mut relay =
+        super::browser::BrowserRelay::launch(test_actions(&browser_socket(&dir), "session-1"));
+    let sync_rev = flyco_core::WorkdirRequestId::generate();
+    relay.submit(sync_command(sync_rev, true, false));
+    assert_eq!(
+        browser_phase(&mut relay, flyco_core::may::BrowserPhase::Watching).await,
+        sync_rev
+    );
+
+    for url in [
+        "http://127.0.0.1:3000/inner",
+        "http://127.99.0.5:3000/",
+        "http://[::ffff:127.0.0.1]:3000/",
+        "http://app.localhost:3000/",
+        "http://localhost:3000/",
+        "http://0.0.0.0:3000/",
+    ] {
+        let take = flyco_core::WorkdirRequestId::generate();
+        relay.submit(action_command(take, flyco_core::may::BrowserAction::Take));
+        assert_eq!(
+            browser_phase(&mut relay, flyco_core::may::BrowserPhase::Driving).await,
+            take
+        );
+        relay.submit(action_command(
+            take,
+            flyco_core::may::BrowserAction::Navigate {
+                url: url.to_owned(),
+            },
+        ));
+        assert_eq!(
+            browser_phase(&mut relay, flyco_core::may::BrowserPhase::Failed).await,
+            take,
+            "{url} must be refused"
+        );
+    }
+    relay.shutdown().await;
+    // Six refused navigations — and not one ever posted input.
+    assert!(stub.calls_to("POST", "/api/browser/flyco-input").is_empty());
+}
+
+/// A takeover call still in flight when `shutdown` lands completes —
+/// the daemon answers, the lane sees its own lease, and hands it back.
+/// Cancelling the call early would read a status for a mutation that
+/// had not landed.
+#[tokio::test]
+async fn browser_relay_shutdown_waits_for_a_started_takeover() {
+    let dir = ScratchDir::new();
+    let stub = BrowserStub::new();
+    stub.running("session-1");
+    let _listener = stub.listen(&browser_socket(&dir));
+
+    let mut relay =
+        super::browser::BrowserRelay::launch(test_actions(&browser_socket(&dir), "session-1"));
+    let sync_rev = flyco_core::WorkdirRequestId::generate();
+    relay.submit(sync_command(sync_rev, true, false));
+    assert_eq!(
+        browser_phase(&mut relay, flyco_core::may::BrowserPhase::Watching).await,
+        sync_rev
+    );
+    let take = flyco_core::WorkdirRequestId::generate();
+
+    // The takeover answer is held until the test releases it.
+    let release_ack = stub.arm_takeover_hold();
+    relay.submit(action_command(take, flyco_core::may::BrowserAction::Take));
+    assert_eq!(
+        stub.calls_until("POST", "/api/browser/takeover/start", 1)
+            .await
+            .len(),
+        1
+    );
+
+    // Shutdown lands while the takeover call is unanswered; the call
+    // completes, then the lane hands its lease back.
+    let shutdown = tokio::spawn(async move { relay.shutdown().await });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    release_ack
+        .send(serde_json::json!({"ok": true, "sessionId": "session-1"}))
+        .expect("the stub answers");
+    stub.taken("session-1");
+    shutdown.await.expect("shutdown joins");
+    assert_eq!(stub.calls_to("POST", "/api/browser/takeover/stop").len(), 1);
+}
+
+/// A tunnel resolved behind the broker under a superseded epoch posts
+/// neither the registration nor the navigation.
+#[tokio::test]
+async fn browser_relay_stale_tunnel_never_posts() {
+    let dir = ScratchDir::new();
+    let stub = BrowserStub::new();
+    stub.running("session-1");
+    let _listener = stub.listen(&browser_socket(&dir));
+
+    let mut relay =
+        super::browser::BrowserRelay::launch(test_actions(&browser_socket(&dir), "session-1"));
+    let sync_rev = flyco_core::WorkdirRequestId::generate();
+    relay.submit(sync_command(sync_rev, true, false));
+    assert_eq!(
+        browser_phase(&mut relay, flyco_core::may::BrowserPhase::Watching).await,
+        sync_rev
+    );
+    let take = flyco_core::WorkdirRequestId::generate();
+    relay.submit(action_command(take, flyco_core::may::BrowserAction::Take));
+    assert_eq!(
+        browser_phase(&mut relay, flyco_core::may::BrowserPhase::Driving).await,
+        take
+    );
+
+    // The tunnels broker holds its answer while a transfer lands a new
+    // revision — the tunnel must die with the epoch that asked for it.
+    let release_tunnels = stub.arm_tunnels_hold();
+    relay.submit(action_command(
+        take,
+        flyco_core::may::BrowserAction::Tunnel { port: 3000 },
+    ));
+    assert_eq!(
+        stub.calls_until("PUT", "/api/daemon/local-listener", 1)
+            .await
+            .len(),
+        1
+    );
+    let transfer = flyco_core::WorkdirRequestId::generate();
+    relay.submit(action_command(
+        transfer,
+        flyco_core::may::BrowserAction::Take,
+    ));
+    assert_eq!(
+        stub.calls_until("POST", "/api/tunnels", 1).await.len(),
+        1,
+        "the held registration is still the only one"
+    );
+    release_tunnels
+        .send(serde_json::json!({
+            "id": "7",
+            "url": "http://127.0.0.1:3000/",
+            "path": "/tunnel/session-1/7/",
+            "local_url": "http://127.0.0.1:8977/tunnel/session-1/7/",
+        }))
+        .expect("the stub answers");
+    assert_eq!(
+        browser_phase(&mut relay, flyco_core::may::BrowserPhase::Driving).await,
+        transfer
+    );
+    relay.shutdown().await;
+    // The navigation the stale tunnel would have issued never went out.
+    assert!(stub.calls_to("POST", "/api/browser/flyco-input").is_empty());
+}
+
+/// A transfer on an ownership the daemon no longer records is lost —
+/// `Failed`, not a drive on a takeover someone else ended.
+#[tokio::test]
+async fn browser_relay_transfer_on_lost_ownership_fails() {
+    let dir = ScratchDir::new();
+    let stub = BrowserStub::new();
+    stub.running("session-1");
+    let _listener = stub.listen(&browser_socket(&dir));
+
+    let mut relay =
+        super::browser::BrowserRelay::launch(test_actions(&browser_socket(&dir), "session-1"));
+    let sync_rev = flyco_core::WorkdirRequestId::generate();
+    relay.submit(sync_command(sync_rev, true, false));
+    assert_eq!(
+        browser_phase(&mut relay, flyco_core::may::BrowserPhase::Watching).await,
+        sync_rev
+    );
+    let take = flyco_core::WorkdirRequestId::generate();
+    relay.submit(action_command(take, flyco_core::may::BrowserAction::Take));
+    assert_eq!(
+        browser_phase(&mut relay, flyco_core::may::BrowserPhase::Driving).await,
+        take
+    );
+
+    // The takeover ended elsewhere — the daemon's status is the word.
+    stub.running("session-1");
+    let transfer = flyco_core::WorkdirRequestId::generate();
+    relay.submit(action_command(
+        transfer,
+        flyco_core::may::BrowserAction::Take,
+    ));
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(
+        browser_phase(&mut relay, flyco_core::may::BrowserPhase::Failed).await,
+        transfer
+    );
+    relay.shutdown().await;
+}
+
+/// A transfer releases held keys and buttons before the drive moves:
+/// the `keyUp` names the exact key pressed, and the `mouseReleased`
+/// lands where the pointer last moved — never at the press site.
+#[tokio::test]
+async fn browser_relay_transfer_releases_at_the_last_pointer() {
+    let dir = ScratchDir::new();
+    let stub = BrowserStub::new();
+    stub.running("session-1");
+    let _listener = stub.listen(&browser_socket(&dir));
+
+    let mut relay =
+        super::browser::BrowserRelay::launch(test_actions(&browser_socket(&dir), "session-1"));
+    let sync_rev = flyco_core::WorkdirRequestId::generate();
+    relay.submit(sync_command(sync_rev, true, false));
+    assert_eq!(
+        browser_phase(&mut relay, flyco_core::may::BrowserPhase::Watching).await,
+        sync_rev
+    );
+    let take = flyco_core::WorkdirRequestId::generate();
+    relay.submit(action_command(take, flyco_core::may::BrowserAction::Take));
+    assert_eq!(
+        browser_phase(&mut relay, flyco_core::may::BrowserPhase::Driving).await,
+        take
+    );
+
+    // Shift held, left button down at (10, 10), pointer dragged to
+    // (40, 60) — then the drive transfers to a new watcher.
+    relay.submit(action_command(
+        take,
+        flyco_core::may::BrowserAction::Input {
+            events: vec![
+                flyco_core::wire::DesktopInputEvent::Key {
+                    code: "ShiftLeft".to_owned(),
+                    key: "Shift".to_owned(),
+                    pressed: true,
+                },
+                flyco_core::wire::DesktopInputEvent::Button {
+                    x: 10,
+                    y: 10,
+                    button: flyco_core::wire::DesktopButton::Left,
+                    pressed: true,
+                },
+                flyco_core::wire::DesktopInputEvent::Move { x: 40, y: 60 },
+            ],
+        },
+    ));
+    assert_eq!(
+        stub.calls_until("POST", "/api/browser/flyco-input", 1)
+            .await
+            .len(),
+        1
+    );
+    let transfer = flyco_core::WorkdirRequestId::generate();
+    relay.submit(action_command(
+        transfer,
+        flyco_core::may::BrowserAction::Take,
+    ));
+    assert_eq!(
+        browser_phase(&mut relay, flyco_core::may::BrowserPhase::Driving).await,
+        transfer
+    );
+    relay.shutdown().await;
+
+    let inputs = stub.calls_to("POST", "/api/browser/flyco-input");
+    assert_eq!(inputs.len(), 2, "the drive batch, then the release");
+    let release: Vec<serde_json::Value> = json_body(&inputs[1].body)["events"]
+        .as_array()
+        .expect("events")
+        .iter()
+        .map(|event| serde_json::from_str(event.as_str().expect("event")).expect("json"))
+        .collect();
+    let mouse = release
+        .iter()
+        .find(|event| event["eventType"] == "mouseReleased")
+        .expect("the button release");
+    assert_eq!(
+        (
+            mouse["x"].as_u64(),
+            mouse["y"].as_u64(),
+            mouse["button"].as_str()
+        ),
+        (Some(40), Some(60), Some("left"))
+    );
+    let key = release
+        .iter()
+        .find(|event| event["eventType"] == "keyUp")
+        .expect("the key release");
+    assert_eq!(
+        (key["key"].as_str(), key["code"].as_str()),
+        (Some("Shift"), Some("ShiftLeft"))
+    );
+}
+
+/// A 33rd simultaneous key is refused — the batch never posts, and the
+/// drive fails rather than leaving a key down it cannot release.
+#[tokio::test]
+async fn browser_relay_input_past_the_held_cap_fails() {
+    let dir = ScratchDir::new();
+    let stub = BrowserStub::new();
+    stub.running("session-1");
+    let _listener = stub.listen(&browser_socket(&dir));
+
+    let mut relay =
+        super::browser::BrowserRelay::launch(test_actions(&browser_socket(&dir), "session-1"));
+    let sync_rev = flyco_core::WorkdirRequestId::generate();
+    relay.submit(sync_command(sync_rev, true, false));
+    assert_eq!(
+        browser_phase(&mut relay, flyco_core::may::BrowserPhase::Watching).await,
+        sync_rev
+    );
+    let take = flyco_core::WorkdirRequestId::generate();
+    relay.submit(action_command(take, flyco_core::may::BrowserAction::Take));
+    assert_eq!(
+        browser_phase(&mut relay, flyco_core::may::BrowserPhase::Driving).await,
+        take
+    );
+
+    let events: Vec<flyco_core::wire::DesktopInputEvent> = (0..33)
+        .map(|key| flyco_core::wire::DesktopInputEvent::Key {
+            code: format!("Code{key:03}"),
+            key: format!("k{key}"),
+            pressed: true,
+        })
+        .collect();
+    relay.submit(action_command(
+        take,
+        flyco_core::may::BrowserAction::Input { events },
+    ));
+    assert_eq!(
+        browser_phase(&mut relay, flyco_core::may::BrowserPhase::Failed).await,
+        take
+    );
+    relay.shutdown().await;
+    // The batch died at the 33rd key — only the hand-back's keyUps, no
+    // keyDown, ever posted.
+    for call in stub.calls_to("POST", "/api/browser/flyco-input") {
+        let events = json_body(&call.body)["events"]
+            .as_array()
+            .expect("events")
+            .clone();
+        for event in events {
+            let event: serde_json::Value =
+                serde_json::from_str(event.as_str().expect("event")).expect("json");
+            assert_ne!(event["eventType"], "keyDown");
+        }
+    }
 }

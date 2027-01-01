@@ -20,10 +20,22 @@
  * drawer covers it instead and carries its own close button; the header's
  * toggle is behind it.
  */
-import { For, Match, Show, Switch, createEffect, createSignal, on, onCleanup } from "solid-js";
+import {
+  For,
+  Match,
+  Show,
+  Suspense,
+  Switch,
+  createEffect,
+  createSignal,
+  lazy,
+  on,
+  onCleanup,
+} from "solid-js";
 import {
   FileCode2,
   GitCompare,
+  Globe,
   Maximize2,
   Minimize2,
   Monitor,
@@ -41,18 +53,24 @@ import type { SessionRepo } from "../api/client";
 import { cx } from "../lib/cx";
 import styles from "./SessionDrawer.module.css";
 
-type Tab = "screen" | "terminal" | "files" | "diff" | "env";
+const BrowserPanel = lazy(() => import("./browser/BrowserPanel"));
 
-const TABS: readonly { id: Tab; label: string; needsMachine?: boolean }[] = [
-  // The screen leads the list; whether the session has a desktop is a
-  // `computer_use` flag the pane itself answers — not a reason to hide
-  // the tab from a session that could enable it.
-  { id: "screen", label: "Screen", needsMachine: true },
-  { id: "terminal", label: "Terminal", needsMachine: true },
-  { id: "files", label: "Files", needsMachine: true },
-  { id: "diff", label: "Diff", needsMachine: true },
-  { id: "env", label: "Env" },
-];
+type Tab = "screen" | "browser" | "terminal" | "files" | "diff" | "env";
+
+const TABS: readonly { id: Tab; label: string; needsMachine?: boolean; mayOnly?: boolean }[] =
+  [
+    // The screen leads the list; whether the session has a desktop is a
+    // `computer_use` flag the pane itself answers — not a reason to hide
+    // the tab from a session that could enable it.
+    { id: "screen", label: "Screen", needsMachine: true },
+    // The browser is May's own: a session on any other harness never
+    // shows the tab.
+    { id: "browser", label: "Browser", needsMachine: true, mayOnly: true },
+    { id: "terminal", label: "Terminal", needsMachine: true },
+    { id: "files", label: "Files", needsMachine: true },
+    { id: "diff", label: "Diff", needsMachine: true },
+    { id: "env", label: "Env" },
+  ];
 
 export interface SessionDrawerProps {
   sessionId: string;
@@ -104,6 +122,8 @@ export interface SessionDrawerProps {
    * second request.
    */
   openScreen?: number | undefined;
+  /** The session runs May and is active — the Browser tab exists for it. */
+  may?: boolean;
   /** The Screen tab opens a video stream only while the desktop is enabled. */
   computerUse: boolean;
   /** Performs the session's screen enable/disable from the `Screen` tab. */
@@ -116,6 +136,7 @@ export default function SessionDrawer(props: SessionDrawerProps) {
   const open = () => props.open;
   const [tab, setTab] = createSignal<Tab>("terminal");
   const [expanded, setExpanded] = createSignal(false);
+  const tabs = () => TABS.filter((entry) => entry.mayOnly !== true || props.may === true);
   /**
    * A disabled tab cannot be the selected one: when the machine leaves,
    * the tab that was open on it yields to the one that still answers.
@@ -123,8 +144,9 @@ export default function SessionDrawer(props: SessionDrawerProps) {
   createEffect(() => {
     const current = tab();
     if (
-      props.machineUp === false &&
-      TABS.find((entry) => entry.id === current)?.needsMachine === true
+      (props.machineUp === false &&
+        tabs().find((entry) => entry.id === current)?.needsMachine === true) ||
+      (current === "browser" && props.may !== true)
     ) {
       setTab("env");
     }
@@ -178,7 +200,7 @@ export default function SessionDrawer(props: SessionDrawerProps) {
         <div class={styles.panel}>
           <div class={styles.headerBar}>
             <div class={styles.tabs} role="tablist" aria-label="Session panels">
-              <For each={TABS}>
+              <For each={tabs()}>
                 {(entry) => (
                   <button
                     type="button"
@@ -201,6 +223,9 @@ export default function SessionDrawer(props: SessionDrawerProps) {
                     <Switch>
                       <Match when={entry.id === "screen"}>
                         <Monitor size={13} aria-hidden="true" />
+                      </Match>
+                      <Match when={entry.id === "browser"}>
+                        <Globe size={13} aria-hidden="true" />
                       </Match>
                       <Match when={entry.id === "terminal"}>
                         <TerminalSquare size={13} aria-hidden="true" />
@@ -263,6 +288,18 @@ export default function SessionDrawer(props: SessionDrawerProps) {
                   onComputerUse={props.onComputerUse}
                   onError={props.onError}
                 />
+              </Match>
+              <Match when={tab() === "browser"}>
+                <Show
+                  when={props.may === true && props.machineUp ? props.sessionId : null}
+                  keyed
+                >
+                  {(id) => (
+                    <Suspense fallback={<div class={styles.loading}>Loading…</div>}>
+                      <BrowserPanel sessionId={id} onError={props.onError} />
+                    </Suspense>
+                  )}
+                </Show>
               </Match>
               <Match when={tab() === "terminal"}>
                 <TerminalPanel

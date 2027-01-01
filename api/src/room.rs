@@ -93,6 +93,8 @@ use crate::respond::NoContent;
 use crate::schema_version::Cache;
 use crate::sse::Signal;
 
+mod browser;
+
 /// Names the session a Worker→room call belongs to.
 pub const HEADER_SESSION: &str = "x-flyco-session";
 
@@ -540,6 +542,9 @@ struct RoomSignals {
     /// Pending desktop input held only in memory — the persisted queue
     /// carries its marker, never the keystrokes it names.
     inputs: DesktopInputs,
+    /// The session's May browser — watchers, driver, picture and the
+    /// command backlog, all volatile, all activation-local.
+    browser: browser::BrowserRoom,
 }
 
 /// The relay room for one session.
@@ -568,6 +573,64 @@ impl SessionRoom {
     pub(crate) fn notify_commands(&self) {
         self.signals.commands.notify();
     }
+
+    /// Runs the browser book's watcher expiry sweep against `now` — the
+    /// deterministic driver for lease-expiry tests (the book is in
+    /// memory, so no SQL fixture can lapse it).
+    pub(crate) fn browser_sweep(&self, now: u64) {
+        self.signals.browser.sweep(&self.signals.commands, now);
+    }
+
+    /// Direct handles onto the browser book — the room tests drive the
+    /// synchronous half of the relay without a stream's timing.
+    #[cfg(test)]
+    pub(crate) fn browser_book(&self) -> BrowserBookHandle<'_> {
+        BrowserBookHandle(self)
+    }
+}
+
+/// The synchronous half of the browser relay, exposed to the room tests.
+#[cfg(test)]
+pub(crate) struct BrowserBookHandle<'a>(&'a SessionRoom);
+
+#[cfg(test)]
+impl BrowserBookHandle<'_> {
+    /// Registers a watcher as a stream would.
+    pub(crate) fn join(&self) -> flyco_core::WorkdirRequestId {
+        self.0
+            .signals
+            .browser
+            .join(&self.0.signals.commands, crate::clock::now_unix())
+            .0
+    }
+
+    /// The revision the book currently answers actions against.
+    pub(crate) fn revision(&self) -> flyco_core::WorkdirRequestId {
+        self.0.signals.browser.revision()
+    }
+
+    /// One watcher's action — the same path the action route takes.
+    pub(crate) fn act(&self, request: &flyco_core::may::BrowserRequest) -> Result<(), ApiError> {
+        self.0
+            .signals
+            .browser
+            .act(request, &self.0.signals.commands, crate::clock::now_unix())
+    }
+
+    /// One daemon report, addressed to the bound attach.
+    pub(crate) fn report(&self, report: &flyco_core::may::BrowserReport) {
+        let epoch = self.0.signals.browser.epoch();
+        self.0.signals.browser.report(epoch, report);
+    }
+
+    /// Everything this attach's feed would be owed right now.
+    pub(crate) fn drain(&self) -> Vec<serde_json::Value> {
+        let epoch = self.0.signals.browser.epoch();
+        self.0
+            .signals
+            .browser
+            .drain(epoch, crate::clock::now_unix())
+    }
 }
 
 impl DurableObject for SessionRoom {
@@ -589,6 +652,8 @@ impl DurableObject for SessionRoom {
             "/internal/desktop/watch".at(watch_desktop),
             "/internal/desktop/takeover".post(desktop_takeover),
             "/internal/desktop/input".post(desktop_input),
+            "/internal/browser/watch".at(browser::watch_browser),
+            "/internal/browser/action".post(browser::browser_action),
         ))
         .with(State(self.schema.clone()))
         .with(State(self.signals.clone()))
@@ -667,8 +732,10 @@ async fn attach_inner(
         .map_err(|error| room_failed(&error))?;
 
     // A fresh attach inherits nobody's input — the watchers it was
-    // reserved under are dead leases now.
+    // reserved under are dead leases now. The browser's whole book —
+    // watchers, drive, picture, backlog — is equally volatile.
     signals.inputs.invalidate();
+    signals.browser.attach(epoch);
     signals.commands.notify();
     tracing::info!(epoch, "a daemon attached to its session room");
     let events = vec![EmittedEvent {
@@ -721,6 +788,10 @@ async fn open_command_stream(
             opened: epoch,
         });
     }
+    // A command stream opened against the live attach is the binding
+    // the browser book needs — a recreated object binds its book here,
+    // the moment a real daemon proves it owns this epoch.
+    signals.browser.bind(epoch);
 
     let feed = CommandFeed {
         db,
@@ -728,6 +799,7 @@ async fn open_command_stream(
         signal: signals.commands.clone(),
         private: signals.private.clone(),
         inputs: signals.inputs.clone(),
+        browser: signals.browser.clone(),
         epoch,
         cursor: 0,
         sent_resize: false,
@@ -853,6 +925,9 @@ async fn command_feed_step(feed: &mut CommandFeed) -> crate::sse::Poll {
     if let Some(poll) = step_daemon_presence(feed, seen, now).await {
         return poll;
     }
+    // The browser's leases expire on every wake — a stalled watch
+    // stream's lease dies here even when the daemon is silent.
+    feed.browser.sweep(&feed.signal, now);
 
     let db = &feed.db;
     let mut emitted = Vec::new();
@@ -901,14 +976,20 @@ async fn command_feed_step(feed: &mut CommandFeed) -> crate::sse::Poll {
         return retry_or_emit(&feed.signal, seen, emitted);
     }
     let page_full = rows.len() as u64 >= COMMAND_BATCH_LIMIT;
-    if rows.is_empty() && emitted.is_empty() {
-        let refresh_in = PRESENCE_REFRESH_SECONDS
-            .saturating_sub(now.saturating_sub(feed.last_touch))
-            .max(1);
-        return crate::sse::Poll::Wait {
-            signal: Some((feed.signal.clone(), seen)),
-            after: Some(Duration::from_secs(refresh_in)),
-        };
+    if rows.is_empty() {
+        // The browser's queue drains last and synchronously — after
+        // every SQL await, and even on a page that came back empty.
+        browser::drain_browser_commands(&feed.browser, feed.epoch, &feed.signal, &mut emitted);
+        if emitted.is_empty() {
+            let refresh_in = PRESENCE_REFRESH_SECONDS
+                .saturating_sub(now.saturating_sub(feed.last_touch))
+                .max(1);
+            return crate::sse::Poll::Wait {
+                signal: Some((feed.signal.clone(), seen)),
+                after: Some(Duration::from_secs(refresh_in)),
+            };
+        }
+        return crate::sse::Poll::Emit(emitted);
     }
     // Claims later in the same page can yield to a transfer. Check the
     // generation once more before handing the ordered page to SSE.
@@ -1029,6 +1110,9 @@ async fn command_feed_step(feed: &mut CommandFeed) -> crate::sse::Poll {
     if retry {
         return retry_or_emit(&feed.signal, seen, emitted);
     }
+    // Last and synchronous: the browser's pending commands emit
+    // unsequenced, after every await this step already survived.
+    browser::drain_browser_commands(&feed.browser, feed.epoch, &feed.signal, &mut emitted);
     if emitted.is_empty() {
         // Rows were consumed — claimed-and-dropped May actions, stale
         // markers — but nothing is owed to the wire. A page that was
@@ -1315,6 +1399,9 @@ struct CommandFeed {
     /// The activation's pending desktop input — a `desktop_private`
     /// marker's payload lives here, never in the persisted row.
     inputs: DesktopInputs,
+    /// The session's browser book — this stream drains its command
+    /// backlog at the end of every step.
+    browser: browser::BrowserRoom,
     /// The attach this stream serves; a newer one ends it.
     epoch: u64,
     /// How far down `daemon_commands` this stream has handed over.
@@ -1366,6 +1453,9 @@ enum FrameSideEffect<'a> {
     DesktopChunk {
         keyframe: bool,
         data: &'a [u8],
+    },
+    MayBrowser {
+        report: &'a flyco_core::may::BrowserReport,
     },
     Started(&'a str),
     Capabilities(&'a [String]),
@@ -1447,6 +1537,17 @@ fn prepare_daemon_frame(
             emitted: None,
         });
     }
+    if let DaemonToControl::MayBrowser { report } = frame {
+        // The browser book's volatile answer — the epoch is checked
+        // against the book's own, the revision inside the report.
+        return Ok(PreparedFrame {
+            frame_seq,
+            event_json: None,
+            turn: TurnOp::default(),
+            side_effect: FrameSideEffect::MayBrowser { report },
+            emitted: None,
+        });
+    }
     if let DaemonToControl::DesktopChunk { keyframe, data } = frame {
         return Ok(PreparedFrame {
             frame_seq,
@@ -1519,6 +1620,7 @@ async fn apply_frame_side_effects(
     kv: &DurableKv,
     cache: &Cache,
     signals: &RoomSignals,
+    epoch: u64,
     chunk: &[PreparedFrame<'_>],
 ) -> Result<(), ApiError> {
     for item in chunk {
@@ -1546,6 +1648,9 @@ async fn apply_frame_side_effects(
                 store_desktop_chunk(db, *keyframe, data, &signals.chunks)
                     .await
                     .map_err(|error| room_failed(&error))?;
+            }
+            FrameSideEffect::MayBrowser { report } => {
+                signals.browser.report(epoch, report);
             }
             FrameSideEffect::Started(harness_session_id) => {
                 put_latest(kv, KEY_HARNESS_SESSION, harness_session_id)
@@ -1690,7 +1795,7 @@ async fn accept_batch(
     // `daemon_frames.through` inside one SQLite statement so a mid-batch
     // storage failure can never duplicate events on retry.
     for chunk in prepared.chunks_mut(MAX_FRAME_ROWS_PER_STATEMENT) {
-        apply_frame_side_effects(db, kv, cache, signals, chunk).await?;
+        apply_frame_side_effects(db, kv, cache, signals, epoch, chunk).await?;
         commit_frame_chunk(db, epoch, at_unix, chunk, &mut emitted).await?;
     }
 
@@ -1810,6 +1915,17 @@ async fn dispatch_command(
                 400,
                 "Bad Request",
                 "desktop input rides its own route — the open queue never sees keystrokes",
+            ))));
+        }
+        // A browser command is the room's own word on the browser —
+        // composed by the book and drained by the command feed, never
+        // accepted here and never persisted.
+        ControlToDaemon::MayBrowser { .. } => {
+            return Err(ApiError::RoomRefused(Box::new(Problem::of_type(
+                "may-browser-room-composed",
+                400,
+                "Bad Request",
+                "a May browser command rides the room's own queue, not the open one",
             ))));
         }
         // A private May action never queues through the generic path:

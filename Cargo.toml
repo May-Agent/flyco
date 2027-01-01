@@ -65,6 +65,9 @@ futures-timer = { version = "3", default-features = false, features = ["wasm-bin
 # target-independent, so a container job renders to the same text on the
 # Worker that planned it and on the machine that runs it.
 shell-escape = { version = "0.1", default-features = false }
+# The `/browser` overlay decodes the relayed JPEGs — default features
+# off so only the JPEG decoder is built, never the whole format zoo.
+image = { version = "0.25.10", default-features = false, features = ["jpeg"] }
 # Calendar arithmetic, for the one place flyco needs it: the start of the
 # billing month a cloud provider meters against. No clock is read from it —
 # the caller supplies the instant — so it compiles on wasm32 untouched.
@@ -261,6 +264,7 @@ tokio.workspace = true
 unicode-width.workspace = true
 futures-util.workspace = true
 url.workspace = true
+image.workspace = true
 
 [dev-dependencies]
 # `start_paused`/`advance`: the reconnect-ladder tests measure virtual

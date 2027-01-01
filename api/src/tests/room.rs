@@ -9,7 +9,10 @@
 
 use std::time::Duration;
 
-use flyco_core::may::{MayAction, MayReply, MayWorkspaceRequest, MayWorkspaceView};
+use flyco_core::may::{
+    BrowserAction, BrowserCommand, BrowserPhase, BrowserReport, BrowserRequest, MayAction,
+    MayReply, MayWorkspaceRequest, MayWorkspaceView,
+};
 use flyco_core::{
     ApprovalId, ClientEvent, ControlToDaemon, DaemonToControl, HarnessEvent, SessionId,
     ShellOutcome, ShellRunId, ShellStream, WIRE_PROTOCOL_VERSION,
@@ -3025,5 +3028,1105 @@ async fn desktop_release_and_reattach_drop_the_input_backlog() {
     assert_eq!(
         problem.kind,
         "https://flyco.dev/problems/desktop-input-private"
+    );
+}
+
+// ── The May browser ──
+
+/// Opens the browser watch stream and reads its hello, returning both.
+async fn browser_watch(room: &Room) -> (SseStream, serde_json::Value) {
+    let response = room.call_streaming("/internal/browser/watch").await;
+    assert_eq!(response.status().as_u16(), 200, "the browser stream opened");
+    let mut stream = response.into_body().into_sse();
+    let item = tokio_select_quiet(&mut stream, PATIENCE)
+        .await
+        .expect("a hello in time")
+        .expect("the stream is still open")
+        .expect("a decodable SSE frame");
+    assert_eq!(item.event(), Some("hello"), "a browser stream greets first");
+    (stream, item.data().expect("a hello"))
+}
+
+/// Posts one browser action for a watcher, returning the status.
+async fn browser_act(room: &Room, watcher: &str, revision: &str, action: serde_json::Value) -> u16 {
+    let (status, _body) = room
+        .call(
+            Method::POST,
+            "/internal/browser/action",
+            Some(
+                serde_json::to_vec(&serde_json::json!({
+                    "watcher": watcher,
+                    "revision": revision,
+                    "action": action,
+                }))
+                .expect("serialize"),
+            ),
+        )
+        .await;
+    status
+}
+
+/// The next `state` event off a browser stream — skipping anything else.
+async fn browser_state(stream: &mut SseStream) -> serde_json::Value {
+    loop {
+        let item = tokio_select_quiet(stream, PATIENCE)
+            .await
+            .expect("a state event in time")
+            .expect("the stream is still open")
+            .expect("a decodable SSE frame");
+        if item.event() == Some("state") {
+            return item.data().expect("a state event");
+        }
+    }
+}
+
+/// Read `state` events until the named phase arrives — a stream that ran
+/// behind has the intermediate edges queued first. Bounded: a missing
+/// phase is a failure, not a wait.
+async fn browser_state_until(stream: &mut SseStream, phase: &str) -> serde_json::Value {
+    for _ in 0..32 {
+        let state = browser_state(stream).await;
+        if state["phase"] == phase {
+            return state;
+        }
+    }
+    panic!("the {phase} state never arrived");
+}
+
+/// The next `picture` event off a browser stream.
+async fn browser_picture(stream: &mut SseStream) -> serde_json::Value {
+    loop {
+        let item = tokio_select_quiet(stream, PATIENCE)
+            .await
+            .expect("a picture in time")
+            .expect("the stream is still open")
+            .expect("a decodable SSE frame");
+        if item.event() == Some("picture") {
+            return item.data().expect("a picture");
+        }
+    }
+}
+
+/// Read `picture` events until the named frame lands — a burst coalesces
+/// to the newest, so earlier frames may never arrive at all. Bounded.
+async fn browser_picture_until(stream: &mut SseStream, jpeg: &str) {
+    for _ in 0..32 {
+        let picture = browser_picture(stream).await;
+        if picture["jpeg"] == jpeg {
+            return;
+        }
+    }
+    panic!("the picture never arrived");
+}
+
+/// The revision a `MayBrowser` command was emitted under.
+fn browser_revision(command: &ControlToDaemon) -> flyco_core::WorkdirRequestId {
+    let ControlToDaemon::MayBrowser { command } = command else {
+        panic!("expected a browser command, got {command:?}")
+    };
+    match command {
+        BrowserCommand::Sync { revision, .. } | BrowserCommand::Action { revision, .. } => {
+            *revision
+        }
+    }
+}
+
+/// Delivers a state report — the empty receipt is part of the contract.
+async fn report_state(
+    room: &mut Room,
+    revision: flyco_core::WorkdirRequestId,
+    phase: BrowserPhase,
+) {
+    let emitted = room
+        .deliver(&DaemonToControl::MayBrowser {
+            report: BrowserReport::State { revision, phase },
+        })
+        .await;
+    assert!(
+        emitted.events.is_empty(),
+        "a browser report is never an event"
+    );
+}
+
+/// Delivers a picture report.
+async fn report_picture(room: &mut Room, revision: flyco_core::WorkdirRequestId, jpeg: String) {
+    room.deliver(&DaemonToControl::MayBrowser {
+        report: BrowserReport::Picture { revision, jpeg },
+    })
+    .await;
+}
+
+/// A small valid JPEG — SOI + EOI around `seed`.
+fn tiny_jpeg(seed: u8) -> String {
+    use base64::Engine as _;
+    base64::engine::general_purpose::STANDARD.encode([0xFF, 0xD8, seed, seed, 0xFF, 0xD9])
+}
+
+/// Drives the book to `driving`: `Start`, a confirmed `Watching`,
+/// `Take`, a confirmed `Driving` — returns the revision the drive runs
+/// under. Every phase read waits for its own edge, so a feed that
+/// coalesced the pending halves still answers.
+async fn browser_drive(room: &mut Room, stream: &mut SseStream, watcher: &str) -> String {
+    let state = browser_state(stream).await;
+    let revision = state["revision"].as_str().expect("a revision").to_owned();
+    assert_eq!(
+        browser_act(
+            room,
+            watcher,
+            &revision,
+            serde_json::json!({"kind": "start"})
+        )
+        .await,
+        204,
+        "the start queued"
+    );
+    let start_rev = browser_revision(&room.next_command().await.command);
+    report_state(room, start_rev, BrowserPhase::Watching).await;
+    let state = browser_state_until(stream, "watching").await;
+    let revision = state["revision"].as_str().expect("a revision").to_owned();
+    assert_eq!(
+        browser_act(
+            room,
+            watcher,
+            &revision,
+            serde_json::json!({"kind": "take"})
+        )
+        .await,
+        204,
+        "the take queued"
+    );
+    let take_rev = browser_revision(&room.next_command().await.command);
+    report_state(room, take_rev, BrowserPhase::Driving).await;
+    let state = browser_state_until(stream, "driving").await;
+    assert_eq!(state["mine"], true, "the caller owns the drive");
+    state["revision"].as_str().expect("a revision").to_owned()
+}
+
+#[skyzen::test]
+async fn a_browser_stream_needs_a_live_daemon() {
+    let mut room = Room::open().await;
+    let request = serde_json::to_vec(&serde_json::json!({
+        "watcher": flyco_core::WorkdirRequestId::generate().to_string(),
+        "revision": flyco_core::WorkdirRequestId::generate().to_string(),
+        "action": {"kind": "start"},
+    }))
+    .expect("serialize");
+    let (status, _body) = room
+        .call(Method::GET, "/internal/browser/watch", None)
+        .await;
+    assert_eq!(status, 503, "no attach — no stream");
+    let (status, _body) = room
+        .call(Method::POST, "/internal/browser/action", Some(request))
+        .await;
+    assert_eq!(status, 503, "no attach — no action");
+
+    // An attached daemon whose presence lapsed is just as absent.
+    room.attach().await;
+    let db = DurableDb::new(room.db.clone());
+    skyzen::sql!(db, "UPDATE daemon_presence SET live_until = 0")
+        .execute()
+        .await
+        .expect("presence lapsed");
+    let (status, _body) = room
+        .call(Method::GET, "/internal/browser/watch", None)
+        .await;
+    assert_eq!(status, 503, "a dead daemon holds no stream");
+}
+
+#[skyzen::test]
+async fn a_browser_viewer_greets_and_the_membership_reaches_the_daemon() {
+    let mut room = Room::open().await;
+    room.greet().await;
+    room.expect_quiet().await;
+
+    let (mut stream, hello) = browser_watch(&room).await;
+    let watcher = hello["watcher"].as_str().expect("an opaque watcher id");
+    assert_ne!(watcher, "", "the room mints an id");
+
+    // The first viewer is a membership edge: an unsequenced Sync asking
+    // the daemon what the browser is — never a start.
+    let command = room.next_command().await;
+    assert_eq!(command.seq, None, "a browser command is unsequenced");
+    let ControlToDaemon::MayBrowser {
+        command: BrowserCommand::Sync {
+            watching, driving, ..
+        },
+    } = command.command
+    else {
+        panic!("expected a browser sync, got {:?}", command.command)
+    };
+    assert!(watching && !driving, "one viewer watching, nobody driving");
+
+    // The room announces itself: Off, and this watcher is nobody's driver.
+    let state = browser_state(&mut stream).await;
+    assert_eq!(state["phase"], "off");
+    assert_eq!(state["mine"], false);
+    assert!(state["revision"].as_str().is_some_and(|r| !r.is_empty()));
+
+    // A second viewer greets with its own id and the same state — and no
+    // second Sync is owed to the daemon for it.
+    let (mut stream2, hello2) = browser_watch(&room).await;
+    let watcher2 = hello2["watcher"].as_str().expect("another watcher id");
+    assert_ne!(watcher, watcher2, "every viewer mints its own watcher");
+    let state2 = browser_state(&mut stream2).await;
+    assert_eq!(state2["phase"], "off");
+    assert_eq!(state2["revision"], state["revision"]);
+    room.expect_quiet().await;
+}
+
+#[skyzen::test]
+async fn a_browser_start_is_announced_then_confirmed() {
+    let mut room = Room::open().await;
+    room.greet().await;
+    let (mut stream, hello) = browser_watch(&room).await;
+    let watcher = hello["watcher"].as_str().expect("a watcher id").to_owned();
+    room.next_command().await; // the membership Sync
+    let state = browser_state(&mut stream).await;
+    let revision = state["revision"].as_str().expect("a revision").to_owned();
+
+    // The request is queued, not applied — the command reaches the
+    // daemon under a fresh revision, and every edge the stream sees on
+    // the way is `starting` or `watching`, never something else.
+    let status = browser_act(
+        &room,
+        &watcher,
+        &revision,
+        serde_json::json!({"kind": "start"}),
+    )
+    .await;
+    assert_eq!(status, 204, "the start queued");
+
+    let command = room.next_command().await;
+    let ControlToDaemon::MayBrowser {
+        command:
+            BrowserCommand::Action {
+                revision: action_rev,
+                action: BrowserAction::Start,
+            },
+    } = &command.command
+    else {
+        panic!("expected a browser start, got {:?}", command.command)
+    };
+    let action_rev = *action_rev;
+
+    report_state(&mut room, action_rev, BrowserPhase::Watching).await;
+    let state = browser_state_until(&mut stream, "watching").await;
+    assert_eq!(state["mine"], false, "watching is not driving");
+}
+
+#[skyzen::test]
+async fn a_take_drives_only_once_the_daemon_confirms() {
+    let mut room = Room::open().await;
+    room.greet().await;
+    let (mut stream, hello) = browser_watch(&room).await;
+    let watcher = hello["watcher"].as_str().expect("a watcher id").to_owned();
+    room.next_command().await; // Sync
+
+    let state = browser_state(&mut stream).await;
+    let revision = state["revision"].as_str().expect("a revision").to_owned();
+    assert_eq!(
+        browser_act(
+            &room,
+            &watcher,
+            &revision,
+            serde_json::json!({"kind": "start"})
+        )
+        .await,
+        204
+    );
+    let start_rev = browser_revision(&room.next_command().await.command);
+    report_state(&mut room, start_rev, BrowserPhase::Watching).await;
+    let state = browser_state_until(&mut stream, "watching").await;
+    let revision = state["revision"].as_str().expect("a revision").to_owned();
+
+    // The take queues — but input posted before the daemon confirms it
+    // is refused outright, not held.
+    assert_eq!(
+        browser_act(
+            &room,
+            &watcher,
+            &revision,
+            serde_json::json!({"kind": "take"})
+        )
+        .await,
+        204
+    );
+    // A take's own revision is the pending one — input under it lands
+    // before the daemon confirms, so the book refuses it, not the feed.
+    let take_rev = browser_revision(&room.next_command().await.command);
+    let pending_rev = take_rev.to_string();
+    assert_eq!(
+        browser_act(
+            &room,
+            &watcher,
+            &pending_rev,
+            serde_json::json!({"kind": "input", "events": [{"kind": "key", "code": "KeyA", "key": "a", "pressed": true}]})
+        )
+        .await,
+        409,
+        "input without a confirmed drive is refused"
+    );
+
+    // The daemon confirms — only now does input flow.
+    report_state(&mut room, take_rev, BrowserPhase::Driving).await;
+    let state = browser_state_until(&mut stream, "driving").await;
+    assert_eq!(state["mine"], true, "this watcher owns the drive");
+    let driving_rev = state["revision"].as_str().expect("a revision").to_owned();
+    assert_eq!(
+        browser_act(
+            &room,
+            &watcher,
+            &driving_rev,
+            serde_json::json!({"kind": "input", "events": [{"kind": "key", "code": "KeyA", "key": "a", "pressed": true}]})
+        )
+        .await,
+        204
+    );
+    let command = room.next_command().await;
+    let ControlToDaemon::MayBrowser {
+        command:
+            BrowserCommand::Action {
+                action: BrowserAction::Input { events },
+                ..
+            },
+    } = command.command
+    else {
+        panic!("expected browser input, got {:?}", command.command)
+    };
+    assert_eq!(events.len(), 1);
+}
+
+#[skyzen::test]
+async fn a_transfer_drops_everything_queued_for_the_old_driver() {
+    let mut room = Room::open().await;
+    room.greet().await;
+
+    let (mut stream_a, hello_a) = browser_watch(&room).await;
+    let watcher_a = hello_a["watcher"]
+        .as_str()
+        .expect("a watcher id")
+        .to_owned();
+    room.next_command().await; // Sync
+    let driving_rev = browser_drive(&mut room, &mut stream_a, &watcher_a).await;
+
+    // A's input queues — B's take mints a fresh revision, and the
+    // backlog dies with the old one: whatever the wire already carried
+    // was legitimately sent, but the queue itself ends empty of input.
+    assert_eq!(
+        browser_act(
+            &room,
+            &watcher_a,
+            &driving_rev,
+            serde_json::json!({"kind": "input", "events": [{"kind": "key", "code": "KeyQ", "key": "q", "pressed": true}]})
+        )
+        .await,
+        204
+    );
+    let (_stream_b, hello_b) = browser_watch(&room).await;
+    let watcher_b = hello_b["watcher"]
+        .as_str()
+        .expect("a watcher id")
+        .to_owned();
+    assert_eq!(
+        browser_act(
+            &room,
+            &watcher_b,
+            &driving_rev,
+            serde_json::json!({"kind": "take"})
+        )
+        .await,
+        204,
+        "the second watcher takes the screen"
+    );
+    // B's take reaches the daemon — an input drained before the take is
+    // honest wire history; nothing queued survives the transfer.
+    let mut takes = 0;
+    loop {
+        let stream = room.commands.as_mut().expect("a command stream");
+        let item = tokio_select_quiet(stream, QUIET).await;
+        let Some(item) = item else { break };
+        let item = item
+            .expect("the stream is open")
+            .expect("a decodable frame");
+        if item.event() != Some("command") {
+            continue;
+        }
+        let command: flyco_core::wire::DaemonCommand = item.data().expect("a command");
+        let ControlToDaemon::MayBrowser {
+            command: BrowserCommand::Action { action, .. },
+        } = command.command
+        else {
+            continue;
+        };
+        if matches!(action, BrowserAction::Take) {
+            takes += 1;
+        }
+    }
+    assert_eq!(takes, 1, "the transfer take reached the daemon");
+
+    // A's lease is dead — its next input is refused.
+    let state = browser_state_until(&mut stream_a, "taking").await;
+    let revision = state["revision"].as_str().expect("a revision").to_owned();
+    assert_eq!(
+        browser_act(
+            &room,
+            &watcher_a,
+            &revision,
+            serde_json::json!({"kind": "input", "events": [{"kind": "key", "code": "KeyQ", "key": "q", "pressed": true}]})
+        )
+        .await,
+        409,
+        "the displaced driver is refused"
+    );
+}
+
+#[skyzen::test]
+async fn a_stale_revision_or_a_stranger_never_reaches_the_browser() {
+    let mut room = Room::open().await;
+    room.greet().await;
+    let (mut stream_a, hello_a) = browser_watch(&room).await;
+    let watcher_a = hello_a["watcher"]
+        .as_str()
+        .expect("a watcher id")
+        .to_owned();
+    let (mut stream_b, hello_b) = browser_watch(&room).await;
+    let watcher_b = hello_b["watcher"]
+        .as_str()
+        .expect("a watcher id")
+        .to_owned();
+    room.next_command().await; // Sync
+    let state = browser_state(&mut stream_a).await;
+    browser_state(&mut stream_b).await;
+    let revision = state["revision"].as_str().expect("a revision").to_owned();
+
+    // A start under a made-up revision is refused before anything moves.
+    let made_up = flyco_core::WorkdirRequestId::generate().to_string();
+    assert_eq!(
+        browser_act(
+            &room,
+            &watcher_a,
+            &made_up,
+            serde_json::json!({"kind": "start"})
+        )
+        .await,
+        409
+    );
+    // A watcher id nobody minted is refused as gone.
+    let nobody = flyco_core::WorkdirRequestId::generate().to_string();
+    assert_eq!(
+        browser_act(
+            &room,
+            &nobody,
+            &revision,
+            serde_json::json!({"kind": "start"})
+        )
+        .await,
+        410
+    );
+    // The real one lands.
+    assert_eq!(
+        browser_act(
+            &room,
+            &watcher_a,
+            &revision,
+            serde_json::json!({"kind": "start"})
+        )
+        .await,
+        204
+    );
+    let start_rev = browser_revision(&room.next_command().await.command);
+    report_state(&mut room, start_rev, BrowserPhase::Watching).await;
+    let state = browser_state_until(&mut stream_a, "watching").await;
+    let revision = state["revision"].as_str().expect("a revision").to_owned();
+
+    // B takes and is confirmed — then A's release is refused: the drive
+    // is not A's to hand back.
+    assert_eq!(
+        browser_act(
+            &room,
+            &watcher_b,
+            &revision,
+            serde_json::json!({"kind": "take"})
+        )
+        .await,
+        204
+    );
+    let take_rev = browser_revision(&room.next_command().await.command);
+    report_state(&mut room, take_rev, BrowserPhase::Driving).await;
+    let state_b = browser_state_until(&mut stream_b, "driving").await;
+    assert_eq!(state_b["mine"], true, "B is the driver");
+    let state_a = browser_state_until(&mut stream_a, "driving").await;
+    assert_eq!(
+        state_a["mine"], false,
+        "A is not — and is never told who is"
+    );
+    let revision = state_b["revision"].as_str().expect("a revision").to_owned();
+    assert_eq!(
+        browser_act(
+            &room,
+            &watcher_a,
+            &revision,
+            serde_json::json!({"kind": "release"})
+        )
+        .await,
+        409,
+        "a non-owner cannot release the drive"
+    );
+}
+
+#[skyzen::test]
+async fn a_picture_lands_on_every_viewer_but_never_twice_and_never_stale() {
+    let mut room = Room::open().await;
+    room.greet().await;
+    let (mut stream_a, hello_a) = browser_watch(&room).await;
+    let watcher_a = hello_a["watcher"]
+        .as_str()
+        .expect("a watcher id")
+        .to_owned();
+    let (mut stream_b, _hello_b) = browser_watch(&room).await;
+    room.next_command().await; // Sync
+    let state = browser_state(&mut stream_a).await;
+    browser_state(&mut stream_b).await;
+    let revision = state["revision"].as_str().expect("a revision").to_owned();
+
+    assert_eq!(
+        browser_act(
+            &room,
+            &watcher_a,
+            &revision,
+            serde_json::json!({"kind": "start"})
+        )
+        .await,
+        204
+    );
+    let action_rev = browser_revision(&room.next_command().await.command);
+
+    // A picture under a revision that is not the book's is stale —
+    // nobody sees it. One under the right revision but sent before the
+    // browser is watching is dropped too.
+    report_picture(
+        &mut room,
+        revision.parse().expect("a revision"),
+        tiny_jpeg(1),
+    )
+    .await;
+    report_picture(&mut room, action_rev, tiny_jpeg(2)).await;
+    // And a blob that is not a JPEG at all is dropped the same way.
+    let not_jpeg = {
+        use base64::Engine as _;
+        base64::engine::general_purpose::STANDARD.encode(b"definitely a picture")
+    };
+    report_picture(&mut room, action_rev, not_jpeg).await;
+    report_state(&mut room, action_rev, BrowserPhase::Watching).await;
+    browser_state_until(&mut stream_a, "watching").await;
+    browser_state_until(&mut stream_b, "watching").await;
+
+    // The real frame lands on both viewers independently.
+    report_picture(&mut room, action_rev, tiny_jpeg(3)).await;
+    browser_picture_until(&mut stream_a, &tiny_jpeg(3)).await;
+    browser_picture_until(&mut stream_b, &tiny_jpeg(3)).await;
+
+    // A viewer joining late is owed the same newest frame.
+    let (mut stream_c, _hello_c) = browser_watch(&room).await;
+    browser_state(&mut stream_c).await;
+    let picture = browser_picture(&mut stream_c).await;
+    assert_eq!(picture["jpeg"], tiny_jpeg(3));
+
+    // Off wipes the kept frame — a picture reported after it lands
+    // nowhere, even under the revision the frame was taken in.
+    report_state(&mut room, action_rev, BrowserPhase::Off).await;
+    browser_state_until(&mut stream_a, "off").await;
+    report_picture(&mut room, action_rev, tiny_jpeg(7)).await;
+    let mut saw_picture = false;
+    for _ in 0..8 {
+        let Some(item) = tokio_select_quiet(&mut stream_a, QUIET).await else {
+            break;
+        };
+        let item = item
+            .expect("the stream is open")
+            .expect("a decodable frame");
+        if item.event() == Some("picture") {
+            saw_picture = true;
+        }
+    }
+    assert!(!saw_picture, "a dead browser emits no picture");
+}
+
+#[skyzen::test]
+async fn two_frames_under_one_revision_are_distinct_and_a_burst_coalesces() {
+    let mut room = Room::open().await;
+    room.greet().await;
+    let (mut stream, hello) = browser_watch(&room).await;
+    let watcher = hello["watcher"].as_str().expect("a watcher id").to_owned();
+    room.next_command().await; // Sync
+    let state = browser_state(&mut stream).await;
+    let revision = state["revision"].as_str().expect("a revision").to_owned();
+    assert_eq!(
+        browser_act(
+            &room,
+            &watcher,
+            &revision,
+            serde_json::json!({"kind": "start"})
+        )
+        .await,
+        204
+    );
+    let action_rev = browser_revision(&room.next_command().await.command);
+    report_state(&mut room, action_rev, BrowserPhase::Watching).await;
+    browser_state_until(&mut stream, "watching").await;
+
+    // Two frames under one revision: the second reaches the watcher —
+    // a revision-only stamp would have swallowed it.
+    report_picture(&mut room, action_rev, tiny_jpeg(4)).await;
+    report_picture(&mut room, action_rev, tiny_jpeg(5)).await;
+    browser_picture_until(&mut stream, &tiny_jpeg(5)).await;
+}
+
+#[skyzen::test]
+async fn an_attach_ends_every_watcher_and_every_lease() {
+    let mut room = Room::open().await;
+    room.greet().await;
+    let (mut stream, hello) = browser_watch(&room).await;
+    let watcher = hello["watcher"].as_str().expect("a watcher id").to_owned();
+    room.next_command().await; // Sync
+    let state = browser_state(&mut stream).await;
+    let revision = state["revision"].as_str().expect("a revision").to_owned();
+    assert_eq!(
+        browser_act(
+            &room,
+            &watcher,
+            &revision,
+            serde_json::json!({"kind": "start"})
+        )
+        .await,
+        204
+    );
+
+    // A new attach owns the room — the old feed ends, the old watcher
+    // is gone, and no delivery from the old epoch reaches the new book.
+    room.attach().await;
+    room.open_commands().await;
+    loop {
+        match tokio_select_quiet(&mut stream, PATIENCE).await {
+            None => panic!("the dead attach's feed never ended"),
+            Some(None) => break,
+            Some(Some(item)) => {
+                item.expect("a decodable frame");
+            }
+        }
+    }
+    let (status, _body) = room
+        .call(
+            Method::POST,
+            "/internal/browser/action",
+            Some(
+                serde_json::to_vec(&serde_json::json!({
+                    "watcher": watcher,
+                    "revision": revision,
+                    "action": {"kind": "stop"},
+                }))
+                .expect("serialize"),
+            ),
+        )
+        .await;
+    assert_eq!(status, 410, "the old watcher is gone with its epoch");
+
+    // The new epoch's book starts empty — a fresh stream owes the
+    // daemon exactly one membership Sync.
+    let (_stream2, _hello2) = browser_watch(&room).await;
+    let command = room.next_command().await;
+    let ControlToDaemon::MayBrowser {
+        command: BrowserCommand::Sync { watching, .. },
+    } = command.command
+    else {
+        panic!("expected a fresh sync, got {:?}", command.command)
+    };
+    assert!(watching);
+    // The queued Start from the dead epoch never arrives.
+    room.expect_quiet().await;
+}
+
+#[skyzen::test]
+async fn a_lapsed_owner_releases_the_drive() {
+    let mut room = Room::open().await;
+    room.greet().await;
+    let (mut stream, hello) = browser_watch(&room).await;
+    let watcher = hello["watcher"].as_str().expect("a watcher id").to_owned();
+    room.next_command().await; // Sync
+    browser_drive(&mut room, &mut stream, &watcher).await;
+
+    // The lease lapses — the sweep notices on the next feed wake, the
+    // owner is released, and the daemon is told nobody drives.
+    room.object.browser_sweep(crate::clock::now_unix() + 60);
+    let command = room.next_command().await;
+    let ControlToDaemon::MayBrowser {
+        command: BrowserCommand::Sync {
+            watching, driving, ..
+        },
+    } = command.command
+    else {
+        panic!("expected a release sync, got {:?}", command.command)
+    };
+    assert!(!watching && !driving, "a dead lease releases everything");
+    // The dead watcher hears nothing more — buffered edges may still
+    // arrive, but the feed ends behind them.
+    loop {
+        match tokio_select_quiet(&mut stream, PATIENCE).await {
+            None => panic!("the expired feed never ended"),
+            Some(None) => break,
+            Some(Some(item)) => {
+                item.expect("a decodable frame");
+            }
+        }
+    }
+}
+
+#[skyzen::test]
+async fn a_dropped_feed_releases_the_drive_it_held() {
+    let mut room = Room::open().await;
+    room.greet().await;
+    let (mut stream, hello) = browser_watch(&room).await;
+    let watcher = hello["watcher"].as_str().expect("a watcher id").to_owned();
+    room.next_command().await; // Sync
+    let driving_rev = browser_drive(&mut room, &mut stream, &watcher)
+        .await
+        .parse()
+        .expect("a revision");
+
+    // The tab closes — the feed's drop takes the lease, and the drive
+    // with it. The drop only happens once a wake fails its send, so a
+    // new picture gives the dead reader something to fail on.
+    drop(stream);
+    report_picture(&mut room, driving_rev, tiny_jpeg(6)).await;
+    let command = room.next_command().await;
+    let ControlToDaemon::MayBrowser {
+        command: BrowserCommand::Sync {
+            watching, driving, ..
+        },
+    } = command.command
+    else {
+        panic!("expected the leave's sync, got {:?}", command.command)
+    };
+    assert!(!watching && !driving, "a closed feed releases its drive");
+}
+
+#[skyzen::test]
+async fn a_lost_drive_empties_the_whole_queue() {
+    let mut room = Room::open().await;
+    room.attach().await;
+    let book = room.object.browser_book();
+    let watcher = book.join();
+    let start = |revision| BrowserRequest {
+        watcher,
+        revision,
+        action: BrowserAction::Start,
+    };
+    book.act(&start(book.revision())).expect("the start queued");
+    let revision = book.revision();
+    book.report(&BrowserReport::State {
+        revision,
+        phase: BrowserPhase::Watching,
+    });
+    book.act(&BrowserRequest {
+        watcher,
+        revision,
+        action: BrowserAction::Take,
+    })
+    .expect("the take queued");
+    let revision = book.revision();
+    book.report(&BrowserReport::State {
+        revision,
+        phase: BrowserPhase::Driving,
+    });
+
+    // Every in-drive kind queues — input, a navigate, a resize, a tunnel.
+    for action in [
+        BrowserAction::Input {
+            events: vec![flyco_core::DesktopInputEvent::Key {
+                code: "KeyA".to_owned(),
+                key: "a".to_owned(),
+                pressed: true,
+            }],
+        },
+        BrowserAction::Navigate {
+            url: "https://example.com/".to_owned(),
+        },
+        BrowserAction::Viewport {
+            width: 1280,
+            height: 720,
+        },
+        BrowserAction::Tunnel { port: 8080 },
+    ] {
+        book.act(&BrowserRequest {
+            watcher,
+            revision,
+            action,
+        })
+        .expect("the in-drive command queued");
+    }
+
+    // The daemon reports the drive ended — the owner leaves and the
+    // whole backlog goes with it: navigate and tunnel die exactly like
+    // input, not one kind spared.
+    book.report(&BrowserReport::State {
+        revision,
+        phase: BrowserPhase::Watching,
+    });
+    assert!(
+        book.drain().is_empty(),
+        "a lost drive owes the daemon nothing"
+    );
+}
+
+#[skyzen::test]
+async fn a_transfer_keeps_only_lifecycle_in_the_queue() {
+    let mut room = Room::open().await;
+    // No command stream opens — nothing drains until the book is asked,
+    // so what survives the transfer is measured, not raced.
+    room.attach().await;
+    let book = room.object.browser_book();
+    let driver = book.join();
+    let ask = |revision, action| BrowserRequest {
+        watcher: driver,
+        revision,
+        action,
+    };
+    book.act(&ask(book.revision(), BrowserAction::Start))
+        .expect("the start queued");
+    let revision = book.revision();
+    book.report(&BrowserReport::State {
+        revision,
+        phase: BrowserPhase::Watching,
+    });
+    book.act(&ask(revision, BrowserAction::Take))
+        .expect("the take queued");
+    let revision = book.revision();
+    book.report(&BrowserReport::State {
+        revision,
+        phase: BrowserPhase::Driving,
+    });
+    book.act(&ask(
+        revision,
+        BrowserAction::Input {
+            events: vec![flyco_core::DesktopInputEvent::Key {
+                code: "KeyQ".to_owned(),
+                key: "q".to_owned(),
+                pressed: true,
+            }],
+        },
+    ))
+    .expect("the input queued");
+
+    // A second watcher takes — the fresh revision retires everything
+    // the old driver was owed.
+    let rival = book.join();
+    book.act(&BrowserRequest {
+        watcher: rival,
+        revision,
+        action: BrowserAction::Take,
+    })
+    .expect("the transfer queued");
+
+    // Every edge empties the queue before its own command lands — the
+    // input the old driver was owed is gone, and all the daemon is owed
+    // is the one word that matters: the transfer.
+    let drained = book.drain();
+    let kinds: Vec<&str> = drained
+        .iter()
+        .filter_map(|value| value["command"]["action"]["kind"].as_str())
+        .collect();
+    assert_eq!(kinds, ["take"], "{drained:?}");
+}
+
+#[skyzen::test]
+async fn a_browser_payload_never_lands_in_a_table() {
+    let mut room = Room::open().await;
+    room.greet().await;
+    let (mut stream, hello) = browser_watch(&room).await;
+    let watcher = hello["watcher"].as_str().expect("a watcher id").to_owned();
+    room.next_command().await; // Sync
+    let revision = browser_drive(&mut room, &mut stream, &watcher).await;
+
+    // A private input batch and a real picture — both carrying unique
+    // markers that must never land in a row.
+    let marker_key = "private-browser-key-4a71";
+    assert_eq!(
+        browser_act(
+            &room,
+            &watcher,
+            &revision,
+            serde_json::json!({"kind": "input", "events": [
+                {"kind": "key", "code": "KeyA", "key": marker_key, "pressed": true}
+            ]})
+        )
+        .await,
+        204
+    );
+    room.next_command().await; // the input reaches the wire
+    let marker_jpeg = {
+        use base64::Engine as _;
+        let mut bytes = vec![0xFF, 0xD8];
+        bytes.extend_from_slice(b"uniq-picture-93bc");
+        bytes.extend_from_slice(&[0xFF, 0xD9]);
+        base64::engine::general_purpose::STANDARD.encode(bytes)
+    };
+    report_picture(
+        &mut room,
+        revision.parse().expect("a revision"),
+        marker_jpeg.clone(),
+    )
+    .await;
+    browser_picture_until(&mut stream, &marker_jpeg).await;
+
+    // Neither payload is in a single persisted table — not the command
+    // log, not the frame ledger, not the desktop recording, not the
+    // transcript. `sql!` interpolates the markers as parameters.
+    let db = DurableDb::new(room.db.clone());
+    let key_hit: &str = &format!("%{marker_key}%");
+    let jpeg_hit: &str = &format!("%{marker_jpeg}%");
+    for (statement, marker) in [
+        (
+            skyzen::sql!(
+                db,
+                "SELECT count(*) FROM daemon_commands WHERE json LIKE {key_hit}"
+            ),
+            "daemon_commands",
+        ),
+        (
+            skyzen::sql!(
+                db,
+                "SELECT count(*) FROM daemon_commands WHERE json LIKE {jpeg_hit}"
+            ),
+            "daemon_commands",
+        ),
+        (
+            skyzen::sql!(
+                db,
+                "SELECT count(*) FROM daemon_frame_events WHERE json LIKE {key_hit}"
+            ),
+            "daemon_frame_events",
+        ),
+        (
+            skyzen::sql!(
+                db,
+                "SELECT count(*) FROM daemon_frame_events WHERE json LIKE {jpeg_hit}"
+            ),
+            "daemon_frame_events",
+        ),
+        (
+            skyzen::sql!(
+                db,
+                "SELECT count(*) FROM desktop_chunks WHERE data LIKE {jpeg_hit}"
+            ),
+            "desktop_chunks",
+        ),
+        (
+            skyzen::sql!(db, "SELECT count(*) FROM events WHERE json LIKE {key_hit}"),
+            "events",
+        ),
+        (
+            skyzen::sql!(db, "SELECT count(*) FROM events WHERE json LIKE {jpeg_hit}"),
+            "events",
+        ),
+        (
+            skyzen::sql!(
+                db,
+                "SELECT count(*) FROM turns WHERE prompt_excerpt LIKE {key_hit}"
+            ),
+            "turns",
+        ),
+    ] {
+        let count: u64 = statement.fetch_scalar().await.expect("a count");
+        assert_eq!(count, 0, "{marker} holds a browser payload");
+    }
+}
+
+#[skyzen::test]
+async fn browser_commands_never_touch_the_queue() {
+    let mut room = Room::open().await;
+    room.greet().await;
+    let (mut stream, hello) = browser_watch(&room).await;
+    let watcher = hello["watcher"].as_str().expect("a watcher id").to_owned();
+    room.next_command().await; // Sync — drained from memory, never a row.
+
+    // The command log holds no browser row: `daemon_commands` never
+    // sees the private half.
+    let db = DurableDb::new(room.db.clone());
+    let rows: u64 = skyzen::sql!(
+        db,
+        "SELECT count(*) FROM daemon_commands WHERE json LIKE '%browser%'"
+    )
+    .fetch_scalar()
+    .await
+    .expect("a count");
+    assert_eq!(rows, 0, "no browser command is ever persisted");
+
+    // The generic dispatch refuses the command outright — and the held
+    // ask route refuses it the same way, before any write.
+    let inject = serde_json::to_vec(&ControlToDaemon::MayBrowser {
+        command: BrowserCommand::Sync {
+            revision: flyco_core::WorkdirRequestId::generate(),
+            watching: true,
+            driving: false,
+        },
+    })
+    .expect("serialize");
+    for route in ["/internal/command", "/internal/workdir"] {
+        let (status, body) = room.call(Method::POST, route, Some(inject.clone())).await;
+        assert!(
+            status >= 400,
+            "{route}: {status} {}",
+            String::from_utf8_lossy(&body)
+        );
+    }
+    let rows: u64 = skyzen::sql!(
+        db,
+        "SELECT count(*) FROM daemon_commands WHERE json LIKE '%browser%'"
+    )
+    .fetch_scalar()
+    .await
+    .expect("a count");
+    assert_eq!(rows, 0, "the ask and dispatch paths wrote nothing");
+
+    let (status, body) = room
+        .call(Method::POST, "/internal/command", Some(inject))
+        .await;
+    assert_eq!(status, 400, "{}", String::from_utf8_lossy(&body));
+    let problem: flyco_core::Problem = serde_json::from_slice(&body).expect("a problem");
+    assert_eq!(
+        problem.kind,
+        "https://flyco.dev/problems/may-browser-room-composed"
+    );
+
+    // A bounded batch: more events than the queue admits is refused —
+    // from a real driver, so the bound and not the drive gate answers.
+    let revision = browser_drive(&mut room, &mut stream, &watcher).await;
+    let events: Vec<serde_json::Value> = (0..4097)
+        .map(|index| {
+            serde_json::json!({"kind": "key", "code": format!("Key{index}"), "key": "x", "pressed": true})
+        })
+        .collect();
+    assert_eq!(
+        browser_act(
+            &room,
+            &watcher,
+            &revision,
+            serde_json::json!({"kind": "input", "events": events})
+        )
+        .await,
+        413,
+        "an input batch over the bound is too large"
+    );
+    // The navigate rule: only http(s), no credentials.
+    assert_eq!(
+        browser_act(
+            &room,
+            &watcher,
+            &revision,
+            serde_json::json!({"kind": "navigate", "url": "https://user:secret@example.com/"})
+        )
+        .await,
+        400,
+        "credentials in a URL are refused"
     );
 }

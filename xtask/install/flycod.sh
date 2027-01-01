@@ -251,7 +251,10 @@ install_session_runtime() {
   # manager its tools open windows under, and the fonts are what X clients
   # draw text with. They ship in every image because the daemon runs
   # unprivileged and cannot install them per-session.
-  apt-get install --yes --no-install-recommends ca-certificates curl fish git openssh-client unzip xz-utils python3 xvfb openbox xfonts-base
+  # The rest are the shared libraries the pinned May's managed headless
+  # Chrome links against on Ubuntu 24.04, plus `lsof` for the stale-port
+  # cleanup — the daemon provisions the binary itself on first start.
+  apt-get install --yes --no-install-recommends ca-certificates curl fish git openssh-client unzip xz-utils python3 xvfb openbox xfonts-base lsof libnss3 libatk-bridge2.0-0 libgbm1 libasound2t64 libxkbcommon0 libcups2 libdrm2 libxcomposite1 libxdamage1 libxrandr2 libpango-1.0-0 libxfixes3 libxcb1 libcairo2 fonts-liberation
   rm -rf /var/lib/apt/lists/*
 
   create_runtime_user /usr/bin/fish

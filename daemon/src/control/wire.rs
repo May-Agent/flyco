@@ -610,6 +610,11 @@ struct Connection<S, T, A, W, D, H, X> {
     /// What the desktop reports: lifecycle, stream chunks, the agent
     /// announcing itself on the screen.
     desktop_out: mpsc::Receiver<crate::desktop::DesktopEvent>,
+    /// The May session's private browser relay — `None` until the room
+    /// sends the first `MayBrowser` command, so a session that never
+    /// opens the Screen tab owns no lane at all. Volatile by design:
+    /// every attach ends it, and a fresh book re-syncs what it needs.
+    browser: Option<crate::harness::may::browser::BrowserRelay>,
     /// The session's harness as a terminal application — how a
     /// [`ControlToDaemon::TerminalHarness`] is launched.
     tui: crate::tui::HarnessTui,
@@ -965,7 +970,7 @@ impl<
                         // the conversation.
                         continue;
                     }
-                    match self.dispatch_before(command.command).await? {
+                    match self.dispatch_before(command.command, pending).await? {
                         DispatchOutcome::Applied => {
                             if let Some(seq) = command.seq
                                 && self.deferred_seq.is_none_or(|first| seq < first)
@@ -1033,6 +1038,35 @@ impl<
                     };
                     self.on_stop(attach, queue, pending, *applied, reason).await;
                     return Ok(Ended::Stopped);
+                }
+                report = async {
+                    self.browser
+                        .as_mut()
+                        .expect("the browser arm is guarded by browser.is_some()")
+                        .next()
+                        .await
+                }, if self.browser.is_some() => {
+                    match report {
+                        Some(report) => {
+                            // A picture replaces any picture still
+                            // waiting — the room keeps the newest, and
+                            // a burst costs one frame of pending.
+                            if matches!(report, flyco_core::may::BrowserReport::Picture { .. }) {
+                                pending.retain(|frame| {
+                                    !matches!(
+                                        frame,
+                                        DaemonToControl::MayBrowser {
+                                            report: flyco_core::may::BrowserReport::Picture { .. }
+                                        }
+                                    )
+                                });
+                            }
+                            pending.push_back(DaemonToControl::MayBrowser { report });
+                        }
+                        // The lane is gone: drop it so a later command
+                        // lazily opens a fresh one.
+                        None => self.browser = None,
+                    }
                 }
                 reply = self.replies.recv() => {
                     let Some(frame) = reply else {
@@ -1257,6 +1291,9 @@ impl<
             "this machine's capacity is being reclaimed; saving the session"
         );
         self.quiesce(attach, queue, pending, applied).await?;
+        // The browser's feed and takeover retire with the machine —
+        // the daemon that replaces this one opens its own.
+        self.close_browser(pending).await;
 
         if let Err(error) = self.disk.sync().await {
             // Not fatal, and not a reason to skip the notice: the seconds
@@ -1490,9 +1527,14 @@ impl<
     async fn dispatch_before(
         &mut self,
         command: ControlToDaemon,
+        pending: &mut VecDeque<DaemonToControl>,
     ) -> Result<DispatchOutcome, WireError> {
         let named = command.name();
-        match tokio::time::timeout(self.deadlines.harness_deadline(), self.dispatch(command)).await
+        match tokio::time::timeout(
+            self.deadlines.harness_deadline(),
+            self.dispatch(command, pending),
+        )
+        .await
         {
             Ok(dispatched) => dispatched,
             Err(_elapsed) => Err(WireError::Harness(format!(
@@ -1502,7 +1544,11 @@ impl<
         }
     }
 
-    async fn dispatch(&mut self, command: ControlToDaemon) -> Result<DispatchOutcome, WireError> {
+    async fn dispatch(
+        &mut self,
+        command: ControlToDaemon,
+        pending: &mut VecDeque<DaemonToControl>,
+    ) -> Result<DispatchOutcome, WireError> {
         match command {
             ControlToDaemon::UserMessage { text, .. } => return self.user_message(text).await,
             ControlToDaemon::ShellCommand { .. } => {
@@ -1589,7 +1635,7 @@ impl<
                 decision,
                 payload,
             } => self.decide_approval(id, decision, payload).await?,
-            ControlToDaemon::Budget { signal } => self.budget(signal).await?,
+            ControlToDaemon::Budget { signal } => self.budget(signal, pending).await?,
             ControlToDaemon::BudgetRaised { limit } => self.budget_raised(limit).await?,
             ControlToDaemon::MachineChanged {
                 machine_type,
@@ -1606,6 +1652,7 @@ impl<
             | ControlToDaemon::DesktopInput { .. } => self.desktop_command(command).await?,
             ControlToDaemon::InspectWorkdir { id, request } => self.answer_workdir(id, request),
             ControlToDaemon::MayAction { id, action } => self.answer_may(id, action),
+            ControlToDaemon::MayBrowser { command } => self.browser_command(command),
             ControlToDaemon::AddRepo { slug, branch, dir } => {
                 self.add_repo(slug, branch, dir).await?;
             }
@@ -1960,6 +2007,38 @@ impl<
         });
     }
 
+    /// Queues one room `MayBrowser` command on the relay's lane.
+    ///
+    /// Refusals are quiet by design: the command is unsequenced, so
+    /// there is no receipt to answer it with — a paused or reclaiming
+    /// session drops it, and a non-May session has no lane to carry it.
+    /// Everything else lazily binds a lane to this attach's actions and
+    /// submits; the worker reports back on `pending` what it did.
+    fn browser_command(&mut self, command: flyco_core::may::BrowserCommand) {
+        if self.paused || self.reclaiming {
+            return;
+        }
+        let Some(actions) = self.session.may_actions() else {
+            return;
+        };
+        self.browser
+            .get_or_insert_with(|| crate::harness::may::browser::BrowserRelay::launch(actions))
+            .submit(command);
+    }
+
+    /// Ends the relay if this connection opened one: the feed and any
+    /// held takeover go, and pending picture frames go with them — a
+    /// reattach's fresh sync restates what the room needs rather than
+    /// replaying a dead epoch's leftovers.
+    async fn close_browser(&mut self, pending: &mut VecDeque<DaemonToControl>) {
+        // The sweep is unconditional: a `MayBrowser` report is volatile
+        // even when the relay that minted it is already gone.
+        pending.retain(|frame| !matches!(frame, DaemonToControl::MayBrowser { .. }));
+        if let Some(relay) = self.browser.take() {
+            relay.shutdown().await;
+        }
+    }
+
     /// Puts a flyco notice into the conversation.
     ///
     /// A user message is the only channel a harness offers for "something
@@ -2087,7 +2166,11 @@ impl<
     }
 
     /// Applies a budget threshold.
-    async fn budget(&mut self, signal: BudgetSignal) -> Result<(), WireError> {
+    async fn budget(
+        &mut self,
+        signal: BudgetSignal,
+        pending: &mut VecDeque<DaemonToControl>,
+    ) -> Result<(), WireError> {
         if signal == BudgetSignal::Pause {
             // Enforced, not announced: the turn ends now and nothing new is
             // accepted. Interrupting first means the harness is not mid-tool
@@ -2096,6 +2179,10 @@ impl<
             tracing::warn!("budget exhausted: interrupting the turn and pausing the session");
             self.paused = true;
             self.pause_may(true).await?;
+            // The feed and the drive retire with the gate — a paused
+            // session drives nothing, and the reports it owed are as
+            // dead as its revision.
+            self.close_browser(pending).await;
             return self.session.interrupt().await.map_err(harness);
         }
 
@@ -2196,7 +2283,7 @@ impl<
 /// The failure's shape for the log — the error's kind, never its text:
 /// a [`MayError`]'s `Display` can repeat what the session's daemon said,
 /// and that text is untrusted.
-const fn may_error_kind(error: &MayError) -> &'static str {
+pub(crate) const fn may_error_kind(error: &MayError) -> &'static str {
     match error {
         MayError::Daemon { .. } => "daemon",
         MayError::Upstream { .. } => "upstream",
@@ -2414,6 +2501,7 @@ where
         terminal_out: relay.terminal_out,
         desktop: relay.desktop,
         desktop_out: relay.desktop_out,
+        browser: None,
         tui: relay.tui,
         shell: relay.shell,
         shell_updates,
@@ -2508,7 +2596,7 @@ where
             });
             ready_announced = true;
         }
-        match connection
+        let pumped = connection
             .pump(
                 &mut attachment,
                 &mut queue,
@@ -2516,8 +2604,13 @@ where
                 &mut pending,
                 &mut applied,
             )
-            .await
-        {
+            .await;
+        // The attach is over: the browser relay — volatile, in-memory,
+        // never persisted — is torn down before the next attach re-syncs,
+        // and its unconfirmed reports go with it. A bounded `shutdown`
+        // hands the takeover back without draining the order queue.
+        connection.close_browser(&mut pending).await;
+        match pumped {
             Ok(Ended::Disconnected) => {
                 // The ladder counts an attachment that never became
                 // established: a stream dead within moments of opening is

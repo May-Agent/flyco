@@ -7059,6 +7059,81 @@
         }
       }
     },
+    "/v1/sessions/{id}/browser/action": {
+      "post": {
+        "summary": "Posts one watcher's May-browser action.",
+        "description": "Posts one watcher's May-browser action.\n\n`202` means *queued* — the room accepted the action under the\nrevision the watcher named; what actually happened next arrives on\nthe viewer's `state` stream, not here.\n\nCost per call: 1 D1 read ([`sessions::require_active_may`]), then 1\nDurable Object call; the room reads its live presence row and keeps\neverything else in memory — no command row is ever persisted.",
+        "operationId": "flyco_api::app::browser_action",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "description": "Extractor arguments",
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "description": "What a watcher posts to the room: which watcher it is, the revision\nits action was decided against, and the action itself.\n\nThe `revision` is the optimistic-concurrency token: an action decided\nagainst a state the room has since moved on from is refused, so two\nviewers can never race lifecycle moves onto each other's screen.",
+                "required": [
+                  "watcher",
+                  "revision",
+                  "action"
+                ],
+                "properties": {
+                  "action": {
+                    "$ref": "#/components/schemas/BrowserAction",
+                    "description": "The action."
+                  },
+                  "revision": {
+                    "$ref": "#/components/schemas/Uuid",
+                    "description": "The revision the action was decided against."
+                  },
+                  "watcher": {
+                    "$ref": "#/components/schemas/Uuid",
+                    "description": "The caller's watcher id — minted by the room's stream hello."
+                  }
+                },
+                "additionalProperties": false
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "description": "Recorded. The outcome arrives on the session relay, not in this response."
+          }
+        }
+      }
+    },
+    "/v1/sessions/{id}/browser/stream": {
+      "get": {
+        "summary": "app::browser_stream",
+        "operationId": "app::browser_stream",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful response"
+          }
+        }
+      }
+    },
     "/v1/sessions/{id}/budget": {
       "get": {
         "summary": "Reports a session's budget, recomputed from its spend ledger.",
@@ -11832,6 +11907,258 @@
           }
         }
       },
+      "BrowserAction": {
+        "oneOf": [
+          {
+            "type": "object",
+            "description": "Start the browser — accepted while `Off` or `Failed`.",
+            "required": [
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "start"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Stop it — accepted while `Watching` (or `Failed`, to recover).",
+            "required": [
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "stop"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Take the screen — accepted while `Watching`, or `Driving` under\nanother watcher, which transfers the drive.",
+            "required": [
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "take"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Hand the screen back — accepted only from the watcher that owns\nthe drive or a take still being confirmed.",
+            "required": [
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "release"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "One batch of the driving watcher's input — keystrokes and clicks,\nin the order the user produced them.",
+            "required": [
+              "events",
+              "kind"
+            ],
+            "properties": {
+              "events": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/DesktopInputEvent"
+                },
+                "description": "The events."
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "input"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Point the browser at a URL — `http`/`https`, no userinfo.",
+            "required": [
+              "url",
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "navigate"
+                ]
+              },
+              "url": {
+                "type": "string",
+                "description": "The address to open."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Resize the browser's viewport.",
+            "required": [
+              "width",
+              "height",
+              "kind"
+            ],
+            "properties": {
+              "height": {
+                "type": "integer",
+                "format": "int32",
+                "description": "Height in CSS pixels.",
+                "minimum": 0
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "viewport"
+                ]
+              },
+              "width": {
+                "type": "integer",
+                "format": "int32",
+                "description": "Width in CSS pixels.",
+                "minimum": 0
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Open a local port through the browser machine.",
+            "required": [
+              "port",
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "tunnel"
+                ]
+              },
+              "port": {
+                "type": "integer",
+                "format": "int32",
+                "description": "The port.",
+                "minimum": 0
+              }
+            }
+          }
+        ],
+        "description": "One request against the session's browser.\n\n`Start`/`Stop`/`Take`/`Release` are lifecycle moves and bump the\nrevision; `Input`/`Navigate`/`Viewport`/`Tunnel` act inside the\nbrowser the current revision owns and carry it unchanged. Tagged on\n`kind` rather than `type`, the convention nested actions follow."
+      },
+      "BrowserPhase": {
+        "type": "string",
+        "description": "Where the session's browser is in its lifecycle.\n\nThe room announces the pending halves (`Starting`, `Taking`,\n`Releasing`, `Stopping`) the moment it accepts the move; the daemon\nconfirms the settled halves (`Off`, `Watching`, `Driving`, `Failed`)\nthrough [`BrowserReport::State`].",
+        "enum": [
+          "off",
+          "starting",
+          "watching",
+          "taking",
+          "driving",
+          "releasing",
+          "stopping",
+          "failed"
+        ]
+      },
+      "BrowserReport": {
+        "oneOf": [
+          {
+            "type": "object",
+            "description": "The browser's phase under `revision`.",
+            "required": [
+              "revision",
+              "phase",
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "state"
+                ]
+              },
+              "phase": {
+                "$ref": "#/components/schemas/BrowserPhase",
+                "description": "The phase the browser is in."
+              },
+              "revision": {
+                "$ref": "#/components/schemas/Uuid",
+                "description": "The revision this answers."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "The newest screenshot under `revision`.",
+            "required": [
+              "revision",
+              "jpeg",
+              "kind"
+            ],
+            "properties": {
+              "jpeg": {
+                "type": "string",
+                "description": "The JPEG, base64 — decoded length bounded by\n[`BROWSER_JPEG_BYTES_MAX`]."
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "picture"
+                ]
+              },
+              "revision": {
+                "$ref": "#/components/schemas/Uuid",
+                "description": "The revision this answers."
+              }
+            }
+          }
+        ],
+        "description": "What the daemon reports back about the session's browser.\n\n`State` answers a pending move — or reports a hard failure — under\nthe revision it was issued for; a report naming another revision is\nstale and dropped. `Picture` carries the latest screenshot, a base64\nJPEG of at most [`BROWSER_JPEG_BYTES_MAX`] decoded bytes."
+      },
+      "BrowserRequest": {
+        "type": "object",
+        "description": "What a watcher posts to the room: which watcher it is, the revision\nits action was decided against, and the action itself.\n\nThe `revision` is the optimistic-concurrency token: an action decided\nagainst a state the room has since moved on from is refused, so two\nviewers can never race lifecycle moves onto each other's screen.",
+        "required": [
+          "watcher",
+          "revision",
+          "action"
+        ],
+        "properties": {
+          "action": {
+            "$ref": "#/components/schemas/BrowserAction",
+            "description": "The action."
+          },
+          "revision": {
+            "$ref": "#/components/schemas/Uuid",
+            "description": "The revision the action was decided against."
+          },
+          "watcher": {
+            "$ref": "#/components/schemas/Uuid",
+            "description": "The caller's watcher id — minted by the room's stream hello."
+          }
+        },
+        "additionalProperties": false
+      },
       "BudgetStage": {
         "type": "string",
         "description": "How far through the budget the session is. Monotonically increasing.",
@@ -13117,6 +13444,26 @@
                 "type": "string",
                 "enum": [
                   "may_reply"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "A report from the session's May browser.\n\nNothing like [`Self::DesktopChunk`], which rests in the room's\n`desktop_chunks` table: the browser book is in memory only, so\nthis report is answered under the epoch and revision it names —\nnever a transcript event, never broadcast, never persisted.",
+            "required": [
+              "report",
+              "type"
+            ],
+            "properties": {
+              "report": {
+                "$ref": "#/components/schemas/BrowserReport",
+                "description": "The report."
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "may_browser"
                 ]
               }
             }

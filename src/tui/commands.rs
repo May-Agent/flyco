@@ -124,6 +124,9 @@ pub enum SlashCommand {
     /// The session's remote desktop — live picture and typed input
     /// (`/screen`).
     Screen,
+    /// The May session's private browser — the relayed page and the
+    /// terminal's hands on it (`/browser`).
+    Browser,
     /// Print detailed session, machine, budget, and swarm status.
     Status,
     /// Detach from the current session back to the lobby.
@@ -149,7 +152,7 @@ pub struct CommandSpec {
 
 impl SlashCommand {
     /// Ordered table of all TUI slash commands.
-    pub const ALL: [Self; 62] = [
+    pub const ALL: [Self; 63] = [
         Self::Sessions,
         Self::Resume,
         Self::Model,
@@ -210,6 +213,7 @@ impl SlashCommand {
         Self::Detach,
         Self::Cloud,
         Self::Screen,
+        Self::Browser,
         Self::Help,
         Self::Quit,
     ];
@@ -285,6 +289,7 @@ impl SlashCommand {
             Self::Status => ("/status", "", "Session & swarm status"),
             Self::Cloud => ("/cloud", "", "Compute account and machine controls"),
             Self::Screen => ("/screen", "", "Remote screen & control transfer"),
+            Self::Browser => ("/browser", "", "Private browser relay & control transfer"),
             Self::Detach => ("/detach", "", "Detach to lobby"),
             Self::Help => ("/help", "", "Commands & keybindings"),
             Self::Quit => ("/quit", "", "Exit flyco"),
@@ -352,6 +357,7 @@ impl SlashCommand {
                 | Self::Login
                 | Self::Mcp
                 | Self::Connect
+                | Self::Browser
         )
     }
 

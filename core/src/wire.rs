@@ -624,6 +624,16 @@ pub enum DaemonToControl {
         /// The action's result or its refusal.
         reply: MayReply,
     },
+    /// A report from the session's May browser.
+    ///
+    /// Nothing like [`Self::DesktopChunk`], which rests in the room's
+    /// `desktop_chunks` table: the browser book is in memory only, so
+    /// this report is answered under the epoch and revision it names —
+    /// never a transcript event, never broadcast, never persisted.
+    MayBrowser {
+        /// The report.
+        report: crate::may::BrowserReport,
+    },
     /// Where the session's desktop is: coming up, ready, in use, or failed.
     ///
     /// Reported on change only — a daemon that reports nothing yet has a
@@ -993,6 +1003,17 @@ pub enum ControlToDaemon {
         /// The action to run.
         action: MayAction,
     },
+    /// One May browser command for the daemon.
+    ///
+    /// The room's own word on the browser — the membership edge a
+    /// [`crate::may::BrowserCommand::Sync`] announces or the action a
+    /// watcher's request was accepted as. Never a client command and
+    /// never held: an attach mints a new epoch and the queue it drains
+    /// is the room's in-memory book alone.
+    MayBrowser {
+        /// The command.
+        command: crate::may::BrowserCommand,
+    },
     /// Run the session on this model, and at this effort, from here on.
     ///
     /// Applied to the conversation already in progress rather than to the
@@ -1161,6 +1182,7 @@ impl ControlToDaemon {
             Self::DesktopInput { .. } => "desktop_input",
             Self::InspectWorkdir { .. } => "inspect_workdir",
             Self::MayAction { .. } => "may_action",
+            Self::MayBrowser { .. } => "may_browser",
             Self::AddRepo { .. } => "add_repo",
             Self::Archive { .. } => "archive",
             Self::Superseded => "superseded",
@@ -1643,6 +1665,7 @@ impl ClientEvent {
         match frame {
             DaemonToControl::WorkdirReply { .. }
             | DaemonToControl::MayReply { .. }
+            | DaemonToControl::MayBrowser { .. }
             | DaemonToControl::DesktopChunk { .. } => None,
             DaemonToControl::Started { harness_session_id } => {
                 Some(Self::Started { harness_session_id })
@@ -1967,6 +1990,12 @@ mod tests {
                     bytes: 9_000_000,
                 }),
             },
+            DaemonToControl::MayBrowser {
+                report: crate::may::BrowserReport::State {
+                    revision: WorkdirRequestId::generate(),
+                    phase: crate::may::BrowserPhase::Watching,
+                },
+            },
             DaemonToControl::MayReply {
                 id: WorkdirRequestId::generate(),
                 reply: MayReply::Progress {
@@ -2121,6 +2150,19 @@ mod tests {
             ControlToDaemon::MayAction {
                 id: WorkdirRequestId::generate(),
                 action: MayAction::Progress,
+            },
+            ControlToDaemon::MayBrowser {
+                command: crate::may::BrowserCommand::Sync {
+                    revision: WorkdirRequestId::generate(),
+                    watching: true,
+                    driving: false,
+                },
+            },
+            ControlToDaemon::MayBrowser {
+                command: crate::may::BrowserCommand::Action {
+                    revision: WorkdirRequestId::generate(),
+                    action: crate::may::BrowserAction::Take,
+                },
             },
             ControlToDaemon::MayAction {
                 id: WorkdirRequestId::generate(),
@@ -2546,7 +2588,9 @@ mod tests {
             // it.
             let hidden = matches!(
                 frame,
-                DaemonToControl::WorkdirReply { .. } | DaemonToControl::MayReply { .. }
+                DaemonToControl::WorkdirReply { .. }
+                    | DaemonToControl::MayReply { .. }
+                    | DaemonToControl::MayBrowser { .. }
             );
             assert_eq!(ClientEvent::from_daemon(frame).is_none(), hidden);
         }

@@ -368,8 +368,14 @@ pub const fn availability(harness: HarnessKind, feature: Feature) -> Availabilit
             | Feature::Monitor,
         ) => Availability::Supported,
         // May's settings are a managed selection flyco writes on the
-        // owner's behalf — not an arbitrary settings passthrough.
-        (HarnessKind::May, Feature::Settings) => Availability::Takeover,
+        // owner's behalf — not an arbitrary settings passthrough. Its
+        // browser is likewise: the pinned daemon owns the Chrome, flyco
+        // supplies the viewer and the ownership (takeover/watch/lease),
+        // and the native WebRTC path stays off — one takeover set.
+        (
+            HarnessKind::May,
+            Feature::Settings | Feature::BrowserControl,
+        ) => Availability::Takeover,
         (
             HarnessKind::Devin | HarnessKind::Antigravity | HarnessKind::Pi | HarnessKind::May,
             Feature::UsageDisplay
@@ -1149,6 +1155,29 @@ mod tests {
         assert!(json["usage"]["context"].is_null());
         let back: HarnessEvent = serde_json::from_value(json).expect("deserialize");
         assert_eq!(back, event);
+    }
+
+    /// May's browser rides the takeover path — flyco's viewer owns the
+    /// stream — while every other harness stays Phase2.
+    #[test]
+    fn may_browser_is_a_takeover_and_the_rest_stay_phase2() {
+        assert_eq!(
+            availability(HarnessKind::May, Feature::BrowserControl),
+            Availability::Takeover
+        );
+        for harness in [
+            HarnessKind::ClaudeCode,
+            HarnessKind::Codex,
+            HarnessKind::Devin,
+            HarnessKind::Antigravity,
+            HarnessKind::Pi,
+        ] {
+            assert_eq!(
+                availability(harness, Feature::BrowserControl),
+                Availability::Phase2,
+                "{harness:?}"
+            );
+        }
     }
 
     #[test]

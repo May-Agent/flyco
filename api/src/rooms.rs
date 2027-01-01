@@ -725,6 +725,49 @@ impl Rooms {
             .await
     }
 
+    /// Opens a browser viewer's stream against a session's room.
+    ///
+    /// The response is the room's SSE stream of hello, state and picture
+    /// events, still running; the Worker's route hands it to the client
+    /// verbatim. The room mints the caller's watcher lease as part of
+    /// answering — the stream staying open is what keeps it live.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ApiError::SessionDaemonOffline`] if no daemon is
+    /// attached, or [`ApiError::Room`] if the room could not be reached
+    /// or refused the stream.
+    pub async fn browser_stream(&self, session: SessionId) -> Result<skyzen::Response, ApiError> {
+        self.rooms
+            .call_streaming(session, "/internal/browser/watch", "a browser stream")
+            .await
+    }
+
+    /// Sends one watcher's browser action to the session's room.
+    ///
+    /// # Errors
+    ///
+    /// Returns the room's typed refusal — `410` when the watcher lease is
+    /// dead, `409` when the revision or the move does not fit the
+    /// announced state, `400` when the action is malformed, `413` when
+    /// the session's queue is full — [`ApiError::SessionDaemonOffline`]
+    /// when no daemon is attached, or [`ApiError::Room`] if the room
+    /// could not be reached.
+    pub async fn browser_action(
+        &self,
+        session: SessionId,
+        request: &flyco_core::may::BrowserRequest,
+    ) -> Result<(), ApiError> {
+        self.rooms
+            .post_json(
+                session,
+                "/internal/browser/action",
+                "a browser action",
+                request,
+            )
+            .await
+    }
+
     /// Reads the working tree the session's daemon last reported.
     ///
     /// # Errors
