@@ -1,0 +1,155 @@
+/*
+ * The browser panel fills its tab the way the screen does: a header row
+ * for the drive's state and lifecycle, then a stage that letterboxes the
+ * relayed JPEG inside whatever the drawer gives it.
+ */
+.wrapper {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  height: 100%;
+  min-height: 0;
+}
+
+.bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  flex: none;
+}
+
+.state {
+  color: var(--color-text-muted);
+  font-size: var(--text-sm);
+}
+
+.actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-1);
+}
+
+.action {
+  padding: var(--space-1) var(--space-3);
+  border: var(--border-width) solid var(--color-border);
+  border-radius: var(--radius-full);
+  background: var(--color-surface);
+  color: var(--color-text);
+  font-size: var(--text-sm);
+  cursor: pointer;
+  transition: background var(--transition-fast);
+}
+
+.action:hover:not(:disabled) {
+  background: var(--color-surface-sunken);
+}
+
+.action:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.actionDanger {
+  border-color: var(--color-danger, #b3261e);
+  color: var(--color-danger, #b3261e);
+}
+
+/*
+ * The stage letterboxes: the image keeps the page's aspect and centers
+ * in whatever space is left. While driving it takes a focus ring — it
+ * has the keyboard, and that must be visible.
+ */
+.stage {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border: var(--border-width) solid var(--color-border);
+  border-radius: var(--radius-md);
+  background: var(--color-terminal-bg);
+  overflow: hidden;
+  outline: none;
+}
+
+.stage.driving {
+  touch-action: none;
+  border-color: var(--color-text);
+}
+
+.page {
+  max-width: 100%;
+  max-height: 100%;
+  object-fit: contain;
+  user-select: none;
+  -webkit-user-drag: none;
+}
+
+.stage.driving .page {
+  /* The pointer stays put — the user is aiming it at the page. */
+  cursor: crosshair;
+}
+
+.empty {
+  color: var(--color-text-muted);
+  font-size: var(--text-sm);
+}
+
+/*
+ * The transient text sink: present for mobile keyboards, invisible to
+ * the layout — its value is emptied on every input event.
+ */
+.textSink {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  opacity: 0;
+  pointer-events: none;
+}
+
+/* The driving controls: open a page, size the viewport. */
+.controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: var(--space-3);
+  flex: none;
+}
+
+.field {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+  min-width: 0;
+}
+
+.fieldLabel {
+  color: var(--color-text-muted);
+  font-size: var(--text-sm);
+}
+
+.select,
+.input {
+  padding: var(--space-1) var(--space-2);
+  border: var(--border-width) solid var(--color-border);
+  border-radius: var(--radius-sm);
+  background: var(--color-surface);
+  color: var(--color-text);
+  font-size: var(--text-sm);
+}
+
+.input {
+  min-width: 10rem;
+}
+
+.input[aria-invalid="true"] {
+  border-color: var(--color-danger);
+}
+
+.inputNarrow {
+  min-width: 0;
+  width: 4.5rem;
+}

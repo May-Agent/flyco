@@ -45,8 +45,10 @@ const COLLECTION_PLACEHOLDER: &str = "Vec";
 ///   *fail*: their caller is a browser mid-navigation, and a problem
 ///   document rendered into a tab is a dead end.
 /// * `app::open_daemon_commands`, `app::open_host_commands` and
-///   `app::open_event_stream` answer `200` with a `text/event-stream` body
-///   that never ends — a stream the response model has no way to describe.
+///   `app::open_event_stream` — as `app::desktop_stream` and
+///   `app::browser_stream` — answer `200` with a `text/event-stream`
+///   body that never ends — a stream the response model has no way to
+///   describe.
 /// * `app::get_release_artifact`, `app::put_transcript_batch`,
 ///   `app::get_transcript`, `app::get_session_skill_bundle`, the workdir
 ///   patch pair, and the handoff payload routes carry raw bytes: a
@@ -64,6 +66,8 @@ pub const BODILESS: &[&str] = &[
     "app::get_transcript",
     "app::put_transcript_batch",
     "flyco_api::app::agent_resize_machine",
+    "flyco_api::app::browser_action",
+    "flyco_api::app::browser_stream",
     "flyco_api::app::compact_session",
     "flyco_api::app::complete_handoff",
     "flyco_api::app::context_session",

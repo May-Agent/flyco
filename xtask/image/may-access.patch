@@ -1718,3 +1718,820 @@ index 8b0622a..4652825 100644
      }
 
      /// Lists approvals for `bot_id` (pending/escalated first, newest first).
+--- a/agent-core/src/container/browser.rs
++++ b/agent-core/src/container/browser.rs
+@@ -14,6 +14,7 @@
+ use std::collections::HashMap;
+ use std::path::{Path, PathBuf};
+ use std::sync::Arc;
++use std::sync::atomic::{AtomicBool, Ordering};
+ use std::time::{Duration, Instant};
+
+ use crate::config::StreamCodec;
+@@ -485,6 +486,20 @@
+     /// Record browser activity (for example when a turn using it finishes or
+     /// user input arrives) to reset the idle shutdown timer.
+     Touch,
++    /// Install or drop Flyco's private JPEG sink — `Some` a new viewer's
++    /// sender, `None` the leave a stale stream issues with its own id.
++    FlycoWatch {
++        id: String,
++        frames: Option<watch::Sender<Option<String>>>,
++        reply: oneshot::Sender<Result<(), BrowserError>>,
++    },
++    /// A batch of serialized `DataChannel` input messages from Flyco's
++    /// relay, applied sequentially under the same takeover gate.
++    FlycoInput {
++        session_id: String,
++        events: Vec<String>,
++        reply: oneshot::Sender<Result<(), BrowserError>>,
++    },
+ }
+
+ /// Daemon callbacks governing automatic idle shutdown of the managed browser.
+@@ -580,6 +595,32 @@
+         // Fire-and-forget: a closed channel just means nobody is currently
+         // subscribed (no SSE clients), which is fine.
+         let _ = self.tx.send(event);
++    }
++}
++
++/// Flyco's private viewer: its relay id and the latest-frame sender.
++/// The `watch` holds at most one base64 JPEG — the newest — so a slow
++/// reader never backs the pipeline up and no frame is ever buffered per
++/// viewer.
++struct FlycoViewer {
++    id: String,
++    frames: watch::Sender<Option<String>>,
++}
++
++/// The sink the CDP reader and snapshot pusher share, swapped atomically
++/// so replacing a viewer needs no lock on the frame path.
++type FlycoSink = Arc<ArcSwapOption<FlycoViewer>>;
++
++/// The largest base64 payload a flyco frame may carry — 512 KiB of JPEG
++/// at the screencast maximum, plus the base64 expansion. A frame over
++/// the bound is dropped before it reaches the sink, never delivered.
++const FLYCO_JPEG_BASE64_MAX: usize = (512usize * 1024).div_ceil(3) * 4;
++
++/// Drops the sink only while it still belongs to a given viewer id —
++/// a stream that was already replaced cannot take the successor down.
++fn clear_flyco_matching(sink: &FlycoSink, id: &str) {
++    if sink.load().as_ref().is_some_and(|viewer| viewer.id == id) {
++        sink.store(None);
+     }
+ }
+
+@@ -599,6 +640,13 @@
+     /// `DataChannel`. `None` means the agent owns the page and any peer
+     /// input is silently dropped.
+     takeover_owner: Arc<ArcSwapOption<String>>,
++    /// Flyco's private JPEG relay — counts as one viewer for the
++    /// screencast gate and the idle hold.
++    flyco: FlycoSink,
++    /// Whether a real WebRTC peer is attached: the CDP reader stops
++    /// feeding the encoder while none is, so a Flyco-only viewer costs
++    /// no encode work.
++    peers_present: Arc<AtomicBool>,
+ }
+
+ impl BrowserRuntime {
+@@ -617,6 +665,8 @@
+             codec,
+             encoder_control: None,
+             takeover_owner: Arc::new(ArcSwapOption::empty()),
++            flyco: Arc::new(ArcSwapOption::empty()),
++            peers_present: Arc::new(AtomicBool::new(false)),
+         }
+     }
+
+@@ -646,6 +696,7 @@
+
+     fn is_idle_held(&self, hooks: &BrowserIdleHooks) -> bool {
+         !self.peers.is_empty()
++            || self.flyco.load().is_some()
+             || self.takeover_owner.load_full().is_some()
+             || hooks.is_turn_active.as_ref().is_some_and(|check| check())
+     }
+@@ -654,7 +705,7 @@
+     /// least one viewer is attached, stopped otherwise so nothing is captured,
+     /// decoded or encoded for nobody.
+     async fn sync_screencast(&mut self, config: &MayBrowserConfig) -> Result<(), BrowserError> {
+-        let viewers = self.peers.len();
++        let viewers = self.peers.len() + usize::from(self.flyco.load().is_some());
+         let Some(session) = self.session.as_mut() else {
+             return Ok(());
+         };
+@@ -723,6 +774,16 @@
+             .await
+             .map_err(|error| BrowserError::browser_operation("capture a snapshot", error))?;
+         let data: &str = shot.result.data.as_ref();
++        if data.len() <= FLYCO_JPEG_BASE64_MAX
++            && let Some(viewer) = self.flyco.load_full()
++        {
++            let _ = viewer.frames.send_replace(Some(data.to_owned()));
++        }
++        // No real WebRTC peer means the encode this queue feeds has
++        // nobody — the frame stops at the flyco sink.
++        if !self.peers_present.load(Ordering::Relaxed) {
++            return Ok(());
++        }
+         let jpeg = base64::engine::general_purpose::STANDARD
+             .decode(data)
+             .map_err(|error| {
+@@ -738,6 +799,8 @@
+
+     async fn drop_peer(&mut self, peer_id: &str, config: &MayBrowserConfig) {
+         if let Some(peer) = self.peers.remove(peer_id) {
++            self.peers_present
++                .store(!self.peers.is_empty(), Ordering::Relaxed);
+             tracing::debug!(peer_id, "browser peer went away");
+             // Closing stops the RTP sender, which ends the peer's RTCP follower
+             // and takes its bandwidth estimate out of the encoder's minimum.
+@@ -769,6 +832,7 @@
+             .map_err(|error| BrowserError::web_rtc_operation("build webrtc stack", error))?;
+
+         // Peers negotiated the old codec; they reconnect and renegotiate.
++        self.peers_present.store(false, Ordering::Relaxed);
+         for (_, peer) in std::mem::take(&mut self.peers) {
+             tokio::spawn(async move {
+                 let _ = peer.close().await;
+@@ -791,6 +855,8 @@
+                 self.video_track.clone(),
+                 self.codec,
+                 requests,
++                self.flyco.clone(),
++                self.peers_present.clone(),
+             )
+             .await?;
+             session.cdp_reader = cdp_reader;
+@@ -802,6 +868,69 @@
+         Ok(())
+     }
+
++    /// Installs, replaces or drops Flyco's private sink. `Some` joins a
++    /// viewer: the screencast gate counts it, and a snapshot pushes its
++    /// first frame at once. `None` is a leave — only the sender carrying
++    /// this very id clears, so a stale stream cannot evict its
++    /// successor.
++    async fn flyco_watch(
++        &mut self,
++        id: String,
++        frames: Option<watch::Sender<Option<String>>>,
++        config: &MayBrowserConfig,
++    ) -> Result<(), BrowserError> {
++        match frames {
++            Some(tx) => {
++                self.flyco
++                    .store(Some(Arc::new(FlycoViewer { id: id.clone(), frames: tx })));
++                if let Err(error) = self.sync_screencast(config).await {
++                    self.clear_flyco(id.as_str());
++                    return Err(error);
++                }
++                if let Err(error) = self.push_snapshot(config).await {
++                    self.clear_flyco(id.as_str());
++                    return Err(error);
++                }
++            }
++            None => {
++                self.clear_flyco(id.as_str());
++                if let Err(error) = self.sync_screencast(config).await {
++                    tracing::warn!(%error, "stopping the screencast failed");
++                }
++            }
++        }
++        Ok(())
++    }
++
++    /// Drops the sink only while it still belongs to `id` — a stream
++    /// that was already replaced cannot take the successor down.
++    fn clear_flyco(&self, id: &str) {
++        clear_flyco_matching(&self.flyco, id);
++    }
++
++    /// A batch of serialized `DataChannel` messages through the same
++    /// gate and dispatcher a peer's channel uses — sequentially, so
++    /// presses land in the order the watcher sent them.
++    async fn flyco_input(&self, session_id: &str, events: &[String]) -> Result<(), BrowserError> {
++        let session = self.session.as_ref().ok_or(BrowserError::NotRunning)?;
++        // The takeover gate is checked up front rather than relying on
++        // `handle_input_message`'s silent drop — a batch from a session
++        // that does not hold the browser is refused outright.
++        if !takeover_allows_input(session_id, &self.takeover_owner) {
++            return Err(BrowserError::browser_operation(
++                "refuse flyco input from a session that is not the takeover owner",
++                std::io::Error::new(
++                    std::io::ErrorKind::PermissionDenied,
++                    "not the takeover owner",
++                ),
++            ));
++        }
++        for text in events {
++            handle_input_message(&session.page, text, session_id, &self.takeover_owner).await?;
++        }
++        Ok(())
++    }
++
+     async fn resize_viewport(
+         &self,
+         width: u32,
+@@ -1003,7 +1132,22 @@
+                         idle_hooks = hooks;
+                     }
+                     BrowserCommand::Touch => {
++                        idle.touch(Instant::now());
++                    }
++                    BrowserCommand::FlycoWatch { id, frames, reply } => {
++                        let result = runtime.flyco_watch(id, frames, &config).await;
++                        idle.touch(Instant::now());
++                        runtime.publish_snapshot(&snapshot_tx);
++                        let _ = reply.send(result);
++                    }
++                    BrowserCommand::FlycoInput {
++                        session_id,
++                        events,
++                        reply,
++                    } => {
++                        let result = runtime.flyco_input(session_id.as_str(), &events).await;
+                         idle.touch(Instant::now());
++                        let _ = reply.send(result);
+                     }
+                 }
+             }
+@@ -1114,6 +1258,74 @@
+             })?;
+         reply_rx.await.map_err(|_| BrowserError::ActorClosed {
+             operation: "await stop reply",
++        })?
++    }
++
++    /// Join Flyco's private frame relay under `id`. The returned guard is
++    /// the lease: dropping it tells the actor to drop the sink — and only
++    /// a sink still carrying this id — so a stale stream can never evict
++    /// the viewer that replaced it.
++    ///
++    /// If this future is dropped mid-acquisition, the in-flight join is
++    /// revoked the same way, so a cancelled watch never leaves a sink
++    /// counting as a viewer.
++    ///
++    /// # Errors
++    /// Returns [`BrowserError::ActorClosed`] if the browser actor is not reachable, or the actor's join error.
++    pub async fn flyco_watch(&self, id: String) -> Result<FlycoWatch, BrowserError> {
++        let (frames_tx, frames_rx) = watch::channel(None);
++        let (reply_tx, reply_rx) = oneshot::channel();
++        self.command_tx
++            .send(BrowserCommand::FlycoWatch {
++                id: id.clone(),
++                frames: Some(frames_tx),
++                reply: reply_tx,
++            })
++            .map_err(|_| BrowserError::ActorClosed {
++                operation: "join flyco watch",
++            })?;
++        // A dropped acquisition undoes the join it asked for: the leave
++        // carries this id, so only this viewer's sink can go.
++        let mut revoke = RevokeFlycoWatch {
++            command_tx: self.command_tx.clone(),
++            id: id.clone(),
++            armed: true,
++        };
++        reply_rx
++            .await
++            .map_err(|_| BrowserError::ActorClosed {
++                operation: "await flyco watch reply",
++            })??;
++        revoke.armed = false;
++        Ok(FlycoWatch {
++            id,
++            frames: frames_rx,
++            command_tx: self.command_tx.clone(),
++        })
++    }
++
++    /// Forwards one batch of serialized `DataChannel` input messages from
++    /// Flyco's relay through the takeover gate, sequentially.
++    ///
++    /// # Errors
++    /// Returns [`BrowserError::ActorClosed`] if the browser actor is not reachable, or the actor's input error.
++    pub async fn flyco_input(
++        &self,
++        session_id: String,
++        events: Vec<String>,
++    ) -> Result<(), BrowserError> {
++        let (reply_tx, reply_rx) = oneshot::channel();
++        self.command_tx
++            .send(BrowserCommand::FlycoInput {
++                session_id,
++                events,
++                reply: reply_tx,
++            })
++            .map_err(|_| BrowserError::ActorClosed {
++                operation: "post flyco input",
++            })?;
++        reply_rx.await.map_err(|_| BrowserError::ActorClosed {
++            operation: "await flyco input reply",
+         })?
+     }
+
+@@ -1561,9 +1773,15 @@
+         // The screencast starts with the first viewer (`sync_screencast`): a
+         // browser nobody watches captures and encodes nothing.
+         let (control, requests) = encoder_control();
+-        let (cdp_reader, sample_writer, frames) =
+-            start_encoding_pipeline(page.clone(), self.video_track.clone(), self.codec, requests)
+-                .await?;
++        let (cdp_reader, sample_writer, frames) = start_encoding_pipeline(
++            page.clone(),
++            self.video_track.clone(),
++            self.codec,
++            requests,
++            self.flyco.clone(),
++            self.peers_present.clone(),
++        )
++        .await?;
+         self.encoder_control = Some(control);
+
+         self.session = Some(BrowserSession {
+@@ -1583,6 +1801,8 @@
+
+     async fn stop(&mut self) -> Result<(), BrowserError> {
+         let peers = std::mem::take(&mut self.peers);
++        self.peers_present.store(false, Ordering::Relaxed);
++        self.flyco.store(None);
+         for (_, peer) in peers {
+             let _ = peer.close().await;
+         }
+@@ -1721,6 +1941,7 @@
+         // The keyframe requested above is read at the first frame of the
+         // screencast this starts, so the viewer's first frame is an IDR.
+         self.peers.insert(peer_id.clone(), peer_connection);
++        self.peers_present.store(true, Ordering::Relaxed);
+         if let Err(error) = self.sync_screencast(config).await {
+             self.drop_peer(&peer_id, config).await;
+             return Err(error);
+@@ -2438,6 +2659,8 @@
+     video_track: Arc<TrackLocalStaticSample>,
+     codec: VideoCodec,
+     requests: crate::video::EncoderRequests,
++    flyco: FlycoSink,
++    peers_present: Arc<AtomicBool>,
+ ) -> Result<
+     (
+         tokio::task::JoinHandle<()>,
+@@ -2473,6 +2696,19 @@
+             }
+
+             let b64_str: &str = event.data.as_ref();
++            // Flyco's sink takes the base64 as-is — one latest frame,
++            // never logged, never decoded on this path, and never over
++            // the relay's JPEG bound.
++            if b64_str.len() <= FLYCO_JPEG_BASE64_MAX
++                && let Some(viewer) = flyco.load_full()
++            {
++                let _ = viewer.frames.send_replace(Some(b64_str.to_owned()));
++            }
++            // No real WebRTC peer means the encode below has nobody —
++            // skip it rather than spending the CPU for nothing.
++            if !peers_present.load(Ordering::Relaxed) {
++                continue;
++            }
+             let jpeg_bytes = match base64::engine::general_purpose::STANDARD.decode(b64_str) {
+                 Ok(bytes) => bytes,
+                 Err(e) => {
+@@ -2517,8 +2753,79 @@
+     });
+
+     Ok((cdp_reader, sample_writer, snapshot_tx))
++}
++
++// ── Flyco watch guard ─────────────────────────────────────────────────────────
++
++/// The RAII lease a Flyco viewer holds: `next` yields the newest JPEG —
++/// the `watch` keeps only one, so a paused reader falls forward to the
++/// current frame — and the `Drop` revokes the viewer at the actor.
++pub struct FlycoWatch {
++    id: String,
++    frames: watch::Receiver<Option<String>>,
++    command_tx: mpsc::UnboundedSender<BrowserCommand>,
++}
++
++impl std::fmt::Debug for FlycoWatch {
++    /// The receiver holds JPEG frames — Debug names the lease, never
++    /// a frame.
++    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        f.debug_struct("FlycoWatch")
++            .field("id", &self.id)
++            .finish_non_exhaustive()
++    }
++}
++
++impl FlycoWatch {
++    /// The newest frame — `None` once the sink is gone: the browser
++    /// stopped, this viewer was replaced, or the actor went away.
++    pub async fn next(&mut self) -> Option<String> {
++        loop {
++            if self.frames.changed().await.is_err() {
++                return None;
++            }
++            if let Some(jpeg) = self.frames.borrow_and_update().clone() {
++                return Some(jpeg);
++            }
++        }
++    }
+ }
+
++impl Drop for FlycoWatch {
++    /// The leave is a fire-and-forget `FlycoWatch` with no sender —
++    /// dropping must never await.
++    fn drop(&mut self) {
++        let (reply_tx, _reply_rx) = oneshot::channel();
++        let _ = self.command_tx.send(BrowserCommand::FlycoWatch {
++            id: self.id.clone(),
++            frames: None,
++            reply: reply_tx,
++        });
++    }
++}
++
++/// Undoes an in-flight `flyco_watch` if the future holding it is dropped
++/// before the reply lands.
++struct RevokeFlycoWatch {
++    command_tx: mpsc::UnboundedSender<BrowserCommand>,
++    id: String,
++    armed: bool,
++}
++
++impl Drop for RevokeFlycoWatch {
++    fn drop(&mut self) {
++        if !self.armed {
++            return;
++        }
++        let (reply_tx, _reply_rx) = oneshot::channel();
++        let _ = self.command_tx.send(BrowserCommand::FlycoWatch {
++            id: self.id.clone(),
++            frames: None,
++            reply: reply_tx,
++        });
++    }
++}
++
+ // ── DataChannel input handler ──────────────────────────────────────────────────
+
+ fn setup_peer_connection_lifecycle(
+@@ -2909,5 +3216,60 @@
+             tracker.evaluate(true, false, held_at + Duration::from_secs(1_000)),
+             IdleDecision::Disabled
+         );
++    }
++
++    /// Flyco's viewer goes through the same gate a WebRTC peer does:
++    /// only the takeover owner's session id may drive.
++    #[test]
++    fn flyco_browser_input_gate_is_the_takeover_gate() {
++        let owner = super::ArcSwapOption::from_pointee("session-a".to_owned());
++        assert!(super::takeover_allows_input("session-a", &owner));
++        assert!(!super::takeover_allows_input("session-b", &owner));
+     }
++
++    /// A leave carrying another viewer's id cannot evict the current
++    /// sink; the matching id can.
++    #[test]
++    fn flyco_browser_leave_only_clears_its_own_sink() {
++        let (tx, _rx) = tokio::sync::watch::channel(None::<String>);
++        let sink: super::FlycoSink = std::sync::Arc::new(super::ArcSwapOption::empty());
++        sink.store(Some(std::sync::Arc::new(super::FlycoViewer {
++            id: "new".to_owned(),
++            frames: tx,
++        })));
++        super::clear_flyco_matching(&sink, "old");
++        assert!(sink.load().is_some(), "a stale leave keeps the live sink");
++        super::clear_flyco_matching(&sink, "new");
++        assert!(sink.load().is_none(), "the matching leave clears it");
++    }
++
++    /// Replacing the sink drops the old sender: the old `FlycoWatch`'s
++    /// `next` ends the stream instead of waiting forever.
++    #[tokio::test]
++    async fn flyco_browser_replaced_sink_closes_the_old_stream() {
++        let (tx, rx) = tokio::sync::watch::channel(None::<String>);
++        let (commands, _pending) = tokio::sync::mpsc::unbounded_channel();
++        let mut watch = super::FlycoWatch {
++            id: "old".to_owned(),
++            frames: rx,
++            command_tx: commands,
++        };
++        let sink: super::FlycoSink = std::sync::Arc::new(super::ArcSwapOption::empty());
++        sink.store(Some(std::sync::Arc::new(super::FlycoViewer {
++            id: "old".to_owned(),
++            frames: tx,
++        })));
++        let (new_tx, _new_rx) = tokio::sync::watch::channel(None::<String>);
++        sink.store(Some(std::sync::Arc::new(super::FlycoViewer {
++            id: "new".to_owned(),
++            frames: new_tx,
++        })));
++        assert!(
++            tokio::time::timeout(std::time::Duration::from_secs(2), watch.next())
++                .await
++                .expect("the old stream ends")
++                .is_none(),
++            "a replaced sink yields no more frames"
++        );
++    }
+ }
+--- a/daemon/src/browser.rs
++++ b/daemon/src/browser.rs
+@@ -9,6 +9,8 @@
+
+ use skyzen::utils::{Json, State};
+ use skyzen::{Result as SkyResult, StatusCode};
++use skyzen::responder::Sse;
++use skyzen::responder::sse::Event as SseEvent;
+
+ use super::chat::spawn_follow_up_runs;
+ use super::error::{internal_error, internal_error_message};
+@@ -47,6 +49,159 @@
+ #[serde(rename_all = "camelCase")]
+ pub struct BrowserTakeoverRequest {
+     session_id: String,
++}
++
++/// Flyco's input batch: serialized `DataChannel` messages, applied in
++/// order. No `Debug` — the events carry keystrokes.
++#[derive(serde::Deserialize, skyzen::ToSchema)]
++#[serde(rename_all = "camelCase")]
++pub struct BrowserFlycoInputRequest {
++    session_id: String,
++    events: Vec<String>,
++}
++
++/// A fixed refusal for Flyco relay calls: the raw error may carry
++/// private detail, so it never leaves.
++fn flyco_error(status: StatusCode, message: &'static str) -> skyzen::Error {
++    skyzen::Error::msg(message).set_status(status)
++}
++
++/// Whether the session may touch the browser: it must exist, and no
++/// other session may own or be driving it.
++async fn flyco_gates(
++    state: &DaemonState,
++    session_id: &str,
++) -> Result<(), skyzen::Error> {
++    if state.bot_service.budget_paused() {
++        return Err(flyco_error(StatusCode::SERVICE_UNAVAILABLE, "the budget is paused"));
++    }
++    state
++        .db()
++        .get_session(session_id)
++        .await
++        .map_err(internal_error)?
++        .ok_or_else(|| flyco_error(StatusCode::NOT_FOUND, "no such session"))?;
++    if state
++        .browser_owner_session_id()
++        .is_some_and(|owner| owner != session_id)
++        || state
++            .runtime_service
++            .find_browser_takeover_session()
++            .await
++            .map_err(internal_error)?
++            .is_some_and(|driver| driver != session_id)
++    {
++        return Err(flyco_error(
++            StatusCode::CONFLICT,
++            "the browser belongs to another session",
++        ));
++    }
++    Ok(())
++}
++
++/// `POST /api/browser/flyco-watch` — Flyco's private JPEG relay. One SSE
++/// `picture` event per newest frame, base64 data verbatim. The returned
++/// stream is the watcher's lease: it ends when the browser stops, the
++/// sink is replaced, or the watcher lets go.
++pub async fn browser_flyco_watch(
++    _supervisor: super::serve::FlycoSupervisor,
++    State(state): State<Arc<DaemonState>>,
++    Json(req): Json<BrowserTakeoverRequest>,
++) -> SkyResult<Sse> {
++    let session_id = req.session_id.trim();
++    if session_id.is_empty() {
++        return Err(flyco_error(StatusCode::BAD_REQUEST, "sessionId is required"));
++    }
++    flyco_gates(&state, session_id).await?;
++    let Some(bm) = state.browser_manager() else {
++        return Err(flyco_error(
++            StatusCode::NOT_FOUND,
++            "browser automation is not enabled",
++        ));
++    };
++    if !bm.is_running() {
++        return Err(flyco_error(StatusCode::CONFLICT, "the browser is not running"));
++    }
++    // A running browser nobody owns is claimed here — atomically, so two
++    // watchers racing the same vacant browser cannot both win, and a
++    // browser already owned by another session is refused outright.
++    if !state.claim_browser_owner_session(session_id) {
++        return Err(flyco_error(
++            StatusCode::CONFLICT,
++            "the browser belongs to another session",
++        ));
++    }
++    let watch = bm
++        .flyco_watch(crate::id::new())
++        .await
++        .map_err(|_| flyco_error(StatusCode::CONFLICT, "the watch could not join"))?;
++    let session_id = session_id.to_owned();
++
++    // The guard rides inside the fold: owner and budget are re-checked
++    // on every emitted frame, and the stream dies the moment the owner
++    // recorded is anything but this session — a handover mid-stream
++    // never leaks a frame to the old watcher.
++    let stream = futures_util::stream::unfold(
++        (watch, state, session_id),
++        |(mut watch, state, session_id)| async move {
++            let jpeg = watch.next().await?;
++            if state.bot_service.budget_paused() {
++                return None;
++            }
++            if state.browser_owner_session_id().as_deref() != Some(session_id.as_str()) {
++                return None;
++            }
++            Some((
++                Ok::<_, std::convert::Infallible>(SseEvent::data(jpeg).event("picture")),
++                (watch, state, session_id),
++            ))
++        },
++    );
++    Ok(Sse::from_stream(stream).keep_alive(std::time::Duration::from_secs(15)))
++}
++
++/// `POST /api/browser/flyco-input` — one ordered batch of serialized
++/// `DataChannel` messages. Only the session holding the takeover may
++/// drive, and the actor re-checks the same gate per message.
++pub async fn browser_flyco_input(
++    _supervisor: super::serve::FlycoSupervisor,
++    State(state): State<Arc<DaemonState>>,
++    Json(req): Json<BrowserFlycoInputRequest>,
++) -> SkyResult<Json<BrowserTakeoverResponse>> {
++    let session_id = req.session_id.trim();
++    if session_id.is_empty() {
++        return Err(flyco_error(StatusCode::BAD_REQUEST, "sessionId is required"));
++    }
++    flyco_gates(&state, session_id).await?;
++    if state
++        .runtime_service
++        .find_browser_takeover_session()
++        .await
++        .map_err(internal_error)?
++        .as_deref()
++        != Some(session_id)
++    {
++        return Err(flyco_error(
++            StatusCode::CONFLICT,
++            "the session does not hold the browser",
++        ));
++    }
++    let Some(bm) = state.browser_manager() else {
++        return Err(flyco_error(
++            StatusCode::NOT_FOUND,
++            "browser automation is not enabled",
++        ));
++    };
++    if !bm.is_running() {
++        return Err(flyco_error(StatusCode::CONFLICT, "the browser is not running"));
++    }
++    bm.flyco_input(session_id.to_owned(), req.events)
++        .await
++        .map_err(|_| flyco_error(StatusCode::CONFLICT, "the input was not applied"))?;
++    Ok(Json(BrowserTakeoverResponse {
++        ok: true,
++        session_id: session_id.to_owned(),
++    }))
+ }
+
+ #[derive(serde::Deserialize, skyzen::ToSchema)]
+@@ -340,4 +495,67 @@
+         ok: true,
+         session_id,
+     }))
++}
++
++/// Claims `owner` for `session_id` — `true` when it was vacant or
++/// already ours, `false` when another session holds it. The swap is a
++/// compare-and-store: a claim racing another cannot both install.
++pub(crate) fn claim_browser_owner(
++    owner: &arc_swap::ArcSwapOption<String>,
++    session_id: &str,
++) -> bool {
++    let current = owner.load_full();
++    match current.as_deref() {
++        Some(existing) => return existing == session_id,
++        None => {}
++    }
++    let claimed = std::sync::Arc::new(session_id.to_owned());
++    owner.compare_and_swap(&current, Some(claimed.clone()));
++    owner
++        .load_full()
++        .is_some_and(|installed| std::sync::Arc::ptr_eq(&installed, &claimed))
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    /// The types the relay's tunnel speaks are `may_client`'s — the
++    /// contract is snake_case with no camelCase aliases.
++    #[test]
++    fn flyco_browser_tunnel_contract() {
++        let body = serde_json::to_value(may_client::daemon::types::TunnelRegisterRequest {
++            session_id: "s".to_owned(),
++            url: "http://127.0.0.1:3000/".to_owned(),
++        })
++        .expect("serialize");
++        assert_eq!(
++            body,
++            serde_json::json!({"session_id": "s", "url": "http://127.0.0.1:3000/"})
++        );
++        let answer: may_client::daemon::types::TunnelRegisterResponse =
++            serde_json::from_value(serde_json::json!({
++                "id": "t",
++                "url": "http://127.0.0.1:3000/",
++                "path": "/tunnel/s/t/",
++                "local_url": "http://127.0.0.1:8977/tunnel/s/t/",
++            }))
++            .expect("deserialize");
++        assert_eq!(answer.local_url, "http://127.0.0.1:8977/tunnel/s/t/");
++        assert_eq!(answer.path, "/tunnel/s/t/");
++    }
++
++    /// A vacant browser is claimable; a claimed browser refuses a
++    /// different session but re-confirms its own.
++    #[test]
++    fn flyco_browser_owner_claim_only_when_vacant() {
++        let owner = arc_swap::ArcSwapOption::<String>::empty();
++        assert!(claim_browser_owner(&owner, "session-a"));
++        assert!(!claim_browser_owner(&owner, "session-b"));
++        assert!(claim_browser_owner(&owner, "session-a"));
++        assert_eq!(
++            owner.load_full().as_deref().map(String::as_str),
++            Some("session-a")
++        );
++    }
++}
+--- a/daemon/src/server.rs
++++ b/daemon/src/server.rs
+@@ -635,7 +635,7 @@
+     };
+     use super::browser::{
+         browser_offer, browser_resize_viewport, browser_start, browser_status, browser_stop,
+-        browser_takeover_start, browser_takeover_stop,
++        browser_flyco_input, browser_flyco_watch, browser_takeover_start, browser_takeover_stop,
+     };
+
+     use super::daemon_config::{
+@@ -873,6 +873,8 @@
+                 "/viewport".post(browser_resize_viewport),
+                 "/takeover/start".post(browser_takeover_start),
+                 "/takeover/stop".post(browser_takeover_stop),
++                "/flyco-watch".post(browser_flyco_watch),
++                "/flyco-input".post(browser_flyco_input),
+             ))),
+             "/sleep".route(Route::new((
+                 "".at(get_sleep),
+--- a/daemon/src/state.rs
++++ b/daemon/src/state.rs
+@@ -780,6 +780,13 @@
+             .store(session_id.map(Arc::new));
+     }
+
++    /// Claims the managed browser's ownership for `session_id` — only
++    /// while it is unowned or already ours. `false` means another
++    /// session owns it; the claim refuses rather than replaces.
++    pub fn claim_browser_owner_session(&self, session_id: &str) -> bool {
++        crate::browser::claim_browser_owner(&self.browser_owner_session_id, session_id)
++    }
++
+     pub fn set_browser_manager(
+         &self,
+         browser_manager: Option<Arc<crate::container::browser::BrowserManager>>,
+--- a/daemon/src/chat/tool_dispatch.rs
++++ b/daemon/src/chat/tool_dispatch.rs
+@@ -47,6 +47,18 @@
+         )
+     };
+
++    // A held takeover owns the browser outright — no agent's start,
++    // read, stop or endpoint may move it while a user is driving.
++    if !matches!(&request.args, crate::agent::browser_tool::BrowserArgs::Status)
++        && state
++            .runtime_service
++            .find_browser_takeover_session()
++            .await
++            .map_err(|_| BrowserToolError::request_failed("browser ownership unavailable"))?
++            .is_some()
++    {
++        return Err(BrowserToolError::request_failed("a user controls the browser"));
++    }
+     match request.args {
+         crate::agent::browser_tool::BrowserArgs::Status => {
+             Ok(crate::agent::browser_tool::BrowserResult {

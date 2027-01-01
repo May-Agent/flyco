@@ -1971,6 +1971,66 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/sessions/{id}/browser/action": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Posts one watcher's May-browser action.
+         * @description Posts one watcher's May-browser action.
+         *
+         *     `202` means *queued* — the room accepted the action under the
+         *     revision the watcher named; what actually happened next arrives on
+         *     the viewer's `state` stream, not here.
+         *
+         *     Cost per call: 1 D1 read ([`sessions::require_active_may`]), then 1
+         *     Durable Object call; the room reads its live presence row and keeps
+         *     everything else in memory — no command row is ever persisted.
+         */
+        post: operations["flyco_api::app::browser_action"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/sessions/{id}/browser/stream": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Streams the session's May browser to the owner.
+         * @description Streams the session's May browser to the owner.
+         *
+         *     The `Browser` tab's relay stream for a private in-memory May browser:
+         *     `hello` names this viewer's watcher, `state` every announced edge,
+         *     `picture` the newest screenshot. `Cache-Control: no-store` — frames
+         *     are never shared material. Only a May session's daemon can speak the
+         *     book.
+         *
+         *     Cost per call: 1 D1 read ([`sessions::require_active_may`] — one
+         *     row, three columns), then 1 Durable Object call held open for the
+         *     stream. The room does exactly 1 presence read; every watcher fact
+         *     after that is in memory — no writes, no KV, no R2, no subrequests
+         *     beyond auth.
+         */
+        get: operations["flyco_api::app::browser_stream"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/sessions/{id}/budget": {
         parameters: {
             query?: never;
@@ -3658,6 +3718,110 @@ export interface components {
             name: components["schemas"]["BranchName"];
         };
         /**
+         * @description One request against the session's browser.
+         *
+         *     `Start`/`Stop`/`Take`/`Release` are lifecycle moves and bump the
+         *     revision; `Input`/`Navigate`/`Viewport`/`Tunnel` act inside the
+         *     browser the current revision owns and carry it unchanged. Tagged on
+         *     `kind` rather than `type`, the convention nested actions follow.
+         */
+        BrowserAction: {
+            /** @enum {string} */
+            kind: "start";
+        } | {
+            /** @enum {string} */
+            kind: "stop";
+        } | {
+            /** @enum {string} */
+            kind: "take";
+        } | {
+            /** @enum {string} */
+            kind: "release";
+        } | {
+            /** @description The events. */
+            events: components["schemas"]["DesktopInputEvent"][];
+            /** @enum {string} */
+            kind: "input";
+        } | {
+            /** @enum {string} */
+            kind: "navigate";
+            /** @description The address to open. */
+            url: string;
+        } | {
+            /**
+             * Format: int32
+             * @description Height in CSS pixels.
+             */
+            height: number;
+            /** @enum {string} */
+            kind: "viewport";
+            /**
+             * Format: int32
+             * @description Width in CSS pixels.
+             */
+            width: number;
+        } | {
+            /** @enum {string} */
+            kind: "tunnel";
+            /**
+             * Format: int32
+             * @description The port.
+             */
+            port: number;
+        };
+        /**
+         * @description Where the session's browser is in its lifecycle.
+         *
+         *     The room announces the pending halves (`Starting`, `Taking`,
+         *     `Releasing`, `Stopping`) the moment it accepts the move; the daemon
+         *     confirms the settled halves (`Off`, `Watching`, `Driving`, `Failed`)
+         *     through [`BrowserReport::State`].
+         * @enum {string}
+         */
+        BrowserPhase: "off" | "starting" | "watching" | "taking" | "driving" | "releasing" | "stopping" | "failed";
+        /**
+         * @description What the daemon reports back about the session's browser.
+         *
+         *     `State` answers a pending move — or reports a hard failure — under
+         *     the revision it was issued for; a report naming another revision is
+         *     stale and dropped. `Picture` carries the latest screenshot, a base64
+         *     JPEG of at most [`BROWSER_JPEG_BYTES_MAX`] decoded bytes.
+         */
+        BrowserReport: {
+            /** @enum {string} */
+            kind: "state";
+            /** @description The phase the browser is in. */
+            phase: components["schemas"]["BrowserPhase"];
+            /** @description The revision this answers. */
+            revision: components["schemas"]["Uuid"];
+        } | {
+            /**
+             * @description The JPEG, base64 — decoded length bounded by
+             *     [`BROWSER_JPEG_BYTES_MAX`].
+             */
+            jpeg: string;
+            /** @enum {string} */
+            kind: "picture";
+            /** @description The revision this answers. */
+            revision: components["schemas"]["Uuid"];
+        };
+        /**
+         * @description What a watcher posts to the room: which watcher it is, the revision
+         *     its action was decided against, and the action itself.
+         *
+         *     The `revision` is the optimistic-concurrency token: an action decided
+         *     against a state the room has since moved on from is refused, so two
+         *     viewers can never race lifecycle moves onto each other's screen.
+         */
+        BrowserRequest: {
+            /** @description The action. */
+            action: components["schemas"]["BrowserAction"];
+            /** @description The revision the action was decided against. */
+            revision: components["schemas"]["Uuid"];
+            /** @description The caller's watcher id — minted by the room's stream hello. */
+            watcher: components["schemas"]["Uuid"];
+        };
+        /**
          * @description How far through the budget the session is. Monotonically increasing.
          * @enum {string}
          */
@@ -4309,6 +4473,11 @@ export interface components {
             reply: components["schemas"]["MayReply"];
             /** @enum {string} */
             type: "may_reply";
+        } | {
+            /** @description The report. */
+            report: components["schemas"]["BrowserReport"];
+            /** @enum {string} */
+            type: "may_browser";
         } | {
             /** @description The sentence a panel shows beside it, when there is one. */
             detail?: string | null;
@@ -14473,6 +14642,58 @@ export interface operations {
                         usage_limit?: null | components["schemas"]["UsageLimitPause"];
                     };
                 };
+            };
+        };
+    };
+    "flyco_api::app::browser_action": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        /** @description Extractor arguments */
+        requestBody: {
+            content: {
+                "application/json": {
+                    /** @description The action. */
+                    action: components["schemas"]["BrowserAction"];
+                    /** @description The revision the action was decided against. */
+                    revision: components["schemas"]["Uuid"];
+                    /** @description The caller's watcher id — minted by the room's stream hello. */
+                    watcher: components["schemas"]["Uuid"];
+                };
+            };
+        };
+        responses: {
+            /** @description Recorded. The outcome arrives on the session relay, not in this response. */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    "flyco_api::app::browser_stream": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
         };
     };

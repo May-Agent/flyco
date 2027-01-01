@@ -2450,6 +2450,83 @@ async fn drive_desktop_input(
     Ok(id)
 }
 
+/// Streams the session's May browser to the owner.
+///
+/// The `Browser` tab's relay stream for a private in-memory May browser:
+/// `hello` names this viewer's watcher, `state` every announced edge,
+/// `picture` the newest screenshot. `Cache-Control: no-store` — frames
+/// are never shared material. Only a May session's daemon can speak the
+/// book.
+///
+/// Cost per call: 1 D1 read ([`sessions::require_active_may`] — one
+/// row, three columns), then 1 Durable Object call held open for the
+/// stream. The room does exactly 1 presence read; every watcher fact
+/// after that is in memory — no writes, no KV, no R2, no subrequests
+/// beyond auth.
+#[skyzen::openapi]
+async fn browser_stream(
+    State(user): State<CurrentUser>,
+    params: Params,
+    rooms: Rooms,
+    db: Db,
+) -> Outcome<Response> {
+    watch_browser(&user, &params, &rooms, &db).await.into()
+}
+
+async fn watch_browser(
+    user: &CurrentUser,
+    params: &Params,
+    rooms: &Rooms,
+    db: &Db,
+) -> Result<Response, ApiError> {
+    let id = path_id::<SessionId>(params, "id")?;
+    // May-only, owner-only: the relay is private to the session's own
+    // account, and only an active session can have a daemon to relay.
+    sessions::require_active_may(db, user.id, id).await?;
+    let mut response = rooms.browser_stream(id).await?;
+    response.headers_mut().insert(
+        skyzen::header::CACHE_CONTROL,
+        skyzen::header::HeaderValue::from_static("no-store"),
+    );
+    Ok(response)
+}
+
+/// Posts one watcher's May-browser action.
+///
+/// `202` means *queued* — the room accepted the action under the
+/// revision the watcher named; what actually happened next arrives on
+/// the viewer's `state` stream, not here.
+///
+/// Cost per call: 1 D1 read ([`sessions::require_active_may`]), then 1
+/// Durable Object call; the room reads its live presence row and keeps
+/// everything else in memory — no command row is ever persisted.
+#[skyzen::openapi]
+async fn browser_action(
+    State(user): State<CurrentUser>,
+    params: Params,
+    Json(body): Json<flyco_core::may::BrowserRequest>,
+    rooms: Rooms,
+    db: Db,
+) -> Outcome<Accepted> {
+    drive_browser_action(&user, &params, &rooms, &db, body)
+        .await
+        .map(|_| Accepted)
+        .into()
+}
+
+async fn drive_browser_action(
+    user: &CurrentUser,
+    params: &Params,
+    rooms: &Rooms,
+    db: &Db,
+    body: flyco_core::may::BrowserRequest,
+) -> Result<SessionId, ApiError> {
+    let id = path_id::<SessionId>(params, "id")?;
+    sessions::require_active_may(db, user.id, id).await?;
+    rooms.browser_action(id, &body).await?;
+    Ok(id)
+}
+
 /// Hands one command to a session's room.
 ///
 /// The two checks are in this order for a reason. Ownership settles in D1,
@@ -4438,6 +4515,8 @@ fn driving_routes() -> Vec<RouteNode> {
         "/v1/sessions/{id}/desktop/stream".at(desktop_stream),
         "/v1/sessions/{id}/desktop/takeover".post(desktop_takeover),
         "/v1/sessions/{id}/desktop/input".post(desktop_input),
+        "/v1/sessions/{id}/browser/stream".at(browser_stream),
+        "/v1/sessions/{id}/browser/action".post(browser_action),
     ))
     .into_route_nodes()
 }

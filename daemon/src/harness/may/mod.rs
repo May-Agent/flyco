@@ -13,6 +13,7 @@
 mod access;
 mod automation;
 mod bots;
+pub(crate) mod browser;
 mod checkpoint;
 mod client;
 mod connections;
@@ -376,6 +377,9 @@ impl crate::harness::Harness for MayHarness {
                     agent: self.agent.clone(),
                     restored: actions_restored,
                     budget: gateway.paused.clone(),
+                    gateway_port: url::Url::parse(&gateway.origin)
+                        .ok()
+                        .and_then(|origin| origin.port_or_known_default()),
                 },
             },
             outputs: output_rx,
@@ -439,6 +443,10 @@ pub struct MayActions {
     /// The gateway's budget gate — the control plane's pause/raise,
     /// shared with the listener so a flip reaches both surfaces.
     budget: watch::Sender<bool>,
+    /// The port the model gateway serves — reserved from tunnels and
+    /// navigations the browser relay drives, so a page can never be
+    /// aimed back at the session's own credentials endpoint.
+    gateway_port: Option<u16>,
 }
 
 impl MayActions {
@@ -446,6 +454,24 @@ impl MayActions {
     /// the workspace refuses new actions while it stands.
     pub(crate) fn budget_paused(&self) -> bool {
         *self.budget.borrow()
+    }
+
+    /// The daemon's own session id — the id takeover and session-scoped
+    /// calls carry.
+    pub(crate) fn session(&self) -> &str {
+        &self.session
+    }
+
+    /// The session-local daemon client — the browser relay's calls go
+    /// through it the same as the actions'.
+    pub(crate) const fn client(&self) -> &MayClient {
+        &self.client
+    }
+
+    /// The gateway's port, when the origin names one — reserved from
+    /// tunnels and navigations the browser relay drives.
+    pub(crate) const fn gateway_port(&self) -> Option<u16> {
+        self.gateway_port
     }
 
     /// The local half of the gate — the gateway listener and every
@@ -2688,8 +2714,8 @@ fn may_config_toml(
     saved: &settings::SavedHome,
 ) -> Result<String, MayError> {
     #[derive(Serialize)]
-    struct Daemon {
-        port: u16,
+    struct Browser {
+        enabled: bool,
     }
     #[derive(Serialize)]
     struct Provider<'a> {
@@ -2714,7 +2740,7 @@ fn may_config_toml(
     struct Config<'a> {
         #[serde(flatten)]
         saved: &'a settings::SavedHome,
-        daemon: Daemon,
+        browser: Browser,
         provider: BTreeMap<&'a str, Provider<'a>>,
         models: Models<'a>,
         experimental: Experimental,
@@ -2723,7 +2749,11 @@ fn may_config_toml(
     let qualified = format!("flyco::{model}");
     let config = Config {
         saved,
-        daemon: Daemon { port: 0 },
+        // No `[daemon]` listener at all: the daemon binds only its unix
+        // socket until a tunnel's `PUT /api/daemon/local-listener` asks
+        // for the real loopback bind — and the managed browser exists
+        // only because the room's relay may drive it.
+        browser: Browser { enabled: true },
         provider: BTreeMap::from([(
             "flyco",
             Provider {

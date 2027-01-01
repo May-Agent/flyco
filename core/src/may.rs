@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 pub mod access;
 pub mod automation;
 pub mod bots;
+pub mod browser;
 pub mod connections;
 pub mod diagnostics;
 pub mod library;
@@ -35,6 +36,10 @@ pub use automation::{
 pub use bots::{
     MayBot, MayBotApprovalStatus, MayBotChange, MayBotDelegateStatus, MayBotDraft, MayBotEntry,
     MayBotGate, MayBotSelection, MayBotSheet, MayBotState, MayBotTab,
+};
+pub use browser::{
+    BROWSER_INPUT_EVENTS_MAX, BROWSER_JPEG_BYTES_MAX, BrowserAction, BrowserCommand, BrowserPhase,
+    BrowserReport, BrowserRequest,
 };
 pub use connections::{
     MayAcpAgent, MayAcpChoice, MayAcpChoiceKind, MayAcpDraft, MayDetectedAgent, MayMcpServer,

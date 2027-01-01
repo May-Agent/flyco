@@ -1,10 +1,12 @@
 import { describe, expect, it, vi } from "vitest";
 import {
   apiPath,
+  browserAction,
   denyCliSession,
   encodePathSegment,
   getMe,
   getSession,
+  openBrowserStream,
   updateSession,
 } from "./client";
 import { clearSessionToken, getSessionToken, setSessionToken } from "../lib/session";
@@ -109,5 +111,36 @@ describe("updateSession computer_use", () => {
       await updateSession("s-1", { computerUse: enabled });
       expect(body).toEqual({ computer_use: enabled });
     }
+  });
+});
+
+describe("browser actions", () => {
+  it("posts the request to the session's browser action route, exactly", async () => {
+    vi.mocked(fetch).mockResolvedValueOnce(new Response(null, { status: 204 }));
+    await browserAction("s-1", {
+      watcher: "w-1",
+      revision: "r-1",
+      action: { kind: "input", events: [] },
+    });
+    const [input, init] = vi.mocked(fetch).mock.calls.at(-1)!;
+    const url = new URL(String(input));
+    expect(url.pathname).toBe("/v1/sessions/s-1/browser/action");
+    expect(init?.method).toBe("POST");
+    expect(JSON.parse(String(init?.body))).toEqual({
+      watcher: "w-1",
+      revision: "r-1",
+      action: { kind: "input", events: [] },
+    });
+  });
+
+  it("opens the stream on the browser route, GET only", async () => {
+    vi.mocked(fetch).mockResolvedValueOnce(
+      new Response("", { status: 200, headers: { "content-type": "text/event-stream" } }),
+    );
+    const response = await openBrowserStream("s-1");
+    const [input, init] = vi.mocked(fetch).mock.calls.at(-1)!;
+    expect(new URL(String(input)).pathname).toBe("/v1/sessions/s-1/browser/stream");
+    expect(init?.method).toBe("GET");
+    expect(response.status).toBe(200);
   });
 });

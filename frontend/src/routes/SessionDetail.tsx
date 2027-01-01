@@ -1642,6 +1642,7 @@ function SessionView(props: { id: string }) {
           onOpenChange={setDrawerOpen}
           openEnv={envPanelAt()}
           openScreen={screenPanelAt()}
+          may={session()?.harness === "may" && session()?.state === "active"}
           computerUse={session()?.computer_use === true}
           onComputerUse={onComputerUse}
           onError={setError}

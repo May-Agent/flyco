@@ -51,6 +51,8 @@ RUN git apply /tmp/may-access.patch \
     && cargo test --locked --release -p may-agent-core --lib bot::integration_tests::flyco_budget \
     && cargo test --locked --release -p may-daemon --lib serve::tests::flyco_ \
     && cargo test --locked --release -p may-daemon --lib scheduler::tests::flyco_budget \
+    && cargo test --locked --release -p may-agent-core --lib container::browser::tests::flyco_ \
+    && cargo test --locked --release -p may-daemon --lib browser::tests::flyco_ \
     && cargo build --locked --release --bin may --features ui \
     && strip target/release/may \
     && xz -T0 -c target/release/may > "/may-linux-$(uname -m).xz"

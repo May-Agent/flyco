@@ -689,6 +689,36 @@ export function desktopInput(id: string, request: DesktopInputRequest): Promise<
   return requestVoid("POST", apiPath`/v1/sessions/${id}/desktop/input`, { json: request });
 }
 
+// --- /v1/sessions/{id}/browser ------------------------------------------------
+
+export type BrowserAction = Schemas["BrowserAction"];
+export type BrowserRequest = Schemas["BrowserRequest"];
+export type BrowserPhase = Schemas["BrowserPhase"];
+
+/**
+ * Opens the session's private browser stream: an SSE response of
+ * `hello`, `state` and `picture` events — one controlling viewer's
+ * relayed JPEGs.
+ *
+ * Returns the raw response — the caller reads `body` as an SSE frame
+ * stream; `signal` is what a closed panel aborts it with.
+ */
+export function openBrowserStream(id: string, signal?: AbortSignal): Promise<Response> {
+  return send("GET", apiPath`/v1/sessions/${id}/browser/stream`, { signal });
+}
+
+/**
+ * Queues one browser action for the caller's watcher — `202` means the
+ * room accepted it, never that the browser took it.
+ */
+export function browserAction(
+  id: string,
+  request: BrowserRequest,
+  signal?: AbortSignal,
+): Promise<void> {
+  return requestVoid("POST", apiPath`/v1/sessions/${id}/browser/action`, { json: request, signal });
+}
+
 export function listTurns(
   id: string,
   page?: { cursor?: string; limit?: number },

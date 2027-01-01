@@ -65,10 +65,10 @@ const PENDING_MAX: usize = 4096;
 
 /// The most text a paste turns into keystrokes — past that it is a
 /// refusal the user reads, never a truncated secret typed silently.
-const PASTE_MAX: usize = 512;
+pub(super) const PASTE_MAX: usize = 512;
 
 /// Keyboard-cursor step in remote pixels for Alt+arrows.
-const CURSOR_STEP: i32 = 24;
+pub(super) const CURSOR_STEP: i32 = 24;
 
 /// Which stream run and which `hello`/`resync` epoch inside it an update
 /// or picture belongs to — an older id is always dropped.
@@ -134,7 +134,7 @@ enum Update {
 }
 
 /// What an answer failed as — the status decides, the body never rides.
-enum Answer {
+pub(super) enum Answer {
     /// 409 — the watcher it names is not driving.
     NotDriving,
     /// 410 — the watcher itself is gone.
@@ -147,7 +147,7 @@ enum Answer {
 }
 
 /// A request failure → which refusal it was, by status only.
-const fn answer_of(error: &crate::Failure) -> Answer {
+pub(super) const fn answer_of(error: &crate::Failure) -> Answer {
     if error.is_budget_exhausted() {
         return Answer::Wait(error.retry_after);
     }
@@ -1661,7 +1661,7 @@ fn dom_key(code: KeyCode) -> Option<(String, String, bool)> {
 /// and up, the modifiers back up in reverse — the remote side sees a
 /// real chord, never a stray modifier left down. `Ctrl+E` is the remote
 /// Escape and carries no Ctrl.
-fn key_events(key: KeyEvent) -> Option<Vec<DesktopInputEvent>> {
+pub(super) fn key_events(key: KeyEvent) -> Option<Vec<DesktopInputEvent>> {
     if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('e') {
         return Some(vec![
             DesktopInputEvent::Key {
@@ -1713,7 +1713,7 @@ fn key_events(key: KeyEvent) -> Option<Vec<DesktopInputEvent>> {
 /// A paste → a whole key batch or a refusal: CRLF normalized to one
 /// Enter per line, every character mapped before any is queued — one
 /// unmappable character refuses the paste whole.
-fn paste_events(text: &str) -> Result<Vec<DesktopInputEvent>, &'static str> {
+pub(super) fn paste_events(text: &str) -> Result<Vec<DesktopInputEvent>, &'static str> {
     let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
     if normalized.chars().count() > PASTE_MAX {
         return Err("the paste is too long to type");
@@ -1758,7 +1758,7 @@ fn paste_events(text: &str) -> Result<Vec<DesktopInputEvent>, &'static str> {
 
 /// Terminal button → the wire's button — the terminal only names the
 /// three the wire already has.
-const fn remote_button(button: MouseButton) -> DesktopButton {
+pub(super) const fn remote_button(button: MouseButton) -> DesktopButton {
     match button {
         MouseButton::Left => DesktopButton::Left,
         MouseButton::Middle => DesktopButton::Middle,
@@ -1768,7 +1768,13 @@ const fn remote_button(button: MouseButton) -> DesktopButton {
 
 /// A terminal cell coordinate inside `rect` → remote display pixels,
 /// through the same fit `draw` used.
-fn map_cursor(rect: Rect, remote_w: u32, remote_h: u32, cx: u16, cy: u16) -> Option<(u16, u16)> {
+pub(super) fn map_cursor(
+    rect: Rect,
+    remote_w: u32,
+    remote_h: u32,
+    cx: u16,
+    cy: u16,
+) -> Option<(u16, u16)> {
     if !rect.contains(Position { x: cx, y: cy }) || rect.width == 0 || rect.height == 0 {
         return None;
     }
@@ -1803,9 +1809,25 @@ pub fn draw(frame: &mut Frame<'_>, root: Rect, screen: &Screen) {
     let Some(picture) = screen.picture.as_deref() else {
         return;
     };
-    // Letterbox: each cell is one remote column wide and two remote rows
-    // high — the block glyph `▀` paints both halves of the same column.
-    let (remote_w, remote_h) = (picture.width.max(1), picture.height.max(1));
+    let view = paint_picture(frame, inner, picture.width, picture.height, |x, y| {
+        rgb(picture, x, y)
+    });
+    screen.set_view(view, picture.width, picture.height);
+}
+
+/// Letterboxes a remote picture into `inner`: each cell is one remote
+/// column wide and two remote rows high — the `▀` glyph paints both
+/// halves of the same column, `rgb` answering a remote pixel's color.
+/// Returns the view rect it painted into, so a caller can map terminal
+/// coordinates back through the same fit.
+pub(super) fn paint_picture(
+    frame: &mut Frame<'_>,
+    inner: Rect,
+    remote_w: u32,
+    remote_h: u32,
+    rgb: impl Fn(u32, u32) -> Color,
+) -> Rect {
+    let (remote_w, remote_h) = (remote_w.max(1), remote_h.max(1));
     let (cell_w, cell_h) = (
         u32::from(inner.width.max(1)),
         u32::from(inner.height.max(1)),
@@ -1826,7 +1848,7 @@ pub fn draw(frame: &mut Frame<'_>, root: Rect, screen: &Screen) {
         )
     };
     if cols == 0 || rows2 == 0 {
-        return;
+        return Rect::default();
     }
     let view = Rect::new(
         inner.x + (inner.width - u16::try_from(cols).unwrap_or(inner.width)) / 2,
@@ -1834,20 +1856,20 @@ pub fn draw(frame: &mut Frame<'_>, root: Rect, screen: &Screen) {
         u16::try_from(cols).expect("columns fit a cell width"),
         u16::try_from(rows2).expect("rows fit a cell height"),
     );
-    screen.set_view(view, picture.width, picture.height);
     for row in 0..view.height {
         for col in 0..view.width {
-            let rx = (u32::from(col) * picture.width) / cols;
-            let ry_top = (u32::from(row) * 2 * picture.height) / (rows2 * 2);
-            let ry_bottom = ((u32::from(row) * 2 + 1) * picture.height) / (rows2 * 2);
+            let rx = (u32::from(col) * remote_w) / cols;
+            let ry_top = (u32::from(row) * 2 * remote_h) / (rows2 * 2);
+            let ry_bottom = ((u32::from(row) * 2 + 1) * remote_h) / (rows2 * 2);
             let cell = frame.buffer_mut().cell_mut((view.x + col, view.y + row));
             if let Some(cell) = cell {
                 cell.set_symbol("▀");
-                cell.set_fg(rgb(picture, rx, ry_top.min(picture.height - 1)));
-                cell.set_bg(rgb(picture, rx, ry_bottom.min(picture.height - 1)));
+                cell.set_fg(rgb(rx, ry_top.min(remote_h - 1)));
+                cell.set_bg(rgb(rx, ry_bottom.min(remote_h - 1)));
             }
         }
     }
+    view
 }
 
 #[cfg(test)]

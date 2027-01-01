@@ -152,6 +152,9 @@ pub enum Overlay {
     /// The `/screen` surface — the session's remote desktop and the
     /// terminal's hands on it, bound to the session it opened on.
     Screen(Box<crate::tui::screen::Screen>),
+    /// The `/browser` surface — the May session's private browser and
+    /// the terminal's hands on it, bound to the session it opened on.
+    Browser(Box<crate::tui::browser::Browser>),
 }
 
 /// The pick a [`Overlay::MayPicker`] entry stands for — translated to its
@@ -681,6 +684,7 @@ async fn poll_follow(active: &mut Option<(SessionId, Follow<'_>)>) -> (SessionId
 async fn poll_screen(overlay: &mut Option<Overlay>) {
     match overlay.as_mut() {
         Some(Overlay::Screen(screen)) => screen.next().await,
+        Some(Overlay::Browser(browser)) => browser.next().await,
         _ => core::future::pending().await,
     }
 }
@@ -1279,6 +1283,8 @@ async fn handle_bg_result<'a>(
             // streaming under the new one.
             if matches!(app.overlay.as_ref(), Some(Overlay::Screen(screen))
                 if screen.session() != transcript.id)
+                || matches!(app.overlay.as_ref(), Some(Overlay::Browser(browser))
+                    if browser.session() != transcript.id)
             {
                 app.overlay = None;
             }
@@ -1732,6 +1738,23 @@ fn handle_stream_event(
             {
                 screen.on_event(&event);
             }
+            // The browser overlay's lease lives on the same stream: a
+            // session that leaves `active` closes the view outright —
+            // its takeover belongs to a live session — and every other
+            // event lands on `on_event` to lose the drive or the feed.
+            if is_live
+                && let Some(Overlay::Browser(browser)) = &mut app.overlay
+                && browser.session() == session_id
+                && let Some(event) = item.event()
+            {
+                if let ClientEvent::SessionStateChanged { state } = &event
+                    && *state != SessionState::Active
+                {
+                    app.overlay = None;
+                } else {
+                    browser.on_event(&event);
+                }
+            }
             // A dead machine link leaves no automation surface a stale
             // reply could land on — the sheet and any pending launch
             // close; the next open re-reads.
@@ -1979,6 +2002,8 @@ fn handle_stream_event(
             // frames and its feed belong to the stream that died.
             if matches!(app.overlay.as_ref(), Some(Overlay::Screen(screen))
                 if screen.session() == session_id)
+                || matches!(app.overlay.as_ref(), Some(Overlay::Browser(browser))
+                    if browser.session() == session_id)
             {
                 app.overlay = None;
             }
@@ -2033,6 +2058,7 @@ fn handle_terminal_event(
             // `/screen` turns a paste into a bounded key batch or a
             // visible refusal — the composer never sees it.
             Some(Overlay::Screen(screen)) => screen.paste(&text),
+            Some(Overlay::Browser(browser)) => browser.paste(&text),
             Some(_) => {}
             None => {
                 app.bind_approval_draft();
@@ -2041,6 +2067,7 @@ fn handle_terminal_event(
         },
         Event::Mouse(mouse) => match &mut app.overlay {
             Some(Overlay::Screen(screen)) => screen.mouse(mouse),
+            Some(Overlay::Browser(browser)) => browser.mouse(mouse),
             None if app.session.is_some() => match mouse.kind {
                 MouseEventKind::ScrollUp => {
                     app.follow_tail = false;
@@ -2157,6 +2184,14 @@ fn handle_overlay_key(
     if matches!(app.overlay, Some(Overlay::Screen(_))) {
         if let Some(Overlay::Screen(screen)) = &mut app.overlay
             && matches!(screen.key(key), crate::tui::screen::Outcome::Close)
+        {
+            app.overlay = None;
+        }
+        return;
+    }
+    if matches!(app.overlay, Some(Overlay::Browser(_))) {
+        if let Some(Overlay::Browser(browser)) = &mut app.overlay
+            && matches!(browser.key(key), crate::tui::screen::Outcome::Close)
         {
             app.overlay = None;
         }
@@ -2402,6 +2437,7 @@ fn with_overlay_picker_mut(app: &mut AppState, f: impl FnOnce(&mut dyn PickerCon
             | Overlay::MayApproval(_, _)
             | Overlay::Cloud(_)
             | Overlay::Screen(_)
+            | Overlay::Browser(_)
             | Overlay::Help,
         )
         | None => {}
@@ -2476,6 +2512,8 @@ fn confirm_overlay_selection(
         Overlay::Cloud(cloud) => app.overlay = Some(Overlay::Cloud(cloud)),
         // `/screen` owns its key table — Enter never reaches this.
         Overlay::Screen(screen) => app.overlay = Some(Overlay::Screen(screen)),
+        // `/browser` owns its key table the same way.
+        Overlay::Browser(browser) => app.overlay = Some(Overlay::Browser(browser)),
 
         Overlay::Sessions(mut picker) => {
             if let Some(summary) = picker.take_selected() {
@@ -2774,6 +2812,7 @@ fn handle_main_key(
                             | SlashCommand::Connect
                             | SlashCommand::Cloud
                             | SlashCommand::Screen
+                            | SlashCommand::Browser
                             | SlashCommand::Ssh
                             | SlashCommand::Peers
                             | SlashCommand::ResumeMay
@@ -3019,6 +3058,26 @@ fn execute_slash(
                 app.overlay = Some(Overlay::Screen(Box::new(screen)));
             } else {
                 app.push_warning("not attached to a session");
+            }
+        }
+        // `/browser` is May-only — the relay exists only on a May
+        // session, and it takes no arguments.
+        SlashCommand::Browser => {
+            if !args.is_empty() {
+                app.push_warning("/browser takes no arguments");
+                return;
+            }
+            match &app.session {
+                // An active session is the only one the relay drives.
+                Some(session) if session.state == SessionState::Active => {
+                    let mut browser = crate::tui::browser::Browser::new(session.id, api.clone());
+                    if session.machine_connected == Some(false) {
+                        browser.on_event(&ClientEvent::MachineConnection { connected: false });
+                    }
+                    app.overlay = Some(Overlay::Browser(Box::new(browser)));
+                }
+                Some(_) => app.push_warning("the session is not active"),
+                None => app.push_warning("not attached to a session"),
             }
         }
         SlashCommand::Budget => apply_budget(api, app, args, bg_tx),
@@ -4262,8 +4321,9 @@ fn apply_budget(
 fn detach_to_lobby(app: &mut AppState, active_follow: &mut Option<(SessionId, Follow<'_>)>) {
     *active_follow = None;
     abort_may_timeline(app);
-    // The screen belongs to the session it opened on — detach ends it.
-    if matches!(app.overlay, Some(Overlay::Screen(_))) {
+    // The screen and browser belong to the session they opened on —
+    // detach ends them both.
+    if matches!(app.overlay, Some(Overlay::Screen(_) | Overlay::Browser(_))) {
         app.overlay = None;
     }
     if let Some(old) = app.session.take() {
@@ -8510,6 +8570,113 @@ mod tests {
         )
         .await;
         assert!(app.overlay.is_none(), "no SSH surface reopened");
+    }
+
+    /// The browser overlay answers its own session's live stream — a
+    /// pause closes it, a machine loss clears the lease, and another
+    /// session's events never reach it.
+    #[tokio::test]
+    async fn the_browser_overlay_answers_only_its_sessions_stream() {
+        let (api, _log) = stub_api().await;
+        let mut app = app();
+        let mut follow = None;
+        let (bg_tx, _bg_rx) = mpsc::unbounded_channel();
+        let session = SessionId::generate();
+        let other = SessionId::generate();
+        app.session = Some(SessionTranscript::new(bound_may_detail()));
+        if let Some(attached) = &mut app.session {
+            attached.id = session;
+        }
+        app.overlay = Some(Overlay::Browser(Box::new(
+            crate::tui::browser::Browser::new(session, api.clone()),
+        )));
+        let live = |id: SessionId, event: ClientEvent| {
+            (
+                id,
+                Ok(crate::follow::Item::Live(flyco_core::wire::SessionEvent {
+                    session: id,
+                    seq: None,
+                    at_unix: 0,
+                    event,
+                })),
+            )
+        };
+        // Another session's disconnect is not this overlay's business.
+        handle_stream_event(
+            &api,
+            &mut app,
+            &mut follow,
+            &bg_tx,
+            live(other, ClientEvent::MachineConnection { connected: false }),
+        );
+        let Some(Overlay::Browser(browser)) = &app.overlay else {
+            panic!("the overlay stayed for the wrong session");
+        };
+        assert!(!browser.is_downed());
+
+        // Its own machine loss clears the lease — the view stays open
+        // for the reconnect, dead.
+        handle_stream_event(
+            &api,
+            &mut app,
+            &mut follow,
+            &bg_tx,
+            live(session, ClientEvent::MachineConnection { connected: false }),
+        );
+        let Some(Overlay::Browser(browser)) = &app.overlay else {
+            panic!("the overlay survived to reconnect");
+        };
+        assert!(browser.is_downed());
+
+        // A pause closes the view outright — its takeover belonged to
+        // a live session.
+        handle_stream_event(
+            &api,
+            &mut app,
+            &mut follow,
+            &bg_tx,
+            live(
+                session,
+                ClientEvent::SessionStateChanged {
+                    state: SessionState::Paused,
+                },
+            ),
+        );
+        assert!(app.overlay.is_none(), "the browser overlay closed");
+    }
+
+    /// `/browser` opens only on an active session.
+    #[tokio::test]
+    async fn browser_overlay_needs_an_active_session() {
+        let (api, _log) = stub_api().await;
+        let mut app = app();
+        app.session = Some(SessionTranscript::new(bound_may_detail()));
+        if let Some(attached) = &mut app.session {
+            attached.state = SessionState::Paused;
+        }
+        let mut follow = None;
+        let (bg_tx, _bg_rx) = mpsc::unbounded_channel();
+        execute_slash(
+            &api,
+            &mut app,
+            &mut follow,
+            &bg_tx,
+            SlashCommand::Browser,
+            "",
+        );
+        assert!(app.overlay.is_none());
+        if let Some(attached) = &mut app.session {
+            attached.state = SessionState::Active;
+        }
+        execute_slash(
+            &api,
+            &mut app,
+            &mut follow,
+            &bg_tx,
+            SlashCommand::Browser,
+            "",
+        );
+        assert!(matches!(app.overlay, Some(Overlay::Browser(_))));
     }
 
     /// A session plus its open profiles surface.
