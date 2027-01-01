@@ -149,6 +149,9 @@ pub enum Overlay {
     /// The `/cloud` surface — linked compute accounts in the lobby,
     /// the session's machine when attached.
     Cloud(Box<crate::tui::cloud::Cloud>),
+    /// The `/screen` surface — the session's remote desktop and the
+    /// terminal's hands on it, bound to the session it opened on.
+    Screen(Box<crate::tui::screen::Screen>),
 }
 
 /// The pick a [`Overlay::MayPicker`] entry stands for — translated to its
@@ -656,6 +659,7 @@ pub async fn run(api: &Api, opts: LaunchOptions) -> Outcome<Exit> {
             stream_res = poll_follow(&mut active_follow) => {
                 handle_stream_event(api, &mut app, &mut active_follow, &bg_tx, stream_res);
             }
+            () = poll_screen(&mut app.overlay) => {}
             _ = spinner_interval.tick(), if spinning => {
                 app.spinner_tick = app.spinner_tick.wrapping_add(1);
             }
@@ -669,6 +673,15 @@ async fn poll_follow(active: &mut Option<(SessionId, Follow<'_>)>) -> (SessionId
     match active.as_mut() {
         Some((id, follow)) => (*id, follow.next().await),
         None => core::future::pending().await,
+    }
+}
+
+/// Drives the `/screen` overlay — frames, answered POSTs and the input
+/// flush are what repaint; without one this select branch stays dark.
+async fn poll_screen(overlay: &mut Option<Overlay>) {
+    match overlay.as_mut() {
+        Some(Overlay::Screen(screen)) => screen.next().await,
+        _ => core::future::pending().await,
     }
 }
 
@@ -1262,6 +1275,13 @@ async fn handle_bg_result<'a>(
                 transcript.apply_item(item, true);
             }
             transcript.reconcile_approvals(pending);
+            // A screen bound to the previous session must not keep
+            // streaming under the new one.
+            if matches!(app.overlay.as_ref(), Some(Overlay::Screen(screen))
+                if screen.session() != transcript.id)
+            {
+                app.overlay = None;
+            }
             app.session = Some(transcript);
             app.follow_tail = true;
             app.scroll_from_bottom = 0;
@@ -1703,6 +1723,15 @@ fn handle_stream_event(
             {
                 session.apply_item(&item, false);
             }
+            // The screen overlay reads the lease and the `computer_use`
+            // flag off the same stream — a takeover handed back or the
+            // flag flipped is its business, bound to its own session.
+            if let Some(Overlay::Screen(screen)) = &mut app.overlay
+                && screen.session() == session_id
+                && let Some(event) = item.event()
+            {
+                screen.on_event(&event);
+            }
             // A dead machine link leaves no automation surface a stale
             // reply could land on — the sheet and any pending launch
             // close; the next open re-reads.
@@ -1946,6 +1975,13 @@ fn handle_stream_event(
             {
                 app.overlay = None;
             }
+            // The follow's death ends the screen too — its lease, its
+            // frames and its feed belong to the stream that died.
+            if matches!(app.overlay.as_ref(), Some(Overlay::Screen(screen))
+                if screen.session() == session_id)
+            {
+                app.overlay = None;
+            }
             if error.is_budget_exhausted() {
                 app.push_error(format!(
                     "control-plane daily quota exhausted (stream stopped): {}",
@@ -1994,23 +2030,30 @@ fn handle_terminal_event(
             Some(Overlay::MayQuestions(overlay)) => overlay.paste(&text),
             Some(Overlay::MayProfiles(overlay)) => overlay.paste(&text),
             Some(Overlay::MayTurns(overlay)) => overlay.paste(&text),
+            // `/screen` turns a paste into a bounded key batch or a
+            // visible refusal — the composer never sees it.
+            Some(Overlay::Screen(screen)) => screen.paste(&text),
             Some(_) => {}
             None => {
                 app.bind_approval_draft();
                 app.composer.insert_str(&text);
             }
         },
-        Event::Mouse(mouse) if app.overlay.is_none() && app.session.is_some() => match mouse.kind {
-            MouseEventKind::ScrollUp => {
-                app.follow_tail = false;
-                app.scroll_from_bottom = app.scroll_from_bottom.saturating_add(3);
-            }
-            MouseEventKind::ScrollDown => {
-                app.scroll_from_bottom = app.scroll_from_bottom.saturating_sub(3);
-                if app.scroll_from_bottom == 0 {
-                    app.follow_tail = true;
+        Event::Mouse(mouse) => match &mut app.overlay {
+            Some(Overlay::Screen(screen)) => screen.mouse(mouse),
+            None if app.session.is_some() => match mouse.kind {
+                MouseEventKind::ScrollUp => {
+                    app.follow_tail = false;
+                    app.scroll_from_bottom = app.scroll_from_bottom.saturating_add(3);
                 }
-            }
+                MouseEventKind::ScrollDown => {
+                    app.scroll_from_bottom = app.scroll_from_bottom.saturating_sub(3);
+                    if app.scroll_from_bottom == 0 {
+                        app.follow_tail = true;
+                    }
+                }
+                _ => {}
+            },
             _ => {}
         },
         _ => {}
@@ -2106,6 +2149,17 @@ fn handle_overlay_key(
     // link flow live in `cloud::Cloud::key`.
     if matches!(app.overlay, Some(Overlay::Cloud(_))) {
         handle_cloud_key(api, app, bg_tx, key);
+        return;
+    }
+
+    // `/screen` owns its whole key table — while driving, a keystroke
+    // is the machine's, and `Esc` hands the screen back or leaves.
+    if matches!(app.overlay, Some(Overlay::Screen(_))) {
+        if let Some(Overlay::Screen(screen)) = &mut app.overlay
+            && matches!(screen.key(key), crate::tui::screen::Outcome::Close)
+        {
+            app.overlay = None;
+        }
         return;
     }
 
@@ -2347,6 +2401,7 @@ fn with_overlay_picker_mut(app: &mut AppState, f: impl FnOnce(&mut dyn PickerCon
             | Overlay::MayTurns(_)
             | Overlay::MayApproval(_, _)
             | Overlay::Cloud(_)
+            | Overlay::Screen(_)
             | Overlay::Help,
         )
         | None => {}
@@ -2419,6 +2474,8 @@ fn confirm_overlay_selection(
         // `/cloud` owns its key table — Enter never reaches this
         // fallback while the overlay is open.
         Overlay::Cloud(cloud) => app.overlay = Some(Overlay::Cloud(cloud)),
+        // `/screen` owns its key table — Enter never reaches this.
+        Overlay::Screen(screen) => app.overlay = Some(Overlay::Screen(screen)),
 
         Overlay::Sessions(mut picker) => {
             if let Some(summary) = picker.take_selected() {
@@ -2716,6 +2773,7 @@ fn handle_main_key(
                             | SlashCommand::Config
                             | SlashCommand::Connect
                             | SlashCommand::Cloud
+                            | SlashCommand::Screen
                             | SlashCommand::Ssh
                             | SlashCommand::Peers
                             | SlashCommand::ResumeMay
@@ -2945,6 +3003,22 @@ fn execute_slash(
                 trigger_cloud(api, app, bg_tx);
             } else {
                 app.push_warning("/cloud is for May lobbies and sessions");
+            }
+        }
+        // `/screen` belongs to the session, not the harness — desktop is
+        // a session capability every harness can carry.
+        SlashCommand::Screen => {
+            if let Some(session) = &app.session {
+                let mut screen =
+                    crate::tui::screen::Screen::new(session.id, session.computer_use, api.clone());
+                if session.machine_connected == Some(false) {
+                    screen.on_event(&ClientEvent::MachineConnection { connected: false });
+                } else if let Some(status) = session.desktop_status {
+                    screen.desktop_state(status);
+                }
+                app.overlay = Some(Overlay::Screen(Box::new(screen)));
+            } else {
+                app.push_warning("not attached to a session");
             }
         }
         SlashCommand::Budget => apply_budget(api, app, args, bg_tx),
@@ -4188,6 +4262,10 @@ fn apply_budget(
 fn detach_to_lobby(app: &mut AppState, active_follow: &mut Option<(SessionId, Follow<'_>)>) {
     *active_follow = None;
     abort_may_timeline(app);
+    // The screen belongs to the session it opened on — detach ends it.
+    if matches!(app.overlay, Some(Overlay::Screen(_))) {
+        app.overlay = None;
+    }
     if let Some(old) = app.session.take() {
         app.follow_tail = true;
         app.scroll_from_bottom = 0;
@@ -8962,6 +9040,324 @@ mod tests {
             other_account: ProviderAccountId::generate(),
             link_ready,
         }
+    }
+
+    /// The `/screen` stub — an SSE desktop stream plus the takeover,
+    /// input and session-PATCH verbs the overlay speaks.
+    struct ScreenStub {
+        session: SessionId,
+        /// The watcher the next `hello` mints.
+        watcher: std::sync::Arc<std::sync::atomic::AtomicU64>,
+        /// The status a takeover or input POST answers.
+        takeover_status: std::sync::Arc<std::sync::Mutex<u16>>,
+        input_status: std::sync::Arc<std::sync::Mutex<u16>>,
+        /// What `computer_use` the session PATCH lands.
+        enabled: std::sync::Arc<std::sync::Mutex<bool>>,
+        /// Close the stream right after `hello` — a dead connection the
+        /// feed must climb its ladder past.
+        close_after_hello: bool,
+    }
+
+    fn screen_stub(session: SessionId, close_after_hello: bool) -> ScreenStub {
+        ScreenStub {
+            session,
+            watcher: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            takeover_status: std::sync::Arc::new(std::sync::Mutex::new(204)),
+            input_status: std::sync::Arc::new(std::sync::Mutex::new(204)),
+            enabled: std::sync::Arc::new(std::sync::Mutex::new(false)),
+            close_after_hello,
+        }
+    }
+
+    /// A stub control plane that also speaks the desktop SSE.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one stub walks every route the surface speaks"
+    )]
+    async fn screen_api(stub: ScreenStub) -> (Api, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind a stub server");
+        let port = listener.local_addr().expect("a bound port").port();
+        let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let shared = std::sync::Arc::clone(&log);
+        let stub = std::sync::Arc::new(stub);
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let log = std::sync::Arc::clone(&shared);
+                let stub = std::sync::Arc::clone(&stub);
+                tokio::spawn(async move {
+                    let mut request = Vec::new();
+                    let mut chunk = [0_u8; 8192];
+                    let mut expected: Option<usize> = None;
+                    loop {
+                        match socket.read(&mut chunk).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(read) => request.extend_from_slice(&chunk[..read]),
+                        }
+                        let text = String::from_utf8_lossy(&request);
+                        if expected.is_none() {
+                            let Some((head, _)) = text.split_once("\r\n\r\n") else {
+                                continue;
+                            };
+                            let len: usize = head
+                                .lines()
+                                .find_map(|l| l.strip_prefix("content-length: "))
+                                .and_then(|v| v.trim().parse().ok())
+                                .unwrap_or(0);
+                            expected = Some(head.len() + 4 + len);
+                        }
+                        if request.len() >= expected.unwrap_or(usize::MAX) {
+                            break;
+                        }
+                    }
+                    if request.is_empty() {
+                        return;
+                    }
+                    let request_text = String::from_utf8_lossy(&request).to_string();
+                    let line = request_text.lines().next().unwrap_or_default();
+                    let mut parts = line.split(' ');
+                    let verb = parts.next().unwrap_or_default().to_owned();
+                    let path = parts.next().unwrap_or_default().to_owned();
+                    if verb == "GET" && path.ends_with("/desktop/stream") {
+                        let watcher = stub
+                            .watcher
+                            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                            + 1;
+                        let hello = format!(
+                            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\r\nevent: hello\ndata: {{\"watcher\":{watcher},\"takeover\":false}}\n\n"
+                        );
+                        if socket.write_all(hello.as_bytes()).await.is_err()
+                            || stub.close_after_hello
+                        {
+                            return;
+                        }
+                        // Hold the stream — the client drops it.
+                        loop {
+                            match socket.write_all(b": ping\n\n").await {
+                                Ok(()) => {
+                                    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                                }
+                                Err(_) => return,
+                            }
+                        }
+                    }
+                    log.lock().expect("request log").push(request_text.clone());
+                    let (status, body) = if verb == "POST" && path.ends_with("/desktop/takeover") {
+                        (
+                            *stub.takeover_status.lock().expect("status"),
+                            "{}".to_owned(),
+                        )
+                    } else if verb == "POST" && path.ends_with("/desktop/input") {
+                        (*stub.input_status.lock().expect("status"), "{}".to_owned())
+                    } else if verb == "PATCH" && path.ends_with(&stub.session.to_string()) {
+                        let enabled = request_text.contains("\"computer_use\":true");
+                        *stub.enabled.lock().expect("enabled") = enabled;
+                        let mut detail = may_detail();
+                        detail.summary.id = stub.session;
+                        detail.summary.computer_use = enabled;
+                        (200, serde_json::to_string(&detail).expect("detail"))
+                    } else {
+                        (200, "{}".to_owned())
+                    };
+                    let answer = format!(
+                        "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = socket.write_all(answer.as_bytes()).await;
+                });
+            }
+        });
+        (
+            Api::new(
+                format!("http://127.0.0.1:{port}").parse().expect("a url"),
+                None,
+            ),
+            log,
+        )
+    }
+
+    /// One `screen.next()` — every awaited update or flush has a bound.
+    async fn screen_step(screen: &mut crate::tui::screen::Screen) {
+        tokio::time::timeout(std::time::Duration::from_secs(10), screen.next())
+            .await
+            .expect("the screen update arrives in time");
+    }
+
+    /// Wait until the stub's log carries a request whose first line
+    /// contains `needle`, with a bound.
+    async fn logged_containing(log: &std::sync::Mutex<Vec<String>>, needle: &str) -> Vec<String> {
+        for _ in 0..200 {
+            let hits: Vec<String> = log
+                .lock()
+                .expect("request log")
+                .iter()
+                .filter(|request| request.contains(needle))
+                .cloned()
+                .collect();
+            if !hits.is_empty() {
+                return hits;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        panic!("no request containing {needle} ever landed: {log:?}");
+    }
+
+    /// A session, a hello, a takeover, one batched keypress, a release —
+    /// the whole posture over the stub's real wire.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn screen_takeover_drives_one_batch_and_release_hands_back() {
+        let session = SessionId::generate();
+        let (api, log) = screen_api(screen_stub(session, false)).await;
+        let mut screen = crate::tui::screen::Screen::new(session, true, api);
+
+        screen_step(&mut screen).await;
+        assert_eq!(screen.watcher(), Some(1));
+
+        // `t` posts the takeover; only the confirmed answer drives.
+        screen.key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::NONE));
+        let takeovers = logged_containing(&log, "POST /v1/sessions/").await;
+        assert!(takeovers.iter().any(|r| r.contains("/desktop/takeover")
+            && r.contains("\"watcher\":1")
+            && r.contains("\"active\":true")));
+        screen_step(&mut screen).await;
+        assert_eq!(screen.driving(), Some(1));
+
+        // One keypress coalesces and ships as a single paired batch.
+        screen.key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::NONE));
+        screen_step(&mut screen).await;
+        let inputs = logged_containing(&log, "/desktop/input").await;
+        let body = inputs.last().expect("an input POST");
+        assert!(body.contains("\"watcher\":1"), "{body}");
+        assert!(
+            body.contains("\"KeyW\"") && body.contains("\"w\""),
+            "{body}"
+        );
+        screen_step(&mut screen).await;
+
+        // Esc hands it back — a release POST, drive dropped.
+        screen.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        screen_step(&mut screen).await;
+        let releases = logged_containing(&log, "\"active\":false").await;
+        assert!(releases.iter().any(|r| r.contains("\"watcher\":1")));
+        assert_eq!(screen.driving(), None);
+    }
+
+    /// A 409 acquire keeps the screen watching; a drive that outlives
+    /// its lease drops instead of typing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn screen_refused_takeover_and_lost_lease() {
+        let session = SessionId::generate();
+        let stub = screen_stub(session, false);
+        *stub.takeover_status.lock().expect("status") = 409;
+        let (api, _log) = screen_api(stub).await;
+        let mut screen = crate::tui::screen::Screen::new(session, true, api);
+        screen_step(&mut screen).await;
+        screen.key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::NONE));
+        screen_step(&mut screen).await;
+        assert_eq!(screen.driving(), None);
+    }
+
+    /// A dead stream mints a fresh watcher on reconnect — the old lease
+    /// dies with the connection, the next `t` names the new watcher.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn screen_reconnect_mints_a_fresh_watcher() {
+        let session = SessionId::generate();
+        let stub = screen_stub(session, true);
+        let (api, _log) = screen_api(stub).await;
+        let mut screen = crate::tui::screen::Screen::new(session, true, api);
+        screen_step(&mut screen).await;
+        assert_eq!(screen.watcher(), Some(1));
+        // The stream drops after hello; the feed's ladder re-opens it
+        // and the second hello mints watcher 2 — the posture resets.
+        for _ in 0..20 {
+            screen_step(&mut screen).await;
+            if screen.watcher() == Some(2) {
+                break;
+            }
+        }
+        assert_eq!(screen.watcher(), Some(2));
+        assert_eq!(screen.driving(), None);
+    }
+
+    /// `computer_use` off opens disabled; `E` arms, `y` `PATCH`es the
+    /// session, and the verified answer opens the feed.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn screen_e_patch_enables_and_opens_the_feed() {
+        let session = SessionId::generate();
+        let (api, log) = screen_api(screen_stub(session, false)).await;
+        let mut screen = crate::tui::screen::Screen::new(session, false, api);
+        screen.key(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE));
+        screen.key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE));
+        let patches = logged_containing(&log, "PATCH /v1/sessions/").await;
+        assert!(
+            patches[0].contains("\"computer_use\":true"),
+            "{}",
+            patches[0]
+        );
+        screen_step(&mut screen).await;
+        assert!(screen.is_enabled());
+        // The feed opened on the verified answer — the hello lands.
+        for _ in 0..20 {
+            screen_step(&mut screen).await;
+            if screen.watcher() == Some(1) {
+                break;
+            }
+        }
+        assert_eq!(screen.watcher(), Some(1));
+    }
+
+    /// A takeover in flight across a reconnect must never land on the
+    /// stale watcher — the answer is guarded by both op and watcher, and
+    /// whatever lease it picked up releases itself.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn screen_stale_takeover_answer_never_touches_a_new_lease() {
+        let session = SessionId::generate();
+        let (api, _log) = screen_api(screen_stub(session, true)).await;
+        let mut screen = crate::tui::screen::Screen::new(session, true, api);
+        for _ in 0..20 {
+            screen_step(&mut screen).await;
+            if screen.watcher() == Some(1) {
+                break;
+            }
+        }
+        assert_eq!(screen.watcher(), Some(1));
+        // `t` posts the acquire and the stream dies — the answer and the
+        // reconnect race, and whichever order they land in the new
+        // watcher ends up holding the posture.
+        screen.key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::NONE));
+        for _ in 0..30 {
+            screen_step(&mut screen).await;
+            if screen.watcher() == Some(2) {
+                break;
+            }
+        }
+        assert_eq!(screen.watcher(), Some(2));
+        assert_eq!(screen.driving(), None);
+    }
+
+    /// Closing the overlay the moment `t` is pressed — before the answer
+    /// is even processed — still releases whatever lease it acquired:
+    /// the `Acquired` drops unadopted and posts its own release.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn screen_early_close_releases_an_answered_acquire() {
+        let session = SessionId::generate();
+        let (api, log) = screen_api(screen_stub(session, false)).await;
+        {
+            let mut screen = crate::tui::screen::Screen::new(session, true, api);
+            screen_step(&mut screen).await;
+            screen.key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::NONE));
+            // No `next` — the acquire is in flight when the view closes.
+        }
+        let releases = logged_containing(&log, "\"active\":false").await;
+        // Exactly one release, naming the watcher the hello minted.
+        let named = releases
+            .iter()
+            .filter(|r| r.contains("\"watcher\":1"))
+            .count();
+        assert_eq!(named, 1, "{releases:?}");
     }
 
     /// Drive one key through the cloud overlay's table.

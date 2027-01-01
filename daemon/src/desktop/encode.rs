@@ -19,16 +19,14 @@ use crate::desktop::x11::Image;
 
 /// The AV1 encoder over one display's geometry.
 ///
-/// The sequence header is captured at construction and prepended to
-/// every keyframe, so each `keyframe` chunk is a self-sufficient
+/// rav1e writes the sequence header into the first packet's OBU stream
+/// itself (encoder.rs), so each `keyframe` chunk is a self-sufficient
 /// temporal unit a decoder can start from cold — the room replays from
 /// the newest one when a watcher joins.
 #[derive(Debug)]
 pub struct Encoder {
     /// The rav1e context.
     context: Context<u8>,
-    /// `container_sequence_header`, cached at construction.
-    sequence_header: Vec<u8>,
     /// The cadence, for the supervisor's frame clock.
     fps: u32,
 }
@@ -84,10 +82,8 @@ impl Encoder {
         encoder.min_key_frame_interval = u64::from(config.fps);
 
         let context = Config::new().with_encoder_config(encoder).new_context()?;
-        let sequence_header = context.container_sequence_header();
         Ok(Self {
             context,
-            sequence_header,
             fps: config.fps,
         })
     }
@@ -129,15 +125,14 @@ impl Encoder {
         }
 
         match self.context.receive_packet() {
-            Ok(packet) => {
-                let keyframe = packet.frame_type == FrameType::KEY;
-                let mut bytes = Vec::with_capacity(self.sequence_header.len() + packet.data.len());
-                if keyframe {
-                    bytes.extend_from_slice(&self.sequence_header);
-                }
-                bytes.extend_from_slice(&packet.data);
-                Ok(Some(Packet { keyframe, bytes }))
-            }
+            // The packet is whole OBUs: rav1e's writer puts the temporal
+            // delimiter and sequence header in front of the first frame,
+            // and `container_sequence_header` is av1C extradata — not an
+            // OBU — so nothing is prepended here.
+            Ok(packet) => Ok(Some(Packet {
+                keyframe: packet.frame_type == FrameType::KEY,
+                bytes: packet.data,
+            })),
             // The encoder still holds the frame — under low-latency it is
             // emitted with the next one, so a quiet screen's final packet
             // simply lands a frame late.
@@ -253,4 +248,93 @@ pub fn png(image: &Image) -> Result<Vec<u8>, super::ipc::IpcError> {
         })?;
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use mediax_codec::{CodecType, DecodePacket, DecodedPixelLayout, Decoder};
+
+    use super::{Encoder, Image};
+    use crate::config::ComputerConfig;
+
+    /// A keyframe chunk carries real AV1 OBUs end to end: the decoder
+    /// starts cold on it — the sequence header is inside the packet,
+    /// not an av1C prefix — and the solid red frame comes out the other
+    /// side with the right dimensions and red chroma.
+    #[test]
+    fn desktop_av1_keyframe_decodes_cold() {
+        let (width, height) = (64_u32, 64_u32);
+        let config = ComputerConfig {
+            enabled: true,
+            width,
+            height,
+            fps: 8,
+        };
+        let mut encoder = Encoder::new(&config).expect("the encoder builds");
+        let image = Image {
+            // Solid red, RGBA.
+            pixels: vec![255, 0, 0, 255]
+                .into_iter()
+                .cycle()
+                .take((width * height * 4) as usize)
+                .collect(),
+            width,
+            height,
+        };
+
+        let mut packet = None;
+        for _ in 0..32 {
+            if let Some(next) = encoder.encode(&image, true).expect("a frame encodes")
+                && next.keyframe
+            {
+                packet = Some(next);
+                break;
+            }
+        }
+        let packet = packet.expect("a key packet lands inside 32 frames");
+
+        // Temporal delimiter first (0x12 0x00) — never an av1C blob
+        // (0x81-prefixed extradata), which is what used to ride in front.
+        assert_eq!(
+            &packet.bytes[..2],
+            &[0x12, 0x00],
+            "{:02x?}",
+            &packet.bytes[..4]
+        );
+        assert_ne!(packet.bytes[0], 0x81);
+
+        let mut decoder = Decoder::new(CodecType::Av1, None, 0, 0).expect("a decoder builds");
+        let mut frames: Vec<mediax_codec::DecodedFrame> = Vec::new();
+        for result in decoder.decode(DecodePacket::new(&packet.bytes, std::time::Duration::ZERO)) {
+            frames.push(result.expect("the packet decodes"));
+        }
+        for result in decoder.drain() {
+            frames.push(result.expect("the drain yields whole frames"));
+        }
+        assert!(!frames.is_empty(), "one keyframe yields a picture");
+
+        let frame = frames.last().expect("the decoded frame");
+        assert_eq!(frame.pixel_layout(), DecodedPixelLayout::Nv12);
+        assert_eq!((frame.width(), frame.height()), (width, height));
+
+        let mut pixels = vec![0_u8; DecodedPixelLayout::Nv12.packed_len(width, height)];
+        frame.copy_to_buffer(&mut pixels);
+        let (w, h) = (width as usize, height as usize);
+        let luma = &pixels[..w * h];
+        let chroma = &pixels[w * h..w * h + w.div_ceil(2) * h.div_ceil(2) * 2];
+        // Full-range BT.601 red: Y ~76, Cr rides high — NV12 interleaves
+        // U at even offsets, V at odd; sample the middle, off the edge.
+        let mid = h / 2 * w + w / 2;
+        assert!(
+            (60..=95).contains(&luma[mid]),
+            "luma {} is not red",
+            luma[mid]
+        );
+        let crow = h / 4;
+        let ccol = w / 4;
+        let cb = chroma[crow * w + ccol * 2];
+        let cr = chroma[crow * w + ccol * 2 + 1];
+        assert!(cb < 110, "Cb {cb} is not red chroma");
+        assert!(cr > 200, "Cr {cr} is not red chroma");
+    }
 }

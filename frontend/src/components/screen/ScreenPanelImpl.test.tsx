@@ -76,7 +76,12 @@ describe("ScreenPanelImpl", () => {
   it("does not construct DesktopFeed when WebCodecs is unsupported", async () => {
     screenState.supported = false;
     const { findByText } = render(() => (
-      <ScreenPanelImpl sessionId="s-1" relay={relay} onError={vi.fn()} />
+      <ScreenPanelImpl
+          sessionId="s-1"
+          relay={relay}
+          onComputerUse={vi.fn()}
+          onError={vi.fn()}
+        />
     ));
 
     expect(
@@ -87,7 +92,12 @@ describe("ScreenPanelImpl", () => {
 
   it("constructs DesktopFeed only after support resolves true and focuses stage on pointerdown while driving", async () => {
     const { findByRole } = render(() => (
-      <ScreenPanelImpl sessionId="s-1" relay={relay} onError={vi.fn()} />
+      <ScreenPanelImpl
+          sessionId="s-1"
+          relay={relay}
+          onComputerUse={vi.fn()}
+          onError={vi.fn()}
+        />
     ));
 
     await vi.waitFor(() => expect(screenState.feedConstructed).toBe(1));
@@ -128,7 +138,12 @@ describe("ScreenPanelImpl", () => {
     );
 
     const { findByRole, queryByRole } = render(() => (
-      <ScreenPanelImpl sessionId="s-1" relay={relay} onError={vi.fn()} />
+      <ScreenPanelImpl
+          sessionId="s-1"
+          relay={relay}
+          onComputerUse={vi.fn()}
+          onError={vi.fn()}
+        />
     ));
 
     await vi.waitFor(() => expect(screenState.feedConstructed).toBe(1));
@@ -142,6 +157,14 @@ describe("ScreenPanelImpl", () => {
 
     // Must not flip to Release/driving for the superseded watcher.
     expect(queryByRole("button", { name: "Release" })).toBeNull();
+    // The landed POST flipped a real lease — it releases itself, once,
+    // naming the OLD watcher.
+    await vi.waitFor(() =>
+      expect(screenState.takeoverCalls).toContainEqual({
+        watcher: 10,
+        active: false,
+      }),
+    );
   });
 
   it("serializes desktopInput POSTs instead of sending concurrent batches", async () => {
@@ -156,7 +179,12 @@ describe("ScreenPanelImpl", () => {
     );
 
     const { findByRole } = render(() => (
-      <ScreenPanelImpl sessionId="s-1" relay={relay} onError={vi.fn()} />
+      <ScreenPanelImpl
+          sessionId="s-1"
+          relay={relay}
+          onComputerUse={vi.fn()}
+          onError={vi.fn()}
+        />
     ));
 
     await vi.waitFor(() => expect(screenState.feedConstructed).toBe(1));
@@ -190,7 +218,12 @@ describe("ScreenPanelImpl", () => {
 
     const onError = vi.fn();
     const mount = render(() => (
-      <ScreenPanelImpl sessionId="s-1" relay={relay} onError={onError} />
+      <ScreenPanelImpl
+          sessionId="s-1"
+          relay={relay}
+          onComputerUse={vi.fn()}
+          onError={onError}
+        />
     ));
 
     await vi.waitFor(() => expect(screenState.feedConstructed).toBe(1));
@@ -235,7 +268,12 @@ describe("ScreenPanelImpl", () => {
 
   it("release then reacquire on the same watcher id stays clean", async () => {
     const mount = render(() => (
-      <ScreenPanelImpl sessionId="s-1" relay={relay} onError={vi.fn()} />
+      <ScreenPanelImpl
+          sessionId="s-1"
+          relay={relay}
+          onComputerUse={vi.fn()}
+          onError={vi.fn()}
+        />
     ));
     await vi.waitFor(() => expect(screenState.feedConstructed).toBe(1));
     fireEvent.click(await mount.findByRole("button", { name: "Take over" }));
@@ -274,7 +312,12 @@ describe("ScreenPanelImpl", () => {
       };
     });
     const mount = render(() => (
-      <ScreenPanelImpl sessionId="s-1" relay={relay} onError={vi.fn()} />
+      <ScreenPanelImpl
+          sessionId="s-1"
+          relay={relay}
+          onComputerUse={vi.fn()}
+          onError={vi.fn()}
+        />
     ));
     await vi.waitFor(() => expect(screenState.feedConstructed).toBe(1));
     fireEvent.click(await mount.findByRole("button", { name: "Take over" }));
@@ -298,7 +341,12 @@ describe("ScreenPanelImpl", () => {
     const [sid, setSid] = createSignal("s-1");
     // Drive under the old session.
     const mount = render(() => (
-      <ScreenPanelImpl sessionId={sid()} relay={relay} onError={vi.fn()} />
+      <ScreenPanelImpl
+          sessionId={sid()}
+          relay={relay}
+          onComputerUse={vi.fn()}
+          onError={vi.fn()}
+        />
     ));
     await vi.waitFor(() => expect(screenState.feedConstructed).toBe(1));
     fireEvent.click(await mount.findByRole("button", { name: "Take over" }));
@@ -339,7 +387,12 @@ describe("ScreenPanelImpl", () => {
 
       const onError = vi.fn();
       const mount = render(() => (
-        <ScreenPanelImpl sessionId="s-1" relay={relay} onError={onError} />
+        <ScreenPanelImpl
+          sessionId="s-1"
+          relay={relay}
+          onComputerUse={vi.fn()}
+          onError={onError}
+        />
       ));
       await vi.waitFor(() => expect(screenState.feedConstructed).toBe(1));
       fireEvent.click(await mount.findByRole("button", { name: "Take over" }));
@@ -392,7 +445,12 @@ describe("ScreenPanelImpl", () => {
     >([]);
     const liveRelay: SessionRelay = { ...relay, events };
     const mount = render(() => (
-      <ScreenPanelImpl sessionId="s-1" relay={liveRelay} onError={vi.fn()} />
+      <ScreenPanelImpl
+            sessionId="s-1"
+            relay={liveRelay}
+            onComputerUse={vi.fn()}
+            onError={vi.fn()}
+          />
     ));
     await vi.waitFor(() => expect(screenState.feedConstructed).toBe(1));
     fireEvent.click(await mount.findByRole("button", { name: "Take over" }));
@@ -409,7 +467,12 @@ describe("ScreenPanelImpl", () => {
 
   it("unmount releases the held lease once", async () => {
     const mount = render(() => (
-      <ScreenPanelImpl sessionId="s-1" relay={relay} onError={vi.fn()} />
+      <ScreenPanelImpl
+          sessionId="s-1"
+          relay={relay}
+          onComputerUse={vi.fn()}
+          onError={vi.fn()}
+        />
     ));
     await vi.waitFor(() => expect(screenState.feedConstructed).toBe(1));
     fireEvent.click(await mount.findByRole("button", { name: "Take over" }));
@@ -420,5 +483,82 @@ describe("ScreenPanelImpl", () => {
       watcher: 10,
       active: false,
     });
+  });
+
+  it("a takeover that resolves after unmount releases the watcher it acquired", async () => {
+    let resolveTakeover!: () => void;
+    vi.mocked(client.desktopTakeover).mockImplementationOnce(
+      (_id, req) => {
+        screenState.takeoverCalls.push(req);
+        return new Promise<void>((resolve) => {
+          resolveTakeover = resolve;
+        });
+      },
+    );
+    const mount = render(() => (
+      <ScreenPanelImpl
+          sessionId="s-1"
+          relay={relay}
+          onComputerUse={vi.fn()}
+          onError={vi.fn()}
+        />
+    ));
+    await vi.waitFor(() => expect(screenState.feedConstructed).toBe(1));
+    fireEvent.click(await mount.findByRole("button", { name: "Take over" }));
+    mount.unmount();
+    resolveTakeover();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(screenState.takeoverCalls).toContainEqual({
+      watcher: 10,
+      active: false,
+    });
+  });
+
+  it("shows the disable switch while watching, hides it while the screen is driven", async () => {
+    const [events, setEvents] = createSignal<
+      ReturnType<SessionRelay["events"]>
+    >([]);
+    const liveRelay: SessionRelay = { ...relay, events };
+    const mount = render(() => (
+      <ScreenPanelImpl
+          sessionId="s-1"
+          relay={liveRelay}
+          onComputerUse={vi.fn()}
+          onError={vi.fn()}
+        />
+    ));
+    await vi.waitFor(() => expect(screenState.feedConstructed).toBe(1));
+
+    // Nobody drives — the switch is offered.
+    const disable = await mount.findByRole("button", { name: "Disable screen" });
+    expect(disable).toBeInTheDocument();
+
+    // Another watcher owns the drive — no disable.
+    setEvents([
+      { event: { type: "desktop_takeover", active: true }, atUnix: 0 } as never,
+    ]);
+    await vi.waitFor(() =>
+      expect(mount.queryByRole("button", { name: "Disable screen" })).toBeNull(),
+    );
+  });
+
+  it("confirming the disable switch calls onComputerUse for this session", async () => {
+    const onComputerUse = vi.fn(() => Promise.resolve());
+    const mount = render(() => (
+      <ScreenPanelImpl
+          sessionId="s-1"
+          relay={relay}
+          onComputerUse={onComputerUse}
+          onError={vi.fn()}
+        />
+    ));
+    await vi.waitFor(() => expect(screenState.feedConstructed).toBe(1));
+    fireEvent.click(await mount.findByRole("button", { name: "Disable screen" }));
+    fireEvent.click(await mount.findByRole("button", { name: "Disable" }));
+    await vi.waitFor(() =>
+      expect(onComputerUse).toHaveBeenCalledWith("s-1", false),
+    );
+    expect(onComputerUse).toHaveBeenCalledTimes(1);
   });
 });

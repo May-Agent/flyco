@@ -32,11 +32,14 @@ import {
   desktopDecodeSupported,
 } from "../../lib/desktopDecoder";
 import { cx } from "../../lib/cx";
+import ScreenSwitch from "./ScreenSwitch";
 import styles from "./ScreenPanel.module.css";
 
 export interface ScreenPanelImplProps {
   sessionId: string;
   relay: SessionRelay;
+  /** Performs the session's screen enable/disable — the toolbar switch. */
+  onComputerUse: (sessionId: string, enabled: boolean) => Promise<void>;
   onError: (error: unknown) => void;
 }
 
@@ -58,7 +61,12 @@ export default function ScreenPanelImpl(props: ScreenPanelImplProps) {
   return (
     <Show when={props.sessionId} keyed>
       {(id) => (
-        <SessionScreen sessionId={id} relay={props.relay} onError={props.onError} />
+        <SessionScreen
+          sessionId={id}
+          relay={props.relay}
+          onComputerUse={props.onComputerUse}
+          onError={props.onError}
+        />
       )}
     </Show>
   );
@@ -152,6 +160,20 @@ function SessionScreen(props: ScreenPanelImplProps) {
     },
   });
 
+  /**
+   * The canvas holds the dead stream's last frame — a reconnect, a
+   * resync or a disconnect has to blank the actual pixels and the
+   * geometry input scaled against, not just the "painted" flag.
+   */
+  function clearScreen(): void {
+    if (canvas !== undefined) {
+      canvas.width = 0;
+      canvas.height = 0;
+    }
+    setGeometry(null);
+    setPainted(false);
+  }
+
   const [feed, setFeed] = createSignal<DesktopFeed | null>(null);
   let unmounted = false;
 
@@ -166,6 +188,12 @@ function SessionScreen(props: ScreenPanelImplProps) {
     const watcher = f.watcher();
     const failed = f.failure() !== null && f.failure() !== undefined;
     const held = drive();
+    if (failed || watcher === null) {
+      // A dead stream's pixels are not its successor's — the frame, the
+      // geometry and the drive all end here.
+      decoder.reset();
+      clearScreen();
+    }
     if (failed || (held !== undefined && watcher !== held.watcher)) {
       loseControl();
     }
@@ -192,14 +220,14 @@ function SessionScreen(props: ScreenPanelImplProps) {
               if (!Number.isFinite(inputCooldownUntil)) inputCooldownUntil = 0;
               setHeld(hello.takeover);
               decoder.reset();
-              setPainted(false);
+              clearScreen();
             },
             chunk(data, keyframe) {
               decoder.push(data, keyframe);
             },
             resync() {
               decoder.reset();
-              setPainted(false);
+              clearScreen();
             },
           },
         }),
@@ -469,10 +497,15 @@ function SessionScreen(props: ScreenPanelImplProps) {
       await desktopTakeover(session, { watcher, active: true });
       // A late resolve must not arm a lease the stream already dropped,
       // a watcher a reconnect already replaced, or a call that was
-      // superseded while it waited.
-      if (unmounted || mine !== ticket || feed()?.watcher() !== watcher) {
+      // superseded while it waited — but the POST did land, so the
+      // lease it flipped is real: release the watcher it named, once.
+      if (unmounted || feed()?.watcher() !== watcher) {
+        void desktopTakeover(session, { watcher, active: false }).catch(() => {});
         return;
       }
+      // A relay release invalidates the request, not the watcher. Releasing
+      // again could revoke a newer acquisition on this same connection.
+      if (mine !== ticket) return;
       setDrive({ session, watcher });
       stage?.focus();
     } catch (error) {
@@ -607,6 +640,15 @@ function SessionScreen(props: ScreenPanelImplProps) {
           >
             Release
           </button>
+        </Show>
+        <Show when={!driving() && !held()}>
+          <ScreenSwitch
+            sessionId={session}
+            enabled={true}
+            disabled={takeoverBusy()}
+            onComputerUse={props.onComputerUse}
+            onError={props.onError}
+          />
         </Show>
       </div>
       <div

@@ -88,6 +88,7 @@ rav1e = { version = "0.8", default-features = false, features = ["threading"] }
 png = { version = "0.18", default-features = false }
 
 [dev-dependencies]
+mediax-codec.workspace = true
 # `tests/provisioned_config.rs` pins the configuration a provisioner writes
 # against the loader that reads it. `testing` publishes the bootstrap
 # fixtures every driver's own tests are written against, so the machine a

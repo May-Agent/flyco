@@ -2,7 +2,9 @@
  * AV1 decode for the desktop stream, on the browser's own decoder.
  *
  * The daemon sends one rav1e temporal unit per chunk — a full frame's
- * worth of OBUs, with the sequence header prepended on every keyframe —
+ * worth of OBUs — the rav1e writer puts the temporal delimiter and
+ * sequence header inside the first packet, so a `key` chunk already
+ * carries the OBU sequence header a decoder needs to start cold —
  * which is exactly the shape `EncodedVideoChunk` takes. WebCodecs'
  * `VideoDecoder` decodes AV1 natively on every browser flyco's users
  * have, so the stream costs no WASM download and no emulation tier.
@@ -108,14 +110,18 @@ export class DesktopDecoder {
     }
     const decoder = new VideoDecoder({
       output: (frame) => {
-        if (this.disposed) {
+        // A frame from a decoder a reset already replaced is stale —
+        // closed, never painted, never counted.
+        if (this.disposed || this.decoder !== decoder) {
           frame.close();
           return;
         }
         this.onFrame(frame);
       },
       error: (error) => {
-        if (this.disposed) {
+        // A dead decoder's complaint must not tear down the one that
+        // replaced it.
+        if (this.disposed || this.decoder !== decoder) {
           return;
         }
         this.ready = false;

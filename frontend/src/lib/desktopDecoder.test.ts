@@ -117,4 +117,35 @@ describe("DesktopDecoder", () => {
     expect(onError).not.toHaveBeenCalled();
     expect(instances).toHaveLength(1);
   });
+
+  it("a stale frame closes itself and a stale error never resets the live decoder", () => {
+    const instances = installMockVideoDecoder();
+    const onFrame = vi.fn();
+    const onError = vi.fn();
+    const decoder = new DesktopDecoder({ onFrame, onError });
+
+    decoder.push(new Uint8Array([1]), true);
+    expect(instances).toHaveLength(1);
+
+    // A reset replaces the decoder — the old instance's callbacks are stale.
+    decoder.reset();
+    expect(instances).toHaveLength(2);
+    expect(instances[1]!.state).toBe("configured");
+
+    const frame = { close: vi.fn() } as unknown as VideoFrame;
+    instances[0]!.init.output(frame);
+    expect(onFrame).not.toHaveBeenCalled();
+    expect(frame.close).toHaveBeenCalledTimes(1);
+
+    // The dead instance's error must not error or reset the live one.
+    instances[0]!.init.error(new DOMException("stale"));
+    expect(onError).not.toHaveBeenCalled();
+    expect(instances).toHaveLength(2);
+    expect(instances[1]!.state).toBe("configured");
+
+    // The live decoder still takes input.
+    decoder.push(new Uint8Array([2]), true);
+    expect(instances[1]!.decode).toHaveBeenCalledTimes(1);
+    decoder.dispose();
+  });
 });

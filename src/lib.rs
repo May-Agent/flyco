@@ -110,6 +110,10 @@ pub struct Failure {
     /// Whether the control plane refused with `request-budget-exhausted` or
     /// `row-budget-exhausted`, which must stop immediately without retrying.
     budget_exhausted: bool,
+    /// The HTTP status a refused request carried, for callers that decide
+    /// by the code the control plane actually answered rather than the
+    /// problem text. `None` for usage and transport failures.
+    pub(crate) status: Option<u16>,
 }
 
 impl Failure {
@@ -121,6 +125,7 @@ impl Failure {
             retry_after: None,
             transient: false,
             budget_exhausted: false,
+            status: None,
         }
     }
 
@@ -142,6 +147,7 @@ impl Failure {
             retry_after,
             transient: false,
             budget_exhausted: false,
+            status: None,
         }
     }
 
@@ -153,12 +159,19 @@ impl Failure {
             retry_after: None,
             transient: true,
             budget_exhausted: false,
+            status: None,
         }
     }
 
     #[must_use]
     pub(crate) const fn with_transient(mut self, transient: bool) -> Self {
         self.transient = transient;
+        self
+    }
+
+    #[must_use]
+    pub(crate) const fn with_status(mut self, status: u16) -> Self {
+        self.status = Some(status);
         self
     }
 

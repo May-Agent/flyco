@@ -167,6 +167,9 @@ rustix = { version = "1", default-features = false, features = ["std", "fs", "ev
 # POSIX user lookup, privilege drop (`setgroups`/`setgid`/`setuid`), PTY
 # session setup, and `chown` for dual-UID daemon/agent isolation.
 libc = { version = "0.2", default-features = false, features = ["std"] }
+# AV1 decode for the TUI's `/screen` — the daemon encodes with rav1e, the
+# terminal side decodes software-only; no GPU surface exists in a TUI.
+mediax-codec = { version = "0.1.0", default-features = false, features = ["software-decode"] }
 # The official Rust MCP SDK, for flycod's local stdio server. Only the
 # server half and the stdio transport: the daemon is spoken *to* by the
 # harness it supervises and never speaks MCP itself, and `macros` is off
@@ -232,6 +235,7 @@ which = { version = "8", default-features = false, features = ["real-sys"] }
 
 
 [dependencies]
+mediax-codec.workspace = true
 flyco-core.workspace = true
 shlex = { version = "2.0.1", default-features = false }
 # Job/stage output deltas cross the May action wire base64-encoded.
@@ -262,6 +266,9 @@ url.workspace = true
 # `start_paused`/`advance`: the reconnect-ladder tests measure virtual
 # waits instead of sleeping real seconds.
 tokio = { workspace = true, features = ["test-util"] }
+# The `/screen` test encodes a real AV1 keyframe with the same encoder
+# the daemon ships — same version, same feature set.
+rav1e = { version = "0.8", default-features = false, features = ["threading"] }
 
 [lints]
 workspace = true

@@ -307,6 +307,7 @@ export function updateSession(
     budgetLimit?: number;
     model?: ModelChoice;
     permissionMode?: PermissionMode;
+    computerUse?: boolean;
   },
 ): Promise<JsonResponse<"flyco_api::app::update_session", 200>> {
   const body: JsonBody<"flyco_api::app::update_session"> = {
@@ -318,6 +319,9 @@ export function updateSession(
     ...(changes.permissionMode === undefined
       ? {}
       : { permission_mode: changes.permissionMode }),
+    ...(changes.computerUse === undefined
+      ? {}
+      : { computer_use: changes.computerUse }),
   };
   return requestJson("PATCH", apiPath`/v1/sessions/${id}`, { json: body });
 }

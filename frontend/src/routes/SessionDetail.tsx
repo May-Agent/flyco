@@ -192,7 +192,7 @@ function SessionView(props: { id: string }) {
             // and the drawer's diff selector both read `session.repos`,
             // which is stale until re-fetched.
             event.type === "repo_added" ||
-            // `computer_use` toggled: `SessionDrawer` shows/hides the Screen tab.
+            // The Screen tab switches between setup and the live desktop.
             event.type === "computer_use_changed",
         ).length,
   );
@@ -1007,6 +1007,31 @@ function SessionView(props: { id: string }) {
     }
   }
 
+  /** Do not overwrite a fresher session snapshot with the PATCH response. */
+  async function onComputerUse(id: string, enabled: boolean): Promise<void> {
+    const current = session();
+    if (
+      disposed ||
+      id !== props.id ||
+      current?.id !== id ||
+      !machineUp() ||
+      current.computer_use === enabled
+    ) {
+      return;
+    }
+    const updated = await updateSession(id, { computerUse: enabled });
+    if (disposed || props.id !== id || session()?.id !== id) {
+      return;
+    }
+    if (updated.id !== id || updated.computer_use !== enabled) {
+      throw new Error("Screen change was not confirmed");
+    }
+    const latest = session();
+    if (latest === current) {
+      mutateSession({ ...latest, computer_use: enabled });
+    }
+  }
+
   /**
    * Sets the session's compute budget.
    *
@@ -1618,6 +1643,7 @@ function SessionView(props: { id: string }) {
           openEnv={envPanelAt()}
           openScreen={screenPanelAt()}
           computerUse={session()?.computer_use === true}
+          onComputerUse={onComputerUse}
           onError={setError}
         />
       </div>

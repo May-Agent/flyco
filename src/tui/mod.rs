@@ -33,6 +33,7 @@ mod may_workspace;
 mod mcp_registry;
 pub mod picker;
 pub mod render;
+mod screen;
 pub mod transcript;
 
 pub use app::{LaunchOptions, StartPicker, run};
