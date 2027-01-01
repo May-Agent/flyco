@@ -121,6 +121,9 @@ pub enum SlashCommand {
     Rewind,
     /// Linked compute accounts and the session's machine (`/cloud`).
     Cloud,
+    /// The session's remote desktop — live picture and typed input
+    /// (`/screen`).
+    Screen,
     /// Print detailed session, machine, budget, and swarm status.
     Status,
     /// Detach from the current session back to the lobby.
@@ -146,7 +149,7 @@ pub struct CommandSpec {
 
 impl SlashCommand {
     /// Ordered table of all TUI slash commands.
-    pub const ALL: [Self; 61] = [
+    pub const ALL: [Self; 62] = [
         Self::Sessions,
         Self::Resume,
         Self::Model,
@@ -206,6 +209,7 @@ impl SlashCommand {
         Self::Status,
         Self::Detach,
         Self::Cloud,
+        Self::Screen,
         Self::Help,
         Self::Quit,
     ];
@@ -280,6 +284,7 @@ impl SlashCommand {
             Self::Rewind => ("/rewind", "", "Rewind at a prompt"),
             Self::Status => ("/status", "", "Session & swarm status"),
             Self::Cloud => ("/cloud", "", "Compute account and machine controls"),
+            Self::Screen => ("/screen", "", "Remote screen & control transfer"),
             Self::Detach => ("/detach", "", "Detach to lobby"),
             Self::Help => ("/help", "", "Commands & keybindings"),
             Self::Quit => ("/quit", "", "Exit flyco"),

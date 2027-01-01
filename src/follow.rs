@@ -27,7 +27,7 @@ use crate::{Failure, Outcome};
 ///
 /// The stream heartbeats a comment line (`: ping`) well inside this; a whole
 /// window of quiet means the bytes stopped, not that nothing happened.
-const SILENCE: core::time::Duration = core::time::Duration::from_secs(60);
+pub(crate) const SILENCE: core::time::Duration = core::time::Duration::from_secs(60);
 
 /// Shortest wait before a reconnect attempt.
 const BACKOFF_MIN: core::time::Duration = core::time::Duration::from_secs(1);
@@ -45,7 +45,7 @@ const BACKOFF_MAX: core::time::Duration = core::time::Duration::from_secs(60);
 /// line rate forever. One that outlived this was a real drop, and a real
 /// drop deserves a prompt reconnect. The daemon's `ATTACH_STABLE` rule,
 /// `daemon/src/control/wire.rs`.
-const STABLE: core::time::Duration = core::time::Duration::from_secs(10);
+pub(crate) const STABLE: core::time::Duration = core::time::Duration::from_secs(10);
 
 /// How many `429`s or transient connect failures one connect waits out before
 /// the refusal is the caller's to report.
@@ -59,19 +59,19 @@ const REFUSALS: u32 = 3;
 pub const MAX_PAGES: u32 = 200;
 
 /// Raw SSE stream parsed from byte chunks with a per-chunk silence timeout.
-type SseStream =
+pub(crate) type SseStream =
     Pin<Box<dyn futures_core::Stream<Item = Result<eventsource_stream::Event, Failure>> + Send>>;
 
 /// The wait before the `attempt`-th reconnect.
 ///
 /// Capped exponential with full jitter (`daemon/src/control/wire.rs`).
-fn backoff(attempt: u32) -> core::time::Duration {
+pub(crate) fn backoff(attempt: u32) -> core::time::Duration {
     crate::client::backoff(BACKOFF_MIN, BACKOFF_MAX, attempt)
 }
 
 /// Wraps a raw HTTP response body in a chunk-level silence timeout ahead of
 /// `eventsource-stream` so server `: ping` comments reset liveness.
-fn sse_stream(body: zenwave::Body, silence: core::time::Duration) -> SseStream {
+pub(crate) fn sse_stream(body: zenwave::Body, silence: core::time::Duration) -> SseStream {
     use eventsource_stream::Eventsource as _;
 
     let chunks = futures_util::stream::try_unfold(Box::pin(body), move |mut body| async move {

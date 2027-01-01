@@ -5,6 +5,7 @@ import {
   encodePathSegment,
   getMe,
   getSession,
+  updateSession,
 } from "./client";
 import { clearSessionToken, getSessionToken, setSessionToken } from "../lib/session";
 
@@ -92,5 +93,21 @@ describe("stale 401 token clearing", () => {
 
     await expect(getMe()).rejects.toThrow();
     expect(getSessionToken()).toBeNull();
+  });
+});
+
+describe("updateSession computer_use", () => {
+  it("sends exactly the flag and nothing else", async () => {
+    setSessionToken("fs_client_test");
+    for (const enabled of [true, false]) {
+      let body: unknown;
+      vi.mocked(fetch).mockImplementationOnce(async (_request, init) => {
+        expect(init?.method).toBe("PATCH");
+        body = JSON.parse(String(init?.body));
+        return Response.json({ id: "s-1", computer_use: enabled });
+      });
+      await updateSession("s-1", { computerUse: enabled });
+      expect(body).toEqual({ computer_use: enabled });
+    }
   });
 });

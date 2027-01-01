@@ -32,6 +32,12 @@ const SPINNER: [&str; 8] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "�
 /// Draws the entire TUI frame from `app`.
 pub fn draw(frame: &mut Frame<'_>, app: &AppState) {
     let root = frame.area();
+    // The remote desktop owns the whole frame — drawing it before the
+    // composer keeps a stale composer cursor from bleeding through.
+    if let Some(Overlay::Screen(screen)) = &app.overlay {
+        crate::tui::screen::draw(frame, root, screen);
+        return;
+    }
     let approval_height = if app.pending_approval().is_some() {
         4
     } else {
@@ -888,6 +894,9 @@ fn draw_overlay(
         Overlay::Cloud(overlay) => {
             crate::tui::cloud::draw(frame, root, overlay);
         }
+        // Painted early and alone —  returns before this arm for a
+        // live screen; this keeps the match total for unreachable state.
+        Overlay::Screen(_) => {}
     }
 }
 

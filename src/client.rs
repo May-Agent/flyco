@@ -570,6 +570,7 @@ pub(crate) fn problem(
     Failure::refused(code, text, retry_after)
         .with_transient(transient)
         .with_budget_exhausted(budget_exhausted)
+        .with_status(status)
 }
 
 #[cfg(test)]

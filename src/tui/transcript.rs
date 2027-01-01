@@ -171,6 +171,9 @@ pub struct SessionTranscript {
     pub provisioning_stage: Option<ProvisioningStage>,
     /// Latest virtual desktop status.
     pub desktop_status: Option<DesktopStatus>,
+    /// Whether the session may have a screen — `/screen`'s gate and the
+    /// daemon's `SetComputerUse`, updated by `computer_use_changed`.
+    pub computer_use: bool,
     /// Where a rewind splice lands — the index the survivor tail
     /// starts at, recorded when the marker cleared the cut's rows;
     /// `None` when no splice is pending.
@@ -219,6 +222,7 @@ impl SessionTranscript {
             shell_index: HashMap::new(),
             provisioning_stage: None,
             desktop_status: None,
+            computer_use: s.computer_use,
             may_rewind_boundary: None,
             may_rewind_prompts: None,
         }
@@ -237,6 +241,7 @@ impl SessionTranscript {
         self.failure = detail.failure;
         self.model = detail.summary.model;
         self.permission_mode = detail.summary.permission_mode;
+        self.computer_use = detail.summary.computer_use;
     }
 
     /// Reconciles pending approvals fetched from `GET /v1/approvals?state=pending`.
@@ -423,6 +428,12 @@ impl SessionTranscript {
             }
             ClientEvent::DesktopState { status, .. } => {
                 self.desktop_status = Some(status);
+            }
+            ClientEvent::ComputerUseChanged { enabled } if !replayed => {
+                self.computer_use = enabled;
+                if !enabled {
+                    self.desktop_status = None;
+                }
             }
             ClientEvent::Usage { usage } => {
                 self.latest_usage = Some(usage);

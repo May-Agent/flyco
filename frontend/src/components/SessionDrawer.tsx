@@ -44,14 +44,15 @@ import styles from "./SessionDrawer.module.css";
 type Tab = "screen" | "terminal" | "files" | "diff" | "env";
 
 const TABS: readonly { id: Tab; label: string; needsMachine?: boolean }[] = [
+  // The screen leads the list; whether the session has a desktop is a
+  // `computer_use` flag the pane itself answers — not a reason to hide
+  // the tab from a session that could enable it.
+  { id: "screen", label: "Screen", needsMachine: true },
   { id: "terminal", label: "Terminal", needsMachine: true },
   { id: "files", label: "Files", needsMachine: true },
   { id: "diff", label: "Diff", needsMachine: true },
   { id: "env", label: "Env" },
 ];
-
-/** The screen leads the list when the session has a desktop to show. */
-const SCREEN_TAB = { id: "screen", label: "Screen", needsMachine: true } as const;
 
 export interface SessionDrawerProps {
   sessionId: string;
@@ -103,12 +104,10 @@ export interface SessionDrawerProps {
    * second request.
    */
   openScreen?: number | undefined;
-  /**
-   * Whether the session was created with computer use. Without it there is
-   * no desktop and no `Screen` tab — the stream would answer a watcher
-   * with silence, so the tab does not exist to be opened.
-   */
+  /** The Screen tab opens a video stream only while the desktop is enabled. */
   computerUse: boolean;
+  /** Performs the session's screen enable/disable from the `Screen` tab. */
+  onComputerUse: (sessionId: string, enabled: boolean) => Promise<void>;
   /** Where a pane reports what it could not deliver; the page owns the banner. */
   onError: (failure: unknown) => void;
 }
@@ -117,22 +116,15 @@ export default function SessionDrawer(props: SessionDrawerProps) {
   const open = () => props.open;
   const [tab, setTab] = createSignal<Tab>("terminal");
   const [expanded, setExpanded] = createSignal(false);
-  /** The screen exists only on a session that has a desktop to show. */
-  const tabs = () => (props.computerUse ? [SCREEN_TAB, ...TABS] : TABS);
   /**
    * A disabled tab cannot be the selected one: when the machine leaves,
-   * the tab that was open on it yields to the one that still answers. The
-   * same holds for a `Screen` tab that outlives nothing to show.
+   * the tab that was open on it yields to the one that still answers.
    */
   createEffect(() => {
     const current = tab();
-    if (current === "screen" && !props.computerUse) {
-      setTab("terminal");
-      return;
-    }
     if (
       props.machineUp === false &&
-      tabs().find((entry) => entry.id === current)?.needsMachine === true
+      TABS.find((entry) => entry.id === current)?.needsMachine === true
     ) {
       setTab("env");
     }
@@ -186,7 +178,7 @@ export default function SessionDrawer(props: SessionDrawerProps) {
         <div class={styles.panel}>
           <div class={styles.headerBar}>
             <div class={styles.tabs} role="tablist" aria-label="Session panels">
-              <For each={tabs()}>
+              <For each={TABS}>
                 {(entry) => (
                   <button
                     type="button"
@@ -267,6 +259,8 @@ export default function SessionDrawer(props: SessionDrawerProps) {
                 <ScreenPanel
                   sessionId={props.sessionId}
                   relay={props.relay}
+                  computerUse={props.computerUse}
+                  onComputerUse={props.onComputerUse}
                   onError={props.onError}
                 />
               </Match>
