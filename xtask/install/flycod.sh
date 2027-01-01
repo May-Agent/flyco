@@ -154,6 +154,17 @@ fetch_bun() {
   printf '%s  %s\n' "$expected_bun_hash" "$scratch/$bun_archive" | sha256sum --check -
   unzip -q "$scratch/$bun_archive" -d "$scratch/bun"
 }
+# The ARM64 image also preinstalls the Chrome for Testing ARM64 zip:
+# pinned May's managed-browser provisioner has no linux-aarch64
+# artifact, so the daemon finds this one instead of downloading.
+install_may_arm_browser() {
+  [ "$artifact" = flycod-linux-aarch64 ] || return 0
+  download "https://storage.googleapis.com/chrome-for-testing-public/$chrome_arm_version/linux-arm64/chrome-linux-arm64.zip" "$scratch/chrome-arm.zip"
+  printf '%s  %s\n' "$chrome_arm_sha256" "$scratch/chrome-arm.zip" | sha256sum --check -
+  install -d -o root -g root -m 0755 /opt/flyco/may-browser
+  unzip -qo "$scratch/chrome-arm.zip" -d /opt/flyco/may-browser
+  test -x /opt/flyco/may-browser/chrome-linux-arm64/chrome
+}
 
 # The May archive — built by the same publish that ships `flycod`, served
 # under the same versioned names. Session images bind-mount the staged
@@ -236,6 +247,12 @@ pi_acp_sha512_base64='/v+bzVxkHApmPWMbd1lVlN2DlgoWZ1mB/nYp3KqSvEkTpT0hT3ydv5c/5z
 node_version=22.24.0
 node_sha256_x64=d97f6cf3dcda8aac8401ffc168b0e6b6debb387a10816752e40e4bc88de33fa2
 node_sha256_arm64=2c80687029b236cb3db838be270e061391b6cee0bf32ac9aa303a3f15c405152
+
+# The managed browser May drives on ARM64 images — chromiumoxide's
+# provisioner returns no Linux ARM64 binary, so the image preinstalls
+# the official Chrome for Testing ARM64 zip beside it.
+chrome_arm_version=159.0.8154.112
+chrome_arm_sha256=e843c235a8544e90d5db31d8113d49b3cffc40e57e3701280791a455c2994b5d
 
 # Everything a session runs on, whether the machine is a VM or a container:
 # the packages, the runtime user, the directories the daemon writes, bun for
@@ -353,6 +370,7 @@ EOF
 
   # May — the session-local daemon `flycod` supervises over its unix socket.
   install_may
+  install_may_arm_browser
 
   # Pi — the whole release folder under /opt/flyco/pi, its binary linked
   # onto the daemon's PATH.

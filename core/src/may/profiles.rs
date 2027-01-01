@@ -25,7 +25,8 @@ use super::{
     MayAcpAgent, MayAcpDraft, MayDetectedAgent, MayMcpServer, MaySecretRequest, MaySettings,
 };
 use crate::may::{
-    MayBotChange, MayBotSelection, MayBotSheet, MayPeer, MayPeerMode, MaySshChange, MaySshSheet,
+    MayBotChange, MayBotSelection, MayBotSheet, MayNativeDirectory, MayNativePeer, MayPeer,
+    MayPeerMode, MaySshChange, MaySshSheet,
 };
 
 /// Private tools opened from the profile picker. Home memory deliberately
@@ -212,6 +213,21 @@ pub enum MayWorkspaceRequest {
         /// The private text — never chat, never another client.
         text: String,
     },
+    /// The sessions May's own network discovered — the machine's daemon
+    /// lists them, never the control plane.
+    NativePeers,
+    /// Contact one discovered peer — the exact row reviewed, the
+    /// channel and the private text. The source session's own daemon
+    /// re-lists before it sends, and the sender identity is minted
+    /// there — a client names no sender, address or endpoint.
+    ContactNativePeer {
+        /// The peer row as the directory showed it.
+        peer: Box<MayNativePeer>,
+        /// Queue message or confined side question.
+        mode: MayPeerMode,
+        /// The private text — never chat, never another client.
+        text: String,
+    },
     /// INTERNAL: the frame the control plane hands the receiving
     /// session's daemon. A public client sending this is refused before
     /// anything is relayed — the sender, peer and text are the control
@@ -383,6 +399,21 @@ pub enum MayWorkspaceView {
         /// `Btw` carries the peer's answer; `Message` never does.
         answer: Option<String>,
     },
+    /// The sessions May's own network discovered.
+    NativePeers {
+        /// Reachable peers and the machine names that did not answer.
+        directory: MayNativeDirectory,
+    },
+    /// The result of a native contact — queued message, or the
+    /// confined side question's private answer.
+    NativePeerResult {
+        /// The peer that answered — the exact row the contact named.
+        peer: Box<MayNativePeer>,
+        /// The channel the contact took.
+        mode: MayPeerMode,
+        /// `Btw` carries the peer's answer; `Message` never does.
+        answer: Option<String>,
+    },
     /// Skills scoped to the profile selected in the picker.
     Skills {
         /// Bound to this open, profile and listing.
@@ -433,25 +464,6 @@ impl MayWorkspaceRequest {
     #[must_use]
     pub fn accepts(&self, view: &MayWorkspaceView) -> bool {
         match (self, view) {
-            (
-                Self::SaveSecret {
-                    target,
-                    revision,
-                    replace,
-                    ..
-                },
-                MayWorkspaceView::Secrets {
-                    entries,
-                    revision: after,
-                },
-            ) => (*replace || revision != after) && entries.contains(target),
-            (
-                Self::RemoveSecret { target, revision },
-                MayWorkspaceView::Secrets {
-                    entries,
-                    revision: after,
-                },
-            ) => revision != after && !entries.contains(target),
             (Self::Access { repo }, MayWorkspaceView::Access { access }) => repo == &access.repo,
             (Self::SaveAccess { repo, level, .. }, MayWorkspaceView::Access { access }) => {
                 repo == &access.repo && access.saved && *level == access.level
@@ -483,7 +495,8 @@ impl MayWorkspaceRequest {
                 Self::Schedules | Self::ChangeSchedule { .. },
                 MayWorkspaceView::Schedules { webhook: None, .. },
             )
-            | (Self::Peers, MayWorkspaceView::Peers { .. }) => true,
+            | (Self::Peers, MayWorkspaceView::Peers { .. })
+            | (Self::NativePeers, MayWorkspaceView::NativePeers { .. }) => true,
             (
                 Self::Skills { profile }
                 | Self::InstallSkills { profile, .. }
@@ -528,6 +541,36 @@ impl MayWorkspaceRequest {
                 Self::ContactPeer { .. } | Self::ReceivePeer { .. },
                 MayWorkspaceView::PeerResult { .. },
             ) => self.accepts_peer_result(view),
+            (Self::ContactNativePeer { .. }, MayWorkspaceView::NativePeerResult { .. }) => {
+                self.accepts_native_peer_result(view)
+            }
+            _ => self.accepts_mutation(view),
+        }
+    }
+
+    /// A mutation's reply is the revisioned read after it — the secret
+    /// set is gone or present, the entry list carries the target.
+    fn accepts_mutation(&self, view: &MayWorkspaceView) -> bool {
+        match (self, view) {
+            (
+                Self::SaveSecret {
+                    target,
+                    revision,
+                    replace,
+                    ..
+                },
+                MayWorkspaceView::Secrets {
+                    entries,
+                    revision: after,
+                },
+            ) => (*replace || revision != after) && entries.contains(target),
+            (
+                Self::RemoveSecret { target, revision },
+                MayWorkspaceView::Secrets {
+                    entries,
+                    revision: after,
+                },
+            ) => revision != after && !entries.contains(target),
             _ => false,
         }
     }
@@ -559,6 +602,30 @@ impl MayWorkspaceRequest {
             } => sender == named && *answered == *peer && shape(mode),
             _ => false,
         }
+    }
+
+    /// A `NativePeerResult` binds to the exact peer row and channel
+    /// the contact named — never to a suspended peer, and a `Btw`
+    /// answer is always there and never blank, a message never has one.
+    fn accepts_native_peer_result(&self, view: &MayWorkspaceView) -> bool {
+        let MayWorkspaceView::NativePeerResult {
+            peer: answered,
+            mode: actual,
+            answer,
+        } = view
+        else {
+            return false;
+        };
+        let Self::ContactNativePeer { peer, mode, .. } = self else {
+            return false;
+        };
+        let answer_ok = match mode {
+            MayPeerMode::Message => answer.is_none(),
+            MayPeerMode::Btw => answer
+                .as_deref()
+                .is_some_and(|answer| !answer.trim().is_empty()),
+        };
+        mode == actual && answered == peer && !peer.suspended && answer_ok
     }
 }
 
@@ -865,6 +932,80 @@ mod tests {
         }));
         // a listing view never answers a contact
         assert!(!request.accepts(&MayWorkspaceView::Peers { peers: vec![] }));
+    }
+
+    fn native_peer(title: &str, suspended: bool) -> MayNativePeer {
+        MayNativePeer {
+            machine: "mac-mini".to_owned(),
+            session: "s-1".to_owned(),
+            title: title.to_owned(),
+            running: false,
+            suspended,
+        }
+    }
+
+    #[test]
+    fn native_contact_accepts_only_its_peer_mode_and_answer_shape() {
+        let target = native_peer("build", false);
+        let request = MayWorkspaceRequest::ContactNativePeer {
+            peer: Box::new(target.clone()),
+            mode: crate::may::MayPeerMode::Btw,
+            text: "where is it?".to_owned(),
+        };
+        // peer + mode + a nonempty answer bind.
+        assert!(request.accepts(&MayWorkspaceView::NativePeerResult {
+            peer: Box::new(target.clone()),
+            mode: crate::may::MayPeerMode::Btw,
+            answer: Some("conf/settings.toml".to_owned()),
+        }));
+        // the wrong peer, wrong channel, or an empty/missing answer do not.
+        assert!(!request.accepts(&MayWorkspaceView::NativePeerResult {
+            peer: Box::new(native_peer("other", false)),
+            mode: crate::may::MayPeerMode::Btw,
+            answer: Some("conf/settings.toml".to_owned()),
+        }));
+        assert!(!request.accepts(&MayWorkspaceView::NativePeerResult {
+            peer: Box::new(target.clone()),
+            mode: crate::may::MayPeerMode::Message,
+            answer: None,
+        }));
+        assert!(!request.accepts(&MayWorkspaceView::NativePeerResult {
+            peer: Box::new(target.clone()),
+            mode: crate::may::MayPeerMode::Btw,
+            answer: Some("   ".to_owned()),
+        }));
+        assert!(!request.accepts(&MayWorkspaceView::NativePeerResult {
+            peer: Box::new(target),
+            mode: crate::may::MayPeerMode::Btw,
+            answer: None,
+        }));
+        // A suspended target's request refuses every result.
+        let suspended = MayWorkspaceRequest::ContactNativePeer {
+            peer: Box::new(native_peer("cold", true)),
+            mode: crate::may::MayPeerMode::Message,
+            text: "ping".to_owned(),
+        };
+        assert!(!suspended.accepts(&MayWorkspaceView::NativePeerResult {
+            peer: Box::new(native_peer("cold", true)),
+            mode: crate::may::MayPeerMode::Message,
+            answer: None,
+        }));
+        // A message result never carries an answer.
+        let message = MayWorkspaceRequest::ContactNativePeer {
+            peer: Box::new(native_peer("build", false)),
+            mode: crate::may::MayPeerMode::Message,
+            text: "ping".to_owned(),
+        };
+        assert!(message.accepts(&MayWorkspaceView::NativePeerResult {
+            peer: Box::new(native_peer("build", false)),
+            mode: crate::may::MayPeerMode::Message,
+            answer: None,
+        }));
+        assert!(!message.accepts(&MayWorkspaceView::NativePeerResult {
+            peer: Box::new(native_peer("build", false)),
+            mode: crate::may::MayPeerMode::Message,
+            answer: Some("nope".to_owned()),
+        }));
     }
 
     #[test]

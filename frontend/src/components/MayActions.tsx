@@ -37,6 +37,7 @@ import {
   type MayUsage,
   type MayWorkSection,
   type MayBotSelection,
+  type MayNativeDirectory,
   type MayPeer,
   type MayWorkspaceRequest,
   type MayWorkspaceView,
@@ -68,7 +69,7 @@ import MaySecrets from "./MaySecrets";
 import MayRules from "./MayRules";
 import { MaySleep, MaySchedules } from "./MayAutomation";
 import { MayBots } from "./MayBots";
-import { MayPeers } from "./MayPeers";
+import { MayPeers, type PeerSource } from "./MayPeers";
 import { MaySsh } from "./MaySsh";
 import MayWorkspace from "./MayWorkspace";
 import MayQuestions from "./MayQuestions";
@@ -481,7 +482,7 @@ export default function MayActions(props: MayActionsProps) {
   // another profile re-reads it under that id.
   const [profilesData, setProfilesData] = createSignal<MayProfileView>();
   const [profilesNotice, setProfilesNotice] = createSignal<string>();
-  const [workspace, setWorkspace] = createSignal<Exclude<MayWorkspaceView, { kind: "library" | "file" | "diagnostics" | "access" | "secrets" | "rules" | "sleep" | "schedules" | "bots" | "ssh" | "peers" | "peer_result" }>>();
+  const [workspace, setWorkspace] = createSignal<Exclude<MayWorkspaceView, { kind: "library" | "file" | "diagnostics" | "access" | "secrets" | "rules" | "sleep" | "schedules" | "bots" | "ssh" | "peers" | "peer_result" | "native_peers" | "native_peer_result" }>>();
   const [secrets, setSecrets] = createSignal<Extract<MayWorkspaceView, { kind: "secrets" }>>();
   const [rules, setRules] = createSignal<Extract<MayWorkspaceView, { kind: "rules" }>>();
   const [sleepSheet, setSleepSheet] = createSignal<Extract<MayWorkspaceView, { kind: "sleep" }>>();
@@ -489,7 +490,12 @@ export default function MayActions(props: MayActionsProps) {
   const [botSheet, setBotSheet] = createSignal<Extract<MayWorkspaceView, { kind: "bots" }>["sheet"]>();
   const [sshSheet, setSshSheet] = createSignal<Extract<MayWorkspaceView, { kind: "ssh" }>["sheet"]>();
   const [peersData, setPeersData] = createSignal<MayPeer[]>();
-  const [peerResult, setPeerResult] = createSignal<Extract<MayWorkspaceView, { kind: "peer_result" }>>();
+  const [nativePeersData, setNativePeersData] = createSignal<MayNativeDirectory>();
+  const [peerSource, setPeerSource] = createSignal<PeerSource>("flyco");
+  const [peerResult, setPeerResult] = createSignal<
+    | Extract<MayWorkspaceView, { kind: "peer_result" }>
+    | Extract<MayWorkspaceView, { kind: "native_peer_result" }>
+  >();
   // The panel the user last asked for — a `bots` invalidation re-reads
   // the same selection instead of falling back to the list.
   let botSelection: MayBotSelection | null = null;
@@ -508,6 +514,8 @@ export default function MayActions(props: MayActionsProps) {
     setBotSheet(undefined);
     setSshSheet(undefined);
     setPeersData(undefined);
+    setNativePeersData(undefined);
+    setPeerSource("flyco");
     setPeerResult(undefined);
     botSelection = null;
     setAccess(undefined);
@@ -726,7 +734,9 @@ export default function MayActions(props: MayActionsProps) {
                 r.view.kind === "bots" ||
                 r.view.kind === "ssh" ||
                 r.view.kind === "peers" ||
-                r.view.kind === "peer_result"))) &&
+                r.view.kind === "native_peers" ||
+                r.view.kind === "peer_result" ||
+                r.view.kind === "native_peer_result"))) &&
           atReset !== resetEpoch
         ) {
           if (action.action === "send_turn") {
@@ -845,6 +855,42 @@ export default function MayActions(props: MayActionsProps) {
             else if (r.view.kind === "peers") {
               setPeersData(r.view.peers);
               setPeerResult(undefined);
+            }
+            else if (r.view.kind === "native_peers") {
+              setNativePeersData(r.view.directory);
+              setPeerResult(undefined);
+            }
+            else if (r.view.kind === "native_peer_result") {
+              // The native result binds to this request's own contact —
+              // the exact peer row (a renamed or re-suspended row is a
+              // different answer), the channel and a nonempty btw
+              // answer, or it is a fixed error, never displayed.
+              const contact =
+                action.action === "workspace" &&
+                action.request.kind === "contact_native_peer"
+                  ? action.request
+                  : undefined;
+              const answered = r.view.peer;
+              const answerOk =
+                contact !== undefined &&
+                (contact.mode === "btw"
+                  ? (r.view.answer?.trim() ?? "") !== ""
+                  : r.view.answer == null);
+              if (
+                contact === undefined ||
+                contact.peer.machine !== answered.machine ||
+                contact.peer.session !== answered.session ||
+                contact.peer.title !== answered.title ||
+                contact.peer.running !== answered.running ||
+                contact.peer.suspended ||
+                answered.suspended ||
+                r.view.mode !== contact.mode ||
+                !answerOk
+              ) {
+                setProfilesNotice("The peer's answer did not match the request");
+              } else {
+                setPeerResult(r.view);
+              }
             }
             else if (r.view.kind === "peer_result") {
               // The result binds to this request's own contact —
@@ -1069,7 +1115,12 @@ export default function MayActions(props: MayActionsProps) {
         return;
       }
       if (view() === "peers") {
-        runTool({ kind: "peers" });
+        // A fresh read replaces both stores — a failed read shows
+        // "Could not read", never a stale target under either network.
+        setPeersData(undefined);
+        setNativePeersData(undefined);
+        setPeerResult(undefined);
+        runTool(peerSource() === "native" ? { kind: "native_peers" } : { kind: "peers" });
         return;
       }
       if (view() === "access") return runTool({ kind: "access", repo: access()?.repo ?? null });
@@ -1489,6 +1540,7 @@ export default function MayActions(props: MayActionsProps) {
         }
         if (view() === "peers") {
           setPeersData(undefined);
+          setNativePeersData(undefined);
           setPeerResult(undefined);
         }
         // An automation sheet invalidated mid-flight: bump the epoch
@@ -1543,6 +1595,7 @@ export default function MayActions(props: MayActionsProps) {
           setBotSheet(undefined);
           setSshSheet(undefined);
           setPeersData(undefined);
+          setNativePeersData(undefined);
           setPeerResult(undefined);
         }
         setConfirming(undefined);
@@ -2475,10 +2528,22 @@ export default function MayActions(props: MayActionsProps) {
           </Show>
           <Show when={view() === "peers"}>
             <MayPeers
+              source={peerSource()}
               peers={peersData()}
+              native={nativePeersData()}
               result={peerResult()}
               pending={pending() !== undefined}
               notice={profilesNotice()}
+              onSource={(source) => {
+                // A switch retires drafts, prior results and BOTH
+                // listings before the read — a failed read shows
+                // "Could not read", never a stale target.
+                setPeerSource(source);
+                setPeersData(undefined);
+                setNativePeersData(undefined);
+                setPeerResult(undefined);
+                runTool(source === "native" ? { kind: "native_peers" } : { kind: "peers" });
+              }}
               onRequest={runTool}
               onBack={() => {
                 clearWorkspace();

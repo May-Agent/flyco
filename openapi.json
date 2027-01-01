@@ -19101,6 +19101,65 @@
           }
         }
       },
+      "MayNativeDirectory": {
+        "type": "object",
+        "description": "May's own peer directory — the peers that answered and the machine\nnames that did not, never why they did not.",
+        "required": [
+          "peers",
+          "unavailable"
+        ],
+        "properties": {
+          "peers": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/MayNativePeer"
+            },
+            "description": "The sessions that answered."
+          },
+          "unavailable": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The machine names that did not."
+          }
+        },
+        "additionalProperties": false
+      },
+      "MayNativePeer": {
+        "type": "object",
+        "description": "One session May's own peer discovery sees — the machine and the\nnative session id are the only coordinates a contact carries.",
+        "required": [
+          "machine",
+          "session",
+          "title",
+          "running",
+          "suspended"
+        ],
+        "properties": {
+          "machine": {
+            "type": "string",
+            "description": "The machine that hosts the session."
+          },
+          "running": {
+            "type": "boolean",
+            "description": "Whether a turn is in flight."
+          },
+          "session": {
+            "type": "string",
+            "description": "The native session id on that machine."
+          },
+          "suspended": {
+            "type": "boolean",
+            "description": "A suspended cloud home — a private ask never wakes it."
+          },
+          "title": {
+            "type": "string",
+            "description": "The session's display title."
+          }
+        },
+        "additionalProperties": false
+      },
       "MayNetworkLog": {
         "type": "object",
         "description": "A session network decision. URLs, credentials and raw reasons are excluded.",
@@ -22816,6 +22875,51 @@
           },
           {
             "type": "object",
+            "description": "The sessions May's own network discovered — the machine's daemon\nlists them, never the control plane.",
+            "required": [
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "native_peers"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Contact one discovered peer — the exact row reviewed, the\nchannel and the private text. The source session's own daemon\nre-lists before it sends, and the sender identity is minted\nthere — a client names no sender, address or endpoint.",
+            "required": [
+              "peer",
+              "mode",
+              "text",
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "contact_native_peer"
+                ]
+              },
+              "mode": {
+                "$ref": "#/components/schemas/MayPeerMode",
+                "description": "Queue message or confined side question."
+              },
+              "peer": {
+                "$ref": "#/components/schemas/MayNativePeer",
+                "description": "The peer row as the directory showed it."
+              },
+              "text": {
+                "type": "string",
+                "description": "The private text — never chat, never another client."
+              }
+            }
+          },
+          {
+            "type": "object",
             "description": "INTERNAL: the frame the control plane hands the receiving\nsession's daemon. A public client sending this is refused before\nanything is relayed — the sender, peer and text are the control\nplane's re-address of a verified `ContactPeer`.",
             "required": [
               "sender",
@@ -23326,6 +23430,58 @@
               "sender": {
                 "$ref": "#/components/schemas/Uuid",
                 "description": "The verified session the contact came from — its echo\nbinds the reply to the request."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "The sessions May's own network discovered.",
+            "required": [
+              "directory",
+              "kind"
+            ],
+            "properties": {
+              "directory": {
+                "$ref": "#/components/schemas/MayNativeDirectory",
+                "description": "Reachable peers and the machine names that did not answer."
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "native_peers"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "The result of a native contact — queued message, or the\nconfined side question's private answer.",
+            "required": [
+              "peer",
+              "mode",
+              "kind"
+            ],
+            "properties": {
+              "answer": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "`Btw` carries the peer's answer; `Message` never does."
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "native_peer_result"
+                ]
+              },
+              "mode": {
+                "$ref": "#/components/schemas/MayPeerMode",
+                "description": "The channel the contact took."
+              },
+              "peer": {
+                "$ref": "#/components/schemas/MayNativePeer",
+                "description": "The peer that answered — the exact row the contact named."
               }
             }
           },

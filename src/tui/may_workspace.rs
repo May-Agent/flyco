@@ -5,7 +5,8 @@ use std::fmt;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use flyco_core::may::library::LibraryRead;
 use flyco_core::may::{
-    MayAcpChoice, MaySkill, MayWorkspaceRequest as Request, MayWorkspaceView as View,
+    MayAcpChoice, MayNativeDirectory, MaySkill, MayWorkspaceRequest as Request,
+    MayWorkspaceView as View,
 };
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
@@ -102,7 +103,14 @@ impl Workspace {
             },
             bots: matches!(view, View::Bots { .. }).then(Bots::new),
             ssh: matches!(view, View::Ssh { .. }).then(Ssh::new),
-            peers: matches!(view, View::Peers { .. } | View::PeerResult { .. }).then(Peers::new),
+            peers: matches!(
+                view,
+                View::Peers { .. }
+                    | View::PeerResult { .. }
+                    | View::NativePeers { .. }
+                    | View::NativePeerResult { .. }
+            )
+            .then(Peers::new),
             diagnostics: previous
                 .filter(|_| matches!(view, View::Diagnostics { .. }))
                 .map_or_else(Diagnostics::default, |old| old.diagnostics.refreshed()),
@@ -136,6 +144,7 @@ impl Workspace {
             View::HomeMemory { .. } => Request::HomeMemory,
             View::Ssh { .. } => Request::Ssh,
             View::Peers { .. } | View::PeerResult { .. } => Request::Peers,
+            View::NativePeers { .. } | View::NativePeerResult { .. } => Request::NativePeers,
             View::Skills { profile, .. } => Request::Skills {
                 profile: profile.clone(),
             },
@@ -171,6 +180,14 @@ impl Workspace {
         if matches!(self.view, View::PeerResult { .. }) {
             self.view = View::Peers { peers: vec![] };
         }
+        if matches!(self.view, View::NativePeerResult { .. }) {
+            self.view = View::NativePeers {
+                directory: MayNativeDirectory {
+                    peers: Vec::new(),
+                    unavailable: Vec::new(),
+                },
+            };
+        }
     }
 
     pub(super) fn dirty(&self) -> bool {
@@ -185,7 +202,7 @@ impl Workspace {
                 .as_ref()
                 .is_some_and(super::may_bots::Bots::editing),
             View::Ssh { .. } => self.ssh.as_ref().is_some_and(super::may_ssh::Ssh::editing),
-            View::Peers { .. } => self
+            View::Peers { .. } | View::NativePeers { .. } => self
                 .peers
                 .as_ref()
                 .is_some_and(super::may_peers::Peers::editing),
@@ -194,7 +211,8 @@ impl Workspace {
             | View::Diagnostics { .. }
             | View::Library { .. }
             | View::File { .. }
-            | View::PeerResult { .. } => false,
+            | View::PeerResult { .. }
+            | View::NativePeerResult { .. } => false,
             View::Settings { settings, .. } => self.settings.dirty(settings),
             View::Mcp { .. } | View::Acp { .. } => self.connections.editing(),
             View::HomeMemory { content, .. } => self.editor.text() != content,
@@ -227,7 +245,7 @@ impl Workspace {
                     tool.paste(text);
                 }
             }
-            View::Peers { .. } => {
+            View::Peers { .. } | View::NativePeers { .. } => {
                 if let Some(tool) = &mut self.peers {
                     tool.paste(text);
                 }
@@ -240,7 +258,10 @@ impl Workspace {
             View::Skills { .. } if matches!(self.mode, SkillMode::Install) => {
                 self.editor.insert_str(text);
             }
-            View::Access { .. } | View::Skills { .. } | View::PeerResult { .. } => {}
+            View::Access { .. }
+            | View::Skills { .. }
+            | View::PeerResult { .. }
+            | View::NativePeerResult { .. } => {}
         }
     }
 
@@ -287,6 +308,8 @@ impl Workspace {
                 | View::Ssh { .. }
                 | View::Peers { .. }
                 | View::PeerResult { .. }
+                | View::NativePeers { .. }
+                | View::NativePeerResult { .. }
         )
     }
 
@@ -384,7 +407,10 @@ impl Workspace {
                     .as_mut()
                     .map_or(Outcome::None, |tool| tool.key(key, sheet));
             }
-            View::Peers { .. } | View::PeerResult { .. } => {
+            View::Peers { .. }
+            | View::PeerResult { .. }
+            | View::NativePeers { .. }
+            | View::NativePeerResult { .. } => {
                 return self
                     .peers
                     .as_mut()
@@ -482,14 +508,9 @@ impl Workspace {
         )
     }
 
-    pub(super) fn draw(
-        &self,
-        frame: &mut Frame,
-        area: Rect,
-        notice: Option<&str>,
-        spinner: Option<&str>,
-    ) {
-        let title = match &self.view {
+    /// The heading each view answers under.
+    fn title(&self) -> String {
+        match &self.view {
             View::Secrets { .. } => "May secrets".to_owned(),
             View::Rules { rules } => format!(
                 "Import {} rules & skills",
@@ -503,6 +524,9 @@ impl Workspace {
             View::Bots { .. } => "May bots".to_owned(),
             View::Ssh { .. } => "SSH servers".to_owned(),
             View::Peers { .. } | View::PeerResult { .. } => "May session peers".to_owned(),
+            View::NativePeers { .. } | View::NativePeerResult { .. } => {
+                "May network peers".to_owned()
+            }
             View::Access { .. } => "Project access".to_owned(),
             View::Diagnostics { .. } => "May diagnostics".to_owned(),
             View::Library { .. } | View::File { .. } => "Session library".to_owned(),
@@ -513,7 +537,17 @@ impl Workspace {
             View::Acp { .. } => "ACP agents".to_owned(),
             View::HomeMemory { .. } => "Home memory (all profiles)".to_owned(),
             View::Skills { name, .. } => format!("Skills: {name}"),
-        };
+        }
+    }
+
+    pub(super) fn draw(
+        &self,
+        frame: &mut Frame,
+        area: Rect,
+        notice: Option<&str>,
+        spinner: Option<&str>,
+    ) {
+        let title = self.title();
         let block = Block::bordered()
             .title(format!(" {title} {} ", spinner.unwrap_or_default()))
             .cyan();
@@ -546,7 +580,10 @@ impl Workspace {
                 || "Ctrl+R refresh  Esc back".to_owned(),
                 |tool| tool.draw(frame, body, sheet).to_owned(),
             ),
-            View::Peers { .. } | View::PeerResult { .. } => self.peers_hint(frame, body),
+            View::Peers { .. }
+            | View::PeerResult { .. }
+            | View::NativePeers { .. }
+            | View::NativePeerResult { .. } => self.peers_hint(frame, body),
             View::Access { access } => self.access.draw(frame, body, access).to_owned(),
             View::Diagnostics { snapshot } => {
                 self.diagnostics.draw(frame, body, snapshot).to_owned()

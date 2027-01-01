@@ -232,6 +232,8 @@ impl MayProfilesOverlay {
                     | MayWorkspaceRequest::ChangeSsh { .. }
                     | MayWorkspaceRequest::Peers
                     | MayWorkspaceRequest::ContactPeer { .. }
+                    | MayWorkspaceRequest::NativePeers
+                    | MayWorkspaceRequest::ContactNativePeer { .. }
             )
         });
         self.workspace
