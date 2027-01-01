@@ -7115,8 +7115,9 @@
     },
     "/v1/sessions/{id}/browser/stream": {
       "get": {
-        "summary": "app::browser_stream",
-        "operationId": "app::browser_stream",
+        "summary": "Streams the session's May browser to the owner.",
+        "description": "Streams the session's May browser to the owner.\n\nThe `Browser` tab's relay stream for a private in-memory May browser:\n`hello` names this viewer's watcher, `state` every announced edge,\n`picture` the newest screenshot. `Cache-Control: no-store` — frames\nare never shared material. Only a May session's daemon can speak the\nbook.\n\nCost per call: 1 D1 read ([`sessions::require_active_may`] — one\nrow, three columns), then 1 Durable Object call held open for the\nstream. The room does exactly 1 presence read; every watcher fact\nafter that is in memory — no writes, no KV, no R2, no subrequests\nbeyond auth.",
+        "operationId": "flyco_api::app::browser_stream",
         "parameters": [
           {
             "name": "id",
@@ -7129,7 +7130,7 @@
         ],
         "responses": {
           "200": {
-            "description": "Successful response"
+            "description": "Response"
           }
         }
       }

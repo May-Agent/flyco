@@ -2006,8 +2006,23 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** app::browser_stream */
-        get: operations["app::browser_stream"];
+        /**
+         * Streams the session's May browser to the owner.
+         * @description Streams the session's May browser to the owner.
+         *
+         *     The `Browser` tab's relay stream for a private in-memory May browser:
+         *     `hello` names this viewer's watcher, `state` every announced edge,
+         *     `picture` the newest screenshot. `Cache-Control: no-store` — frames
+         *     are never shared material. Only a May session's daemon can speak the
+         *     book.
+         *
+         *     Cost per call: 1 D1 read ([`sessions::require_active_may`] — one
+         *     row, three columns), then 1 Durable Object call held open for the
+         *     stream. The room does exactly 1 presence read; every watcher fact
+         *     after that is in memory — no writes, no KV, no R2, no subrequests
+         *     beyond auth.
+         */
+        get: operations["flyco_api::app::browser_stream"];
         put?: never;
         post?: never;
         delete?: never;
@@ -14662,7 +14677,7 @@ export interface operations {
             };
         };
     };
-    "app::browser_stream": {
+    "flyco_api::app::browser_stream": {
         parameters: {
             query?: never;
             header?: never;
@@ -14673,7 +14688,7 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Successful response */
+            /** @description Response */
             200: {
                 headers: {
                     [name: string]: unknown;
