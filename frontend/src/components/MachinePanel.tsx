@@ -15,6 +15,7 @@ import {
   capacityLabel,
   hourlyLabel,
   runtimeOf,
+  resizeEntries,
   shortMachineType,
 } from "../lib/machines";
 import { cx } from "../lib/cx";
@@ -58,7 +59,18 @@ export interface MachinePanelProps {
  */
 export default function MachinePanel(props: MachinePanelProps) {
   const machine = () => props.machine;
-  const [catalog] = createQuery(() => getMachineCatalog());
+  // The catalog scoped to this machine's own axes — provider, account,
+  // region, runtime — which is also the set a resize may reach. Keyed on
+  // the machine itself so a binding that changes refetches instead of
+  // offering the old machine's set.
+  const [catalog] = createQuery(machine, (view) =>
+    getMachineCatalog({
+      provider: view.spec.provider,
+      account: view.provider_account,
+      region: view.region,
+      runtime: runtimeOf(view.spec),
+    }),
+  );
   // The account labels the slider's filters read; the catalog itself only
   // carries account ids.
   const [providers] = createQuery(() => listProviders());
@@ -82,11 +94,57 @@ export default function MachinePanel(props: MachinePanelProps) {
     ),
   );
 
+  /** The linked account's label, falling back to its stable id. */
+  const accountLabel = createMemo(() => {
+    const account = providers()?.find(
+      (linked) => linked.id === machine().provider_account,
+    );
+    return account?.label ?? machine().provider_account;
+  });
+
+  /** The machine belongs to this session — a stale view under a new
+      session must not carry actions onto it. */
+  const bound = () => machine().session === props.sessionId;
+
+  /** The resize options this machine could actually take — one other
+      type on the same axes must exist for the button to offer anything. */
+  const resizable = createMemo(() =>
+    resizeEntries(machine(), catalog()?.entries ?? []),
+  );
+
+  /** Resize is offered while a machine can move and a real other type
+      on its axes exists to move to. */
+  const canResize = createMemo(
+    () =>
+      bound() &&
+      (machine().state === "running" || machine().state === "deallocated") &&
+      resizable().some((entry) => entry.machine_type !== machine().spec.machine_type),
+  );
+
+  // A machine that changed under an open form leaves the form pointing
+  // at a machine that may no longer exist — the draft goes with it.
+  createEffect(
+    on(
+      machine,
+      () => {
+        setResizing(false);
+      },
+      { defer: true },
+    ),
+  );
+
   async function onStart(): Promise<void> {
+    const session = props.sessionId;
+    if (machine().session !== session) {
+      return;
+    }
     setBusy(true);
     setError(null);
     try {
-      await startSessionMachine(props.sessionId);
+      await startSessionMachine(session);
+      if (props.sessionId !== session) {
+        return;
+      }
       props.onChanged?.();
     } catch (err) {
       setError(err);
@@ -96,10 +154,17 @@ export default function MachinePanel(props: MachinePanelProps) {
   }
 
   async function onStop(): Promise<void> {
+    const session = props.sessionId;
+    if (machine().session !== session) {
+      return;
+    }
     setBusy(true);
     setError(null);
     try {
-      await stopSessionMachine(props.sessionId);
+      await stopSessionMachine(session);
+      if (props.sessionId !== session) {
+        return;
+      }
       props.onChanged?.();
     } catch (err) {
       setError(err);
@@ -109,10 +174,17 @@ export default function MachinePanel(props: MachinePanelProps) {
   }
 
   async function onResize(machineType: string): Promise<void> {
+    const session = props.sessionId;
+    if (machine().session !== session) {
+      return;
+    }
     setBusy(true);
     setError(null);
     try {
-      await resizeSessionMachine(props.sessionId, machineType);
+      await resizeSessionMachine(session, machineType);
+      if (props.sessionId !== session) {
+        return;
+      }
       props.onChanged?.();
       setResizing(false);
     } catch (err) {
@@ -126,18 +198,9 @@ export default function MachinePanel(props: MachinePanelProps) {
   // The catalog row this machine was picked from, for the capacity a
   // container's opaque type name does not carry and the price the view has
   // not learned yet.
-  const entry = createMemo<MachineCatalogEntry | undefined>(() => {
-    const view = machine();
-    if (view === undefined) {
-      return undefined;
-    }
-    return catalog()?.entries.find(
-      (candidate) =>
-        candidate.provider === view.spec.provider &&
-        candidate.region === view.region &&
-        candidate.machine_type === view.spec.machine_type,
-    );
-  });
+  const entry = createMemo<MachineCatalogEntry | undefined>(() =>
+    resizable().find((entry) => entry.machine_type === machine().spec.machine_type),
+  );
 
   return (
     <section class={cx(styles.panel, props.embedded === true && styles.embedded)} aria-label="Machine">
@@ -155,9 +218,14 @@ export default function MachinePanel(props: MachinePanelProps) {
         </span>
       </div>
       <dl class={styles.facts}>
+
         <div class={styles.factRow}>
           <dt class={styles.factLabel}>Provider</dt>
           <dd>{PROVIDER_LABEL[machine().spec.provider]}</dd>
+        </div>
+        <div class={styles.factRow}>
+          <dt class={styles.factLabel}>Account</dt>
+          <dd>{accountLabel()}</dd>
         </div>
         <div class={styles.factRow}>
           <dt class={styles.factLabel}>Region</dt>
@@ -182,19 +250,19 @@ export default function MachinePanel(props: MachinePanelProps) {
       </dl>
       <ProblemNotice error={error()} />
       <div class={styles.actions}>
-        <Show
-          when={machine().state === "running"}
-          fallback={
-            <button type="button" disabled={busy()} onClick={() => void onStart()}>
-              Start
-            </button>
-          }
-        >
+        {/* Stop only runs while the machine does; start only answers a
+            deallocated one — every other state is in motion already. */}
+        <Show when={bound() && machine().state === "running"}>
           <button type="button" disabled={busy()} onClick={() => void onStop()}>
             Stop
           </button>
         </Show>
-        <Show when={!resizing()}>
+        <Show when={bound() && machine().state === "deallocated"}>
+          <button type="button" disabled={busy()} onClick={() => void onStart()}>
+            Start
+          </button>
+        </Show>
+        <Show when={!resizing() && canResize()}>
           <button type="button" disabled={busy()} onClick={() => setResizing(true)}>
             Resize
           </button>
@@ -202,7 +270,7 @@ export default function MachinePanel(props: MachinePanelProps) {
       </div>
       {/* The same tiered slider the home composer picks a machine with
           (docs/ux.md §7.7), on the machine this session is already on. */}
-      <Show when={resizing()}>
+      <Show when={resizing() && canResize()}>
         <MachineResize
           catalog={catalog()?.entries ?? []}
           accounts={providers() ?? []}

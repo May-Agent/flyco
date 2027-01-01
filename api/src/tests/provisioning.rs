@@ -2283,6 +2283,17 @@ async fn the_agent_reads_its_machine_and_who_chose_it(
         view.machine.machine_type,
         machine_choice(caller.account).machine_type
     );
+
+    // The owner's view names the linked account it bills — the agent's
+    // view does not, which is what keeps the account id off the session
+    // token's surface.
+    let owner: flyco_core::MachineView = client
+        .get(&format!("/v1/sessions/{session}/machine"))
+        .bearer(&caller.token)
+        .send()
+        .await
+        .json();
+    assert_eq!(owner.provider_account, caller.account);
 }
 
 #[skyzen::test]

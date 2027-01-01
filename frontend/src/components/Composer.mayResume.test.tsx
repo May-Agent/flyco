@@ -306,4 +306,59 @@ describe("the composer's local May resume", () => {
     );
     expect(vi.mocked(fetch).mock.calls.length).toBe(fetchBefore);
   });
+  it("keeps the picked codespace account — separate from the model's — on the resume", async () => {
+    // The one type the linked Codespaces account offers.
+    const base = vi.mocked(fetch).getMockImplementation();
+    vi.mocked(fetch).mockImplementation((input, init) => {
+      const url = new URL(String(input instanceof Request ? input.url : input));
+      if (url.pathname === "/v1/machines/catalog") {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              entries: [
+                {
+                  provider: "codespaces",
+                  account: "compute-1",
+                  region: "WestEurope",
+                  machine_type: "standardLinux32gb",
+                  runtime: "vm",
+                  os: "linux",
+                  free_grant: { kind: "monthly_hours", hours: 20 },
+                  capacity: { vcpus: 4, memory_mib: 16384 },
+                  lineage: { architecture: "x86_64", family: "codespaces", generation: null },
+                  pricing: {
+                    kind: "metered",
+                    on_demand_hourly: 180000,
+                    spot_hourly: null,
+                    minimum: null,
+                    storage: { kind: "per_gib_hourly", rate: 100 },
+                  },
+                },
+              ],
+              pending_accounts: [],
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          ),
+        );
+      }
+      return base!(input, init);
+    });
+    const ui = mount();
+    await chooseMay(ui);
+
+    // Pick the only detent under the codespace form.
+    const chip = await ui.findByRole("button", { name: /Choosing/ });
+    chip.click();
+    (await ui.findByRole("radio", { name: "Codespace" })).click();
+
+    await pickSession(ui);
+    const send = await ui.findByRole("button", { name: "Resume May session" });
+    send.click();
+    await vi.waitFor(() => expect(ui.sent.mock.calls.length).toBe(1));
+    const input = ui.sent.mock.calls[0]![0];
+    // The machine rides the compute account the user picked — the model
+    // stays on its own, and never the other way round.
+    expect(input.machine?.providerAccount).toBe("compute-1");
+    expect(input.modelAccountId).toBe("acct-gpt");
+  });
 });

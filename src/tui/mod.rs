@@ -8,6 +8,7 @@
 //! `/resume-devin`).
 
 pub mod app;
+pub mod cloud;
 pub mod commands;
 pub mod input;
 pub mod link;

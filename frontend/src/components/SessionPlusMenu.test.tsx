@@ -12,6 +12,7 @@ const MACHINE: MachineView = {
   hourly: 151_200,
   storage_hourly: 7_040,
   created_at_unix: 1_790_000_000,
+  provider_account: "acct-aws",
   spec: {
     provider: "aws",
     machine_type: "m7i-flex.xlarge",

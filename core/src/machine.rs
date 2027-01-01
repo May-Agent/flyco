@@ -725,6 +725,10 @@ pub struct MachineView {
     pub region: String,
     /// When it was created, seconds since the Unix epoch.
     pub created_at_unix: u64,
+    /// Owner-linked compute account the machine runs on — an
+    /// identifier, never credentials, and only ever returned on the
+    /// owner-scoped machine route.
+    pub provider_account: ProviderAccountId,
 }
 
 /// Answer of `GET /v1/machines/catalog`.

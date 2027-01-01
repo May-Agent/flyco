@@ -28,7 +28,35 @@ const MIB_PER_GIB = 1024;
  * several regions and those are different machines with different prices.
  */
 export function entryKey(entry: MachineCatalogEntry): string {
-  return `${entry.account ?? ""}/${entry.region}/${entry.machine_type}`;
+  return JSON.stringify([entry.account, entry.region, entry.machine_type, runtimeOf(entry)]);
+}
+
+/**
+ * The catalog entries a machine may resize into: same provider, account,
+ * region and runtime — the four axes `POST …/resize` keeps — and, when
+ * the current type's architecture is known from the catalog, only
+ * entries on that architecture, because every provider refuses a move
+ * across ISAs. The current type itself is included — the caller decides
+ * where it lands in the slider or whether the list offers a real other
+ * size.
+ */
+export function resizeEntries(
+  machine: MachineView,
+  catalog: MachineCatalogEntry[],
+): MachineCatalogEntry[] {
+  const scoped = catalog.filter(
+    (entry) =>
+      entry.provider === machine.spec.provider &&
+      entry.account === machine.provider_account &&
+      entry.region === machine.region &&
+      runtimeOf(entry) === runtimeOf(machine.spec),
+  );
+  const architecture = scoped.find(
+    (entry) => entry.machine_type === machine.spec.machine_type,
+  )?.lineage?.architecture;
+  return architecture === undefined
+    ? scoped
+    : scoped.filter((entry) => entry.lineage?.architecture === architecture);
 }
 
 /**

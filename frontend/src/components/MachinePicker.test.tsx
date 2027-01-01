@@ -1,3 +1,4 @@
+import { createSignal } from "solid-js";
 import { describe, expect, it, vi } from "vitest";
 import { fireEvent, render } from "@solidjs/testing-library";
 import { MemoryRouter, Route, createMemoryHistory } from "@solidjs/router";
@@ -41,6 +42,7 @@ const MACHINE: MachineView = {
   hourly: 151_200,
   storage_hourly: 7_040,
   created_at_unix: 1_790_000_000,
+  provider_account: ACCOUNT,
   spec: {
     provider: "aws",
     machine_type: "m7i-flex.xlarge",
@@ -110,11 +112,51 @@ describe("MachineResize", () => {
     expect(onCancel).toHaveBeenCalled();
   });
 
+  it("filters the same size on another account out of the resize", () => {
+    // The catalog a caller passes may be unfiltered: a type another
+    // account also sells is still not a destination this session can
+    // take — the account is part of what a machine is.
+    const OTHER = "11111111-2222-3333-4444-555555555555";
+    const twin: MachineCatalogEntry = {
+      ...LARGE,
+      account: OTHER,
+    };
+    const { getByLabelText } = mount({ catalog: [SMALL, LARGE, twin] });
+    // Two detents on the machine's own account — not three.
+    expect(getByLabelText("Machine")).toHaveAttribute("max", "1");
+  });
+
   it("prices the detent the way the machine is actually billed", () => {
     // The machine holds on-demand capacity, so the line under the track
     // quotes the on-demand rate rather than the spot one.
     const { getByText } = mount({ current: { ...MACHINE, spot: false } });
     expect(getByText("$0.15/hr")).toBeInTheDocument();
+  });
+
+  it("never commits to a replacement when the picked size disappears", () => {
+    // The catalog answer that arrives mid-review is the truth now — a
+    // held pick that left the catalog commits to nothing.
+    const [catalog, setCatalog] = createSignal<MachineCatalogEntry[]>([SMALL, LARGE]);
+    const onResize = vi.fn();
+    const { getByLabelText, getByRole, queryByLabelText } = render(() => (
+      <MachineResize
+        catalog={catalog()}
+        accounts={ACCOUNTS}
+        current={MACHINE}
+        saving={false}
+        onResize={onResize}
+        onCancel={vi.fn()}
+      />
+    ));
+
+    fireEvent.input(getByLabelText("Machine"), { target: { value: "1" } });
+    setCatalog([SMALL]);
+
+    expect(getByRole("button", { name: "Size no longer offered" })).toBeDisabled();
+    // The slider with its stale detent is gone — a way back, not a
+    // silent move.
+    expect(queryByLabelText("Machine")).not.toBeInTheDocument();
+    expect(onResize).not.toHaveBeenCalled();
   });
 });
 
