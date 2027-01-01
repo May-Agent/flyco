@@ -19,11 +19,12 @@ use base64::Engine as _;
 use flyco_core::may::{MayAction, MayReply};
 use flyco_core::may::{
     MayAnswer, MayBackground, MayBoard, MayClone, MayIssue, MayJob, MayJobStatus, MayJobTarget,
-    MayOutputTarget, MayPipeline, MayPipelineStage, MayPlan, MayPr, MayPrChecks, MayPrTransition,
-    MayQuestion, MayQuestionSet, MayRunTarget, MayStageStatus, MaySubagent, MaySwarmMember,
-    MaySwarmMessage,
+    MayOutputTarget, MayPipeline, MayPipelineStage, MayPlan, MayPr, MayPrChecks, MayPrDecision,
+    MayPrOutcome, MayPrReview, MayPrTransition, MayQuestion, MayQuestionSet, MayRunTarget,
+    MayStageStatus, MaySubagent, MaySwarmMember, MaySwarmMessage,
 };
 use hyper::body::Bytes;
+use tokio::sync::watch;
 
 use super::MayError;
 use super::client::{MayClient, REQUEST_BUDGET, eventsource_stream, required};
@@ -292,6 +293,9 @@ pub struct WireIssue {
 #[derive(Debug, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WirePr {
+    /// May's surrogate id for the row.
+    #[serde(default)]
+    pub id: i64,
     /// The session the PR belongs to — verified, never assumed.
     pub session_id: String,
     /// PR number.
@@ -304,6 +308,16 @@ pub struct WirePr {
     pub state: String,
     /// Hosting backend.
     pub backend: String,
+    /// The owner may merge or close it — the session's own gate.
+    pub require_review: bool,
+    /// Its owning session is gone — never reviewable.
+    pub orphaned: bool,
+    /// The commit the PR owns, when pinned — always present, nullable.
+    pub head_sha: Option<String>,
+    /// The commit it was opened against.
+    pub base_sha: String,
+    /// Its last-update stamp.
+    pub updated_at: String,
     /// Check rollup, when the poller has read one.
     #[serde(default)]
     pub checks: Option<WirePrChecks>,
@@ -314,7 +328,7 @@ pub struct WirePr {
 
 /// May's `ApiPrChecks` — rollup counts only; per-check rows stay
 /// upstream.
-#[derive(Debug, serde::Deserialize)]
+#[derive(Debug, Clone, Copy, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WirePrChecks {
     /// Checks still running.
@@ -335,6 +349,50 @@ pub struct WirePrEvent {
     pub actor: String,
     /// When (RFC 3339).
     pub created_at: String,
+}
+
+/// `POST /api/flyco/pr-review` — the verified row plus the decision,
+/// camelCase exactly as the pinned daemon expects.
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct FlycoPrReviewCall<'a> {
+    /// The local session the review rides for.
+    session_id: &'a str,
+    /// The PR's surrogate id.
+    id: i64,
+    /// Its repository key.
+    repo_key: &'a str,
+    /// Its number.
+    number: i64,
+    /// Its backend.
+    backend: &'a str,
+    /// The verified head commit — merges only.
+    head_sha: Option<&'a str>,
+    /// Its base commit.
+    base_sha: &'a str,
+    /// Its last-update stamp.
+    updated_at: &'a str,
+    /// Its title.
+    title: &'a str,
+    /// Its state.
+    state: &'a str,
+    /// Merge or close.
+    decision: MayPrDecision,
+}
+
+/// `/api/flyco/pr-review`'s ack — the session and id it bound to plus
+/// the outcome the host reported.
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct FlycoPrReviewReply {
+    /// The session the review ran for.
+    session_id: String,
+    /// The PR id.
+    id: i64,
+    /// The decision taken.
+    decision: MayPrDecision,
+    /// What the host reported.
+    outcome: MayPrOutcome,
 }
 
 /// `GET /api/sessions/{id}/repo-clones` — May's `CloneView`.
@@ -808,6 +866,9 @@ pub struct WorkContext {
     /// The driver's command channel — a successful save posts
     /// `TasksSaved` so the checkpoint flush stays driver-side.
     pub command_tx: tokio::sync::mpsc::Sender<super::Command>,
+    /// The shared budget gate — rechecked after a fetch, before any
+    /// spend, so a pause landing mid-request stops the post.
+    pub budget: watch::Sender<bool>,
 }
 
 /// A fresh snapshot for this session — the session id is verified: a
@@ -848,6 +909,7 @@ pub async fn perform(context: &WorkContext, action: &MayAction) -> Result<MayRep
         MayAction::Tasks => tasks(context).await,
         MayAction::SaveTasks { revision, content } => save_tasks(context, revision, content).await,
         MayAction::Repositories => repositories(context).await,
+        MayAction::ReviewPr { identity, decision } => review_pr(context, identity, *decision).await,
         MayAction::Swarm => swarm(context).await,
         MayAction::Questions => questions(context).await,
         MayAction::AnswerQuestions { request, answers } => {
@@ -1154,6 +1216,57 @@ async fn save_tasks(
     })
 }
 
+/// The review handle a `Repositories` row earns: `Some` only on a row
+/// the owner may act on — session-owned, `require_review`, live and
+/// actionable — and minted from the exact fields the pinned daemon
+/// re-verifies, so a stale or foreign answer can never be trusted.
+fn pr_review(context: &WorkContext, pr: &WirePr) -> Option<MayPrReview> {
+    if pr.id <= 0
+        || pr.session_id != context.session
+        || pr.orphaned
+        || !pr.require_review
+        || !matches!(pr.state.as_str(), "open" | "failed" | "rejected")
+        || !matches!(pr.backend.as_str(), "may" | "github" | "gitlab")
+    {
+        return None;
+    }
+    // The repo must display unambiguously — credentials, query or
+    // fragment syntax and control characters never mint a handle, and
+    // neither does a URL that names no reviewable source.
+    let raw = pr.repo_key.as_str();
+    if raw
+        .chars()
+        .any(|c| c.is_control() || matches!(c, '@' | '?' | '#'))
+        || raw.is_empty()
+        || (raw.contains("://") && safe_source(raw).is_none())
+    {
+        return None;
+    }
+    // A merge names only the verified head — a full 40/64-hex sha or
+    // nothing; a row without one is close-only.
+    let head = pr.head_sha.as_deref().filter(|sha| {
+        (sha.len() == 40 || sha.len() == 64) && sha.bytes().all(|b| b.is_ascii_hexdigit())
+    });
+    let identity = identity_of(&serde_json::json!([
+        context.instance,
+        context.session,
+        "pr",
+        pr.id,
+        pr.repo_key,
+        pr.backend,
+        pr.number,
+        pr.title,
+        pr.base_sha,
+        pr.head_sha,
+        pr.updated_at,
+        pr.state,
+    ]));
+    Some(MayPrReview {
+        identity,
+        head: head.map(str::to_owned),
+    })
+}
+
 /// `MayAction::Repositories` — issues, PRs and clones joined, each
 /// verified to belong to this session.
 async fn repositories(context: &WorkContext) -> Result<MayReply, MayError> {
@@ -1186,6 +1299,7 @@ async fn repositories(context: &WorkContext) -> Result<MayReply, MayError> {
                             .to_owned(),
                     ));
                 }
+                let review = pr_review(context, &pr);
                 Ok(MayPr {
                     number: pr.number,
                     // A credential-shaped repo key gets the same wash as
@@ -1213,6 +1327,7 @@ async fn repositories(context: &WorkContext) -> Result<MayReply, MayError> {
                         actor: event.actor.clone(),
                         time: event.created_at.clone(),
                     }),
+                    review,
                 })
             })
             .collect::<Result<Vec<MayPr>, MayError>>()?,
@@ -1232,6 +1347,100 @@ async fn repositories(context: &WorkContext) -> Result<MayReply, MayError> {
 /// `MayAction::Swarm` — the boards the answering machine hosts where a
 /// member is this session on this machine; each surviving board's recent
 /// messages are read under the session's own view reader.
+/// `MayAction::ReviewPr` — one verified row, one host call, never a
+/// retry: the fresh `session_prs` read re-verifies the reviewed
+/// identity (which binds every field), then the pinned daemon owns
+/// the policy and the forge call.
+async fn review_pr(
+    context: &WorkContext,
+    identity: &str,
+    decision: MayPrDecision,
+) -> Result<MayReply, MayError> {
+    let _gate = context.write_gate.lock().await;
+    let prs = context.client.session_prs(&context.session).await?;
+    // Exactly one row's review must mint this identity — a moved,
+    // renamed or foreign answer never resolves.
+    let pr = only(
+        &prs,
+        |pr| {
+            pr.session_id == context.session
+                && pr_review(context, pr).is_some_and(|r| r.identity == identity)
+        },
+        "reviewable pull request",
+    )?;
+    // Two rows could share an id only if the listing answered another
+    // machine — the id that POSTs names one PR or nothing.
+    if prs.iter().filter(|p| p.id == pr.id).count() != 1 {
+        return Err(MayError::Protocol("ambiguous pull request".to_owned()));
+    }
+    // A pause landing between the read and the post stops the spend —
+    // the forge call is the budget's, not the relay's.
+    if *context.budget.borrow() {
+        return Ok(MayReply::refused(
+            "the session is budget-paused — its model gateway is shut",
+        ));
+    }
+    let reviewed = pr_review(context, pr)
+        .ok_or_else(|| MayError::Protocol("the pull request is no longer reviewable".to_owned()))?;
+    // A merge needs the verified head; a close still carries the pinned
+    // row's head verbatim — the pinned daemon revalidates every field
+    // against the fresh row.
+    if decision == MayPrDecision::Merge && reviewed.head.is_none() {
+        return Err(MayError::Protocol(
+            "the pull request has no merge head".to_owned(),
+        ));
+    }
+    let head = pr.head_sha.as_deref();
+    let reply: FlycoPrReviewReply = context
+        .client
+        .call(
+            "POST",
+            "/api/flyco/pr-review",
+            Some(
+                serde_json::to_vec(&FlycoPrReviewCall {
+                    session_id: &context.session,
+                    id: pr.id,
+                    repo_key: &pr.repo_key,
+                    number: pr.number,
+                    backend: &pr.backend,
+                    head_sha: head,
+                    base_sha: &pr.base_sha,
+                    updated_at: &pr.updated_at,
+                    title: &pr.title,
+                    state: &pr.state,
+                    decision,
+                })
+                .expect("a review payload serializes")
+                .into(),
+            ),
+            REQUEST_BUDGET,
+            "pull request review",
+        )
+        .await?;
+    // The ack must bind to the call asked — session, id and decision,
+    // and an outcome that decision admits (Submitted either; Merged only
+    // a merge; Closed only a close). A foreign or swapped answer is a
+    // protocol fault, never shown.
+    if reply.session_id != context.session {
+        return Err(MayError::Protocol(
+            "the review ack answered another session".to_owned(),
+        ));
+    }
+    let outcome_fits = reply.outcome == MayPrOutcome::Submitted
+        || (reply.outcome == MayPrOutcome::Merged && decision == MayPrDecision::Merge)
+        || (reply.outcome == MayPrOutcome::Closed && decision == MayPrDecision::Close);
+    if reply.id != pr.id || reply.decision != decision || !outcome_fits {
+        return Err(MayError::Protocol(
+            "the review ack answered another call".to_owned(),
+        ));
+    }
+    Ok(MayReply::PrReviewed {
+        identity: identity.to_owned(),
+        decision,
+        outcome: reply.outcome,
+    })
+}
+
 async fn swarm(context: &WorkContext) -> Result<MayReply, MayError> {
     let state = context.client.swarm_state().await?;
     // Only boards this machine hosts, where a member on this machine is

@@ -33,6 +33,7 @@ import {
   type MayHistoryEntry,
   type MayPlan,
   type MayPr,
+  type MayPrDecision,
   type MayReply,
   type MayUsage,
   type MayWorkSection,
@@ -490,6 +491,14 @@ export default function MayActions(props: MayActionsProps) {
   const [botSheet, setBotSheet] = createSignal<Extract<MayWorkspaceView, { kind: "bots" }>["sheet"]>();
   const [sshSheet, setSshSheet] = createSignal<Extract<MayWorkspaceView, { kind: "ssh" }>["sheet"]>();
   const [peersData, setPeersData] = createSignal<MayPeer[]>();
+  // A frozen review call — the exact row the confirm names, cleared on
+  // refresh, invalidation, disconnect or refusal.
+  const [prArm, setPrArm] = createSignal<{
+    identity: string;
+    decision: MayPrDecision;
+  }>();
+  const [prNotice, setPrNotice] = createSignal<string>();
+
   const [nativePeersData, setNativePeersData] = createSignal<MayNativeDirectory>();
   const [peerSource, setPeerSource] = createSignal<PeerSource>("flyco");
   const [peerResult, setPeerResult] = createSignal<
@@ -515,6 +524,8 @@ export default function MayActions(props: MayActionsProps) {
     setSshSheet(undefined);
     setPeersData(undefined);
     setNativePeersData(undefined);
+    setPrArm(undefined);
+    setPrNotice(undefined);
     setPeerSource("flyco");
     setPeerResult(undefined);
     botSelection = null;
@@ -728,6 +739,7 @@ export default function MayActions(props: MayActionsProps) {
         if (
           (r.kind === "history" ||
             r.kind === "queue" ||
+            r.kind === "pr_reviewed" ||
             (r.kind === "workspace" &&
               (r.view.kind === "sleep" ||
                 r.view.kind === "schedules" ||
@@ -754,6 +766,9 @@ export default function MayActions(props: MayActionsProps) {
           refreshQueued = false;
           if (action.action === "rewind") {
             submittedRewind = undefined;
+          }
+          if (action.action === "review_pr" || action.action === "repositories") {
+            setPrArm(undefined);
           }
           if (action.action === "save_tasks") {
             setSaveNotice(`${r.message} — Refresh reads the newer list`);
@@ -826,6 +841,41 @@ export default function MayActions(props: MayActionsProps) {
           }
         } else if (r.kind === "repositories") {
           setReposData({ issues: r.issues, prs: r.prs, clones: r.clones });
+          // A row that stopped minting its handle retires the arm — the
+          // frozen call can never fire on a moved listing.
+          const armed = prArm();
+          if (
+            armed &&
+            !r.prs.some((pr) => pr.review?.identity === armed.identity)
+          ) {
+            setPrArm(undefined);
+          }
+        } else if (r.kind === "pr_reviewed") {
+          // The ack binds to the call this panel asked — the action's
+          // own identity and decision, and an outcome the decision
+          // admits. Submitted is not merged; a terminal word lands
+          // only on its own call.
+          setPrArm(undefined);
+          const honest =
+            action.action === "review_pr" &&
+            r.identity === action.identity &&
+            r.decision === action.decision &&
+            (r.outcome === "submitted" ||
+              (r.outcome === "merged" && action.decision === "merge") ||
+              (r.outcome === "closed" && action.decision === "close"));
+          if (honest) {
+            setPrNotice(
+              r.outcome === "submitted"
+                ? "Submitted"
+                : r.outcome === "merged"
+                  ? "Merged"
+                  : "Closed",
+            );
+            // One trailing refresh re-lists the truth — never a loop.
+            refreshQueued = true;
+          } else {
+            setError("the review answer did not match the request");
+          }
         } else if (r.kind === "swarm") {
           setBoards(r.boards);
         } else if (r.kind === "questions") {
@@ -1025,6 +1075,9 @@ export default function MayActions(props: MayActionsProps) {
         if (action.action === "rewind") {
           submittedRewind = undefined;
         }
+        if (action.action === "repositories" || action.action === "review_pr") {
+          setPrArm(undefined);
+        }
         if (cause instanceof ApiProblem && cause.retryAfterMs != null) {
           setError(
             `${cause.message} — try again after ${Math.ceil(cause.retryAfterMs / 1000)}s`,
@@ -1073,6 +1126,7 @@ export default function MayActions(props: MayActionsProps) {
       case "tasks":
         return { action: "tasks" };
       case "repos":
+        setPrArm(undefined);
         return { action: "repositories" };
       case "swarm":
         return { action: "swarm" };
@@ -1084,6 +1138,22 @@ export default function MayActions(props: MayActionsProps) {
   }
 
   /** One work view's refresh — the panel's only automatic read. */
+  const reviewPr = () => {
+    const arm = prArm();
+    if (!arm) {
+      return;
+    }
+    setPrNotice(undefined);
+    // The submit freezes — the frozen row's own Confirm/Cancel is gone
+    // while the call is in flight, and pending disables the rest.
+    setPrArm(undefined);
+    run("review", {
+      action: "review_pr",
+      identity: arm.identity,
+      decision: arm.decision,
+    });
+  };
+
   function refreshView(
     which: "jobs" | "tasks" | "repos" | "swarm" | "queue" | "history" | "profiles" | "bots",
   ) {
@@ -1635,12 +1705,32 @@ export default function MayActions(props: MayActionsProps) {
     ),
   );
 
+  /**
+   * The repos surface's clears — arm, notice, listing and any call in
+   * flight — shared by the Back button and the dead-link path.
+   */
+  function clearRepos() {
+    setPrArm(undefined);
+    setPrNotice(undefined);
+    setReposData(undefined);
+    if (pending() !== undefined) {
+      generation += 1;
+      setPending(undefined);
+      refreshQueued = false;
+    }
+  }
+
   /** The machine or the relay returning invalidates the open panel. */
   let lastUp: boolean | undefined;
   createEffect(() => {
     const up = (props.machineUp ?? false) && (props.relayLive ?? true);
     const was = lastUp;
     lastUp = up;
+    if (was === true && !up && workOpen() && view() === "repos") {
+      // A dead link retires the armed call and the listing it armed —
+      // a pending review's late reply is refused by generation.
+      clearRepos();
+    }
     if (was === true && !up && workOpen() && (view() === "secrets" || view() === "rules" || view() === "sleep" || view() === "schedules" || view() === "bots" || view() === "ssh" || view() === "peers")) {
       // No stale secrets readback after a disconnect: the listing and
       // edits die, and a pending secrets request's reply is refused by
@@ -2361,7 +2451,10 @@ export default function MayActions(props: MayActionsProps) {
                 type="button"
                 class={styles.action}
                 aria-label="Back to May actions"
-                onClick={() => setView("main")}
+                onClick={() => {
+                  clearRepos();
+                  setView("main");
+                }}
               >
                 Back
               </button>
@@ -2376,9 +2469,19 @@ export default function MayActions(props: MayActionsProps) {
             </div>
             <RepositoriesView
               pending={pending()}
+              busy={
+                props.disabled === true ||
+                props.machineUp === false ||
+                props.relayLive === false
+              }
               issues={reposData()?.issues}
               prs={reposData()?.prs}
               clones={reposData()?.clones}
+              arm={prArm()}
+              notice={prNotice()}
+              onArm={(arm) => setPrArm(arm)}
+              onConfirm={reviewPr}
+              onCancel={() => setPrArm(undefined)}
             />
           </Show>
           <Show when={view() === "swarm"}>

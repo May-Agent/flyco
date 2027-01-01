@@ -2209,6 +2209,29 @@ fn may_reply_matches(command: &ControlToDaemon, reply: &MayReply) -> bool {
         | (MayAction::History { .. }, MayReply::History { .. })
         | (MayAction::Repositories, MayReply::Repositories { .. })
         | (MayAction::Swarm, MayReply::Swarm { .. }) => true,
+        // A review answer binds to the exact handle and call asked —
+        // `Submitted` fits either channel, a terminal outcome only its
+        // own.
+        (
+            MayAction::ReviewPr { identity, decision },
+            MayReply::PrReviewed {
+                identity: answered,
+                decision: taken,
+                outcome,
+            },
+        ) => {
+            identity == answered
+                && decision == taken
+                && match outcome {
+                    flyco_core::may::MayPrOutcome::Submitted => true,
+                    flyco_core::may::MayPrOutcome::Merged => {
+                        *decision == flyco_core::may::MayPrDecision::Merge
+                    }
+                    flyco_core::may::MayPrOutcome::Closed => {
+                        *decision == flyco_core::may::MayPrDecision::Close
+                    }
+                }
+        }
         (MayAction::Workspace { request }, MayReply::Workspace { view }) => request.accepts(view),
         (
             MayAction::Workspace {
@@ -4964,6 +4987,84 @@ mod tests {
         assert!(!may_reply_matches(
             &may_command(MayAction::Tasks),
             &MayReply::Stopped,
+        ));
+
+        // A review answer binds to the exact handle and call; Submitted
+        // fits either, a terminal outcome only its own.
+        let review = |identity: &str,
+                      decision: flyco_core::may::MayPrDecision,
+                      outcome: flyco_core::may::MayPrOutcome| {
+            MayReply::PrReviewed {
+                identity: identity.to_owned(),
+                decision,
+                outcome,
+            }
+        };
+        let merge = may_command(MayAction::ReviewPr {
+            identity: "handle-1".to_owned(),
+            decision: flyco_core::may::MayPrDecision::Merge,
+        });
+        assert!(may_reply_matches(
+            &merge,
+            &review(
+                "handle-1",
+                flyco_core::may::MayPrDecision::Merge,
+                flyco_core::may::MayPrOutcome::Merged
+            )
+        ));
+        assert!(may_reply_matches(
+            &merge,
+            &review(
+                "handle-1",
+                flyco_core::may::MayPrDecision::Merge,
+                flyco_core::may::MayPrOutcome::Submitted
+            )
+        ));
+        // Another handle, another call, or a mismatched terminal word
+        // is never the answer.
+        assert!(!may_reply_matches(
+            &merge,
+            &review(
+                "handle-2",
+                flyco_core::may::MayPrDecision::Merge,
+                flyco_core::may::MayPrOutcome::Merged
+            )
+        ));
+        assert!(!may_reply_matches(
+            &merge,
+            &review(
+                "handle-1",
+                flyco_core::may::MayPrDecision::Close,
+                flyco_core::may::MayPrOutcome::Closed
+            )
+        ));
+        assert!(!may_reply_matches(
+            &merge,
+            &review(
+                "handle-1",
+                flyco_core::may::MayPrDecision::Merge,
+                flyco_core::may::MayPrOutcome::Closed
+            )
+        ));
+        let close = may_command(MayAction::ReviewPr {
+            identity: "handle-1".to_owned(),
+            decision: flyco_core::may::MayPrDecision::Close,
+        });
+        assert!(may_reply_matches(
+            &close,
+            &review(
+                "handle-1",
+                flyco_core::may::MayPrDecision::Close,
+                flyco_core::may::MayPrOutcome::Closed
+            )
+        ));
+        assert!(!may_reply_matches(
+            &close,
+            &review(
+                "handle-1",
+                flyco_core::may::MayPrDecision::Close,
+                flyco_core::may::MayPrOutcome::Merged
+            )
         ));
         let tasks = MayReply::Tasks {
             revision: "rev".to_owned(),

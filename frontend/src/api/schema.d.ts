@@ -6313,6 +6313,13 @@ export interface components {
             entry_id: string;
             /** @description The opaque History view revision the read carried. */
             revision: string;
+        } | {
+            /** @enum {string} */
+            action: "review_pr";
+            /** @description The owner's decision. */
+            decision: components["schemas"]["MayPrDecision"];
+            /** @description The review handle the listing carried. */
+            identity: string;
         };
         /**
          * @description One answer, by kind — `answers` in
@@ -7242,6 +7249,7 @@ export interface components {
             number: number;
             /** @description The repository key it lives under. */
             repo: string;
+            review?: null | components["schemas"]["MayPrReview"];
             /** @description Its state (`open`, `merged`, `closed`, …) as May names it. */
             state: string;
             /** @description Its title. */
@@ -7265,6 +7273,31 @@ export interface components {
              * @description Checks still running.
              */
             pending: number;
+        };
+        /**
+         * @description The owner's call on a reviewable pull request — merge or close.
+         * @enum {string}
+         */
+        MayPrDecision: "merge" | "close";
+        /**
+         * @description What the session's daemon reported for a submitted decision.
+         * @enum {string}
+         */
+        MayPrOutcome: "submitted" | "merged" | "closed";
+        /**
+         * @description The review handle a `Repositories` reply offers on a row the owner
+         *     may act on.
+         *
+         *     The identity is opaque and bound to the exact row at read, and the
+         *     head is the verified commit the decision applies to. `head` absent
+         *     is close-only: a merge never names a branch, never a client-supplied
+         *     sha.
+         */
+        MayPrReview: {
+            /** @description The head sha the row was read under, when mergeable. */
+            head?: string | null;
+            /** @description Opaque identity the action echoes back. */
+            identity: string;
         };
         /** @description The newest transition on a pull request. */
         MayPrTransition: {
@@ -7614,6 +7647,15 @@ export interface components {
             kind: "repositories";
             /** @description Pull requests the session touched. */
             prs: components["schemas"]["MayPr"][];
+        } | {
+            /** @description The decision answered. */
+            decision: components["schemas"]["MayPrDecision"];
+            /** @description The review handle the action named. */
+            identity: string;
+            /** @enum {string} */
+            kind: "pr_reviewed";
+            /** @description What May reported. */
+            outcome: components["schemas"]["MayPrOutcome"];
         } | {
             /** @description Boards the session is a member of. */
             boards: components["schemas"]["MayBoard"][];
@@ -15714,6 +15756,13 @@ export interface operations {
                     entry_id: string;
                     /** @description The opaque History view revision the read carried. */
                     revision: string;
+                } | {
+                    /** @enum {string} */
+                    action: "review_pr";
+                    /** @description The owner's decision. */
+                    decision: components["schemas"]["MayPrDecision"];
+                    /** @description The review handle the listing carried. */
+                    identity: string;
                 };
             };
         };
@@ -15855,6 +15904,15 @@ export interface operations {
                         kind: "repositories";
                         /** @description Pull requests the session touched. */
                         prs: components["schemas"]["MayPr"][];
+                    } | {
+                        /** @description The decision answered. */
+                        decision: components["schemas"]["MayPrDecision"];
+                        /** @description The review handle the action named. */
+                        identity: string;
+                        /** @enum {string} */
+                        kind: "pr_reviewed";
+                        /** @description What May reported. */
+                        outcome: components["schemas"]["MayPrOutcome"];
                     } | {
                         /** @description Boards the session is a member of. */
                         boards: components["schemas"]["MayBoard"][];

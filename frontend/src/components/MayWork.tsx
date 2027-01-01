@@ -18,6 +18,7 @@ import type {
   MayOutputTarget,
   MayPipelineStage,
   MayPr,
+  MayPrDecision,
   MayStageStatus,
 } from "../api/client";
 import { formatDuration } from "../lib/duration";
@@ -328,17 +329,36 @@ export function TasksView(
   );
 }
 
+/** The review call the parent froze on a row — identity + decision. */
+export interface PrArm {
+  /** The row's review handle. */
+  identity: string;
+  /** Merge or close. */
+  decision: MayPrDecision;
+}
+
 /** Issues, pull requests and clones. */
 export function RepositoriesView(
   props: WorkViewProps & {
     issues: MayIssue[] | undefined;
     prs: MayPr[] | undefined;
     clones: MayClone[] | undefined;
+    /** The armed review — its row shows Confirm/Cancel, the rest hide. */
+    arm: PrArm | undefined;
+    /** The last review's word — submitted, merged or closed. */
+    notice: string | undefined;
+    /** Freeze a decision on this row. */
+    onArm: (arm: PrArm) => void;
+    /** Fire the armed call. */
+    onConfirm: () => void;
+    /** Drop the arm. */
+    onCancel: () => void;
   },
 ) {
   const loaded = createMemo(
     () => props.issues !== undefined && props.prs !== undefined && props.clones !== undefined,
   );
+  const blocked = () => props.pending !== undefined || props.busy === true;
   return (
     <div class={styles.list} aria-label="Repositories">
       <Show when={!loaded()}>
@@ -382,10 +402,84 @@ export function RepositoriesView(
                   <span class={styles.dim}>{pr.transition!.time}</span>
                 </div>
               </Show>
+              <Show when={pr.review}>
+                <Show
+                  when={props.arm?.identity === pr.review!.identity}
+                  fallback={
+                    <div class={styles.rowActions}>
+                      <Show when={pr.review!.head != null}>
+                        <button
+                          type="button"
+                          class={action}
+                          disabled={blocked() || props.arm !== undefined}
+                          onClick={() =>
+                            props.onArm({
+                              identity: pr.review!.identity,
+                              decision: "merge",
+                            })
+                          }
+                        >
+                          Merge
+                        </button>
+                      </Show>
+                      <button
+                        type="button"
+                        class={action}
+                        disabled={blocked() || props.arm !== undefined}
+                        onClick={() =>
+                          props.onArm({
+                            identity: pr.review!.identity,
+                            decision: "close",
+                          })
+                        }
+                      >
+                        Close
+                      </button>
+                      <Show when={pr.review!.head == null}>
+                        <span class={styles.dim}>no head — close only</span>
+                      </Show>
+                    </div>
+                  }
+                >
+                  <div class={styles.rowActions}>
+                    <span class={`${styles.script} ${styles.wrapAny}`}>
+                      {props.arm!.decision === "merge" ? "Merge" : "Close"} {pr.repo} #{pr.number}
+                    </span>
+                    <button
+                      type="button"
+                      class={action}
+                      disabled={blocked()}
+                      onClick={() => props.onConfirm()}
+                    >
+                      Confirm
+                    </button>
+                    <button
+                      type="button"
+                      class={action}
+                      disabled={blocked()}
+                      onClick={() => props.onCancel()}
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                  <Show when={pr.review!.head != null}>
+                    <div class={styles.rowHead}>
+                      <span class={`${styles.dim} ${styles.wrapAny}`}>
+                        head {pr.review!.head}
+                      </span>
+                    </div>
+                  </Show>
+                </Show>
+              </Show>
             </div>
           )}
         </For>
       </section>
+      <Show when={props.notice}>
+        <p role="status" class={styles.state}>
+          {props.notice}
+        </p>
+      </Show>
       <section>
         <p class={styles.groupTitle}>Clones</p>
         <For each={props.clones ?? []}>

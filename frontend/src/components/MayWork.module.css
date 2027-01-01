@@ -126,3 +126,7 @@
   font-size: var(--text-sm);
   color: var(--color-danger, #c0392b);
 }
+
+.wrapAny {
+  overflow-wrap: anywhere;
+}

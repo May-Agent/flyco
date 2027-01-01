@@ -9013,6 +9013,31 @@
                         "description": "The opaque History view revision the read carried."
                       }
                     }
+                  },
+                  {
+                    "type": "object",
+                    "description": "Merge or close one reviewable pull request — `identity` is the\nopaque handle a `Repositories` reply minted on the row, never a\nforge id, repo or ref the client could name. The session's own\ndaemon re-verifies the row before it acts; the pinned image\nowns the policy. Private: the payload rides the volatile map.",
+                    "required": [
+                      "identity",
+                      "decision",
+                      "action"
+                    ],
+                    "properties": {
+                      "action": {
+                        "type": "string",
+                        "enum": [
+                          "review_pr"
+                        ]
+                      },
+                      "decision": {
+                        "$ref": "#/components/schemas/MayPrDecision",
+                        "description": "The owner's decision."
+                      },
+                      "identity": {
+                        "type": "string",
+                        "description": "The review handle the listing carried."
+                      }
+                    }
                   }
                 ],
                 "description": "One action a user runs on a May session, outside the conversation."
@@ -9420,6 +9445,36 @@
                             "$ref": "#/components/schemas/MayPr"
                           },
                           "description": "Pull requests the session touched."
+                        }
+                      }
+                    },
+                    {
+                      "type": "object",
+                      "description": "A pull request decision landed — the answer to\n[`MayAction::ReviewPr`]. It echoes the handle and the call it\nanswered; `Submitted` means May took the work and the terminal\nstate arrives on the next repositories read, `Merged`/`Closed`\nthe verified terminal row.",
+                      "required": [
+                        "identity",
+                        "decision",
+                        "outcome",
+                        "kind"
+                      ],
+                      "properties": {
+                        "decision": {
+                          "$ref": "#/components/schemas/MayPrDecision",
+                          "description": "The decision answered."
+                        },
+                        "identity": {
+                          "type": "string",
+                          "description": "The review handle the action named."
+                        },
+                        "kind": {
+                          "type": "string",
+                          "enum": [
+                            "pr_reviewed"
+                          ]
+                        },
+                        "outcome": {
+                          "$ref": "#/components/schemas/MayPrOutcome",
+                          "description": "What May reported."
                         }
                       }
                     },
@@ -17150,6 +17205,31 @@
                 "description": "The opaque History view revision the read carried."
               }
             }
+          },
+          {
+            "type": "object",
+            "description": "Merge or close one reviewable pull request — `identity` is the\nopaque handle a `Repositories` reply minted on the row, never a\nforge id, repo or ref the client could name. The session's own\ndaemon re-verifies the row before it acts; the pinned image\nowns the policy. Private: the payload rides the volatile map.",
+            "required": [
+              "identity",
+              "decision",
+              "action"
+            ],
+            "properties": {
+              "action": {
+                "type": "string",
+                "enum": [
+                  "review_pr"
+                ]
+              },
+              "decision": {
+                "$ref": "#/components/schemas/MayPrDecision",
+                "description": "The owner's decision."
+              },
+              "identity": {
+                "type": "string",
+                "description": "The review handle the listing carried."
+              }
+            }
           }
         ],
         "description": "One action a user runs on a May session, outside the conversation."
@@ -19531,6 +19611,17 @@
             "type": "string",
             "description": "The repository key it lives under."
           },
+          "review": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/MayPrReview",
+                "description": "The review handle — present only when the owner may merge or\nclose this exact row."
+              }
+            ]
+          },
           "state": {
             "type": "string",
             "description": "Its state (`open`, `merged`, `closed`, …) as May names it."
@@ -19580,6 +19671,44 @@
             "minimum": 0
           }
         }
+      },
+      "MayPrDecision": {
+        "type": "string",
+        "description": "The owner's call on a reviewable pull request — merge or close.",
+        "enum": [
+          "merge",
+          "close"
+        ]
+      },
+      "MayPrOutcome": {
+        "type": "string",
+        "description": "What the session's daemon reported for a submitted decision.",
+        "enum": [
+          "submitted",
+          "merged",
+          "closed"
+        ]
+      },
+      "MayPrReview": {
+        "type": "object",
+        "description": "The review handle a `Repositories` reply offers on a row the owner\nmay act on.\n\nThe identity is opaque and bound to the exact row at read, and the\nhead is the verified commit the decision applies to. `head` absent\nis close-only: a merge never names a branch, never a client-supplied\nsha.",
+        "required": [
+          "identity"
+        ],
+        "properties": {
+          "head": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The head sha the row was read under, when mergeable."
+          },
+          "identity": {
+            "type": "string",
+            "description": "Opaque identity the action echoes back."
+          }
+        },
+        "additionalProperties": false
       },
       "MayPrTransition": {
         "type": "object",
@@ -20525,6 +20654,36 @@
                   "$ref": "#/components/schemas/MayPr"
                 },
                 "description": "Pull requests the session touched."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "A pull request decision landed — the answer to\n[`MayAction::ReviewPr`]. It echoes the handle and the call it\nanswered; `Submitted` means May took the work and the terminal\nstate arrives on the next repositories read, `Merged`/`Closed`\nthe verified terminal row.",
+            "required": [
+              "identity",
+              "decision",
+              "outcome",
+              "kind"
+            ],
+            "properties": {
+              "decision": {
+                "$ref": "#/components/schemas/MayPrDecision",
+                "description": "The decision answered."
+              },
+              "identity": {
+                "type": "string",
+                "description": "The review handle the action named."
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "pr_reviewed"
+                ]
+              },
+              "outcome": {
+                "$ref": "#/components/schemas/MayPrOutcome",
+                "description": "What May reported."
               }
             }
           },

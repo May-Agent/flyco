@@ -495,3 +495,254 @@ describe("MayWork", () => {
     expect(mayCalls(OTHER)).toHaveLength(1);
   });
 });
+
+describe("repositories review", () => {
+  const HEAD = "0123456789abcdef0123456789abcdef01234567";
+  const reviewable = (n: number, head: string | null) => ({
+    number: n,
+    repo: "lexoliu/flyco",
+    title: `patch ${n}`,
+    state: "open",
+    backend: "may",
+    checks: null,
+    transition: null,
+    review: { identity: `h${n}`, head },
+  });
+  const plain = (n: number) => ({
+    number: n,
+    repo: "lexoliu/flyco",
+    title: `patch ${n}`,
+    state: "open",
+    backend: "may",
+    checks: null,
+    transition: null,
+    review: null,
+  });
+
+  async function openRepos(prs: unknown[], extra: unknown[] = []) {
+    replies([
+      { kind: "repositories", issues: [], prs, clones: [] },
+      ...extra,
+    ]);
+    const rendered = render(() => <MayActions sessionId={SESSION} />);
+    fireEvent.click(rendered.getByRole("button", { name: "May" }));
+    fireEvent.click(rendered.getByRole("button", { name: "Repos" }));
+    await rendered.findByText("Pull requests");
+    return rendered;
+  }
+
+  it("arms merge only with a verified head; confirm posts the frozen call", async () => {
+    const { findByText, getByRole, getAllByRole, queryByText } = await openRepos(
+      [reviewable(77, HEAD), plain(78), reviewable(79, null)],
+      [
+        { kind: "pr_reviewed", identity: "h77", decision: "merge", outcome: "merged" },
+        { kind: "repositories", issues: [], prs: [plain(78)], clones: [] },
+      ],
+    );
+    // The plain row offers nothing; the head-less row is close-only.
+    await findByText("patch 79");
+    const mergeButtons = getAllByRole("button", { name: "Merge" });
+    expect(mergeButtons).toHaveLength(1);
+    await findByText("no head — close only");
+    // Arm merge on #77 — the frozen row shows the full head.
+    fireEvent.click(mergeButtons[0]!);
+    await findByText("Merge lexoliu/flyco #77");
+    await findByText(`head ${HEAD}`);
+    fireEvent.click(getByRole("button", { name: "Confirm" }));
+    await vi.waitFor(() =>
+      expect(mayCalls().some(
+        (c) =>
+          (c.body as { action?: string }).action === "review_pr" &&
+          (c.body as { identity?: string }).identity === "h77" &&
+          (c.body as { decision?: string }).decision === "merge",
+      )).toBe(true),
+    );
+    await findByText("Merged");
+    // The ack's own trailing refresh re-reads the listing.
+    await vi.waitFor(() =>
+      expect(
+        mayCalls().filter(
+          (c) => (c.body as { action?: string }).action === "repositories",
+        ).length,
+      ).toBe(2),
+    );
+    expect(queryByText("patch 77")).toBeNull();
+  });
+
+  it("cancel drops the arm and a refusal lands as a fixed error", async () => {
+    const { findByText, getByRole } = await openRepos(
+      [reviewable(79, null)],
+      [{ kind: "refused", message: "the session is paused" }],
+    );
+    await findByText("patch 79");
+    const close = getByRole("button", { name: "Close" });
+    await vi.waitFor(() =>
+      expect((close as HTMLButtonElement).disabled).toBe(false),
+    );
+    fireEvent.click(close);
+    await findByText("Close lexoliu/flyco #79");
+    fireEvent.click(getByRole("button", { name: "Cancel" }));
+    await findByText("Close"); // back to the decision button
+    // Arm again — a refusal lands as an error and clears the arm.
+    const again = getByRole("button", { name: "Close" });
+    await vi.waitFor(() =>
+      expect((again as HTMLButtonElement).disabled).toBe(false),
+    );
+    fireEvent.click(again);
+    fireEvent.click(getByRole("button", { name: "Confirm" }));
+    await findByText("the session is paused");
+  });
+
+  it("a mismatched ack never becomes this panel's result", async () => {
+    const { findByText, getByRole, queryByText } = await openRepos(
+      [reviewable(77, HEAD)],
+      [
+        { kind: "pr_reviewed", identity: "h-other", decision: "merge", outcome: "merged" },
+      ],
+    );
+    await findByText("patch 77");
+    const merge = getByRole("button", { name: "Merge" });
+    await vi.waitFor(() =>
+      expect((merge as HTMLButtonElement).disabled).toBe(false),
+    );
+    fireEvent.click(merge);
+    fireEvent.click(getByRole("button", { name: "Confirm" }));
+    await findByText("the review answer did not match the request");
+    expect(queryByText("Merged")).toBeNull();
+  });
+
+  it("a submitted ack is not a terminal word and refresh re-lists", async () => {
+    const { findByText, getByRole } = await openRepos(
+      [reviewable(77, HEAD)],
+      [
+        { kind: "pr_reviewed", identity: "h77", decision: "merge", outcome: "submitted" },
+        { kind: "repositories", issues: [], prs: [reviewable(77, HEAD)], clones: [] },
+      ],
+    );
+    await findByText("patch 77");
+    const merge = getByRole("button", { name: "Merge" });
+    await vi.waitFor(() =>
+      expect((merge as HTMLButtonElement).disabled).toBe(false),
+    );
+    fireEvent.click(merge);
+    fireEvent.click(getByRole("button", { name: "Confirm" }));
+    await findByText("Submitted");
+    await vi.waitFor(() =>
+      expect(
+        mayCalls().filter(
+          (c) => (c.body as { action?: string }).action === "repositories",
+        ).length,
+      ).toBe(2),
+    );
+  });
+
+  it("a moved listing retires the arm", async () => {
+    const moved = { ...reviewable(77, HEAD), review: { identity: "h-moved", head: HEAD } };
+    const { findByText, getByRole, queryByText } = await openRepos(
+      [reviewable(77, HEAD)],
+      [{ kind: "repositories", issues: [], prs: [moved], clones: [] }],
+    );
+    await findByText("patch 77");
+    const merge = getByRole("button", { name: "Merge" });
+    await vi.waitFor(() =>
+      expect((merge as HTMLButtonElement).disabled).toBe(false),
+    );
+    fireEvent.click(merge);
+    await findByText("Merge lexoliu/flyco #77");
+    // The refresh lands a different handle — the frozen call is gone.
+    fireEvent.click(getByRole("button", { name: "Refresh" }));
+    await vi.waitFor(() => {
+      expect(queryByText("Merge lexoliu/flyco #77")).toBeNull();
+    });
+    // The new handle's own arm is fresh — the old call could not fire.
+    await vi.waitFor(() =>
+      expect(
+        (getByRole("button", { name: "Merge" }) as HTMLButtonElement).disabled,
+      ).toBe(false),
+    );
+    fireEvent.click(getByRole("button", { name: "Merge" }));
+    fireEvent.click(getByRole("button", { name: "Confirm" }));
+    await vi.waitFor(() =>
+      expect(mayCalls().some(
+        (c) =>
+          (c.body as { action?: string }).action === "review_pr" &&
+          (c.body as { identity?: string }).identity === "h-moved",
+      )).toBe(true),
+    );
+  });
+  it("a machine loss clears the arm, the listing and pending", async () => {
+    const [up, setUp] = createSignal(true);
+    replies([{ kind: "repositories", issues: [], prs: [reviewable(77, HEAD)], clones: [] }]);
+    const { findByText, getByRole, queryByText } = render(() => (
+      <MayActions sessionId={SESSION} machineUp={up()} />
+    ));
+    fireEvent.click(getByRole("button", { name: "May" }));
+    fireEvent.click(getByRole("button", { name: "Repos" }));
+    await findByText("patch 77");
+    const merge = getByRole("button", { name: "Merge" });
+    await vi.waitFor(() =>
+      expect((merge as HTMLButtonElement).disabled).toBe(false),
+    );
+    fireEvent.click(merge);
+    await findByText("Merge lexoliu/flyco #77");
+
+    // The link dies — the arm, the listing and any in-flight read go.
+    setUp(false);
+    await vi.waitFor(() => {
+      expect(queryByText("Merge lexoliu/flyco #77")).toBeNull();
+      expect(queryByText("patch 77")).toBeNull();
+    });
+    // The reload button carries the empty state, never the old rows.
+  });
+
+  it("a delayed Refresh reply after disconnect lands on nobody", async () => {
+    let resolveRefresh: ((r: Response) => void) | undefined;
+    const base = vi.mocked(fetch).getMockImplementation();
+    const queue: unknown[] = [];
+    vi.mocked(fetch).mockImplementation((input, init) => {
+      const url = String(input instanceof Request ? input.url : input);
+      if (url.endsWith(`/v1/sessions/${SESSION}/may`)) {
+        const held = queue.shift();
+        if (held !== undefined) return Promise.resolve(ok(held));
+        return new Promise<Response>((resolve) => {
+          resolveRefresh = resolve;
+        });
+      }
+      return base!(input, init);
+    });
+    queue.push({ kind: "repositories", issues: [], prs: [reviewable(77, HEAD)], clones: [] });
+    const [up, setUp] = createSignal(true);
+    const { findByText, getByRole, queryByText } = render(() => (
+      <MayActions sessionId={SESSION} machineUp={up()} />
+    ));
+    fireEvent.click(getByRole("button", { name: "May" }));
+    fireEvent.click(getByRole("button", { name: "Repos" }));
+    await findByText("patch 77");
+    const merge = getByRole("button", { name: "Merge" });
+    await vi.waitFor(() =>
+      expect((merge as HTMLButtonElement).disabled).toBe(false),
+    );
+    fireEvent.click(merge);
+    await findByText("Merge lexoliu/flyco #77");
+
+    // A Refresh leaves, the link dies under it, then its reply lands.
+    fireEvent.click(getByRole("button", { name: "Refresh" }));
+    await vi.waitFor(() => expect(resolveRefresh).toBeDefined());
+    setUp(false);
+    const late = ok({
+      kind: "repositories",
+      issues: [],
+      prs: [reviewable(88, HEAD)],
+      clones: [],
+    });
+    resolveRefresh!(late);
+    await vi.waitFor(() => expect(late.bodyUsed).toBe(true));
+    await new Promise<void>((resolve) => setTimeout(resolve, 0));
+    expect(queryByText("patch 88")).toBeNull();
+    await vi.waitFor(() => {
+      expect(queryByText("patch 77")).toBeNull();
+      expect(queryByText("Merge lexoliu/flyco #77")).toBeNull();
+    });
+  });
+
+});

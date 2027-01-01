@@ -1446,7 +1446,8 @@ async fn handle_bg_result<'a>(
                 overlay.loading = false;
                 match result {
                     Ok(reply) => {
-                        let refresh = matches!(&reply, MayReply::Stopped);
+                        let refresh =
+                            matches!(&reply, MayReply::Stopped | MayReply::PrReviewed { .. });
                         overlay.apply(&reply);
                         // A queued invalidation or a stop fires exactly
                         // one refresh — never a queue of them.
@@ -1771,6 +1772,17 @@ fn handle_stream_event(
                 if let Some(Overlay::Cloud(cloud)) = &mut app.overlay {
                     cloud.abort_pending();
                 }
+                app.overlay = None;
+            }
+            // A dead link retires the repos panel's armed call the same
+            // way — the frozen row belongs to the link it read under.
+            if is_live
+                && matches!(
+                    item.event(),
+                    Some(ClientEvent::MachineConnection { connected: false })
+                )
+                && matches!(&app.overlay, Some(Overlay::MayWork(o)) if o.session == session_id && o.view == WorkView::Repositories)
+            {
                 app.overlay = None;
             }
             // The approval it shows decided or rewound under it — the
@@ -8645,6 +8657,53 @@ mod tests {
         assert!(app.overlay.is_none(), "the browser overlay closed");
     }
 
+    #[tokio::test]
+    async fn a_machine_loss_retires_an_armed_repos_review() {
+        let (api, _log) = stub_api().await;
+        let mut app = app();
+        let mut follow = None;
+        let (bg_tx, _bg_rx) = mpsc::unbounded_channel();
+        let session = SessionId::generate();
+        let other = SessionId::generate();
+        app.session = Some(SessionTranscript::new(bound_may_detail()));
+        if let Some(attached) = &mut app.session {
+            attached.id = session;
+        }
+        app.overlay = Some(Overlay::MayWork(Box::new(MayWorkOverlay::new(
+            WorkView::Repositories,
+            session,
+            1,
+        ))));
+        let live = |id: SessionId, event: ClientEvent| {
+            (
+                id,
+                Ok(crate::follow::Item::Live(flyco_core::wire::SessionEvent {
+                    session: id,
+                    seq: None,
+                    at_unix: 0,
+                    event,
+                })),
+            )
+        };
+        // Another session's machine loss is not this panel's.
+        handle_stream_event(
+            &api,
+            &mut app,
+            &mut follow,
+            &bg_tx,
+            live(other, ClientEvent::MachineConnection { connected: false }),
+        );
+        assert!(matches!(app.overlay, Some(Overlay::MayWork(_))));
+        // Its own — the panel and any armed call die with the link.
+        handle_stream_event(
+            &api,
+            &mut app,
+            &mut follow,
+            &bg_tx,
+            live(session, ClientEvent::MachineConnection { connected: false }),
+        );
+        assert!(app.overlay.is_none());
+    }
     /// `/browser` opens only on an active session.
     #[tokio::test]
     async fn browser_overlay_needs_an_active_session() {
