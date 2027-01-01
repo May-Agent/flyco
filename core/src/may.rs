@@ -19,6 +19,7 @@ pub mod bots;
 pub mod connections;
 pub mod diagnostics;
 pub mod library;
+pub mod peers;
 pub mod profiles;
 pub mod questions;
 pub mod rules;
@@ -39,6 +40,7 @@ pub use connections::{
     MayAcpAgent, MayAcpChoice, MayAcpChoiceKind, MayAcpDraft, MayDetectedAgent, MayMcpServer,
     MayMcpStatus,
 };
+pub use peers::{MayPeer, MayPeerMode};
 pub use profiles::{
     MayFolder, MayProfileChange, MayProfileEnvironment, MayProfileRow, MayProfileSession,
     MayProfileView, MaySkill, MayWorkspaceRequest, MayWorkspaceView,

@@ -19,6 +19,7 @@ mod connections;
 mod diagnostics;
 mod events;
 mod library;
+mod peers;
 mod profiles;
 mod rules;
 mod secrets;

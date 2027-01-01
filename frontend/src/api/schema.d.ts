@@ -6950,6 +6950,27 @@ export interface components {
              */
             step: number;
         };
+        /** @description One of the owner's other live May sessions, as the picker shows it. */
+        MayPeer: {
+            /** @description What the session is doing. */
+            activity: components["schemas"]["SessionActivity"];
+            /** @description Flyco session id — the only address the contact carries. */
+            id: components["schemas"]["Uuid"];
+            machine?: null | components["schemas"]["Uuid"];
+            /** @description The machine's type. */
+            machineType?: string | null;
+            /** @description The machine's region. */
+            region?: string | null;
+            /** @description The lifecycle state — only an `Active` session may be contacted. */
+            state: components["schemas"]["SessionState"];
+            /** @description The session's display title. */
+            title: string;
+        };
+        /**
+         * @description The two private channels one May session may open onto another.
+         * @enum {string}
+         */
+        MayPeerMode: "message" | "btw";
         /** @description A running or retained multi-stage shell pipeline. */
         MayPipeline: {
             /**
@@ -8229,6 +8250,32 @@ export interface components {
             /** @enum {string} */
             kind: "home_memory";
         } | {
+            /** @enum {string} */
+            kind: "peers";
+        } | {
+            /** @enum {string} */
+            kind: "contact_peer";
+            /** @description Queue message or confined side question. */
+            mode: components["schemas"]["MayPeerMode"];
+            /** @description The peer row as the listing showed it. */
+            peer: components["schemas"]["MayPeer"];
+            /** @description The private text — never chat, never another client. */
+            text: string;
+        } | {
+            /** @enum {string} */
+            kind: "receive_peer";
+            /** @description Queue message or confined side question. */
+            mode: components["schemas"]["MayPeerMode"];
+            /**
+             * @description The receiving session — echoed back so the result stays
+             *     bound to the target the contact named.
+             */
+            peer: components["schemas"]["Uuid"];
+            /** @description The session the control plane verified as the sender. */
+            sender: components["schemas"]["Uuid"];
+            /** @description The private text, already bound to its sender. */
+            text: string;
+        } | {
             /** @description Complete replacement text. */
             content: string;
             /** @enum {string} */
@@ -8342,6 +8389,25 @@ export interface components {
             kind: "ssh";
             /** @description The session-bound SSH sheet. */
             sheet: components["schemas"]["MaySshSheet"];
+        } | {
+            /** @enum {string} */
+            kind: "peers";
+            /** @description Every eligible session, newest activity first. */
+            peers: components["schemas"]["MayPeer"][];
+        } | {
+            /** @description `Btw` carries the peer's answer; `Message` never does. */
+            answer?: string | null;
+            /** @enum {string} */
+            kind: "peer_result";
+            /** @description The channel the contact took. */
+            mode: components["schemas"]["MayPeerMode"];
+            /** @description The session that answered — the peer the contact named. */
+            peer: components["schemas"]["Uuid"];
+            /**
+             * @description The verified session the contact came from — its echo
+             *     binds the reply to the request.
+             */
+            sender: components["schemas"]["Uuid"];
         } | {
             /** @enum {string} */
             kind: "skills";

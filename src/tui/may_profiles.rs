@@ -230,6 +230,8 @@ impl MayProfilesOverlay {
                     | MayWorkspaceRequest::ChangeBot { .. }
                     | MayWorkspaceRequest::Ssh
                     | MayWorkspaceRequest::ChangeSsh { .. }
+                    | MayWorkspaceRequest::Peers
+                    | MayWorkspaceRequest::ContactPeer { .. }
             )
         });
         self.workspace
@@ -2507,5 +2509,21 @@ mod tests {
             text.contains("Enter save"),
             "the editor footer shows: {text}"
         );
+    }
+}
+
+#[cfg(test)]
+mod peers_tests {
+    use super::*;
+
+    /// A `/peers` launch mid-flight is still an automation overlay —
+    /// a disconnect while the listing is outstanding drops it like
+    /// any other private tool surface.
+    #[test]
+    fn a_pending_peers_launch_counts_as_automation() {
+        let mut overlay = MayProfilesOverlay::new(flyco_core::SessionId::generate(), 1);
+        assert!(!overlay.is_automation());
+        overlay.open_tool(MayWorkspaceRequest::Peers, "");
+        assert!(overlay.is_automation());
     }
 }

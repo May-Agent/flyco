@@ -37,6 +37,7 @@ import {
   type MayUsage,
   type MayWorkSection,
   type MayBotSelection,
+  type MayPeer,
   type MayWorkspaceRequest,
   type MayWorkspaceView,
   type ContextUsage,
@@ -67,6 +68,7 @@ import MaySecrets from "./MaySecrets";
 import MayRules from "./MayRules";
 import { MaySleep, MaySchedules } from "./MayAutomation";
 import { MayBots } from "./MayBots";
+import { MayPeers } from "./MayPeers";
 import { MaySsh } from "./MaySsh";
 import MayWorkspace from "./MayWorkspace";
 import MayQuestions from "./MayQuestions";
@@ -460,6 +462,7 @@ export default function MayActions(props: MayActionsProps) {
     | "schedules"
     | "bots"
     | "ssh"
+    | "peers"
     | "queue"
     | "history"
   >("main");
@@ -478,13 +481,15 @@ export default function MayActions(props: MayActionsProps) {
   // another profile re-reads it under that id.
   const [profilesData, setProfilesData] = createSignal<MayProfileView>();
   const [profilesNotice, setProfilesNotice] = createSignal<string>();
-  const [workspace, setWorkspace] = createSignal<Exclude<MayWorkspaceView, { kind: "library" | "file" | "diagnostics" | "access" | "secrets" | "rules" | "sleep" | "schedules" | "bots" | "ssh" }>>();
+  const [workspace, setWorkspace] = createSignal<Exclude<MayWorkspaceView, { kind: "library" | "file" | "diagnostics" | "access" | "secrets" | "rules" | "sleep" | "schedules" | "bots" | "ssh" | "peers" | "peer_result" }>>();
   const [secrets, setSecrets] = createSignal<Extract<MayWorkspaceView, { kind: "secrets" }>>();
   const [rules, setRules] = createSignal<Extract<MayWorkspaceView, { kind: "rules" }>>();
   const [sleepSheet, setSleepSheet] = createSignal<Extract<MayWorkspaceView, { kind: "sleep" }>>();
   const [scheduleSheet, setScheduleSheet] = createSignal<Extract<MayWorkspaceView, { kind: "schedules" }>>();
   const [botSheet, setBotSheet] = createSignal<Extract<MayWorkspaceView, { kind: "bots" }>["sheet"]>();
   const [sshSheet, setSshSheet] = createSignal<Extract<MayWorkspaceView, { kind: "ssh" }>["sheet"]>();
+  const [peersData, setPeersData] = createSignal<MayPeer[]>();
+  const [peerResult, setPeerResult] = createSignal<Extract<MayWorkspaceView, { kind: "peer_result" }>>();
   // The panel the user last asked for — a `bots` invalidation re-reads
   // the same selection instead of falling back to the list.
   let botSelection: MayBotSelection | null = null;
@@ -502,6 +507,8 @@ export default function MayActions(props: MayActionsProps) {
     setScheduleSheet(undefined);
     setBotSheet(undefined);
     setSshSheet(undefined);
+    setPeersData(undefined);
+    setPeerResult(undefined);
     botSelection = null;
     setAccess(undefined);
     setDiagnostics(undefined);
@@ -717,7 +724,9 @@ export default function MayActions(props: MayActionsProps) {
               (r.view.kind === "sleep" ||
                 r.view.kind === "schedules" ||
                 r.view.kind === "bots" ||
-                r.view.kind === "ssh"))) &&
+                r.view.kind === "ssh" ||
+                r.view.kind === "peers" ||
+                r.view.kind === "peer_result"))) &&
           atReset !== resetEpoch
         ) {
           if (action.action === "send_turn") {
@@ -833,6 +842,30 @@ export default function MayActions(props: MayActionsProps) {
               setBotSheet(r.view.sheet);
             }
             else if (r.view.kind === "ssh") setSshSheet(r.view.sheet);
+            else if (r.view.kind === "peers") {
+              setPeersData(r.view.peers);
+              setPeerResult(undefined);
+            }
+            else if (r.view.kind === "peer_result") {
+              // The result binds to this request's own contact —
+              // session, peer, mode and answer shape all match, or it
+              // is a fixed error, never a displayed answer.
+              const contact =
+                action.action === "workspace" && action.request.kind === "contact_peer"
+                  ? action.request
+                  : undefined;
+              if (
+                contact === undefined ||
+                r.view.sender !== props.sessionId ||
+                r.view.peer !== contact.peer.id ||
+                r.view.mode !== contact.mode ||
+                (r.view.answer != null) !== (contact.mode === "btw")
+              ) {
+                setProfilesNotice("The peer's answer did not match the request");
+              } else {
+                setPeerResult(r.view);
+              }
+            }
             else if (r.view.kind === "access") setAccess(r.view.access);
             else if (r.view.kind === "diagnostics") setDiagnostics(r.view.snapshot);
             else setWorkspace(r.view);
@@ -1033,6 +1066,10 @@ export default function MayActions(props: MayActionsProps) {
       }
       if (view() === "ssh") {
         runTool({ kind: "ssh" });
+        return;
+      }
+      if (view() === "peers") {
+        runTool({ kind: "peers" });
         return;
       }
       if (view() === "access") return runTool({ kind: "access", repo: access()?.repo ?? null });
@@ -1378,7 +1415,7 @@ export default function MayActions(props: MayActionsProps) {
     if (section === "all") {
       const v = view();
       if (v === "bots") return "bots";
-      if (v === "library" || v === "diagnostics" || v === "access" || v === "secrets" || v === "rules" || v === "sleep" || v === "schedules" || v === "ssh") return "profiles";
+      if (v === "library" || v === "diagnostics" || v === "access" || v === "secrets" || v === "rules" || v === "sleep" || v === "schedules" || v === "ssh" || v === "peers") return "profiles";
       return v === "output"
         ? "jobs"
         : v === "jobs" ||
@@ -1392,7 +1429,7 @@ export default function MayActions(props: MayActionsProps) {
           : undefined;
     }
     if (section === "profiles") {
-      return view() === "profiles" || view() === "access" || view() === "secrets" || view() === "rules" || view() === "sleep" || view() === "schedules" || view() === "bots" || view() === "ssh" ? "profiles" : undefined;
+      return view() === "profiles" || view() === "access" || view() === "secrets" || view() === "rules" || view() === "sleep" || view() === "schedules" || view() === "bots" || view() === "ssh" || view() === "peers" ? "profiles" : undefined;
     }
     // A bots frame refreshes only the open bots sheet — never the
     // picker or another tool.
@@ -1450,10 +1487,14 @@ export default function MayActions(props: MayActionsProps) {
         if (view() === "ssh") {
           setSshSheet(undefined);
         }
+        if (view() === "peers") {
+          setPeersData(undefined);
+          setPeerResult(undefined);
+        }
         // An automation sheet invalidated mid-flight: bump the epoch
         // so a sleep/schedules/reveal reply is dropped in `run` — a
         // pending request's own refresh still queues instead.
-        if (view() === "schedules" || view() === "sleep" || view() === "bots" || view() === "ssh") {
+        if (view() === "schedules" || view() === "sleep" || view() === "bots" || view() === "ssh" || view() === "peers") {
           resetEpoch += 1;
         }
         // Older pages on screen hold the latest read — an event or a
@@ -1496,11 +1537,13 @@ export default function MayActions(props: MayActionsProps) {
         if (view() === "rules") {
           setRules(undefined);
         }
-        if (view() === "sleep" || view() === "schedules" || view() === "bots" || view() === "ssh") {
+        if (view() === "sleep" || view() === "schedules" || view() === "bots" || view() === "ssh" || view() === "peers") {
           setSleepSheet(undefined);
           setScheduleSheet(undefined);
           setBotSheet(undefined);
           setSshSheet(undefined);
+          setPeersData(undefined);
+          setPeerResult(undefined);
         }
         setConfirming(undefined);
         setRewindArmed(undefined);
@@ -1545,7 +1588,7 @@ export default function MayActions(props: MayActionsProps) {
     const up = (props.machineUp ?? false) && (props.relayLive ?? true);
     const was = lastUp;
     lastUp = up;
-    if (was === true && !up && workOpen() && (view() === "secrets" || view() === "rules" || view() === "sleep" || view() === "schedules" || view() === "bots" || view() === "ssh")) {
+    if (was === true && !up && workOpen() && (view() === "secrets" || view() === "rules" || view() === "sleep" || view() === "schedules" || view() === "bots" || view() === "ssh" || view() === "peers")) {
       // No stale secrets readback after a disconnect: the listing and
       // edits die, and a pending secrets request's reply is refused by
       // generation so it never lands.
@@ -1876,6 +1919,16 @@ export default function MayActions(props: MayActionsProps) {
                 runTool({ kind: "ssh" });
               }}>
               SSH
+            </button>
+            <button type="button" class={styles.action} disabled={pending() !== undefined}
+              onClick={() => {
+                clearWorkspace();
+                setView("peers");
+                setWorkOpen(true);
+                autosBlocked = false;
+                runTool({ kind: "peers" });
+              }}>
+              Peers
             </button>
             <button type="button" class={styles.action} disabled={pending() !== undefined}
               onClick={() => {
@@ -2409,6 +2462,21 @@ export default function MayActions(props: MayActionsProps) {
           <Show when={view() === "ssh"}>
             <MaySsh
               sheet={sshSheet()}
+              pending={pending() !== undefined}
+              notice={profilesNotice()}
+              onRequest={runTool}
+              onBack={() => {
+                clearWorkspace();
+                setProfilesNotice(undefined);
+                setView("main");
+                setWorkOpen(false);
+              }}
+            />
+          </Show>
+          <Show when={view() === "peers"}>
+            <MayPeers
+              peers={peersData()}
+              result={peerResult()}
               pending={pending() !== undefined}
               notice={profilesNotice()}
               onRequest={runTool}

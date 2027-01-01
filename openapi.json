@@ -18899,6 +18899,68 @@
         ],
         "description": "What a `read_output` action reads — one job's stream or one retained\npipeline stage."
       },
+      "MayPeer": {
+        "type": "object",
+        "description": "One of the owner's other live May sessions, as the picker shows it.",
+        "required": [
+          "id",
+          "title",
+          "state",
+          "activity"
+        ],
+        "properties": {
+          "activity": {
+            "$ref": "#/components/schemas/SessionActivity",
+            "description": "What the session is doing."
+          },
+          "id": {
+            "$ref": "#/components/schemas/Uuid",
+            "description": "Flyco session id — the only address the contact carries."
+          },
+          "machine": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/Uuid",
+                "description": "The machine it runs on, when one is attached."
+              }
+            ]
+          },
+          "machineType": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The machine's type."
+          },
+          "region": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The machine's region."
+          },
+          "state": {
+            "$ref": "#/components/schemas/SessionState",
+            "description": "The lifecycle state — only an `Active` session may be contacted."
+          },
+          "title": {
+            "type": "string",
+            "description": "The session's display title."
+          }
+        },
+        "additionalProperties": false
+      },
+      "MayPeerMode": {
+        "type": "string",
+        "description": "The two private channels one May session may open onto another.",
+        "enum": [
+          "message",
+          "btw"
+        ]
+      },
       "MayPipeline": {
         "type": "object",
         "description": "A running or retained multi-stage shell pipeline.",
@@ -22361,6 +22423,86 @@
           },
           {
             "type": "object",
+            "description": "The owner's other live May sessions — the control plane lists\nthem itself, nothing is relayed.",
+            "required": [
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "peers"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Contact one listed peer — the exact peer row reviewed, the\nchannel, and the user's private text. The control plane verifies\nthe peer is still offered and re-addresses it internally;\na client never supplies the internal receive frame itself.",
+            "required": [
+              "peer",
+              "mode",
+              "text",
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "contact_peer"
+                ]
+              },
+              "mode": {
+                "$ref": "#/components/schemas/MayPeerMode",
+                "description": "Queue message or confined side question."
+              },
+              "peer": {
+                "$ref": "#/components/schemas/MayPeer",
+                "description": "The peer row as the listing showed it."
+              },
+              "text": {
+                "type": "string",
+                "description": "The private text — never chat, never another client."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "INTERNAL: the frame the control plane hands the receiving\nsession's daemon. A public client sending this is refused before\nanything is relayed — the sender, peer and text are the control\nplane's re-address of a verified `ContactPeer`.",
+            "required": [
+              "sender",
+              "peer",
+              "mode",
+              "text",
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "receive_peer"
+                ]
+              },
+              "mode": {
+                "$ref": "#/components/schemas/MayPeerMode",
+                "description": "Queue message or confined side question."
+              },
+              "peer": {
+                "$ref": "#/components/schemas/Uuid",
+                "description": "The receiving session — echoed back so the result stays\nbound to the target the contact named."
+              },
+              "sender": {
+                "$ref": "#/components/schemas/Uuid",
+                "description": "The session the control plane verified as the sender."
+              },
+              "text": {
+                "type": "string",
+                "description": "The private text, already bound to its sender."
+              }
+            }
+          },
+          {
+            "type": "object",
             "description": "An explicit user save, including clearing the entire index.",
             "required": [
               "revision",
@@ -22776,6 +22918,66 @@
               "sheet": {
                 "$ref": "#/components/schemas/MaySshSheet",
                 "description": "The session-bound SSH sheet."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "The owner's other live May sessions.",
+            "required": [
+              "peers",
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "peers"
+                ]
+              },
+              "peers": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/MayPeer"
+                },
+                "description": "Every eligible session, newest activity first."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "The result of a contact — a queued message, or the confined\nside question's private answer. Never an echo to chat.",
+            "required": [
+              "mode",
+              "sender",
+              "peer",
+              "kind"
+            ],
+            "properties": {
+              "answer": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "`Btw` carries the peer's answer; `Message` never does."
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "peer_result"
+                ]
+              },
+              "mode": {
+                "$ref": "#/components/schemas/MayPeerMode",
+                "description": "The channel the contact took."
+              },
+              "peer": {
+                "$ref": "#/components/schemas/Uuid",
+                "description": "The session that answered — the peer the contact named."
+              },
+              "sender": {
+                "$ref": "#/components/schemas/Uuid",
+                "description": "The verified session the contact came from — its echo\nbinds the reply to the request."
               }
             }
           },

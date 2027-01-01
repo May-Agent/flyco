@@ -44,7 +44,7 @@ pub(super) const REQUEST_BUDGET: Duration = Duration::from_secs(15);
 /// `btw`, `progress`, `compact`. May bounds that work at 60s; the call
 /// gets the generation plus transport, and the room holding the user's
 /// request gives up first if this runs any longer.
-const GENERATION_BUDGET: Duration = Duration::from_secs(65);
+pub(super) const GENERATION_BUDGET: Duration = Duration::from_secs(65);
 
 /// The host header the unix-socket router answers — it serves a loopback
 /// `Host` only.
