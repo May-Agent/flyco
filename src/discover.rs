@@ -235,25 +235,41 @@ pub async fn harnesses(api: &Api, mode: out::Mode) -> Outcome<()> {
                 .collect();
             text.push_str(&out::table(&["HARNESS", "ACCOUNT", "MODELS"], &rows));
             text.push_str("\n\n");
-            let rows: Vec<Vec<String>> = features
-                .iter()
-                .map(|feature| {
-                    vec![
-                        format!("{:?}", feature.feature),
-                        format!("{:?}", feature.claude_code),
-                        format!("{:?}", feature.codex),
-                        format!("{:?}", feature.devin),
-                        format!("{:?}", feature.antigravity),
-                    ]
-                })
-                .collect();
-            text.push_str(&out::table(
-                &["FEATURE", "CLAUDE", "CODEX", "DEVIN", "ANTIGRAVITY"],
-                &rows,
-            ));
+            text.push_str(&feature_table(&features));
             out::print(&text)
         }
     }
+}
+
+/// The capability matrix as a table — every column, not just the four
+/// that fit before Pi and May existed.
+fn feature_table(features: &[HarnessFeature]) -> String {
+    let rows: Vec<Vec<String>> = features
+        .iter()
+        .map(|feature| {
+            vec![
+                format!("{:?}", feature.feature),
+                format!("{:?}", feature.claude_code),
+                format!("{:?}", feature.codex),
+                format!("{:?}", feature.devin),
+                format!("{:?}", feature.antigravity),
+                format!("{:?}", feature.pi),
+                format!("{:?}", feature.may),
+            ]
+        })
+        .collect();
+    out::table(
+        &[
+            "FEATURE",
+            "CLAUDE",
+            "CODEX",
+            "DEVIN",
+            "ANTIGRAVITY",
+            "PI",
+            "MAY",
+        ],
+        &rows,
+    )
 }
 
 /// A catalog entry's price, as a picker reads it.
@@ -269,5 +285,29 @@ pub(crate) fn pricing(entry: &flyco_core::MachineCatalogEntry) -> String {
             let spot = spot_hourly.map_or("-".to_owned(), |price| format!("{price}/h spot"));
             format!("{on_demand_hourly}/h · {spot}")
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn harness_feature_table_distinguishes_pi_from_may() {
+        let table = super::feature_table(&flyco_core::matrix());
+        let mut lines = table.lines();
+        let headers = lines
+            .next()
+            .expect("headers")
+            .split_whitespace()
+            .collect::<Vec<_>>();
+        assert!(headers.ends_with(&["PI", "MAY"]));
+        let monitor = lines
+            .find(|line| line.starts_with("Monitor "))
+            .expect("monitor");
+        assert!(
+            monitor
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .ends_with(&["NotApplicable", "Supported"])
+        );
     }
 }
