@@ -23,6 +23,7 @@ pub mod may_questions;
 mod may_rules;
 mod may_secrets;
 mod may_settings;
+mod may_ssh;
 pub mod may_timeline;
 pub mod may_turns;
 pub mod may_work;

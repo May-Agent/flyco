@@ -13,7 +13,9 @@ use super::connections;
 use super::profiles::{ApiOk, notify_changed, profile_rows};
 use super::settings;
 use super::work::{WorkContext, identity_of};
-use super::{MayActions, MayError, access, automation, bots, diagnostics, library, rules, secrets};
+use super::{
+    MayActions, MayError, access, automation, bots, diagnostics, library, rules, secrets, ssh,
+};
 
 #[derive(Deserialize)]
 struct Memory {
@@ -79,6 +81,9 @@ pub(super) async fn perform(
         }
         Request::Bots { .. } | Request::ChangeBot { .. } => {
             return bots::perform(actions, request).await;
+        }
+        Request::Ssh | Request::ChangeSsh { .. } => {
+            return ssh::perform(actions, request).await;
         }
         Request::Access { repo } => {
             return access::sheet(actions, workspace, repo.as_deref(), None).await;

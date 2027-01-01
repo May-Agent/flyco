@@ -24,7 +24,7 @@ use super::library::{LibraryEntry, LibraryPage, LibraryRead};
 use super::{
     MayAcpAgent, MayAcpDraft, MayDetectedAgent, MayMcpServer, MaySecretRequest, MaySettings,
 };
-use crate::may::{MayBotChange, MayBotSelection, MayBotSheet};
+use crate::may::{MayBotChange, MayBotSelection, MayBotSheet, MaySshChange, MaySshSheet};
 
 /// Private tools opened from the profile picker. Home memory deliberately
 /// has no profile parameter: it is shared across the May home.
@@ -202,6 +202,18 @@ pub enum MayWorkspaceRequest {
         /// Complete replacement text.
         content: String,
     },
+    /// List the registered SSH servers and the profile's attachments.
+    Ssh,
+    /// Add a server, flip one attachment or remove one — signed by
+    /// the exact sheet reviewed and the session's own profile.
+    ChangeSsh {
+        /// The exact SSH sheet reviewed.
+        revision: String,
+        /// The attached session's profile, echoed from the sheet.
+        profile: String,
+        /// The change, bound to the sheet's listed names.
+        change: Box<MaySshChange>,
+    },
     /// List skills in a selected profile.
     Skills {
         /// Profile id from the picker.
@@ -316,6 +328,11 @@ pub enum MayWorkspaceView {
         /// The full index, with line breaks.
         content: String,
     },
+    /// The SSH servers and the session profile's attachments.
+    Ssh {
+        /// The session-bound SSH sheet.
+        sheet: Box<MaySshSheet>,
+    },
     /// Skills scoped to the profile selected in the picker.
     Skills {
         /// Bound to this open, profile and listing.
@@ -411,6 +428,7 @@ impl MayWorkspaceRequest {
                 MayWorkspaceView::HomeMemory { .. },
             )
             | (Self::Sleep, MayWorkspaceView::Sleep { .. })
+            | (Self::Ssh, MayWorkspaceView::Ssh { .. })
             | (
                 Self::Schedules | Self::ChangeSchedule { .. },
                 MayWorkspaceView::Schedules { webhook: None, .. },
@@ -431,20 +449,15 @@ impl MayWorkspaceRequest {
                     selected, change, ..
                 },
                 MayWorkspaceView::Bots { sheet },
-            ) => match &**change {
-                // A create is only ever asked from the list; a removal
-                // answers with the list again — the removed target gone.
-                MayBotChange::Create { .. } => selected.is_none() && sheet.matches_selection(None),
-                MayBotChange::Remove => {
-                    let target = selected.as_ref().map(|s| s.target.as_str());
-                    selected.is_some()
-                        && sheet.matches_selection(None)
-                        && target.is_some_and(|target| {
-                            !sheet.bots.iter().any(|bot| bot.target == target)
-                        })
-                }
-                _ => selected.is_some() && sheet.matches_selection(selected.as_ref()),
-            },
+            ) => accepts_bot_change(selected.as_ref(), change, sheet),
+            (
+                Self::ChangeSsh {
+                    revision,
+                    profile,
+                    change,
+                },
+                MayWorkspaceView::Ssh { sheet },
+            ) => accepts_ssh(revision, profile, change, sheet),
             (
                 Self::Rules { source }
                 | Self::ImportRules { source, .. }
@@ -467,6 +480,32 @@ impl MayWorkspaceRequest {
             _ => false,
         }
     }
+}
+
+/// A `ChangeBot` reply — a create is only ever asked from the list; a
+/// removal answers with the list again, the removed target gone;
+/// everything else re-reads the selection it names.
+fn accepts_bot_change(
+    selected: Option<&MayBotSelection>,
+    change: &MayBotChange,
+    sheet: &MayBotSheet,
+) -> bool {
+    match change {
+        MayBotChange::Create { .. } => selected.is_none() && sheet.matches_selection(None),
+        MayBotChange::Remove => {
+            let target = selected.map(|s| s.target.as_str());
+            selected.is_some()
+                && sheet.matches_selection(None)
+                && target.is_some_and(|target| !sheet.bots.iter().any(|bot| bot.target == target))
+        }
+        _ => selected.is_some() && sheet.matches_selection(selected),
+    }
+}
+
+/// A `ChangeSsh` reply — a fresh revision, the session's own profile
+/// and the change's exact postcondition on the rows.
+fn accepts_ssh(revision: &str, profile: &str, change: &MaySshChange, sheet: &MaySshSheet) -> bool {
+    revision != sheet.revision && profile == sheet.profile && sheet.accepts_change(change)
 }
 
 impl std::fmt::Debug for MayWorkspaceRequest {

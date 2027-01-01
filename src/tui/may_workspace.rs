@@ -25,6 +25,7 @@ use super::may_profiles::ProfilesOutcome as Outcome;
 use super::may_rules::Rules;
 use super::may_secrets::Secrets;
 use super::may_settings::SettingsEditor;
+use super::may_ssh::Ssh;
 
 enum SkillMode {
     Browse,
@@ -46,6 +47,7 @@ pub(super) struct Workspace {
     rules: Option<Rules>,
     automation: Option<Automation>,
     bots: Option<Bots>,
+    ssh: Option<Ssh>,
 }
 
 impl fmt::Debug for Workspace {
@@ -97,6 +99,7 @@ impl Workspace {
                 matches!(view, View::Sleep { .. }).then(Automation::new)
             },
             bots: matches!(view, View::Bots { .. }).then(Bots::new),
+            ssh: matches!(view, View::Ssh { .. }).then(Ssh::new),
             diagnostics: previous
                 .filter(|_| matches!(view, View::Diagnostics { .. }))
                 .map_or_else(Diagnostics::default, |old| old.diagnostics.refreshed()),
@@ -128,6 +131,7 @@ impl Workspace {
             View::Mcp { .. } => Request::Mcp,
             View::Acp { .. } => Request::Acp,
             View::HomeMemory { .. } => Request::HomeMemory,
+            View::Ssh { .. } => Request::Ssh,
             View::Skills { profile, .. } => Request::Skills {
                 profile: profile.clone(),
             },
@@ -149,6 +153,9 @@ impl Workspace {
         if let Some(bots) = &mut self.bots {
             bots.disarm();
         }
+        if let Some(ssh) = &mut self.ssh {
+            ssh.disarm();
+        }
         if let View::Schedules { webhook, .. } = &mut self.view {
             *webhook = None;
         }
@@ -165,6 +172,7 @@ impl Workspace {
                 .bots
                 .as_ref()
                 .is_some_and(super::may_bots::Bots::editing),
+            View::Ssh { .. } => self.ssh.as_ref().is_some_and(super::may_ssh::Ssh::editing),
             View::Rules { .. }
             | View::Access { .. }
             | View::Diagnostics { .. }
@@ -194,6 +202,11 @@ impl Workspace {
             }
             View::Bots { .. } => {
                 if let Some(tool) = &mut self.bots {
+                    tool.paste(text);
+                }
+            }
+            View::Ssh { .. } => {
+                if let Some(tool) = &mut self.ssh {
                     tool.paste(text);
                 }
             }
@@ -246,7 +259,7 @@ impl Workspace {
     pub(super) const fn is_automation(&self) -> bool {
         matches!(
             self.view,
-            View::Sleep { .. } | View::Schedules { .. } | View::Bots { .. }
+            View::Sleep { .. } | View::Schedules { .. } | View::Bots { .. } | View::Ssh { .. }
         )
     }
 
@@ -294,6 +307,9 @@ impl Workspace {
         if let Some(bots) = &mut self.bots {
             bots.disarm();
         }
+        if let Some(ssh) = &mut self.ssh {
+            ssh.disarm();
+        }
         if let View::Schedules { webhook, .. } = &mut self.view {
             *webhook = None;
         }
@@ -332,6 +348,12 @@ impl Workspace {
                     .as_mut()
                     .map_or(Outcome::None, |tool| tool.key(key, &self.view));
             }
+            View::Ssh { sheet } => {
+                return self
+                    .ssh
+                    .as_mut()
+                    .map_or(Outcome::None, |tool| tool.key(key, sheet));
+            }
             View::Access { access } => return self.access.key(key, access),
             View::Diagnostics { snapshot } => return self.diagnostics.key(key, snapshot),
             View::Library { .. } | View::File { .. } => return self.library.key(&self.view, key),
@@ -351,51 +373,66 @@ impl Workspace {
                 }
                 self.editor.edit_document(key);
             }
-            View::Skills {
-                profile,
-                revision,
-                skills,
-                ..
-            } => match self.mode {
-                SkillMode::Install => {
-                    if key.code == KeyCode::Enter {
-                        let repo = self.editor.text().trim();
-                        if key.modifiers.is_empty() && !repo.is_empty() {
-                            return Outcome::Workspace(Request::InstallSkills {
-                                profile: profile.clone(),
-                                revision: revision.clone(),
-                                repo: repo.to_owned(),
-                            });
-                        }
-                    } else {
-                        self.editor.edit_document(key);
-                    }
+            View::Skills { .. } => {
+                let outcome = self.skills_key(key);
+                if !matches!(outcome, Outcome::None) {
+                    return outcome;
                 }
-                SkillMode::Remove => {
-                    self.mode = SkillMode::Browse;
-                    if key.modifiers.is_empty()
-                        && key.code == KeyCode::Char('y')
-                        && let Some(skill) = skills.get(self.cursor)
-                    {
-                        return Outcome::Workspace(Request::RemoveSkill {
+            }
+        }
+        Outcome::None
+    }
+
+    /// Skills keys — install/remove forms and the listing cursor.
+    fn skills_key(&mut self, key: KeyEvent) -> Outcome {
+        let View::Skills {
+            profile,
+            revision,
+            skills,
+            ..
+        } = &self.view
+        else {
+            return Outcome::None;
+        };
+        match self.mode {
+            SkillMode::Install => {
+                if key.code == KeyCode::Enter {
+                    let repo = self.editor.text().trim();
+                    if key.modifiers.is_empty() && !repo.is_empty() {
+                        return Outcome::Workspace(Request::InstallSkills {
                             profile: profile.clone(),
                             revision: revision.clone(),
-                            directory: skill.dir_name.clone(),
+                            repo: repo.to_owned(),
                         });
                     }
+                } else {
+                    self.editor.edit_document(key);
                 }
-                SkillMode::Browse if key.modifiers.is_empty() => match key.code {
-                    KeyCode::Up => self.cursor = self.cursor.saturating_sub(1),
-                    KeyCode::Down => {
-                        self.cursor = (self.cursor + 1).min(skills.len().saturating_sub(1));
-                    }
-                    KeyCode::Char('i') => self.mode = SkillMode::Install,
-                    KeyCode::Char('d') if !skills.is_empty() => self.mode = SkillMode::Remove,
-                    KeyCode::Char('r') => return Outcome::Workspace(self.read()),
-                    _ => {}
-                },
-                SkillMode::Browse => {}
+            }
+            SkillMode::Remove => {
+                self.mode = SkillMode::Browse;
+                if key.modifiers.is_empty()
+                    && key.code == KeyCode::Char('y')
+                    && let Some(skill) = skills.get(self.cursor)
+                {
+                    return Outcome::Workspace(Request::RemoveSkill {
+                        profile: profile.clone(),
+                        revision: revision.clone(),
+                        directory: skill.dir_name.clone(),
+                    });
+                }
+            }
+            SkillMode::Browse if key.modifiers.is_empty() => match key.code {
+                KeyCode::Up => self.cursor = self.cursor.saturating_sub(1),
+                KeyCode::Down => {
+                    self.cursor = (self.cursor + 1).min(skills.len().saturating_sub(1));
+                }
+                KeyCode::Char('i') => self.mode = SkillMode::Install,
+                KeyCode::Char('d') if !skills.is_empty() => self.mode = SkillMode::Remove,
+                KeyCode::Char('r') => return Outcome::Workspace(self.read()),
+                _ => {}
             },
+            SkillMode::Browse => {}
         }
         Outcome::None
     }
@@ -419,6 +456,7 @@ impl Workspace {
             View::Sleep { .. } => "Sleep".to_owned(),
             View::Schedules { .. } => "Scheduled tasks".to_owned(),
             View::Bots { .. } => "May bots".to_owned(),
+            View::Ssh { .. } => "SSH servers".to_owned(),
             View::Access { .. } => "Project access".to_owned(),
             View::Diagnostics { .. } => "May diagnostics".to_owned(),
             View::Library { .. } | View::File { .. } => "Session library".to_owned(),
@@ -457,6 +495,10 @@ impl Workspace {
             View::Bots { .. } => self.bots.as_ref().map_or_else(
                 || "Ctrl+R refresh  Esc back".to_owned(),
                 |tool| tool.draw(frame, body, &self.view),
+            ),
+            View::Ssh { sheet } => self.ssh.as_ref().map_or_else(
+                || "Ctrl+R refresh  Esc back".to_owned(),
+                |tool| tool.draw(frame, body, sheet).to_owned(),
             ),
             View::Access { access } => self.access.draw(frame, body, access).to_owned(),
             View::Diagnostics { snapshot } => {

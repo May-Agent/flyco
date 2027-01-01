@@ -251,7 +251,7 @@ install_session_runtime() {
   # manager its tools open windows under, and the fonts are what X clients
   # draw text with. They ship in every image because the daemon runs
   # unprivileged and cannot install them per-session.
-  apt-get install --yes --no-install-recommends ca-certificates curl fish git unzip xz-utils python3 xvfb openbox xfonts-base
+  apt-get install --yes --no-install-recommends ca-certificates curl fish git openssh-client unzip xz-utils python3 xvfb openbox xfonts-base
   rm -rf /var/lib/apt/lists/*
 
   create_runtime_user /usr/bin/fish

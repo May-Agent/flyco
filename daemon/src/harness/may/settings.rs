@@ -31,6 +31,8 @@ pub(super) struct SavedHome {
     suggestions: Option<Suggestions>,
     recap: Option<SavedRecap>,
     sessions: Option<SavedSessions>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    ssh_servers: Vec<super::ssh::SavedServer>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -74,7 +76,10 @@ pub(super) async fn saved(home: &Path, agent: Option<&AgentUser>) -> Result<Save
         agent,
     )
     .await?;
-    toml::from_slice(&bytes).map_err(|_| MayError::Config("May's saved settings could not be read"))
+    let home: SavedHome = toml::from_slice(&bytes)
+        .map_err(|_| MayError::Config("May's saved settings could not be read"))?;
+    super::ssh::validate_saved(&home.ssh_servers)?;
+    Ok(home)
 }
 
 #[derive(Deserialize)]
