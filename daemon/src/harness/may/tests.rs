@@ -154,6 +154,9 @@ struct MockMay {
     /// and a scripted reply override.
     peer_bodies: Mutex<Vec<serde_json::Value>>,
     peer_reply: Mutex<Option<serde_json::Value>>,
+    /// `POST /api/flyco/peers` — the private native-peer surface,
+    /// recorded bodies and a scripted reply override.
+    flyco_peer_reply: Mutex<Option<serde_json::Value>>,
     /// `GET|PUT /api/profiles/{id}/remotes` — attached names per
     /// profile id.
     profile_remotes: Mutex<std::collections::HashMap<String, Vec<String>>>,
@@ -255,6 +258,7 @@ impl MockMay {
             schedule_tasks: Mutex::new(serde_json::json!([])),
             ssh_servers: Mutex::new(Vec::new()),
             peer_bodies: Mutex::new(Vec::new()),
+            flyco_peer_reply: Mutex::new(None),
             peer_reply: Mutex::new(None),
             missing_ssh_list: std::sync::atomic::AtomicBool::new(false),
             rewrite_ssh_targets: Mutex::new(false),
@@ -1196,6 +1200,28 @@ async fn route(
                     .insert(id.to_owned(), names);
             }
             json(serde_json::json!({"ok": true}))
+        }
+        ("POST", "/api/flyco/peers", _, _) => {
+            mock.peer_bodies
+                .lock()
+                .expect("peer bodies")
+                .push(serde_json::from_slice::<serde_json::Value>(&body).unwrap_or_default());
+            let scripted = mock
+                .flyco_peer_reply
+                .lock()
+                .expect("flyco peer reply")
+                .clone();
+            if let Some(reply) = scripted {
+                return Ok(json(reply));
+            }
+            json(serde_json::json!({
+                "kind": "directory",
+                "peers": [{
+                    "machine": "mac-mini", "session": "s-1", "title": "Build",
+                    "running": false, "suspended": false,
+                }],
+                "unavailable": ["Tailscale"],
+            }))
         }
         ("PUT", "/api/flyco/budget", _, _) => {
             let asked = json_body(&body)["paused"].as_bool().unwrap_or(false);
@@ -13401,6 +13427,196 @@ async fn may_peers_rejects_an_empty_answer() {
     assert!(
         result.is_err() || matches!(result, Ok(MayReply::Refused { .. })),
         "an empty answer is refused: {result:?}"
+    );
+}
+
+/// The native directory rides the private `/api/flyco/peers` with the
+/// source session injected — and the view is the pinned projection.
+#[tokio::test]
+async fn may_native_peers_list_binds_the_source_session() {
+    let dir = ScratchDir::new();
+    let (mock, mut started, _listener) = started(&dir).await;
+    await_started(&mut started.outputs).await;
+    let actions = started.session.may_actions().expect("May handle");
+    seed_profiles(&mock);
+    seed_ssh_session(&mock, &actions);
+
+    let reply = workspace_request(&actions, WorkspaceRequest::NativePeers)
+        .await
+        .expect("a directory");
+    let MayReply::Workspace {
+        view: MayWorkspaceView::NativePeers { directory },
+    } = reply
+    else {
+        panic!("a native list answers a directory: {reply:?}");
+    };
+    assert_eq!(directory.peers.len(), 1);
+    assert_eq!(directory.peers[0].machine, "mac-mini");
+    assert_eq!(directory.unavailable, vec!["Tailscale"]);
+
+    let bodies = mock.peer_bodies.lock().expect("peer bodies").clone();
+    assert_eq!(bodies.len(), 1);
+    assert_eq!(
+        bodies[0],
+        serde_json::json!({"kind": "list", "session": started.session.daemon_session_id()}),
+        "the private call carries exactly the local session id"
+    );
+}
+
+/// A contact posts the reviewed row verbatim — no sender, address or
+/// endpoint ever crosses — and the reply must echo that same row.
+#[tokio::test]
+async fn may_native_peer_contact_posts_the_reviewed_peer() {
+    let dir = ScratchDir::new();
+    let (mock, mut started, _listener) = started(&dir).await;
+    await_started(&mut started.outputs).await;
+    let actions = started.session.may_actions().expect("May handle");
+    seed_profiles(&mock);
+    seed_ssh_session(&mock, &actions);
+    let peer = flyco_core::may::MayNativePeer {
+        machine: "mac-mini".to_owned(),
+        session: "s-1".to_owned(),
+        title: "Build".to_owned(),
+        running: false,
+        suspended: false,
+    };
+    *mock.flyco_peer_reply.lock().expect("flyco peer reply") = Some(serde_json::json!({
+        "kind": "result",
+        "peer": {"machine": "mac-mini", "session": "s-1", "title": "Build",
+            "running": false, "suspended": false},
+        "mode": "btw",
+        "answer": "the config lives in conf/settings.toml",
+    }));
+
+    let reply = workspace_request(
+        &actions,
+        WorkspaceRequest::ContactNativePeer {
+            peer: Box::new(peer),
+            mode: flyco_core::may::MayPeerMode::Btw,
+            text: "where is the config?".to_owned(),
+        },
+    )
+    .await
+    .expect("the peer answered");
+    let MayReply::Workspace {
+        view: MayWorkspaceView::NativePeerResult { mode, answer, .. },
+    } = reply
+    else {
+        panic!("a contact answers a result: {reply:?}");
+    };
+    assert_eq!(mode, flyco_core::may::MayPeerMode::Btw);
+    assert_eq!(
+        answer.as_deref(),
+        Some("the config lives in conf/settings.toml")
+    );
+
+    let bodies = mock.peer_bodies.lock().expect("peer bodies").clone();
+    assert_eq!(bodies.len(), 1);
+    let body = &bodies[0];
+    assert_eq!(body["kind"], "contact");
+    assert_eq!(
+        body["session"],
+        serde_json::json!(started.session.daemon_session_id())
+    );
+    assert_eq!(body["mode"], "btw");
+    assert_eq!(body["peer"]["machine"], "mac-mini");
+    assert_eq!(body["peer"]["session"], "s-1");
+    for forged in ["sender", "senderName", "senderAddress", "endpoint", "url"] {
+        assert!(body.get(forged).is_none(), "no {forged} ever leaves");
+    }
+}
+
+/// An echo for another peer is a forged answer — never the view.
+#[tokio::test]
+async fn may_native_peer_rejects_an_echo_for_another_peer() {
+    let dir = ScratchDir::new();
+    let (mock, mut started, _listener) = started(&dir).await;
+    await_started(&mut started.outputs).await;
+    let actions = started.session.may_actions().expect("May handle");
+    seed_profiles(&mock);
+    seed_ssh_session(&mock, &actions);
+    *mock.flyco_peer_reply.lock().expect("flyco peer reply") = Some(serde_json::json!({
+        "kind": "result",
+        "peer": {"machine": "mac-mini", "session": "s-9", "title": "Other",
+            "running": false, "suspended": false},
+        "mode": "message",
+        "answer": null,
+    }));
+
+    let result = workspace_request(
+        &actions,
+        WorkspaceRequest::ContactNativePeer {
+            peer: Box::new(flyco_core::may::MayNativePeer {
+                machine: "mac-mini".to_owned(),
+                session: "s-1".to_owned(),
+                title: "Build".to_owned(),
+                running: false,
+                suspended: false,
+            }),
+            mode: flyco_core::may::MayPeerMode::Message,
+            text: "hi".to_owned(),
+        },
+    )
+    .await;
+    assert!(result.is_err(), "a different peer's echo is refused");
+}
+
+/// The guards run before the post: a paused budget refuses, a suspended
+/// or unsafe peer never leaves the session, and the call log stays empty.
+#[tokio::test]
+async fn may_native_peers_recheck_the_budget_and_safe_targets() {
+    let dir = ScratchDir::new();
+    let (mock, mut started, _listener) = started(&dir).await;
+    await_started(&mut started.outputs).await;
+    let actions = started.session.may_actions().expect("May handle");
+    seed_profiles(&mock);
+    seed_ssh_session(&mock, &actions);
+
+    actions.set_budget_paused(true).await.expect("pause acked");
+    let reply = workspace_request(&actions, WorkspaceRequest::NativePeers)
+        .await
+        .expect("paused reply");
+    assert!(matches!(reply, MayReply::Refused { .. }));
+    actions
+        .set_budget_paused(false)
+        .await
+        .expect("resume acked");
+
+    for peer in [
+        flyco_core::may::MayNativePeer {
+            machine: "cloud".to_owned(),
+            session: "c-1".to_owned(),
+            title: "Cold".to_owned(),
+            running: false,
+            suspended: true,
+        },
+        flyco_core::may::MayNativePeer {
+            machine: "../etc".to_owned(),
+            session: "s-1".to_owned(),
+            title: "Unsafe".to_owned(),
+            running: false,
+            suspended: false,
+        },
+    ] {
+        let suspended = peer.suspended;
+        let result = workspace_request(
+            &actions,
+            WorkspaceRequest::ContactNativePeer {
+                peer: Box::new(peer),
+                mode: flyco_core::may::MayPeerMode::Message,
+                text: "hi".to_owned(),
+            },
+        )
+        .await;
+        if suspended {
+            assert!(matches!(result, Ok(MayReply::Refused { .. })));
+        } else {
+            assert!(result.is_err(), "an unsafe peer name is refused");
+        }
+    }
+    assert!(
+        mock.requests_to("POST", "/api/flyco/peers").is_empty(),
+        "no native peer call left the session"
     );
 }
 

@@ -13,9 +13,13 @@
 //! client-facing verbs — a daemon that somehow gets one refuses it;
 //! it owns no directory and never re-addresses.
 
+use std::time::Duration;
+
 use serde::{Deserialize, Serialize};
 
-use flyco_core::may::{MayPeerMode, MayReply, MayWorkspaceRequest, MayWorkspaceView};
+use flyco_core::may::{
+    MayNativeDirectory, MayNativePeer, MayPeerMode, MayReply, MayWorkspaceRequest, MayWorkspaceView,
+};
 
 use super::client::{GENERATION_BUDGET, REQUEST_BUDGET};
 use super::rules::{attached_parent, safe_segment};
@@ -164,4 +168,193 @@ pub(super) async fn perform(
             answer: None,
         },
     })
+}
+
+// ---- `/api/flyco/peers` — May's own discovered network ----
+
+/// The private call shape `/api/flyco/peers` answers — the local
+/// native session id injected by this daemon, a reviewed peer row,
+/// the channel and the private text. Nothing a client could write
+/// ever names a sender, an address or an endpoint.
+#[derive(Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum NativePeerCall<'a> {
+    /// Read the directory.
+    List { session: &'a str },
+    /// Contact exactly one reviewed peer row.
+    Contact {
+        session: &'a str,
+        peer: &'a MayNativePeer,
+        mode: MayPeerMode,
+        text: &'a str,
+    },
+}
+
+/// `/api/flyco/peers`' reply — a directory or a contact result, bound
+/// to what was asked.
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+enum NativePeerReply {
+    #[serde(rename_all = "camelCase")]
+    Directory {
+        peers: Vec<MayNativePeer>,
+        unavailable: Vec<String>,
+    },
+    #[serde(rename_all = "camelCase")]
+    Result {
+        peer: MayNativePeer,
+        mode: MayPeerMode,
+        answer: Option<String>,
+    },
+}
+
+/// The one shared post — the typed call at `/api/flyco/peers` on the
+/// session's own daemon.
+async fn native_call(
+    actions: &MayActions,
+    call: &NativePeerCall<'_>,
+    budget: Duration,
+    label: &'static str,
+) -> Result<NativePeerReply, MayError> {
+    actions
+        .client
+        .call(
+            "POST",
+            "/api/flyco/peers",
+            Some(
+                serde_json::to_vec(call)
+                    .expect("a peer payload serializes")
+                    .into(),
+            ),
+            budget,
+            label,
+        )
+        .await
+}
+
+/// `NativePeers` — the directory the session's own daemon re-listed;
+/// every name it carries must already be a safe target.
+async fn native_directory(actions: &MayActions) -> Result<MayReply, MayError> {
+    let reply = native_call(
+        actions,
+        &NativePeerCall::List {
+            session: &actions.session,
+        },
+        REQUEST_BUDGET,
+        "peer directory",
+    )
+    .await?;
+    let NativePeerReply::Directory { peers, unavailable } = reply else {
+        return Err(MayError::Protocol(
+            "the peer reply was not a directory".to_owned(),
+        ));
+    };
+    for peer in &peers {
+        if !safe_segment(&peer.machine) || !safe_segment(&peer.session) {
+            return Err(MayError::Protocol(
+                "the directory carried an unsafe name".to_owned(),
+            ));
+        }
+    }
+    Ok(MayReply::Workspace {
+        view: MayWorkspaceView::NativePeers {
+            directory: MayNativeDirectory { peers, unavailable },
+        },
+    })
+}
+
+/// `ContactNativePeer` — the daemon re-lists and sends itself; the
+/// reply must come back bound to the exact peer and channel asked, a
+/// message answered by ack alone, a btw by nonempty text.
+async fn native_contact(
+    actions: &MayActions,
+    peer: &MayNativePeer,
+    mode: MayPeerMode,
+    text: &str,
+) -> Result<MayReply, MayError> {
+    let text = text.trim();
+    if text.is_empty() || text.len() > 16 * 1024 {
+        return Ok(MayReply::refused("the peer text is not a message"));
+    }
+    if peer.suspended {
+        return Ok(MayReply::refused("a suspended peer cannot be contacted"));
+    }
+    if !safe_segment(&peer.machine) || !safe_segment(&peer.session) {
+        return Err(MayError::Protocol(
+            "the peer is not a safe target".to_owned(),
+        ));
+    }
+    let reply = native_call(
+        actions,
+        &NativePeerCall::Contact {
+            session: &actions.session,
+            peer,
+            mode,
+            text,
+        },
+        GENERATION_BUDGET,
+        "peer contact",
+    )
+    .await?;
+    let NativePeerReply::Result {
+        peer: answered,
+        mode: actual,
+        answer,
+    } = reply
+    else {
+        return Err(MayError::Protocol(
+            "the peer reply was not a result".to_owned(),
+        ));
+    };
+    if answered != *peer || actual != mode {
+        return Err(MayError::Protocol(
+            "the peer reply came back bound to another contact".to_owned(),
+        ));
+    }
+    match (mode, answer.as_deref()) {
+        (MayPeerMode::Message, None) => {}
+        (MayPeerMode::Btw, Some(answer)) if !answer.trim().is_empty() => {}
+        _ => {
+            return Err(MayError::Protocol(
+                "the peer reply did not match its channel".to_owned(),
+            ));
+        }
+    }
+    Ok(MayReply::Workspace {
+        view: MayWorkspaceView::NativePeerResult {
+            peer: Box::new(answered),
+            mode: actual,
+            answer,
+        },
+    })
+}
+
+/// `NativePeers`/`ContactNativePeer` — the request rides the session's
+/// own daemon to its own `/api/flyco/peers`, which re-lists and sends
+/// itself. The daemon side verifies the reply is the one asked for —
+/// exact peer, exact channel, the answer shape the channel dictates.
+pub(super) async fn native(
+    actions: &MayActions,
+    request: &MayWorkspaceRequest,
+) -> Result<MayReply, MayError> {
+    let _parent = attached_parent(actions).await?;
+    // A pause landing mid-request still stops the post — the model
+    // gateway behind a contact spends budget.
+    if *actions.budget.borrow() {
+        return Ok(MayReply::refused(
+            "the session is budget-paused — its model gateway is shut",
+        ));
+    }
+    if !safe_segment(&actions.session) {
+        return Err(MayError::Protocol(
+            "the session id is not peer-safe".to_owned(),
+        ));
+    }
+    match request {
+        MayWorkspaceRequest::NativePeers => native_directory(actions).await,
+        MayWorkspaceRequest::ContactNativePeer { peer, mode, text } => {
+            native_contact(actions, peer, *mode, text).await
+        }
+        _ => Err(MayError::Protocol("not a native peer request".to_owned())),
+    }
 }

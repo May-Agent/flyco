@@ -89,6 +89,9 @@ pub(super) async fn perform(
         Request::Peers | Request::ContactPeer { .. } | Request::ReceivePeer { .. } => {
             return peers::perform(actions, request).await;
         }
+        Request::NativePeers | Request::ContactNativePeer { .. } => {
+            return peers::native(actions, request).await;
+        }
         Request::Access { repo } => {
             return access::sheet(actions, workspace, repo.as_deref(), None).await;
         }

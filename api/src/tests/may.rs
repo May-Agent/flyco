@@ -653,3 +653,88 @@ async fn peers_contact_reaches_the_peers_room_or_503(ctx: TestContext, kv: Kv, d
         problem_kind("session-daemon-offline")
     );
 }
+
+/// The native-peer surface names only what the wire admits: a forged
+/// sender, address or endpoint on the request, or an extra key on the
+/// peer row or the call itself, fails to parse before any room ask.
+#[skyzen::test]
+async fn native_peer_contact_never_carries_a_forged_field(ctx: TestContext, kv: Kv, db: Db) {
+    let client = ctx.client(testing::migrated_router(&db).await);
+    let user = seed_user(&db).await;
+    let token = session::issue(&kv, user.id).await.expect("issue a session");
+    let source = testing::seed_session(&db, &user).await;
+    live_may_session(&db, source).await;
+
+    let peer = serde_json::json!({
+        "machine": "mac-mini", "session": "s-1", "title": "Build",
+        "running": false, "suspended": false,
+    });
+    for request in [
+        serde_json::json!({
+            "kind": "contact_native_peer", "peer": peer, "mode": "message",
+            "text": "hi", "sender": "forged",
+        }),
+        serde_json::json!({
+            "kind": "contact_native_peer",
+            "peer": { "machine": "mac-mini", "session": "s-1", "title": "Build",
+                "running": false, "suspended": false, "endpoint": "http://10.9.9.9" },
+            "mode": "message", "text": "hi",
+        }),
+        serde_json::json!({
+            "kind": "contact_native_peer", "peer": peer, "mode": "message",
+            "text": "hi", "url": "http://10.9.9.9",
+        }),
+        // A unit request carries no fields: serde's internally-tagged
+        // decode drops a stray key before it can reach the daemon —
+        // verified by the typed workspace tests; what matters here is
+        // that no sender/endpoint EVER binds on the contact path.
+    ] {
+        let response = client
+            .post(&format!("/v1/sessions/{source}/may"))
+            .bearer(&token)
+            .json(&serde_json::json!({
+                "action": "workspace",
+                "request": request,
+            }))
+            .send()
+            .await;
+        let status = response.status();
+        assert!(
+            status == 400 || status == 422,
+            "a forged field never parses: {status} for {request}"
+        );
+    }
+
+    // And `deny_unknown_fields` is the wire's word on the request body
+    // itself: the serialized request carries no channel for a sender
+    // the daemon did not mint — `native_peers` and `contact_native_peer`
+    // serialize to exactly kind/peer/mode/text.
+    for request in [
+        flyco_core::may::MayWorkspaceRequest::NativePeers,
+        flyco_core::may::MayWorkspaceRequest::ContactNativePeer {
+            peer: Box::new(flyco_core::may::MayNativePeer {
+                machine: "mac-mini".to_owned(),
+                session: "s-1".to_owned(),
+                title: "Build".to_owned(),
+                running: false,
+                suspended: false,
+            }),
+            mode: flyco_core::may::MayPeerMode::Message,
+            text: "hi".to_owned(),
+        },
+    ] {
+        let value = serde_json::to_value(&request).expect("serializes");
+        let keys: Vec<&str> = value
+            .as_object()
+            .expect("object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        for key in &keys {
+            assert!(
+                ["kind", "peer", "mode", "text"].contains(key),
+                "the native wire carries no {key}"
+            );
+        }
+    }
+}

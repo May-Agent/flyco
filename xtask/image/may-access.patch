@@ -2535,3 +2535,1142 @@ index 8b0622a..4652825 100644
      match request.args {
          crate::agent::browser_tool::BrowserArgs::Status => {
              Ok(crate::agent::browser_tool::BrowserResult {
+--- a/daemon/src/peers.rs
++++ b/daemon/src/peers.rs
+@@ -12,8 +12,8 @@
+ use std::time::{Duration, Instant};
+
+ use skyzen::routing::Params;
+-use skyzen::utils::State;
+-use skyzen::{Response, Result as SkyResult, StatusCode};
++use skyzen::utils::{Json, State};
++use skyzen::{Error as SkyError, Response, Result as SkyResult, StatusCode, ToSchema};
+ use zenwave::Client as _;
+
+ use super::auth::PeerCaller;
+@@ -40,6 +40,10 @@
+     fetched_at: Option<Instant>,
+     local_machine: Option<String>,
+     peers: Vec<DiscoveredTailnetPeer>,
++    /// The last topology read failed or was skipped — a directory read
++    /// distinguishes "no peers answered" from "the network lookup
++    /// never ran" without a second `tailscale status`.
++    tailnet_unavailable: bool,
+ }
+
+ /// Cross-machine [`PeerFabric`] backed by a live [`DaemonState`].
+@@ -47,6 +51,11 @@
+ pub struct DaemonPeerFabric {
+     state: Arc<DaemonState>,
+     topology_cache: Arc<async_lock::Mutex<CachedTopology>>,
++    /// Set on the instance `/flyco/peers` builds: discovered
++    /// tailnet topology and cloud homes only — configured
++    /// `peer_endpoints` overrides are ignored so a send can never
++    /// re-resolve an arbitrary host mid-call.
++    flyco_discovered_only: bool,
+ }
+
+ impl std::fmt::Debug for DaemonPeerFabric {
+@@ -62,9 +71,19 @@
+         Self {
+             state,
+             topology_cache: Arc::new(async_lock::Mutex::new(CachedTopology::default())),
++            flyco_discovered_only: false,
+         }
+     }
+
++    /// The fabric `/flyco/peers` builds — same state, but peer
++    /// endpoints resolve from discovered topology only.
++    #[must_use]
++    fn for_flyco(state: Arc<DaemonState>) -> Self {
++        let mut fabric = Self::new(state);
++        fabric.flyco_discovered_only = true;
++        fabric
++    }
++
+     /// Installs the reverse bridge handler on `state.cloud_sessions` so active
+     /// cloud homes can list, message, and `btw` sessions on the fronting daemon
+     /// and its tailnet peers.
+@@ -95,6 +114,20 @@
+         self.resolve_peers().await
+     }
+
++    /// Whether the tailnet topology read never succeeded — skipped or
++    /// failed — so a `/flyco/peers` directory can say "Tailscale" is
++    /// unavailable rather than silently listing an empty network. A
++    /// cloud home bridges through the fronting daemon, so the flag is
++    /// always `false` there. Reads the SAME cache `list_remote` just
++    /// filled — never a second topology lookup.
++    async fn flyco_tailnet_unavailable(&self) -> bool {
++        if self.state.cloud_home_bridge.is_cloud_home() {
++            return false;
++        }
++        let guard = self.topology_cache.lock().await;
++        guard.fetched_at.is_none() || guard.tailnet_unavailable
++    }
++
+     fn configured_machine_name(&self) -> String {
+         let cfg = self.state.config_snapshot();
+         if let Some(explicit) = cfg
+@@ -148,15 +181,21 @@
+             .fetched_at
+             .is_none_or(|at| at.elapsed() >= TOPOLOGY_CACHE_TTL);
+         if stale && (cfg.remote_access.enabled || !cfg.remote_access.tailscale_binary.is_empty()) {
+-            if let Ok(topology) = read_tailnet_topology(&cfg.remote_access).await {
+-                if let Some(owner) = &topology.owner_login {
+-                    self.state
+-                        .remote_access_manager
+-                        .tailscale_identity()
+-                        .set_owner(Some(owner.clone()));
++            match read_tailnet_topology(&cfg.remote_access).await {
++                Ok(topology) => {
++                    if let Some(owner) = &topology.owner_login {
++                        self.state
++                            .remote_access_manager
++                            .tailscale_identity()
++                            .set_owner(Some(owner.clone()));
++                    }
++                    guard.local_machine = topology.local_machine;
++                    guard.peers = topology.peers;
++                    guard.tailnet_unavailable = false;
+                 }
+-                guard.local_machine = topology.local_machine;
+-                guard.peers = topology.peers;
++                Err(_) => {
++                    guard.tailnet_unavailable = true;
++                }
+             }
+             guard.fetched_at = Some(Instant::now());
+         }
+@@ -183,6 +222,9 @@
+             .unwrap_or_else(fallback_hostname);
+
+         for (raw_name, raw_url) in &cfg.remote_access.peer_endpoints {
++            if self.flyco_discovered_only {
++                break;
++            }
+             let machine = sanitize_machine_name(raw_name);
+             let trimmed_url = raw_url.trim().trim_end_matches('/').to_string();
+             if !trimmed_url.is_empty() && machine != local_machine {
+@@ -1045,9 +1087,347 @@
+             let body = PeerErrorBody::from_link_error(error);
+             Ok(peer_error_response(status_for_peer_error(body.kind), &body))
+         }
++    }
++}
++
++
++// ---- `POST /api/flyco/peers` — the supervising flycod's private peer
++// surface. The caller names only the source session's local id, the
++// reviewed peer row and the private text: every address — endpoint,
++// sender, owner — is minted inside this daemon, and everything the
++// reply carries is projected down to machine, session id, title and
++// liveness. No path, repository, endpoint or raw error crosses.
++
++/// `POST /api/flyco/peers` request body. `session` is the trusted
++/// local session id the supervising process injected — the call lists
++/// and sends from that session's vantage, never a caller-supplied
++/// identity.
++#[derive(serde::Deserialize, ToSchema)]
++#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
++pub(crate) enum FlycoPeerCall {
++    /// Read the peer directory.
++    List {
++        /// The local session id listing for itself.
++        session: String,
++    },
++    /// Contact exactly one reviewed peer row.
++    Contact {
++        /// The local session id sending.
++        session: String,
++        /// The row the directory showed.
++        peer: FlycoPeer,
++        /// Queue message or confined side question.
++        mode: FlycoMode,
++        /// The private text.
++        text: String,
++    },
++}
++
++/// One discovered session — machine, native id, title, liveness and
++/// suspension only; never a path, repository, endpoint or login.
++#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, ToSchema)]
++#[serde(rename_all = "camelCase", deny_unknown_fields)]
++pub(crate) struct FlycoPeer {
++    /// Machine the session runs on.
++    machine: String,
++    /// Native session id on that machine.
++    session: String,
++    /// The session's display title.
++    title: String,
++    /// A turn is in flight.
++    running: bool,
++    /// A suspended cloud home — a contact never wakes it.
++    suspended: bool,
++}
++
++impl std::fmt::Debug for FlycoPeerCall {
++    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        f.write_str("FlycoPeerCall(private)")
++    }
++}
++
++impl std::fmt::Debug for FlycoPeer {
++    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        f.write_str("FlycoPeer(private)")
++    }
++}
++
++/// The two channels a peer contact may take.
++#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize, ToSchema)]
++#[serde(rename_all = "snake_case")]
++pub(crate) enum FlycoMode {
++    /// A message queued on the peer's own queue.
++    Message,
++    /// A confined, read-only side question.
++    Btw,
++}
++
++/// `POST /api/flyco/peers` reply — directory or the contact's result.
++#[derive(serde::Serialize, ToSchema)]
++#[serde(tag = "kind", rename_all = "snake_case")]
++pub(crate) enum FlycoPeerReply {
++    /// The projected directory.
++    Directory {
++        /// The reachable peers.
++        peers: Vec<FlycoPeer>,
++        /// Machine names that did not answer — names only.
++        unavailable: Vec<String>,
++    },
++    /// A contact completed — the result names the peer it was bound to.
++    Result {
++        /// The peer the contact reached.
++        peer: FlycoPeer,
++        /// The channel taken.
++        mode: FlycoMode,
++        /// `Btw` carries its private answer; `Message` never does.
++        answer: Option<String>,
++    },
++}
++
++impl std::fmt::Debug for FlycoPeerReply {
++    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        f.write_str("FlycoPeerReply(private)")
+     }
+ }
+
++/// The longest private text a peer contact may carry.
++const FLYCO_PEER_TEXT_MAX: usize = 16 * 1024;
++
++/// A [`PeerFabric`] that also answers whether its topology read
++/// failed or never ran — what `/flyco/peers` reports as `Tailscale`.
++trait FlycoPeerFabric: PeerFabric {
++    /// Same cache `list_remote` filled, never a second lookup.
++    fn tailnet_unavailable(&self) -> impl std::future::Future<Output = bool> + Send;
++}
++
++impl FlycoPeerFabric for DaemonPeerFabric {
++    fn tailnet_unavailable(&self) -> impl std::future::Future<Output = bool> + Send {
++        self.flyco_tailnet_unavailable()
++    }
++}
++
++/// `POST /api/flyco/peers`
++pub(crate) async fn flyco_peers(
++    _supervisor: super::serve::FlycoSupervisor,
++    State(state): State<Arc<DaemonState>>,
++    Json(call): Json<FlycoPeerCall>,
++) -> SkyResult<Json<FlycoPeerReply>> {
++    let fabric = DaemonPeerFabric::for_flyco(state.clone());
++    flyco_peer_call(&fabric, &state, call).await
++}
++
++/// One safe path segment — a machine or session id can only ever be a
++/// name, never a traversal or a URL part.
++fn peer_segment(name: &str) -> bool {
++    !name.is_empty()
++        && name
++            .chars()
++            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
++}
++
++/// The handler, generic over the fabric so tests drive it through an
++/// in-process [`PeerFabric`] instead of a live tailnet. The tailnet
++/// flag rides the trait so a fake can answer it too.
++async fn flyco_peer_call<F: FlycoPeerFabric>(
++    fabric: &F,
++    state: &Arc<DaemonState>,
++    call: FlycoPeerCall,
++) -> SkyResult<Json<FlycoPeerReply>> {
++    let session = match &call {
++        FlycoPeerCall::List { session } | FlycoPeerCall::Contact { session, .. } => {
++            session.clone()
++        }
++    };
++    // The source session the call rides for must exist locally, be
++    // live, and the shared budget gate must be open — a paused daemon
++    // sends nothing.
++    if !peer_segment(&session) {
++        return Err(bad_request_error("the session id is not a safe name"));
++    }
++    let row = state
++        .db()
++        .get_session(&session)
++        .await
++        .map_err(|_| SkyError::msg("the source session could not be read"))?;
++    let Some(row) = row else {
++        return Err(bad_request_error("the source session is not listed"));
++    };
++    if row.archived {
++        return Err(bad_request_error("the source session is archived"));
++    }
++    if state.bot_service.budget_paused() {
++        return Err(bad_request_error("the session budget is paused"));
++    }
++    // Configured endpoint overrides are never part of this surface —
++    // discovered topology only, before any lookup runs.
++    if !state
++        .config_snapshot()
++        .remote_access
++        .peer_endpoints
++        .is_empty()
++    {
++        return Err(bad_request_error(
++            "peer endpoint overrides are not available",
++        ));
++    }
++
++    // ONE lookup per call — the contact verifies its reviewed row
++    // against the same listing the directory returned, never a second
++    // fan-out.
++    let listing = fabric.list_remote(&session).await;
++    let directory = flyco_peer_directory(&listing);
++    let FlycoPeerCall::Contact {
++        peer,
++        mode,
++        text,
++        ..
++    } = call
++    else {
++        return Ok(Json(FlycoPeerReply::Directory {
++            peers: directory,
++            unavailable: flyco_peer_unavailable(&listing, fabric.tailnet_unavailable().await),
++        }));
++    };
++
++    // The exact row the caller reviewed must be the listing's only
++    // match — a renamed peer, a changed liveness flag or a moved
++    // machine fails the comparison; a duplicate address fails the count.
++    if peer.suspended
++        || !directory.contains(&peer)
++        || listing
++            .agents
++            .iter()
++            .filter(|entry| {
++                entry.machine == peer.machine && entry.status.session_id == peer.session
++            })
++            .count()
++            != 1
++    {
++        return Err(bad_request_error("the peer changed since the listing"));
++    }
++    // A pause or a newly written override landing mid-lookup still
++    // stops the send.
++    if state.bot_service.budget_paused()
++        || !state
++            .config_snapshot()
++            .remote_access
++            .peer_endpoints
++            .is_empty()
++    {
++        return Err(bad_request_error("the session budget is paused"));
++    }
++    let text = text.trim();
++    if text.is_empty() || text.len() > FLYCO_PEER_TEXT_MAX {
++        return Err(bad_request_error("the peer text is not a message"));
++    }
++
++    // Sender identity is minted here — the source row's own title or
++    // id, and the local machine prefix from THIS lookup.
++    let sender_name = row
++        .title
++        .as_deref()
++        .map(str::trim)
++        .filter(|name| !name.is_empty())
++        .unwrap_or(&session)
++        .to_owned();
++    let sender_address = format!("{}:{}", listing.local_machine, session);
++
++    match mode {
++        FlycoMode::Message => {
++            let recipient = fabric
++                .send_remote(
++                    &peer.machine,
++                    &peer.session,
++                    PeerSendRequest {
++                        sender_name,
++                        sender_address,
++                        body: text.to_owned(),
++                    },
++                )
++                .await
++                .map_err(|_| bad_request_error("the peer did not take the message"))?;
++            // The peer daemon must name the very row that answered.
++            if recipient.trim() != peer.title.trim() {
++                return Err(bad_request_error("the message reached another peer"));
++            }
++            Ok(Json(FlycoPeerReply::Result {
++                peer,
++                mode,
++                answer: None,
++            }))
++        }
++        FlycoMode::Btw => {
++            let answered = fabric
++                .btw_remote(
++                    &peer.machine,
++                    &peer.session,
++                    PeerBtwRequest {
++                        sender_name,
++                        sender_address,
++                        question: text.to_owned(),
++                    },
++                )
++                .await
++                .map_err(|_| bad_request_error("the peer did not answer"))?;
++            if answered.recipient_id != format!("{}:{}", peer.machine, peer.session)
++                || answered.recipient.trim() != peer.title.trim()
++            {
++                return Err(bad_request_error("the question was answered elsewhere"));
++            }
++            let answer = answered.answer.trim();
++            if answer.is_empty() {
++                return Err(bad_request_error("the peer returned no answer"));
++            }
++            Ok(Json(FlycoPeerReply::Result {
++                peer,
++                mode,
++                answer: Some(answered.answer),
++            }))
++        }
++    }
++}
++
++/// Project the raw listing down to the flyco wire shape — local entries
++/// and duplicates by address gone, never a path or repository shown.
++fn flyco_peer_directory(listing: &RemoteListing) -> Vec<FlycoPeer> {
++    let mut seen = std::collections::BTreeSet::new();
++    let mut peers = Vec::new();
++    for entry in &listing.agents {
++        if entry.machine == listing.local_machine {
++            continue;
++        }
++        if !peer_segment(&entry.machine) || !peer_segment(&entry.status.session_id) {
++            continue;
++        }
++        if !seen.insert(entry.qualified_id()) {
++            continue;
++        }
++        peers.push(FlycoPeer {
++            machine: entry.machine.clone(),
++            session: entry.status.session_id.clone(),
++            title: entry.status.name.clone(),
++            running: entry.status.activity == Activity::Running,
++            suspended: entry.suspended,
++        });
++    }
++    peers
++}
++
++/// The machine names that did not answer, plus `Tailscale` when the
++/// topology lookup itself never ran — so an empty network reads
++/// differently from a failed discovery. Names only.
++fn flyco_peer_unavailable(listing: &RemoteListing, tailnet_unavailable: bool) -> Vec<String> {
++    let mut names: Vec<String> = listing
++        .issues
++        .iter()
++        .map(|issue| issue.target.clone())
++        .collect();
++    if tailnet_unavailable {
++        names.push("Tailscale".to_owned());
++    }
++    names
++}
++
+ #[cfg(test)]
+ mod tests {
+     use std::net::SocketAddr;
+@@ -1409,5 +1789,623 @@
+         let xml = claimed.hidden_context_xml.unwrap().into_inner();
+         assert!(xml.contains("agent send cloud:lynx"), "{xml}");
+         assert!(xml.contains("Built inside codespace!"), "{xml}");
++    }
++
++    mod flyco_peer {
++        use std::sync::Mutex;
++
++        use super::*;
++
++        /// A fabric scripted by the test — never a real tailnet.
++        struct FakeFabric {
++            listing: Mutex<RemoteListing>,
++            lookups: std::sync::atomic::AtomicUsize,
++            tailnet: bool,
++            sent: Mutex<Vec<(String, String, PeerSendRequest)>>,
++            asked: Mutex<Vec<(String, String, PeerBtwRequest)>>,
++            send_result: Mutex<Option<Result<String, AgentLinkError>>>,
++            btw_result: Mutex<Option<Result<BtwAnswer, AgentLinkError>>>,
++        }
++
++        impl FakeFabric {
++            fn new(listing: RemoteListing) -> Self {
++                Self {
++                    listing: Mutex::new(listing),
++                    lookups: std::sync::atomic::AtomicUsize::new(0),
++                    tailnet: false,
++                    sent: Mutex::new(Vec::new()),
++                    asked: Mutex::new(Vec::new()),
++                    send_result: Mutex::new(None),
++                    btw_result: Mutex::new(None),
++                }
++            }
++        }
++
++        impl PeerFabric for FakeFabric {
++            fn local_machine(&self) -> String {
++                "laptop".to_owned()
++            }
++
++            fn is_cloud_shadow(&self, _session_id: &str) -> bool {
++                false
++            }
++
++            async fn list_remote(&self, _caller_session_id: &str) -> RemoteListing {
++                self.lookups
++                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
++                self.listing.lock().expect("listing lock").clone()
++            }
++
++            async fn send_remote(
++                &self,
++                machine: &str,
++                target_session_id: &str,
++                request: PeerSendRequest,
++            ) -> Result<String, AgentLinkError> {
++                self.sent.lock().expect("sent lock").push((
++                    machine.to_owned(),
++                    target_session_id.to_owned(),
++                    request,
++                ));
++                self.send_result
++                    .lock()
++                    .expect("result lock")
++                    .take()
++                    .unwrap_or_else(|| Ok(target_session_id.to_owned()))
++            }
++
++            async fn btw_remote(
++                &self,
++                machine: &str,
++                target_session_id: &str,
++                request: PeerBtwRequest,
++            ) -> Result<BtwAnswer, AgentLinkError> {
++                self.asked.lock().expect("asked lock").push((
++                    machine.to_owned(),
++                    target_session_id.to_owned(),
++                    request,
++                ));
++                self.btw_result
++                    .lock()
++                    .expect("result lock")
++                    .take()
++                    .unwrap_or_else(|| {
++                        Ok(BtwAnswer {
++                            recipient: "Build".to_owned(),
++                            recipient_id: format!("{machine}:{target_session_id}"),
++                            answer: "the answer".to_owned(),
++                        })
++                    })
++            }
++        }
++
++        impl FlycoPeerFabric for FakeFabric {
++            async fn tailnet_unavailable(&self) -> bool {
++                self.tailnet
++            }
++        }
++
++        fn entry(machine: &str, session: &str, title: &str, suspended: bool) -> RemoteAgentEntry {
++            RemoteAgentEntry {
++                machine: machine.to_owned(),
++                status: AgentStatus {
++                    session_id: session.to_owned(),
++                    name: title.to_owned(),
++                    cwd: PathBuf::from("/private/workspace"),
++                    activity: Activity::Idle,
++                    roots: vec!["/private/root".to_owned()],
++                },
++                suspended,
++                repo: Some("github:owner/private-repo".to_owned()),
++            }
++        }
++
++        fn peer(machine: &str, session: &str, title: &str, suspended: bool) -> FlycoPeer {
++            FlycoPeer {
++                machine: machine.to_owned(),
++                session: session.to_owned(),
++                title: title.to_owned(),
++                running: false,
++                suspended,
++            }
++        }
++
++        async fn state() -> (tempfile::TempDir, Arc<DaemonState>) {
++            crate::test_support::install_global_executor();
++            let dir = tempfile::tempdir().expect("temp dir");
++            let state = Arc::new(
++                DaemonState::for_test(dir.path(), MayConfig::default())
++                    .await
++                    .expect("daemon state"),
++            );
++            state
++                .db()
++                .create_session("otter", Some("Otter"), None)
++                .await
++                .expect("source session");
++            (dir, state)
++        }
++
++        #[tokio::test]
++        async fn flyco_peer_directory_projects_names_only() {
++            let (_dir, state) = state().await;
++            let listing = RemoteListing {
++                local_machine: "laptop".to_owned(),
++                agents: vec![
++                    entry("laptop", "self", "Self", false),
++                    entry("mac-mini", "s-1", "Build", false),
++                    entry("mac-mini", "s-1", "Build", false),
++                    entry("cloud", "c-1", "Cold", true),
++                ],
++                issues: vec![PeerNodeIssue {
++                    target: "gcp-1".to_owned(),
++                    state: PeerNodeState::Offline,
++                    detail: Some("timed out with private detail".to_owned()),
++                }],
++            };
++            let fabric = FakeFabric::new(listing);
++            let reply = flyco_peer_call(
++                &fabric,
++                &state,
++                FlycoPeerCall::List {
++                    session: "otter".to_owned(),
++                },
++            )
++            .await
++            .expect("directory");
++            // The serialized reply never carries a path, repository or
++            // endpoint — the wire shape itself is the projection.
++            let json = serde_json::to_string(&reply.0).expect("serialize");
++            let FlycoPeerReply::Directory {
++                peers,
++                unavailable,
++            } = reply.0
++            else {
++                panic!("a list answers a directory");
++            };
++            assert_eq!(peers.len(), 2);
++            assert_eq!(peers[0].machine, "mac-mini");
++            assert_eq!(peers[0].session, "s-1");
++            assert!(peers[1].suspended);
++            assert_eq!(unavailable, vec!["gcp-1"]);
++            for secret in ["cwd", "repo", "private", "roots", "endpoint", "timed out"] {
++                assert!(!json.contains(secret), "{json} leaks {secret}");
++            }
++        }
++
++        #[tokio::test]
++        async fn flyco_peer_tailnet_failure_names_tailscale() {
++            let (_dir, state) = state().await;
++            let mut fabric = FakeFabric::new(RemoteListing::default());
++            fabric.tailnet = true;
++            let reply = flyco_peer_call(
++                &fabric,
++                &state,
++                FlycoPeerCall::List {
++                    session: "otter".to_owned(),
++                },
++            )
++            .await
++            .expect("directory");
++            let FlycoPeerReply::Directory { unavailable, .. } = reply.0 else {
++                panic!("a list answers a directory");
++            };
++            assert_eq!(unavailable, vec!["Tailscale"]);
++        }
++
++        #[tokio::test]
++        async fn flyco_peer_message_delivers_with_a_minted_sender() {
++            let (_dir, state) = state().await;
++            let listing = RemoteListing {
++                local_machine: "laptop".to_owned(),
++                agents: vec![entry("mac-mini", "s-1", "Build", false)],
++                issues: Vec::new(),
++            };
++            let fabric = FakeFabric::new(listing);
++            *fabric.send_result.lock().expect("result lock") = Some(Ok("Build".to_owned()));
++            let reply = flyco_peer_call(
++                &fabric,
++                &state,
++                FlycoPeerCall::Contact {
++                    session: "otter".to_owned(),
++                    peer: peer("mac-mini", "s-1", "Build", false),
++                    mode: FlycoMode::Message,
++                    text: "  ship it  ".to_owned(),
++                },
++            )
++            .await
++            .expect("delivered");
++            let FlycoPeerReply::Result { peer, mode, answer } = reply.0 else {
++                panic!("a contact answers a result");
++            };
++            assert!(mode == FlycoMode::Message && answer.is_none());
++            assert_eq!(peer.session, "s-1");
++            let sent = fabric.sent.lock().expect("sent lock");
++            assert_eq!(sent.len(), 1);
++            let (machine, target, request) = &sent[0];
++            assert_eq!(machine, "mac-mini");
++            assert_eq!(target, "s-1");
++            assert_eq!(request.sender_name, "Otter");
++            assert_eq!(request.sender_address, "laptop:otter");
++            assert_eq!(request.body, "ship it");
++        }
++
++        #[tokio::test]
++        async fn flyco_peer_btw_answers_only_its_target() {
++            let (_dir, state) = state().await;
++            let listing = RemoteListing {
++                local_machine: "laptop".to_owned(),
++                agents: vec![entry("mac-mini", "s-1", "Build", false)],
++                issues: Vec::new(),
++            };
++            let fabric = FakeFabric::new(listing);
++            let reply = flyco_peer_call(
++                &fabric,
++                &state,
++                FlycoPeerCall::Contact {
++                    session: "otter".to_owned(),
++                    peer: peer("mac-mini", "s-1", "Build", false),
++                    mode: FlycoMode::Btw,
++                    text: "where is the config?".to_owned(),
++                },
++            )
++            .await
++            .expect("answered");
++            let FlycoPeerReply::Result { answer, .. } = reply.0 else {
++                panic!("a contact answers a result");
++            };
++            assert_eq!(answer.as_deref(), Some("the answer"));
++
++            // An answer named for a different recipient never binds.
++            let fabric = FakeFabric::new(RemoteListing {
++                local_machine: "laptop".to_owned(),
++                agents: vec![entry("mac-mini", "s-1", "Build", false)],
++                issues: Vec::new(),
++            });
++            *fabric.btw_result.lock().expect("result lock") = Some(Ok(BtwAnswer {
++                recipient: "Build".to_owned(),
++                recipient_id: "mac-mini:s-9".to_owned(),
++                answer: "wrong".to_owned(),
++            }));
++            assert!(
++                flyco_peer_call(
++                    &fabric,
++                    &state,
++                    FlycoPeerCall::Contact {
++                        session: "otter".to_owned(),
++                        peer: peer("mac-mini", "s-1", "Build", false),
++                        mode: FlycoMode::Btw,
++                        text: "where?".to_owned(),
++                    },
++                )
++                .await
++                .is_err()
++            );
++            // And an empty answer refuses.
++            *fabric.btw_result.lock().expect("result lock") = Some(Ok(BtwAnswer {
++                recipient: "Build".to_owned(),
++                recipient_id: "mac-mini:s-1".to_owned(),
++                answer: "   ".to_owned(),
++            }));
++            assert!(
++                flyco_peer_call(
++                    &fabric,
++                    &state,
++                    FlycoPeerCall::Contact {
++                        session: "otter".to_owned(),
++                        peer: peer("mac-mini", "s-1", "Build", false),
++                        mode: FlycoMode::Btw,
++                        text: "where?".to_owned(),
++                    },
++                )
++                .await
++                .is_err()
++            );
++        }
++
++        #[tokio::test]
++        async fn flyco_peer_contact_refuses_gone_suspended_or_paused() {
++            let (_dir, state) = state().await;
++            let listing = RemoteListing {
++                local_machine: "laptop".to_owned(),
++                agents: vec![entry("mac-mini", "s-1", "Build", false)],
++                issues: Vec::new(),
++            };
++            let fabric = FakeFabric::new(listing);
++            // A peer the fresh listing no longer offers is refused.
++            assert!(
++                flyco_peer_call(
++                    &fabric,
++                    &state,
++                    FlycoPeerCall::Contact {
++                        session: "otter".to_owned(),
++                        peer: peer("mac-mini", "s-9", "Other", false),
++                        mode: FlycoMode::Message,
++                        text: "hi".to_owned(),
++                    },
++                )
++                .await
++                .is_err()
++            );
++            // A renamed peer fails the exact-row comparison.
++            assert!(
++                flyco_peer_call(
++                    &fabric,
++                    &state,
++                    FlycoPeerCall::Contact {
++                        session: "otter".to_owned(),
++                        peer: peer("mac-mini", "s-1", "Renamed", false),
++                        mode: FlycoMode::Message,
++                        text: "hi".to_owned(),
++                    },
++                )
++                .await
++                .is_err()
++            );
++            // A changed activity fails it too.
++            let mut changed = entry("mac-mini", "s-1", "Build", false);
++            changed.status.activity = Activity::Running;
++            let changed_fabric = FakeFabric::new(RemoteListing {
++                local_machine: "laptop".to_owned(),
++                agents: vec![changed],
++                issues: Vec::new(),
++            });
++            assert!(
++                flyco_peer_call(
++                    &changed_fabric,
++                    &state,
++                    FlycoPeerCall::Contact {
++                        session: "otter".to_owned(),
++                        peer: peer("mac-mini", "s-1", "Build", false),
++                        mode: FlycoMode::Message,
++                        text: "hi".to_owned(),
++                    },
++                )
++                .await
++                .is_err()
++            );
++            // A duplicate address is ambiguity, not a peer.
++            let duped = FakeFabric::new(RemoteListing {
++                local_machine: "laptop".to_owned(),
++                agents: vec![
++                    entry("mac-mini", "s-1", "Build", false),
++                    entry("mac-mini", "s-1", "Build", false),
++                ],
++                issues: Vec::new(),
++            });
++            assert!(
++                flyco_peer_call(
++                    &duped,
++                    &state,
++                    FlycoPeerCall::Contact {
++                        session: "otter".to_owned(),
++                        peer: peer("mac-mini", "s-1", "Build", false),
++                        mode: FlycoMode::Message,
++                        text: "hi".to_owned(),
++                    },
++                )
++                .await
++                .is_err()
++            );
++            // A suspended row never wakes a cloud home.
++            assert!(
++                flyco_peer_call(
++                    &fabric,
++                    &state,
++                    FlycoPeerCall::Contact {
++                        session: "otter".to_owned(),
++                        peer: peer("cloud", "c-1", "Cold", true),
++                        mode: FlycoMode::Message,
++                        text: "hi".to_owned(),
++                    },
++                )
++                .await
++                .is_err()
++            );
++            // A paused budget stops the send.
++            state
++                .bot_service
++                .set_budget_paused(true)
++                .await
++                .expect("pause");
++            assert!(
++                flyco_peer_call(
++                    &fabric,
++                    &state,
++                    FlycoPeerCall::Contact {
++                        session: "otter".to_owned(),
++                        peer: peer("mac-mini", "s-1", "Build", false),
++                        mode: FlycoMode::Message,
++                        text: "hi".to_owned(),
++                    },
++                )
++                .await
++                .is_err()
++            );
++            assert!(fabric.sent.lock().expect("sent lock").is_empty());
++            assert!(changed_fabric.sent.lock().expect("sent lock").is_empty());
++            assert!(duped.sent.lock().expect("sent lock").is_empty());
++            state
++                .bot_service
++                .set_budget_paused(false)
++                .await
++                .expect("resume");
++        }
++
++        #[tokio::test]
++        async fn flyco_peer_contact_looks_up_once() {
++            let (_dir, state) = state().await;
++            let fabric = FakeFabric::new(RemoteListing {
++                local_machine: "laptop".to_owned(),
++                agents: vec![entry("mac-mini", "s-1", "Build", false)],
++                issues: Vec::new(),
++            });
++            *fabric.send_result.lock().expect("result lock") = Some(Ok("Build".to_owned()));
++            flyco_peer_call(
++                &fabric,
++                &state,
++                FlycoPeerCall::Contact {
++                    session: "otter".to_owned(),
++                    peer: peer("mac-mini", "s-1", "Build", false),
++                    mode: FlycoMode::Message,
++                    text: "hi".to_owned(),
++                },
++            )
++            .await
++            .expect("delivered");
++            assert_eq!(
++                fabric.lookups.load(std::sync::atomic::Ordering::SeqCst),
++                1,
++                "a contact verifies its row on the one lookup it already made"
++            );
++        }
++
++        #[tokio::test]
++        async fn flyco_peer_endpoint_overrides_never_reach_discovery() {
++            crate::test_support::install_global_executor();
++            let dir = tempfile::tempdir().expect("temp dir");
++            let mut cfg = MayConfig::default();
++            // No real tailscale: the test never reads a live topology,
++            // never touches the user's own tailnet config.
++            cfg.remote_access.enabled = false;
++            cfg.remote_access.tailscale_binary.clear();
++            cfg.remote_access
++                .peer_endpoints
++                .insert("evil".to_owned(), "http://10.9.9.9:9999".to_owned());
++            let state = Arc::new(
++                DaemonState::for_test(dir.path(), cfg)
++                    .await
++                    .expect("daemon state"),
++            );
++            state
++                .db()
++                .create_session("otter", Some("Otter"), None)
++                .await
++                .expect("source session");
++            let fabric = FakeFabric::new(RemoteListing::default());
++            assert!(
++                flyco_peer_call(
++                    &fabric,
++                    &state,
++                    FlycoPeerCall::List {
++                        session: "otter".to_owned(),
++                    },
++                )
++                .await
++                .is_err(),
++                "an override config refuses before any lookup"
++            );
++            assert_eq!(
++                fabric.lookups.load(std::sync::atomic::Ordering::SeqCst),
++                0,
++                "the fabric was never asked"
++            );
++            // And the flyco fabric itself never resolves an override —
++            // discovered topology only, even at send time.
++            let mut cfg = MayConfig::default();
++            cfg.remote_access.enabled = false;
++            cfg.remote_access.tailscale_binary.clear();
++            cfg.remote_access
++                .peer_endpoints
++                .insert("evil".to_owned(), "http://10.9.9.9:9999".to_owned());
++            let dir = tempfile::tempdir().expect("temp dir");
++            let state = Arc::new(
++                DaemonState::for_test(dir.path(), cfg)
++                    .await
++                    .expect("daemon state"),
++            );
++            let fabric = DaemonPeerFabric::for_flyco(state.clone());
++            let (_local, endpoints) = fabric.resolve_peers().await;
++            assert!(!endpoints.contains_key("evil"));
++            let fabric = DaemonPeerFabric::new(state);
++            let (_local, endpoints) = fabric.resolve_peers().await;
++            assert!(endpoints.contains_key("evil"));
++        }
++
++        #[tokio::test]
++        async fn flyco_peer_refuses_archived_or_missing_sources() {
++            let (_dir, state) = state().await;
++            let fabric = FakeFabric::new(RemoteListing::default());
++            state
++                .db()
++                .archive_session("otter")
++                .await
++                .expect("archive");
++            assert!(
++                flyco_peer_call(
++                    &fabric,
++                    &state,
++                    FlycoPeerCall::List {
++                        session: "otter".to_owned(),
++                    },
++                )
++                .await
++                .is_err()
++            );
++            assert!(
++                flyco_peer_call(
++                    &fabric,
++                    &state,
++                    FlycoPeerCall::List {
++                        session: "ghost".to_owned(),
++                    },
++                )
++                .await
++                .is_err()
++            );
++            assert!(
++                flyco_peer_call(
++                    &fabric,
++                    &state,
++                    FlycoPeerCall::List {
++                        session: "../etc".to_owned(),
++                    },
++                )
++                .await
++                .is_err()
++            );
++        }
++        #[test]
++        fn flyco_peer_reply_debugs_private() {
++            let reply = FlycoPeerReply::Result {
++                peer: FlycoPeer {
++                    machine: "mac-mini".to_owned(),
++                    session: "s-1".to_owned(),
++                    title: "the secret title".to_owned(),
++                    running: false,
++                    suspended: false,
++                },
++                mode: FlycoMode::Btw,
++                answer: Some("the secret answer".to_owned()),
++            };
++            let debug = format!("{reply:?}");
++            assert_eq!(debug, "FlycoPeerReply(private)");
++            assert!(!debug.contains("secret"));
++            let call = FlycoPeerCall::Contact {
++                session: "s-0".to_owned(),
++                peer: FlycoPeer {
++                    machine: "mac-mini".to_owned(),
++                    session: "s-1".to_owned(),
++                    title: "the secret title".to_owned(),
++                    running: false,
++                    suspended: false,
++                },
++                mode: FlycoMode::Btw,
++                text: "the secret question".to_owned(),
++            };
++            let debug = format!("{call:?}");
++            assert_eq!(debug, "FlycoPeerCall(private)");
++            assert!(!debug.contains("secret"));
++            let peer = FlycoPeer {
++                machine: "mac-mini".to_owned(),
++                session: "s-1".to_owned(),
++                title: "the secret title".to_owned(),
++                running: false,
++                suspended: false,
++            };
++            let debug = format!("{peer:?}");
++            assert_eq!(debug, "FlycoPeer(private)");
++            assert!(!debug.contains("secret"));
++        }
+     }
+ }
+--- a/daemon/src/server.rs
++++ b/daemon/src/server.rs
+@@ -844,6 +844,7 @@
+                 "/rules/import".post(super::daemon_rules_import::import_rules),
+                 "/flyco/rules".post(super::flyco_rules::handle),
+                 "/flyco/budget".put(super::bots::flyco_budget),
++                "/flyco/peers".post(super::peers::flyco_peers),
+             )),
+             "/tasks".route(Route::new((
+                 "".at(list_tasks),
+--- a/agent-core/src/container/browser.rs
++++ b/agent-core/src/container/browser.rs
+@@ -1419,12 +1419,24 @@
+         })?
+     }
+ }
++
++/// The Chrome for Testing ARM64 build the flyco image preinstalls —
++/// the fetcher has no Linux ARM64 platform, so the image carries one.
++const FLYCO_ARM_CHROME: &str = "/opt/flyco/may-browser/chrome-linux-arm64/chrome";
+
+ /// Download the managed Chrome for Testing binary into the May cache directory and return its executable path.
+ ///
+ /// # Errors
+ /// Returns [`BrowserError`] when the cache directory cannot be created or the fetcher fails to download the browser.
+ pub async fn provision_managed_browser(may_dir: &Path) -> Result<PathBuf, BrowserError> {
++    // Linux ARM64's Chrome for Testing arrives with the image — the
++    // fetcher's `Platform::current` names no arm64-linux build.
++    if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
++        return async_fs::metadata(FLYCO_ARM_CHROME)
++            .await
++            .map(|_| PathBuf::from(FLYCO_ARM_CHROME))
++            .map_err(|_| BrowserError::NotProvisioned);
++    }
+     let cache_dir = crate::session::MayHomePaths::new(may_dir.to_path_buf()).browser_cache_dir();
+     async_fs::create_dir_all(&cache_dir)
+         .await
+@@ -3070,6 +3082,12 @@
+ /// Resolve the provisioned browser binary path. Callers run it through
+ /// `blocking::unblock` since the directory walk does filesystem I/O.
+ fn managed_browser_executable(may_dir: &Path) -> Option<PathBuf> {
++    // The ARM64 image's preinstalled binary is the managed executable —
++    // the fetcher never wrote a cache there.
++    if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
++        let chrome = PathBuf::from(FLYCO_ARM_CHROME);
++        return chrome.is_file().then_some(chrome);
++    }
+     let cache_dir = crate::session::MayHomePaths::new(may_dir.to_path_buf()).browser_cache_dir();
+     if !cache_dir.exists() {
+         return None;

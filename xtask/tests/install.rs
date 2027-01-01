@@ -479,3 +479,130 @@ fn the_may_install_fetches_each_architecture_by_its_published_checksum() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The ARM64 browser install — only on `flycod-linux-aarch64`, the pinned
+/// Chrome for Testing URL, verified before any unzip, and a bad digest
+/// stops the run before extraction.
+fn arm_browser_harness(install_fn: &str, good_digest: bool) -> String {
+    // The harness takes the real pins out of the installer — the test
+    // asserts against what the script ships, never a copy.
+    format!(
+        r#"#!/bin/sh
+set -eu
+scratch="$1"; artifact="$2"
+chrome_arm_version={version}
+chrome_arm_sha256={sha}
+download() {{
+  echo "DOWNLOAD $1" >> "$scratch/log"
+  printf 'not-a-real-zip' > "$2"
+}}
+sha256sum() {{
+  line="$(cat)"
+  echo "SHA256SUM $* :: $line" >> "$scratch/log"
+  {fail}
+}}
+install() {{ echo "INSTALL $*" >> "$scratch/log"; }}
+unzip() {{ echo "UNZIP $*" >> "$scratch/log"; }}
+test() {{ [ "$1" = "-x" ] && return 0 || return 1; }}
+{install_fn}
+install_may_arm_browser
+"#,
+        install_fn = install_fn,
+        version = assignment(&asset(INSTALLER.name), "chrome_arm_version"),
+        sha = assignment(&asset(INSTALLER.name), "chrome_arm_sha256"),
+        fail = if good_digest { "exit 0" } else { "exit 1" },
+    )
+}
+
+#[test]
+fn the_arm_browser_install_downloads_verifies_then_extracts() {
+    let install_fn = fn_body(&asset(INSTALLER.name), "install_may_arm_browser");
+
+    let dir = std::env::temp_dir().join(format!("flyco-install-arm-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("scratch");
+
+    let harness_path = dir.join("harness-good.sh");
+    std::fs::write(&harness_path, arm_browser_harness(&install_fn, true)).expect("harness script");
+
+    // x86_64 never downloads the ARM64 browser.
+    let scratch = dir.join("x64");
+    std::fs::create_dir_all(&scratch).expect("x64 scratch");
+    let status = Command::new("/bin/sh")
+        .arg(&harness_path)
+        .arg(&scratch)
+        .arg("flycod-linux-x86_64")
+        .status()
+        .expect("the x64 harness runs");
+    assert!(status.success());
+    let log = std::fs::read_to_string(scratch.join("log")).unwrap_or_default();
+    assert!(
+        log.is_empty(),
+        "x64 downloads no ARM browser:
+{log}"
+    );
+
+    // aarch64: the pinned URL, the checksum before extraction.
+    let scratch = dir.join("arm64");
+    std::fs::create_dir_all(&scratch).expect("arm64 scratch");
+    let status = Command::new("/bin/sh")
+        .arg(&harness_path)
+        .arg(&scratch)
+        .arg("flycod-linux-aarch64")
+        .status()
+        .expect("the arm64 harness runs");
+    assert!(status.success(), "arm64 harness ran cleanly");
+    let log = std::fs::read_to_string(scratch.join("log")).expect("the stub log");
+    let version = assignment(&asset(INSTALLER.name), "chrome_arm_version");
+    let sha = assignment(&asset(INSTALLER.name), "chrome_arm_sha256");
+    assert!(
+        log.contains(&format!(
+            "DOWNLOAD https://storage.googleapis.com/chrome-for-testing-public/{version}/linux-arm64/chrome-linux-arm64.zip"
+        )),
+        "the pinned Chrome for Testing ARM64 zip:
+{log}"
+    );
+    // The digest line the script pipes in — sha and the real zip path.
+    assert!(
+        log.contains(&format!(
+            "SHA256SUM --check - :: {sha}  {}/chrome-arm.zip",
+            scratch.display()
+        )),
+        "sha256sum checked the pinned digest against the zip:
+{log}"
+    );
+    let download = log.find("DOWNLOAD").expect("downloaded");
+    let checked = log.find("SHA256SUM").expect("verified");
+    let unzipped = log.find("UNZIP").expect("extracted");
+    assert!(
+        download < checked && checked < unzipped,
+        "checksum before extraction:
+{log}"
+    );
+    assert!(
+        log.contains("/opt/flyco/may-browser"),
+        "installed under the image's browser root:
+{log}"
+    );
+
+    // A bad digest fails before unzip.
+    let bad_harness = dir.join("harness-bad.sh");
+    std::fs::write(&bad_harness, arm_browser_harness(&install_fn, false)).expect("bad harness");
+    let scratch = dir.join("bad");
+    std::fs::create_dir_all(&scratch).expect("bad scratch");
+    let status = Command::new("/bin/sh")
+        .arg(&bad_harness)
+        .arg(&scratch)
+        .arg("flycod-linux-aarch64")
+        .status()
+        .expect("the bad harness runs");
+    assert!(!status.success(), "a bad digest stops the install");
+    let log = std::fs::read_to_string(scratch.join("log")).unwrap_or_default();
+    assert!(
+        !log.contains("UNZIP"),
+        "nothing extracts after a bad digest:
+{log}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

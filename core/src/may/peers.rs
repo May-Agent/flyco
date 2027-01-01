@@ -49,3 +49,87 @@ pub enum MayPeerMode {
     /// only to this request, never to either session's chat.
     Btw,
 }
+
+/// One session May's own peer discovery sees — the machine and the
+/// native session id are the only coordinates a contact carries.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct MayNativePeer {
+    /// The machine that hosts the session.
+    pub machine: String,
+    /// The native session id on that machine.
+    pub session: String,
+    /// The session's display title.
+    pub title: String,
+    /// Whether a turn is in flight.
+    pub running: bool,
+    /// A suspended cloud home — a private ask never wakes it.
+    pub suspended: bool,
+}
+
+impl std::fmt::Debug for MayNativePeer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("MayNativePeer(private)")
+    }
+}
+
+/// May's own peer directory — the peers that answered and the machine
+/// names that did not, never why they did not.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct MayNativeDirectory {
+    /// The sessions that answered.
+    pub peers: Vec<MayNativePeer>,
+    /// The machine names that did not.
+    pub unavailable: Vec<String>,
+}
+
+impl std::fmt::Debug for MayNativeDirectory {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("MayNativeDirectory(private)")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MayNativeDirectory, MayNativePeer};
+
+    #[test]
+    fn a_forged_native_peer_field_is_rejected() {
+        let forged = serde_json::json!({
+            "machine": "mac-mini",
+            "session": "s-1",
+            "title": "build",
+            "running": true,
+            "suspended": false,
+            "sender": "forged",
+        });
+        assert!(serde_json::from_value::<MayNativePeer>(forged).is_err());
+        let forged_directory = serde_json::json!({
+            "peers": [],
+            "unavailable": [],
+            "endpoints": {"mac-mini": "http://10.0.0.9:7979"},
+        });
+        assert!(serde_json::from_value::<MayNativeDirectory>(forged_directory).is_err());
+    }
+
+    #[test]
+    fn native_peer_debug_never_speaks() {
+        let peer = MayNativePeer {
+            machine: "mac-mini".to_owned(),
+            session: "s-1".to_owned(),
+            title: "secret title".to_owned(),
+            running: true,
+            suspended: false,
+        };
+        let shown = format!("{peer:?}");
+        assert!(!shown.contains("mac-mini"));
+        assert!(!shown.contains("secret"));
+        let directory = MayNativeDirectory {
+            peers: vec![peer],
+            unavailable: vec!["gcp-1".to_owned()],
+        };
+        let shown = format!("{directory:?}");
+        assert!(!shown.contains("gcp-1"));
+    }
+}

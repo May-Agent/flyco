@@ -45,7 +45,7 @@ pub use connections::{
     MayAcpAgent, MayAcpChoice, MayAcpChoiceKind, MayAcpDraft, MayDetectedAgent, MayMcpServer,
     MayMcpStatus,
 };
-pub use peers::{MayPeer, MayPeerMode};
+pub use peers::{MayNativeDirectory, MayNativePeer, MayPeer, MayPeerMode};
 pub use profiles::{
     MayFolder, MayProfileChange, MayProfileEnvironment, MayProfileRow, MayProfileSession,
     MayProfileView, MaySkill, MayWorkspaceRequest, MayWorkspaceView,

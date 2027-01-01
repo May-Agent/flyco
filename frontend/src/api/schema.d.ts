@@ -7053,6 +7053,32 @@ export interface components {
             /** @description Whether unattended approvals run. */
             yolo: boolean;
         };
+        /**
+         * @description May's own peer directory — the peers that answered and the machine
+         *     names that did not, never why they did not.
+         */
+        MayNativeDirectory: {
+            /** @description The sessions that answered. */
+            peers: components["schemas"]["MayNativePeer"][];
+            /** @description The machine names that did not. */
+            unavailable: string[];
+        };
+        /**
+         * @description One session May's own peer discovery sees — the machine and the
+         *     native session id are the only coordinates a contact carries.
+         */
+        MayNativePeer: {
+            /** @description The machine that hosts the session. */
+            machine: string;
+            /** @description Whether a turn is in flight. */
+            running: boolean;
+            /** @description The native session id on that machine. */
+            session: string;
+            /** @description A suspended cloud home — a private ask never wakes it. */
+            suspended: boolean;
+            /** @description The session's display title. */
+            title: string;
+        };
         /** @description A session network decision. URLs, credentials and raw reasons are excluded. */
         MayNetworkLog: {
             /** @description Whether access was allowed. */
@@ -8432,6 +8458,18 @@ export interface components {
             text: string;
         } | {
             /** @enum {string} */
+            kind: "native_peers";
+        } | {
+            /** @enum {string} */
+            kind: "contact_native_peer";
+            /** @description Queue message or confined side question. */
+            mode: components["schemas"]["MayPeerMode"];
+            /** @description The peer row as the directory showed it. */
+            peer: components["schemas"]["MayNativePeer"];
+            /** @description The private text — never chat, never another client. */
+            text: string;
+        } | {
+            /** @enum {string} */
             kind: "receive_peer";
             /** @description Queue message or confined side question. */
             mode: components["schemas"]["MayPeerMode"];
@@ -8577,6 +8615,20 @@ export interface components {
              *     binds the reply to the request.
              */
             sender: components["schemas"]["Uuid"];
+        } | {
+            /** @description Reachable peers and the machine names that did not answer. */
+            directory: components["schemas"]["MayNativeDirectory"];
+            /** @enum {string} */
+            kind: "native_peers";
+        } | {
+            /** @description `Btw` carries the peer's answer; `Message` never does. */
+            answer?: string | null;
+            /** @enum {string} */
+            kind: "native_peer_result";
+            /** @description The channel the contact took. */
+            mode: components["schemas"]["MayPeerMode"];
+            /** @description The peer that answered — the exact row the contact named. */
+            peer: components["schemas"]["MayNativePeer"];
         } | {
             /** @enum {string} */
             kind: "skills";
